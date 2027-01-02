@@ -4,6 +4,7 @@
 //! trusted channel. Parsing checks that assertion; it does not authenticate a
 //! caller-supplied envelope. This module performs no storage or key acquisition.
 
+use crate::auth::{FilesKey as _, RootDataKey};
 use anyhow::{anyhow, bail};
 use serde::Deserialize;
 use serde_json::Value;
@@ -23,7 +24,7 @@ pub struct ObjectAuthorityV1 {
     principal_id: String,
     root: String,
     access: Access,
-    key: Option<crate::auth::reads::RootDataKey>,
+    key: Option<RootDataKey>,
 }
 
 #[derive(Deserialize)]
@@ -46,9 +47,9 @@ enum Access {
 
 /// Storage must handle the explicit protection choice before writing content.
 /// A protected choice always carries a key; plaintext requires stored authority.
-pub enum ContentProtection<'a> {
+pub(crate) enum ContentProtection<'a> {
     StoredUnprotected,
-    Protected { data_key: &'a [u8; 32] },
+    Protected { data_key: &'a RootDataKey },
 }
 
 /// Which access the envelope grants, so a store classifies without reading
@@ -136,19 +137,16 @@ impl ObjectAuthorityV1 {
         &self.root
     }
 
-    pub(crate) fn bind(
-        &mut self,
-        key: Option<crate::auth::reads::RootDataKey>,
-    ) -> anyhow::Result<()> {
+    pub(crate) fn bind(&mut self, key: Option<RootDataKey>) -> anyhow::Result<()> {
         if key.is_some() || self.access_kind() != AuthorityAccess::Metadata {
-            self.content_access(key.as_deref())?;
+            self.content_access(key.as_ref())?;
         }
         self.key = key;
         Ok(())
     }
 
     pub(crate) fn bound_content(&self) -> anyhow::Result<ContentProtection<'_>> {
-        self.content_access(self.key.as_deref())
+        self.content_access(self.key.as_ref())
     }
 
     pub(crate) fn data_key_id(&self) -> Option<&str> {
@@ -168,9 +166,9 @@ impl ObjectAuthorityV1 {
 
     /// Admit content using an explicitly supplied key, without acquiring one.
     /// Metadata always refuses. Only stored-unprotected authority admits plaintext.
-    pub fn content_access<'a>(
+    pub(crate) fn content_access<'a>(
         &'a self,
-        data_key: Option<&'a [u8; 32]>,
+        data_key: Option<&'a RootDataKey>,
     ) -> anyhow::Result<ContentProtection<'a>> {
         Ok(match &self.access {
             Access::Metadata {} => bail!(METADATA_ONLY),
@@ -182,7 +180,7 @@ impl ObjectAuthorityV1 {
             }
             Access::Protected { data_key_id } => {
                 let data_key = data_key.ok_or_else(|| anyhow!(KEY_REQUIRED))?;
-                if crate::auth::principal_data_key_id(data_key) != *data_key_id {
+                if data_key.key_id() != *data_key_id {
                     bail!(KEY_REQUIRED);
                 }
                 ContentProtection::Protected { data_key }
@@ -240,7 +238,13 @@ mod tests {
         storage: &Cell<usize>,
     ) -> anyhow::Result<bool> {
         let authority = ObjectAuthorityV1::from_request(request)?;
-        Ok(write_content(authority.content_access(key)?, storage))
+        let key = key.map(held);
+        let access = authority.content_access(key.as_ref())?;
+        Ok(write_content(access, storage))
+    }
+
+    fn held(key: &[u8; 32]) -> RootDataKey {
+        RootDataKey::from_secret(crate::home_key_custody::SecretKey32::new(*key))
     }
 
     fn assert_refused_before_storage(request: &Value, key: Option<&[u8; 32]>) {
@@ -309,9 +313,12 @@ mod tests {
         assert!(!attempt_write(&request, Some(&key), &storage).unwrap());
         assert_eq!(storage.get(), 1);
         let authority = ObjectAuthorityV1::from_request(&request).unwrap();
-        let access = authority.content_access(Some(&key)).unwrap();
+        let held = held(&key);
+        let access = authority.content_access(Some(&held)).unwrap();
         match access {
-            ContentProtection::Protected { data_key } => assert_eq!(data_key, &key),
+            ContentProtection::Protected { data_key } => {
+                assert_eq!(data_key.here().unwrap()[..], key);
+            }
             ContentProtection::StoredUnprotected => panic!("protected access became plaintext"),
         }
     }

@@ -1088,7 +1088,7 @@ pub(crate) async fn register_custody_pool_service(
             .context("this Home has no device key")?;
     let runtime_issuer = RuntimeOperationIssuerKeyV1::new(device_key.verifying_key().to_bytes())
         .map_err(|error| anyhow::anyhow!("this Home's device key is invalid: {error:?}"))?;
-    let (_, endpoint_did) = elastos_identity::load_existing_did(data_dir)?;
+    let endpoint_did = elastos_identity::existing_runtime_did(data_dir)?;
     let decrypt_ready = Arc::new(AtomicBool::new(false));
     let weak = Arc::downgrade(registry);
     let server = PoolSessionServer::new(

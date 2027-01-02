@@ -1,5 +1,6 @@
 //! Browser admission uses existing Runtime sessions, pending approvals and
 //! capability signatures. Home tokens authorize decisions and remain private.
+use super::gateway_browser_remote::consumer_binding;
 use super::*;
 #[path = "gateway_browser_operator_client.rs"]
 mod client;
@@ -14,6 +15,7 @@ use elastos_runtime::primitives::{
     audit::AuditLog, metrics::MetricsManager, time::SecureTimestamp,
 };
 use elastos_runtime::session::{Session, SessionRegistry};
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 use tokio::time::Instant;
@@ -291,6 +293,44 @@ async fn owner_live(state: &GatewayState, owner: &BrowserInspectionOwner, token:
         },
     ) && browser_inspection_owner_current(&state.data_dir, owner).await
 }
+
+pub(super) fn selection_id(grant: &Value, adapter_id: &str) -> String {
+    format!(
+        "remote-engine-{}",
+        hex::encode(&Sha256::digest(format!("{}\n{}", grant["id"], adapter_id))[..16])
+    )
+}
+
+pub(super) fn route_matches(
+    gateway: &GatewayState,
+    principal: &str,
+    page: &str,
+    route: &str,
+) -> bool {
+    consumer_binding(
+        &gateway.data_dir,
+        &json!({"principal_id":principal,"page_id":page}),
+    )
+    .ok()
+    .flatten()
+    .is_some_and(|binding| binding.selection_id == route)
+}
+
+pub(super) fn generation_route_matches(
+    gateway: &GatewayState,
+    principal: &str,
+    generation: &str,
+    route: &str,
+) -> bool {
+    consumer_binding(
+        &gateway.data_dir,
+        &json!({"principal_id":principal,"lifecycle_generation":generation}),
+    )
+    .ok()
+    .flatten()
+    .is_some_and(|binding| binding.selection_id == route)
+}
+
 async fn engine_input(
     state: &GatewayState,
     owner: &BrowserInspectionOwner,
@@ -299,7 +339,7 @@ async fn engine_input(
     let registration = match state.provider_registry.as_ref() {
         Some(registry) => {
             registry
-                .registration_for_uri("elastos://browser-engine/page/input")
+                .registration_for_uri("localhost://browser-engine/page/input")
                 .await
         }
         None => None,
@@ -347,7 +387,7 @@ async fn engine_input(
         }
     }
     let expected = event.clone();
-    let call = browser_provider_resource_call("browser-engine", "input", "elastos://browser-engine/page/input".into(),
+    let call = browser_provider_resource_call("browser-engine", "input", "localhost://browser-engine/page/input".into(),
         serde_json::json!({"page_id":owner.page_id(),"principal_id":owner.principal_id(),"event":event}))
         .map_err(|_| failure(StatusCode::BAD_GATEWAY, "operator_dispatch_failed"))?;
     let response = tokio::time::timeout(
@@ -641,37 +681,53 @@ pub(in crate::api::gateway) async fn approve_admission(
             .err()
             .unwrap_or_else(|| failure(StatusCode::CONFLICT, "operator_owner_changed"));
     }
-    let token = service.capabilities.grant(
-        session.id.as_str(),
-        resource(&page_id, &id),
-        Action::Write,
-        TokenConstraints::new(
-            service.capabilities.current_epoch(),
-            false,
-            None,
-            Some(request.max_actions.into()),
-        ),
-        Some(SecureTimestamp::after_secs(
-            u64::from(request.duration_ms).div_ceil(1000),
-        )),
-    );
-    if service
-        .pending
-        .grant_request(&id, token.clone(), GrantDuration::Session)
-        .await
-        .is_err()
-    {
-        record.phase = "revoked";
-        drop(records);
-        let _ = engine_input(
-            &state,
-            &owner,
-            serde_json::json!({"type":"operator_lease","command":"release","admission_id":id}),
-        )
-        .await;
-        return failure(StatusCode::CONFLICT, "operator_request_expired");
-    }
-    record.inspection_token = client::grant_inspection(&service, record, &id);
+    let issued = client::grant_inspection(&service, record, &id).and_then(|inspection| {
+        let token = service.capabilities.issue(
+            session.id.as_str(),
+            resource(&page_id, &id),
+            Action::Write,
+            TokenConstraints::new(
+                service.capabilities.current_epoch(),
+                false,
+                None,
+                Some(request.max_actions.into()),
+            ),
+            Some(SecureTimestamp::after_secs(
+                u64::from(request.duration_ms).div_ceil(1000),
+            )),
+        )?;
+        Ok((token, inspection))
+    });
+    let granted = match issued {
+        Ok((token, inspection)) => service
+            .pending
+            .grant_request(&id, token.clone(), GrantDuration::Session)
+            .await
+            .map(|_| (token, inspection))
+            .map_err(|_| failure(StatusCode::CONFLICT, "operator_request_expired")),
+        Err(error) => {
+            tracing::warn!(%error, "nobody could sign the permission of a Browser operator");
+            Err(failure(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "operator_not_signed",
+            ))
+        }
+    };
+    let (token, inspection) = match granted {
+        Ok(granted) => granted,
+        Err(refused) => {
+            record.phase = "revoked";
+            drop(records);
+            let _ = engine_input(
+                &state,
+                &owner,
+                serde_json::json!({"type":"operator_lease","command":"release","admission_id":id}),
+            )
+            .await;
+            return refused;
+        }
+    };
+    record.inspection_token = inspection;
     record.token = Some(token);
     record.phase = "active";
     Json(serde_json::json!({"schema":"elastos.browser.operator-admission/v1","request_id":id,"status":"active","writer_acquired":true})).into_response()

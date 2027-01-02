@@ -319,7 +319,7 @@ impl std::error::Error for RuntimeCustodyElsewhere {}
 
 /// Plan B T4.7: the code stays `custody_elsewhere`; its words say what to do.
 pub(crate) const RUNTIME_CUSTODY_ELSEWHERE_MESSAGE: &str =
-    "This item's hosting pool cannot be reached from this Home yet. Add the hosting pool in Custody.";
+    say!("server.this_items_hosting_pool_cannot_be_reached");
 
 /// OPEN-LOOP F2: a pool open that failed after the Wallet signed. The signed
 /// rights were spent on its one release (rev14), so asking again would mean a
@@ -509,13 +509,13 @@ impl std::fmt::Display for RuntimeCustodyCreatorMintBlocked {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self.state {
             RuntimeCustodyCreatorMintBlockedState::RecordedOnly => {
-                "An earlier attempt to protect this file is still on record at different terms"
+                say!("server.an_earlier_attempt_to_protect_this_file_is")
             }
             RuntimeCustodyCreatorMintBlockedState::ApprovalOutstanding => {
-                "An earlier attempt to protect this file already sent its transaction, so its terms can no longer change; resume it to finish"
+                say!("server.an_earlier_attempt_to_protect_this_file")
             }
             RuntimeCustodyCreatorMintBlockedState::AlreadyMinted => {
-                "This file is already protected and listed, so its terms can no longer change"
+                say!("server.this_file_is_already_protected_and_listed_so")
             }
         })
     }
@@ -611,23 +611,28 @@ impl std::fmt::Display for RuntimeCustodyWalletDefaultUnusable {
         match self.reason {
             RuntimeCustodyWalletDefaultReason::NoTransactionDefaultForChainNamespace => write!(
                 formatter,
-                "No account is set as the transaction default for {network}; set one in Wallet, then try again"
+                say!("server.no_account_is_set_as_the_transaction_default"),
+                network = network
             ),
             RuntimeCustodyWalletDefaultReason::AmbiguousTransactionDefault => write!(
                 formatter,
-                "More than one account claims the transaction default for {network}; set a single default in Wallet, then try again"
+                say!("server.more_than_one_account_claims_the_transaction"),
+                network = network
             ),
             RuntimeCustodyWalletDefaultReason::DefaultAccountNotInWallet => write!(
                 formatter,
-                "The transaction default for {network} names an account this wallet no longer holds; set a current account as the default in Wallet, then try again"
+                say!("server.the_transaction_default_for_network_names_an"),
+                network = network
             ),
             RuntimeCustodyWalletDefaultReason::DefaultAccountSigningUnavailable => write!(
                 formatter,
-                "The transaction default for {network} is an external wallet with no connector linked, so it cannot sign; link it in Wallet, or set a built-in account as the default, then try again"
+                say!("server.the_transaction_default_for_network_is_an"),
+                network = network
             ),
             RuntimeCustodyWalletDefaultReason::DefaultAccountAddressInvalid => write!(
                 formatter,
-                "The transaction default for {network} has an address this network cannot use; set an account on {network} as the default in Wallet, then try again"
+                say!("server.the_transaction_default_for_network_has_an"),
+                network = network
             ),
         }
     }
@@ -696,13 +701,10 @@ impl std::fmt::Display for RuntimeCustodyCreatorWalletDrift {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             formatter,
-            "This mint is already bound to {bound} from an earlier attempt, but the transaction \
-             default for {network} is now {default}. A mint keeps the account it started with, so \
-             finish it by setting {bound} back as the default, or discard the recorded terms for \
-             this object and protect it again on {default}",
+            say!("server.this_mint_is_already_bound_to_bound_from_an"),
             bound = self.bound_address,
             network = self.chain_namespace,
-            default = self.default_address,
+            default = self.default_address
         )
     }
 }
@@ -935,7 +937,7 @@ fn runtime_custody_dispatch_uncertain() -> anyhow::Error {
 /// protection can describe. It is the outermost error of the mint, so Creator
 /// shows it as it is.
 pub(crate) const RUNTIME_CUSTODY_MEDIA_TOO_MANY_SLICES_MESSAGE: &str =
-    "This video has too many slices per frame; re-encode it with fewer slices.";
+    say!("server.this_video_has_too_many_slices_per_frame_re");
 
 /// Said of a prepared or protected part over its limit (the provider's own
 /// wording for a clear part).
@@ -1385,7 +1387,7 @@ fn invalid_chain_provider_config(reason: impl std::fmt::Display) -> anyhow::Erro
     anyhow::anyhow!("protected-content Chain provider config is missing or unsafe: {reason}")
 }
 
-fn runtime_chain_provider_config_path(data_dir: &Path) -> PathBuf {
+pub(crate) fn runtime_chain_provider_config_path(data_dir: &Path) -> PathBuf {
     data_dir.join(CHAIN_PROVIDER_CONFIG_FILE)
 }
 
@@ -1650,10 +1652,7 @@ pub(crate) enum MediaToolsTrust {
 /// manager's libraries is accepted while they are installed; one that stops
 /// starting after an upgrade is refused at the next import.
 fn require_media_tool_starts(path: &Path, name: &str) -> anyhow::Result<()> {
-    match super::media_tool_start::media_tool_start_refusal(path, name) {
-        Some(reason) => Err(invalid_media_provider_config(reason)),
-        None => Ok(()),
-    }
+    super::media_tool_start::check_media_tool_start(path, name).map_err(Into::into)
 }
 
 /// Whether a private import exists and either tool differs from the supplied pair.
@@ -2086,6 +2085,8 @@ fn validate_runtime_media_import(path: &Path, tools_root: &Path, name: &str) -> 
             "{name} import escapes the tools root"
         )));
     }
+    // A setup from before that was stopped can have left it with two names.
+    let _ = elastos_common::durable_file::remove_second_name(path);
     let metadata = fs::symlink_metadata(path)
         .map_err(|_| invalid_media_provider_config(format!("{name} import is unavailable")))?;
     let mode = metadata.permissions().mode() & 0o777;
@@ -2144,13 +2145,12 @@ fn import_runtime_media_tool(
     let temp_path = stage_runtime_media_tool(tools_root, name, source)?;
     let mut published = false;
     let result = (|| -> anyhow::Result<()> {
-        fs::hard_link(&temp_path, &destination).map_err(|_| {
+        elastos_common::durable_file::rename_new(&temp_path, &destination).map_err(|_| {
             invalid_media_provider_config(format!(
                 "{name} import could not be installed atomically"
             ))
         })?;
         published = true;
-        fs::remove_file(&temp_path)?;
         sync_runtime_storage_parent(tools_root)?;
         validate_runtime_media_import(&destination, tools_root, name)
     })();
@@ -2349,10 +2349,9 @@ pub(super) fn create_private_file_atomically(
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        fs::hard_link(&temp_path, path)
+        elastos_common::durable_file::rename_new(&temp_path, path)
             .map_err(|_| invalid_media_provider_config(format!("{label} appeared during setup")))?;
         published = true;
-        fs::remove_file(&temp_path)?;
         sync_runtime_storage_parent(parent)
     })();
     if result.is_err() {
@@ -3928,19 +3927,19 @@ impl RuntimeMediaPreparationFailure {
     pub fn sentence(self) -> &'static str {
         match self {
             Self::ToolsUnavailable => {
-                "This Home's media tools are not working, so it cannot prepare video or audio. The Home's operator needs to reinstall them."
+                say!("server.this_homes_media_tools_are_not_working_so_it")
             }
             Self::ProbeFailed => {
-                "This Home could not read this file as video or audio. Check that the file plays."
+                say!("server.this_home_could_not_read_this_file_as_video")
             }
             Self::TranscodeFailed => {
-                "This Home could not convert this file for streaming. Check that the file plays to the end."
+                say!("server.this_home_could_not_convert_this_file_for")
             }
             Self::Stalled => {
-                "Converting this file stopped making progress, so this Home ended it."
+                say!("server.converting_this_file_stopped_making_progress")
             }
             Self::PartTooLarge => {
-                "A converted part of this file is over the 2 MiB part limit, so this Home cannot protect it."
+                say!("server.a_converted_part_of_this_file_is_over_the_2")
             }
         }
     }
@@ -4829,7 +4828,7 @@ fn runtime_custody_open_object_protection_session_request(
             .authorization_identity()
             .map_err(|_| anyhow::anyhow!("Runtime custody protect committee is invalid"))?,
         // The object protect provider enforces exactly 2-of-3 regardless of
-        // what is requested here (Task 10 review, Important 2); this mirrors
+        // what is requested here; this mirrors
         // that fixed value rather than exposing it as a caller choice.
         2,
         3,

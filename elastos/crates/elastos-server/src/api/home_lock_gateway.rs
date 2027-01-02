@@ -21,7 +21,7 @@ use zeroize::Zeroizing;
 pub(crate) struct KeyTasks(tokio::sync::watch::Sender<bool>);
 
 impl KeyTasks {
-    async fn run(&self, change: impl FnOnce() -> Response + Send + 'static) -> Response {
+    pub(super) async fn run(&self, change: impl FnOnce() -> Response + Send + 'static) -> Response {
         // Subscribe before checking shutdown so every admitted task is counted.
         let active = self.0.subscribe();
         if *active.borrow() {
@@ -48,10 +48,10 @@ impl KeyTasks {
     }
 }
 
-const STOPPING: &str = "The Home gateway is shutting down";
-const STOP_FAILED: &str = "Home locked, but Runtime could not confirm that all apps stopped.";
-pub(super) const LOCK_GOES_ON: &str = "Home is locked and gives out no keys, but an app or the wallet may still be running. Home keeps trying to stop it. To be sure, stop Home.";
-const APPS_UNREADY: &str = "Home could not open its files for apps. Try again.";
+const STOPPING: &str = say!("server.the_home_gateway_is_shutting_down");
+const STOP_FAILED: &str = say!("server.home_locked_but_runtime_could_not_confirm");
+const LOCK_GOES_ON: &str = say!("server.home_is_locked_and_gives_out_no_keys_but_an");
+const APPS_UNREADY: &str = say!("server.home_could_not_open_its_files_for_apps_try");
 
 /// The Home whose keys this process uses. The managed Runtime has its own data
 /// folder and serves the gateway's Home.
@@ -102,10 +102,12 @@ pub(super) async fn unlock_residents(
     }
 }
 
+/// `body` is made last: a Home that was locked while the child took its time has no
+/// key to give any more.
 async fn ask_managed(
     coords: &crate::runtime_control::RuntimeCoords,
     action: &str,
-    body: axum::body::Bytes,
+    body: impl FnOnce() -> Result<axum::body::Bytes>,
 ) -> Result<bool> {
     anyhow::ensure!(
         coords.runtime_kind == crate::runtime_control::RUNTIME_KIND_MANAGED_HOME,
@@ -121,7 +123,7 @@ async fn ask_managed(
     let response = client
         .post(format!("{url}/api/capsules/{action}"))
         .bearer_auth(token)
-        .body(body)
+        .body(body()?)
         .send()
         .await?;
     Ok(response.status() == StatusCode::NO_CONTENT)
@@ -144,11 +146,34 @@ async fn managed_runtime(dir: &Path) -> Result<Option<crate::runtime_control::Ru
 }
 
 async fn give_key(dir: &Path, coords: &crate::runtime_control::RuntimeCoords) -> Result<()> {
-    let key = HomeKeyVault::passphrase_kek(dir)?;
-    let body = Zeroizing::new(hex::encode(&key[..]).into_bytes());
-    let opened = ask_managed(coords, "unlock-home", axum::body::Bytes::from_owner(body)).await;
+    let Some(keeper) = crate::key_keeper::kept(dir) else {
+        return give_key_here(dir, coords).await;
+    };
+    let coords = coords.clone();
+    tokio::task::spawn_blocking(move || keeper.open_runtime(&coords)).await?
+}
+
+/// In the process that has the key.
+pub(crate) async fn give_key_here(
+    dir: &Path,
+    coords: &crate::runtime_control::RuntimeCoords,
+) -> Result<()> {
+    let body = || {
+        let key = HomeKeyVault::passphrase_kek(dir)?;
+        let body = Zeroizing::new(hex::encode(&key[..]).into_bytes());
+        Ok(axum::body::Bytes::from_owner(body))
+    };
+    let opened = ask_managed(coords, "unlock-home", body).await;
     anyhow::ensure!(matches!(opened, Ok(true)), APPS_UNREADY);
     Ok(())
+}
+
+/// The Runtime that this Home itself has started, when it is the one meant.
+pub(crate) async fn is_own_runtime(
+    dir: &Path,
+    coords: &crate::runtime_control::RuntimeCoords,
+) -> bool {
+    matches!(managed_runtime(dir).await, Ok(Some(own)) if own == *coords)
 }
 
 /// The caller holds the Home operation gate and the vault is open.
@@ -174,7 +199,7 @@ pub(crate) async fn open_started_runtime(
     }
     let gate = wallet::operation(dir);
     let _guard = gate.lock().await;
-    if HomeKeyVault::is_unlocked(dir) {
+    if HomeKeyVault::is_unlocked(dir) && wallet::no_lock_by_hand_waits(dir).is_ok() {
         give_key(dir, coords).await?;
     }
     Ok(())
@@ -220,7 +245,7 @@ pub(crate) async fn stop_apps(dir: &Path) -> Result<()> {
     let local = futures_util::future::join_all(planes.iter().map(|r| r.lock_active_home_state()));
     let managed = async {
         match managed_runtime(dir).await? {
-            Some(coords) => ask_managed(&coords, "lock-home", Default::default()).await,
+            Some(coords) => ask_managed(&coords, "lock-home", || Ok(Default::default())).await,
             None => Ok(true),
         }
     };
@@ -233,15 +258,15 @@ pub(crate) async fn stop_apps(dir: &Path) -> Result<()> {
     anyhow::ensure!(here && matches!(managed, Ok(true)), STOP_FAILED);
     Ok(())
 }
-const UNAVAILABLE: &str = "Home unlock is unavailable";
-const OWNER_REQUIRED: &str = "A signed-in Home owner is required";
-const NO_PLAINTEXT: &str = "This Home has no plaintext recovery key to wrap";
-const STATUS_UNAVAILABLE: &str = "Home lock status is unavailable";
-const LENGTH: &str = custody::PASSPHRASE_LENGTH;
-pub(crate) const NO_PASSPHRASE: &str = "Set a Home passphrase first";
-pub(crate) const FAILED: &str = "Home unlock failed. If the passphrase is lost, Home cannot reset it. Stop Home and give its data folder (usually ~/Library/Application Support/elastos on a Mac, ~/.local/share/elastos on Linux) and the program ~/.local/bin/elastos other names. Then run the install command again and choose “I already have a Home” with your Recovery Kit.";
-const CHECK_FAILED: &str = "Home could not finish the key check";
-const KIT_MADE: &str = "Check that these people have their Recovery Kit file: ";
+const UNAVAILABLE: &str = say!("server.home_unlock_is_unavailable");
+pub(super) const OWNER_REQUIRED: &str = say!("server.a_signed_in_home_owner_is_required");
+const NO_PLAINTEXT: &str = say!("server.this_home_has_no_plaintext_recovery_key_to");
+const STATUS_UNAVAILABLE: &str = say!("server.home_lock_status_is_unavailable");
+pub(super) const LENGTH: &str = custody::PASSPHRASE_LENGTH;
+pub(crate) const NO_PASSPHRASE: &str = say!("server.set_a_home_passphrase_first");
+pub(crate) const FAILED: &str = say!("server.home_unlock_failed_if_the_passphrase_is_lost_2");
+pub(super) const CHECK_FAILED: &str = say!("server.home_could_not_finish_the_key_check");
+const KIT_MADE: &str = say!("server.check_that_these_people_have_their_recovery");
 const KIT_FIRST: &str = "No current Recovery Kit is saved for: ";
 const KIT_LOSS: &str = ". If the passphrase is lost and somebody has no kit, their private files and built-in Wallet accounts are lost for good. A kit does not contain documents and photos, so back them up separately.";
 
@@ -270,7 +295,8 @@ pub fn is_displayable_home_lock_error(text: &str) -> bool {
             | auth::archive_custody::KEY_LOST
             | crate::update_controller::UPDATE_UNFINISHED
             | crate::update_controller::UPDATE_UNCHECKED
-    ) || wallet::is_wallet_refusal(text)
+    ) || super::home_key_store_gateway::is_known(text)
+        || wallet::is_wallet_refusal(text)
         || ((text.starts_with(KIT_MADE) || text.starts_with(KIT_FIRST)) && text.ends_with(KIT_LOSS))
         || text
             .strip_prefix("Too many Home unlock attempts. Try again in ")
@@ -295,12 +321,47 @@ pub struct HomeLockStatus {
     /// Home is locked and has to finish protecting files. The owner reads that.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protection_stopped: Option<String>,
+    /// Home is open and could not put everything under its lock yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_covered: Option<String>,
+    /// The owner lets Home open after a restart without the passphrase.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub opens_by_itself: bool,
+    /// Home is locked although it should have opened by itself. This says why.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stayed_locked: Option<String>,
+    /// Another number after each lock and each start, for a page that was away.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_lock: Option<u32>,
 }
 
-/// What the owner reads until a lock is confirmed.
+/// A number for each Home that is another one after each lock and after each start.
+/// It says nothing else. A page that was away learns by it of a lock that is over.
+static SINCE_LOCK: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<PathBuf, u32>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn since_lock(dir: &Path) -> u32 {
+    let mut numbers = SINCE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    *numbers
+        .entry(crate::auth_state_files::home_key(dir))
+        .or_insert_with(rand::random)
+}
+
+/// The Home at `dir`, by its key, was open and is closed now.
+pub(crate) fn note_lock(dir: &Path) {
+    let mut numbers = SINCE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    numbers.insert(dir.to_owned(), rand::random());
+}
+
+/// What the owner reads until a lock is confirmed and covers everything.
 pub(crate) fn unfinished_lock(dir: &Path) -> Option<String> {
-    let waits = !HomeKeyVault::is_unlocked(dir) && wallet::lock_is_unfinished(dir);
-    waits.then(|| LOCK_GOES_ON.to_owned())
+    if HomeKeyVault::is_unlocked(dir) {
+        return None;
+    }
+    let runs = wallet::lock_is_unfinished(dir).then(|| LOCK_GOES_ON.to_owned());
+    let left = crate::home_secrets::left_by_a_lock(dir);
+    let told: Vec<_> = runs.into_iter().chain(left).collect();
+    (!told.is_empty()).then(|| told.join(" "))
 }
 
 /// When the owner last chose "Later", beside the keys it is about.
@@ -414,11 +475,18 @@ pub(in crate::api) fn owner_session(
     headers: &HeaderMap,
     wrap: bool,
 ) -> Result<gateway::HomeLaunchTokenContext> {
-    let context = gateway::require_home_page_or_cli_launch_context(dir, headers)?;
+    // A terminal needs the owner's yes to a command about the keys. The yes to
+    // start apps is none.
+    let (context, cli) = match gateway::owner_of_key_command(dir, headers)? {
+        Some(owner) => (owner, true),
+        None => (
+            gateway::require_home_page_or_cli_launch_context(dir, headers)?,
+            false,
+        ),
+    };
     let auth_dir = gateway::home_launch_auth_data_dir(dir);
     let proof = context.proof_binding_id().context(OWNER_REQUIRED)?;
     let principal = auth::load_principal_for_proof_binding(&auth_dir, proof)?;
-    let cli = !headers.contains_key("origin");
     let wallet = proof.starts_with("proof:signin-wallet:");
     anyhow::ensure!(
         verify_ready(&auth_dir)?.owner_setup_completed()
@@ -451,10 +519,18 @@ pub(crate) async fn unlock(
     };
     let (request, _live) = tokio::sync::oneshot::channel::<()>();
     let (opened, opener) = (state.clone(), headers.clone());
-    let draining = tasks.0.clone();
+    let draining = tasks.clone();
     let response = tasks
         .run(move || {
-            let registry = state.provider_registry.as_deref();
+            if wrap {
+                let command = gateway::KeyCommand::WrapKeys {
+                    without_recovery_kit: body.without_recovery_kit,
+                    recovery_kit_saved: body.recovery_kit_saved,
+                };
+                if let Err(error) = gateway::covers_key_command(&dir, &headers, command) {
+                    return refusal(error);
+                }
+            }
             if wrap && !body.without_recovery_kit {
                 let asks =
                     home_lock_status(&dir).is_ok_and(|s| s.kek_backend == "legacy-plaintext");
@@ -469,11 +545,13 @@ pub(crate) async fn unlock(
                 }
             }
             let result = change_keys(&state, &headers, &body.passphrase, wrap, || {
-                // During shutdown a detached, vault-only change drains before
-                // the final lock. Provider delivery always needs a live request.
-                request.is_closed()
-                    && (!*draining.borrow() || registry.is_some() || wallet::has_bridge(&dir))
+                given_up(&request, &draining, &state)
             });
+            if result.is_ok() && !wrap {
+                // The passphrase was here, so whatever kept the key store from
+                // opening Home can end now.
+                crate::home_key_slot::renew_open(&dir);
+            }
             drop(permit);
             drop(gate);
             match result {
@@ -488,11 +566,19 @@ pub(crate) async fn unlock(
         })
         .await;
     if !wrap && response.status().is_success() {
-        if let Ok(owner) = owner_session(&opened.data_dir, &opener, false) {
-            gateway::provision_deferred_default_evm_wallet(&opened, owner.session_id()).await;
-        }
+        opened_by_owner(&opened, &opener).await;
     }
     response
+}
+
+/// The owner opened Home, with the passphrase or without it. System's windows
+/// from before are gone, and what waited for the owner goes on. The change of the
+/// keys is over then.
+pub(super) async fn opened_by_owner(state: &GatewayState, headers: &HeaderMap) {
+    gateway::home_unlocked().await;
+    if let Ok(owner) = owner_session(&state.data_dir, headers, false) {
+        gateway::provision_deferred_default_evm_wallet(state, owner.session_id()).await;
+    }
 }
 
 pub(crate) async fn lock(
@@ -523,144 +609,6 @@ pub(crate) async fn lock(
             status_response(&dir)
         })
         .await
-}
-
-/// What the passkey confirms for another passphrase.
-pub(crate) const CHANGE: &str = "home.passphrase.change";
-const WRONG_PASSPHRASE: &str = "That is not the passphrase you have now. Nothing was changed.";
-const LOCKED_NOW: &str = "Home is locked. Unlock it first.";
-const CONFIRM: &str = "Home needs your fingerprint, face or PIN again. Press the button once more.";
-const NOT_CHANGED: &str =
-    "Home could not change the passphrase. The one you have now still opens it.";
-const UNRECORDED: &str = "Home could not save this change in its security record.";
-const APPS_KEEP_OLD: &str =
-    "Home locked itself, because its apps did not take the change. Unlock it with the new passphrase.";
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct ChangeBody {
-    passphrase: super::auth_gateway::RecoveryField<String>,
-    new_passphrase: super::auth_gateway::RecoveryField<String>,
-    step_up_token: super::auth_gateway::RecoveryField<String>,
-}
-
-/// Another passphrase for an open Home. As at a lock, everybody stays signed
-/// in; here also everything stays open, and the next unlock needs the new one.
-pub(crate) async fn change_passphrase(
-    State(state): State<GatewayState>,
-    Extension(tasks): Extension<KeyTasks>,
-    headers: HeaderMap,
-    Json(body): Json<ChangeBody>,
-) -> Response {
-    let gate = wallet::operation(&state.data_dir).lock_owned().await;
-    let permit = match wallet::KDF.acquire().await {
-        Ok(permit) => permit,
-        Err(error) => return refusal(error.into()),
-    };
-    let (request, _live) = tokio::sync::oneshot::channel::<()>();
-    tasks
-        .run(move || {
-            let _held = (gate, permit);
-            let go_on = || {
-                anyhow::ensure!(!request.is_closed(), NOT_CHANGED);
-                Ok(())
-            };
-            // `note` is for a change that is done and left something to say.
-            match change(&state, &headers, &body, &go_on) {
-                Ok(note) => Json(serde_json::json!({ "note": note })).into_response(),
-                Err(error) => refuse(error, NOT_CHANGED),
-            }
-        })
-        .await
-}
-
-/// Home's own page asked for the passkey just now, for this and nothing else.
-/// The yes is used up only after `prepare` had nothing against going on.
-fn confirmed_on_home_page(
-    dir: &Path,
-    headers: &HeaderMap,
-    session: &gateway::HomeLaunchTokenContext,
-    token: &str,
-    prepare: impl FnOnce() -> Result<()>,
-) -> Result<()> {
-    let launch = gateway::require_home_launch_token_binding(dir, headers, &["home"])?;
-    gateway::require_hosted_step_up_launch(session, &launch)?;
-    let (request, once) = (serde_json::json!({}), (false, |_: &_| prepare()));
-    gateway::consume_passkey_step_up_for_effect(dir, token, &launch, 180, CHANGE, &request, once)?;
-    Ok(())
-}
-
-fn change(
-    state: &GatewayState,
-    headers: &HeaderMap,
-    body: &ChangeBody,
-    go_on: &dyn Fn() -> Result<()>,
-) -> Result<Option<&'static str>> {
-    let dir = &*state.data_dir;
-    let owner = || owner_session(dir, headers, true).map_err(|_| anyhow!(OWNER_REQUIRED));
-    let session = owner()?;
-    anyhow::ensure!(
-        custody::passphrase_fits(&body.passphrase, false)
-            && custody::passphrase_fits(&body.new_passphrase, true),
-        LENGTH
-    );
-    // No key file changes while an update is unfinished.
-    let _accepted = crate::update_controller::accepted_installation(dir)?;
-    // The yes with the passkey comes first, so nobody tries passphrases without
-    // it. It is used up only when the passphrase is right and Home can go on.
-    let (mut next, mut confirmed) = (None, false);
-    confirmed_on_home_page(dir, headers, &session, &body.step_up_token, || {
-        confirmed = true;
-        let (present, new) = (body.passphrase.to_string(), body.new_passphrase.to_string());
-        next = Some(HomeKeyVault::next_passphrase(
-            dir,
-            present.into(),
-            new.into(),
-        )?);
-        go_on()
-    })
-    .map_err(
-        |error| match error.is::<custody::HomePassphraseMismatch>() {
-            true => anyhow!(WRONG_PASSPHRASE),
-            false if !confirmed => anyhow!(CONFIRM),
-            false => error,
-        },
-    )?;
-    // Deriving the keys took a while.
-    anyhow::ensure!(
-        owner()?.principal_id() == session.principal_id(),
-        OWNER_REQUIRED
-    );
-    let auth = gateway::home_launch_auth_data_dir(dir);
-    let lock = |why| {
-        let registry = state.provider_registry.as_deref();
-        let locked =
-            wallet::lock_under_gate(dir, &auth, registry, Some(session.principal_id()), why);
-        if let Err(error) = locked {
-            tracing::warn!(%error, "the lock after a change of the passphrase is not finished");
-        }
-    };
-    if let Err(error) = HomeKeyVault::change_passphrase(dir, next.context(NOT_CHANGED)?) {
-        if error.to_string() == custody::CHANGE_UNSURE {
-            lock("the change of the home passphrase is not certain");
-        }
-        return Err(error);
-    }
-    // The apps' own process still has the key from before, and reads nothing
-    // until it has the new one.
-    let apps = tokio::runtime::Handle::current().block_on(open_managed(dir));
-    let recorded = custody::record_home_audit(
-        &auth,
-        "auth.home.passphrase_changed",
-        Some(session.principal_id()),
-        "owner changed the home passphrase",
-        "ok",
-    );
-    if apps.is_err() {
-        lock("the apps did not take the new home key");
-        return Ok(Some(APPS_KEEP_OLD));
-    }
-    Ok(recorded.is_err().then_some(UNRECORDED))
 }
 
 fn change_keys(
@@ -742,10 +690,36 @@ fn change_keys(
             NO_WRAPPED_KEY
         });
     }
+    open_home(state, headers, key, false, &go_on)
+}
+
+/// During shutdown a detached, vault-only change drains before the final lock.
+/// Provider delivery always needs a live request.
+pub(super) fn given_up(
+    request: &tokio::sync::oneshot::Sender<()>,
+    tasks: &KeyTasks,
+    state: &GatewayState,
+) -> bool {
+    request.is_closed()
+        && (!*tasks.0.borrow()
+            || state.provider_registry.is_some()
+            || wallet::has_bridge(&state.data_dir))
+}
+
+/// Open Home and its wallet for the owner who asks, and finish what waited for
+/// that. `passkey` refuses an owner who signed in with a wallet.
+pub(super) fn open_home(
+    state: &GatewayState,
+    headers: &HeaderMap,
+    opener: impl custody::HomeKekBackend,
+    passkey: bool,
+    go_on: &dyn Fn() -> Result<()>,
+) -> Result<()> {
+    let (dir, registry) = (&*state.data_dir, state.provider_registry.as_deref());
     let session = std::sync::OnceLock::new();
-    wallet::open_home_wallet(dir, registry, key, None, &go_on, || {
+    wallet::open_home_wallet(dir, registry, opener, None, go_on, || {
         go_on()?;
-        let owner = owner_session(dir, headers, false).map_err(|_| anyhow!(OWNER_REQUIRED))?;
+        let owner = owner_session(dir, headers, passkey).map_err(|_| anyhow!(OWNER_REQUIRED))?;
         let _ = session.set(owner.session_id.clone());
         Ok((owner.principal_id().to_owned(), owner.session_id))
     })?;
@@ -761,17 +735,16 @@ fn change_keys(
     Ok(())
 }
 
-fn refusal(error: anyhow::Error) -> Response {
-    refuse(error, CHECK_FAILED)
-}
-
-/// `otherwise` is said about what has no words of its own for a person.
-fn refuse(error: anyhow::Error, otherwise: &'static str) -> Response {
+pub(super) fn refusal(error: anyhow::Error) -> Response {
+    use super::home_key_store_gateway as key_store;
+    if let Some(problem) = error.downcast_ref::<crate::home_key_slot::Problem>() {
+        return (StatusCode::CONFLICT, problem.to_string()).into_response();
+    }
     if error.is::<custody::HomePassphraseMismatch>() {
         return (StatusCode::UNAUTHORIZED, FAILED).into_response();
     }
     if error.is::<custody::HomeLockedError>() {
-        return (StatusCode::LOCKED, LOCKED_NOW).into_response();
+        return (StatusCode::LOCKED, key_store::LOCKED_NOW).into_response();
     }
     if error.is::<tokio::sync::AcquireError>() {
         return (StatusCode::SERVICE_UNAVAILABLE, UNAVAILABLE).into_response();
@@ -788,13 +761,23 @@ fn refuse(error: anyhow::Error, otherwise: &'static str) -> Response {
             (StatusCode::CONFLICT, message).into_response()
         }
         text if wallet::is_wallet_refusal(text) => (StatusCode::CONFLICT, message).into_response(),
-        STOP_FAILED | APPS_UNREADY => (StatusCode::SERVICE_UNAVAILABLE, message).into_response(),
-        OWNER_REQUIRED => (StatusCode::FORBIDDEN, OWNER_REQUIRED).into_response(),
-        WRONG_PASSPHRASE => (StatusCode::UNAUTHORIZED, message).into_response(),
-        CONFIRM => (StatusCode::PRECONDITION_REQUIRED, message).into_response(),
-        custody::SAME_PASSPHRASE | custody::CHANGE_UNSURE => {
-            (StatusCode::CONFLICT, message).into_response()
+        STOP_FAILED
+        | APPS_UNREADY
+        | key_store::NOT_CHANGED
+        | key_store::NOT_ON
+        | key_store::NOT_OFF
+        | crate::home_opens_itself::NO_PLACE => {
+            (StatusCode::SERVICE_UNAVAILABLE, message).into_response()
         }
+        OWNER_REQUIRED | key_store::NOT_COVERED => (StatusCode::FORBIDDEN, message).into_response(),
+        key_store::WRONG_PASSPHRASE | key_store::NOT_YOURS => {
+            (StatusCode::UNAUTHORIZED, message).into_response()
+        }
+        key_store::LOCKED_NOW => (StatusCode::LOCKED, message).into_response(),
+        key_store::SIGN_IN_AGAIN | key_store::CONFIRM | key_store::CONFIRM_AGAIN => {
+            (StatusCode::PRECONDITION_REQUIRED, message).into_response()
+        }
+        text if key_store::is_known(text) => (StatusCode::CONFLICT, message).into_response(),
         custody::OTHER_ARCHIVE_KEY | auth::archive_custody::KEY_LOST => {
             (StatusCode::CONFLICT, message).into_response()
         }
@@ -806,7 +789,7 @@ fn refuse(error: anyhow::Error, otherwise: &'static str) -> Response {
         }
         _ => {
             tracing::warn!("Home refused a key change: {error:#}");
-            (StatusCode::SERVICE_UNAVAILABLE, otherwise).into_response()
+            (StatusCode::SERVICE_UNAVAILABLE, CHECK_FAILED).into_response()
         }
     }
 }
@@ -840,6 +823,15 @@ pub(crate) fn home_lock_status(dir: &Path) -> Result<HomeLockStatus> {
             .flatten()
             .map(str::to_owned),
         lock_unfinished: unfinished_lock(dir),
+        not_covered: HomeKeyVault::is_unlocked(dir)
+            .then(|| crate::home_secrets::not_covered(dir))
+            .flatten(),
+        opens_by_itself: crate::home_opens_itself::is_on(dir),
+        since_lock: Some(since_lock(dir)),
+        stayed_locked: (!HomeKeyVault::is_unlocked(dir))
+            .then(|| crate::home_opens_itself::why_locked(dir))
+            .flatten()
+            .map(str::to_owned),
     })
 }
 
@@ -857,16 +849,17 @@ fn regular_file_present(path: &Path) -> Result<bool> {
     )
 }
 
-fn status_response(dir: &Path) -> Response {
-    match home_lock_status(dir) {
-        Ok(status) => Json(status).into_response(),
-        Err(error) if error.to_string() == auth::archive_custody::KEY_LOST => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            auth::archive_custody::KEY_LOST,
-        )
-            .into_response(),
-        Err(_) => (StatusCode::SERVICE_UNAVAILABLE, STATUS_UNAVAILABLE).into_response(),
-    }
+pub(super) fn status_response(dir: &Path) -> Response {
+    let why = match home_lock_status(dir) {
+        Ok(status) => return Json(status).into_response(),
+        Err(error) if error.to_string() == auth::archive_custody::KEY_LOST => {
+            auth::archive_custody::KEY_LOST
+        }
+        Err(_) => STATUS_UNAVAILABLE,
+    };
+    // Home can be locked while it cannot say more, so it names its last lock here too.
+    let last = [("x-elastos-since-lock", since_lock(dir).to_string())];
+    (StatusCode::SERVICE_UNAVAILABLE, last, why).into_response()
 }
 
 #[cfg(test)]
@@ -900,6 +893,11 @@ async fn home_errors_show_only_known_guidance() {
             anyhow!(wallet::UNCONFIRMED),
             StatusCode::CONFLICT,
             "The wallet provider did not confirm the lock.",
+        ),
+        (
+            anyhow!(crate::key_keeper::token::STALE),
+            StatusCode::CONFLICT,
+            "Home was locked in the meantime. Try again.",
         ),
     ] {
         let response = refusal(error);
@@ -938,7 +936,7 @@ fn home_unlock_wipes_passphrase_on_late_rejection() {
         r#"{"passphrase":"test Home passphrase","zzz_unknown":0}"#,
         1,
     );
-    super::auth_gateway::assert_recovery_rejection::<ChangeBody>(
+    super::auth_gateway::assert_recovery_rejection::<super::home_key_store_gateway::ChangeBody>(
         r#"{"passphrase":"test Home passphrase","new_passphrase":"another passphrase","step_up_token":"yes","zzz_unknown":0}"#,
         3,
     );

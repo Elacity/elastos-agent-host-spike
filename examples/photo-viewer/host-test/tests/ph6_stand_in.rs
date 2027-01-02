@@ -362,7 +362,7 @@ async fn stand_in_preserves_content_skip_and_authority_stop() {
     };
     assert_eq!(stage, "run");
     assert!(!wrote_playlist);
-    assert!(reason.contains("Denied"), "{reason}");
+    assert!(reason.starts_with("the app ended: denied: "), "{reason}");
     assert!(reason.contains(&denied_uri), "{reason}");
 }
 

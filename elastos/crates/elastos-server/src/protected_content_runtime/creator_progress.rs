@@ -143,9 +143,9 @@ impl std::fmt::Display for RuntimeCustodyBuyProgress {
                 if self.awaits_person() =>
             {
                 let what = if matches!(self.stage, RuntimeCustodyBuyStage::AllowanceApproval) {
-                    "Allow the payment"
+                    say!("server.allow_the_payment")
                 } else {
-                    "Approve this purchase"
+                    say!("server.approve_this_purchase")
                 };
                 match self
                     .approval
@@ -169,9 +169,9 @@ impl std::fmt::Display for RuntimeCustodyBuyProgress {
                     "The wallet approval is still completing; nothing else is needed"
                 )
             }
-            RuntimeCustodyBuyStage::ExternalWalletResult => formatter.write_str(
-                "Your wallet got a request from Home, and nobody knows how it ended. Look in your wallet. If it was a payment and you pay again before you know, you could pay twice. If it was not sent, say so in Wallet under Activity. Until then this purchase stays open.",
-            ),
+            RuntimeCustodyBuyStage::ExternalWalletResult => {
+                formatter.write_str(say!("server.look_in_your_wallet_for_the_result_if_nothing"))
+            }
             RuntimeCustodyBuyStage::ChainSettlement => write!(
                 formatter,
                 "The purchase is approved and waiting for the network to confirm it; nothing \
@@ -345,9 +345,9 @@ impl RuntimeCustodyEffectPending {
 impl std::fmt::Display for RuntimeCustodyEffectPending {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.reason {
-            RuntimeCustodyEffectPendingReason::HandoffListing => formatter.write_str(
-                "Custody Homes are retaining the listing for recovery. Runtime will check again.",
-            ),
+            RuntimeCustodyEffectPendingReason::HandoffListing => {
+                formatter.write_str(say!("server.custody_homes_are_retaining_the_listing_for"))
+            }
             RuntimeCustodyEffectPendingReason::ChainSettlement
                 if self.finality_ready_at.is_some() =>
             {
@@ -380,7 +380,7 @@ impl std::fmt::Display for RuntimeCustodyEffectPending {
             },
             RuntimeCustodyEffectPendingReason::WalletApproval => write!(
                 formatter,
-                "The wallet approval is still completing; nothing else is needed"
+                say!("server.the_wallet_approval_is_still_completing")
             ),
         }
     }

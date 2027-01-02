@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src &#x27;none&#x27;; style-src &#x27;self&#x27;; font-src &#x27;self&#x27;; img-src &#x27;self&#x27;; base-uri &#x27;none&#x27;; form-action &#x27;none&#x27;">
+  <meta name="referrer" content="no-referrer">
+  <title>Make an app for ElastOS | ElastOS for developers</title>
+  <link rel="icon" href="../assets/elastos-mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="developers.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header><a href="index.html"><img src="../assets/elastos-mark.svg" width="28" height="28" alt="">ElastOS for developers</a></header>
+  <div class="sides">
+    <nav class="menu" aria-label="Pages">
+<h2>Begin</h2><ul><li><a href="index.html" aria-current="page">Make an app for ElastOS</a></li><li><a href="start.html">Your first app</a></li><li><a href="app.html">How an app works</a></li><li><a href="files.html">Files and saved data</a></li><li><a href="test.html">Test an app</a></li></ul>
+<h2>The interface</h2><ul><li><a href="interfaces.html">Overview</a></li><li><a href="interface-core.html">Core</a></li><li><a href="interface-ui.html">Screen</a></li><li><a href="interface-modules.html">Parts</a></li><li><a href="interface-messaging.html">Messages</a></li><li><a href="interface-access.html">Proof of a paid item</a></li></ul>
+<h2>Rules</h2><ul><li><a href="permissions.html">Asking for permissions</a></li><li><a href="manifest.html">capsule.json</a></li><li><a href="limits.html">Limits</a></li></ul>
+<h2>Give it to people</h2><ul><li><a href="publish.html">Publish an app</a></li><li><a href="updates.html">Bring out an update</a></li><li><a href="withdraw.html">Withdraw an app</a></li><li><a href="paid.html">Sell an app</a></li></ul>
+<h2>Look up</h2><ul><li><a href="commands.html">The commands</a></li><li><a href="bus-v1.html">From Bus v1</a></li><li><a href="refusals.html">Every refusal</a></li><li><a href="examples.html">Examples</a></li></ul>
+    </nav>
+    <main id="main">
+      <h1>Make an app for ElastOS</h1>
+<nav class="here" aria-label="On this page"><ul><li><a href="#the-way-through-these-pages">The way through these pages</a></li><li><a href="#what-you-can-count-on">What you can count on</a></li><li><a href="#scope-of-these-pages">Scope of these pages</a></li></ul></nav>
+<p>ElastOS gives a person a Home: their own place for files, people, money and AI, on their own computer. You can write apps for it. A person installs your app in their Home, and it works with their things only as far as they allow it.</p>
+<p>An app is one small program. It has no files, no connections and no clock of its own. It asks Home for what it needs, and Home shows its screen. So a person can try the app of somebody they do not know, and you never have to run a server.</p>
+<p><strong>Start here:</strong> <a href="start.html">Build and preview your first app</a>. You need the installed <code>elastos</code>, Rust, and no copy of the ElastOS source.</p>
+<h2 id="the-way-through-these-pages"><a href="#the-way-through-these-pages">The way through these pages</a></h2>
+<ul><li><a href="app.html">How an app works</a>: the screen, the events, and what the app remembers.</li><li><a href="files.html">Files and saved data</a>: the app's own folder, and files that a person hands over.</li><li><a href="test.html">Test an app</a>: on your computer, in the preview, and in a script.</li><li><a href="permissions.html">Asking for permissions</a>: the rules, and how to ask well.</li><li><a href="publish.html">Publish an app</a>, <a href="updates.html">bring out an update</a>, <a href="withdraw.html">withdraw an app</a> and <a href="paid.html">sell an app</a>.</li><li><a href="refusals.html">Refusals and what to do</a>: look up the words that a command or your app got.</li></ul>
+<h2 id="what-you-can-count-on"><a href="#what-you-can-count-on">What you can count on</a></h2>
+<p>The walkthrough checks the marked commands and their output with the installed program. It skips the public install command. The <a href="interfaces.html">interface pages</a> show the interface files. The <a href="refusals.html">refusal guide</a> lists messages from the source files that the guide checks. To see which version you have, run <code>elastos --version</code>.</p>
+<h2 id="scope-of-these-pages"><a href="#scope-of-these-pages">Scope of these pages</a></h2>
+<ul><li>Home installs apps and services from other people. You can make a service too, but these pages have no chapter about it yet. Home checks automatically at startup and every hour for withdrawals and new versions, stops withdrawn ones, and reports new versions in Inbox for the owner to update.</li><li>There is a larger screen, <code>elastos:ui@0.3</code>, with lists, tables, more windows and Home's own services such as contacts. It stands in <code>docs/UI_V03.md</code> of the ElastOS source and has no chapter here yet. The preview does not draw it.</li><li>The app library can read and write files, send and receive messages, and wait on the app's clock. The <a href="interfaces.html#with-the-library-or-without-it">interface table</a> names the functions.</li><li>A screen holds text, controls and small pictures. There is no moving picture and no sound.</li></ul>
+      <nav class="turn" aria-label="Pages before and after"><a class="next" href="start.html">Build and preview your first app</a></nav>
+    </main>
+  </div>
+  <footer>Built from the ElastOS source. These pages load nothing from other places and count nobody.</footer>
+</body>
+</html>

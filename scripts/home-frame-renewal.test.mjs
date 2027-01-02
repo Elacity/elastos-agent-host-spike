@@ -5,14 +5,17 @@ import { registerHooks } from "node:module";
 import vm from "node:vm";
 import { createHomeClipboardClient } from "../capsules/home/browser/home-clipboard-client.js";
 import { createHomeClipboardHost, createHomeClipboardFrameState } from "../capsules/home/browser/home-clipboard-host.js";
-import { handleWalletAppUse, retireWalletAppUse } from "../capsules/home/browser/wallet-app-use-host.mjs";
 import { createHomeNavigationClient } from "../capsules/home/browser/home-navigation-client.js";
+import { asWindow, isScreenRoute } from "../capsules/home/browser/home-screen-frames.js";
 import { createHomeView } from "../capsules/home/browser/home-view-frame.js";
+import { OPENS_IN_TAB } from "../capsules/home/browser/gui/shell-system.js";
+import { spoken } from "./words.mjs";
+import { lateFile } from "../capsules/home/browser/home-later-part.js";
 
 const homeOrigin = "https://home.fixture";
 test.beforeEach(t => t.mock.timers.enable({ apis: ["Date"], now: 59_000 }));
 const hostURL = new URL("../capsules/home/browser/home-shell-host.js", import.meta.url);
-const hostSource = readFileSync(hostURL, "utf8");
+const hostSource = spoken(readFileSync(hostURL, "utf8"));
 // One host function as source, for tests that run it alone in a VM context.
 function sourceFunction(name, source = hostSource) {
   const start = source.indexOf(`function ${name}(`);
@@ -21,8 +24,8 @@ function sourceFunction(name, source = hostSource) {
 }
 // The page's own count of openings, as the host declares it.
 function openingCount() {
-  const lines = hostSource.match(/^(?:let v2(?:Openings|Newest|Closings|LaunchTurn)|const V2_LAUNCH_DEADLINE_MS) = .*;$/gm);
-  assert.equal(lines.length, 5);
+  const lines = hostSource.match(/^(?:let v2(?:Openings|Newest|Closings|StepsBack|LaunchTurn)|const V2_LAUNCH_DEADLINE_MS) = .*;$/gm);
+  assert.equal(lines.length, 6);
   return lines.join("\n");
 }
 const hostImports = [...hostSource.matchAll(/import\s*\{([^}]+)\}\s*from\s*["']([^"']+)["']/g)];
@@ -52,16 +55,20 @@ async function fixture(target = "chat-room", enabled = true, { readyState = "", 
   const clipboardHost = { handle: () => false, retireFrame() {}, resetFrame() {} };
   let booting = true;
   const dependencies = {
-    shellState, activeShellFrame: { addEventListener() {}, contentWindow: shell, dataset: { route: "/apps/home-gui/#home_token=shell-token" } },
+    shellState, activeShellFrame: { addEventListener() {}, contentWindow: shell, dataset: { route: "/apps/home/gui/#home_token=shell-token" } },
     activeShellRoot: { dataset: { target: "home-gui" } },
     HOME_GUI_SHELL_ID: "home-gui", SYSTEM_APP_ID: "system", HOME_SHELL_HOST_ID: "home-shell-host",
-    homeActiveShellName: value => value,
-    shellHostRecoveryHomeButton: null, shellHostRecoveryReloadButton: null, shellHostRecoverySignOutButton: null,
+    homeActiveShellName: value => value, asWindow, isScreenRoute: route => isScreenRoute(route, homeOrigin),
+    shellHostRecoveryHomeButton: null, shellHostRecoveryTerminalButton: null, shellHostRecoverySystemButton: null, shellHostRecoveryReloadButton: null, shellHostRecoverySignOutButton: null,
     createHomeClipboardPrompt: () => ({}), createHomeClipboardHost: () => clipboardHost,
     createHomeExternalLinkPrompt: () => ({ retire() {}, transfer() {} }),
+    HOME_DESK_SHELL_ID: "home-desk",
+    createHomeDesk: () => ({ hide() {}, message: () => false }),
     createHomeLinkStatus: () => ({ replay() {} }), bindKeyboardInsetRelay() {}, bindHomeUnlock() {}, createHomeView,
-    handleHomeWalletConnectorEffect: () => false, handleWalletAppUse, retireWalletAppUse, isHomeAuthError: () => false,
-    homeLockSignal: () => ({ aborted: false }),
+    createHomeAway: () => ({}), clearOlderWorkers: async () => {},
+    createLaterPart: () => ({ retire() {}, transfer() {}, close() {}, ask() {}, shown: false }), lateFile, styleSheet: async () => {},
+    isHomeAuthError: () => false,
+    homeLockSignal: () => new AbortController().signal,
     renewHomeLockAbort() {},
     hasHomeAuthorityToken: () => true,
     refreshHomeSession: () => {
@@ -81,7 +88,8 @@ async function fixture(target = "chat-room", enabled = true, { readyState = "", 
   // private controls only in this test loader; renewal helpers stay in scope.
   const hooks = registerHooks({
     resolve(specifier, options, nextResolve) {
-      if (options.parentURL === url) {
+      // The words of the page are its own; nothing stands in for them.
+      if (options.parentURL === url && specifier !== "./words.js") {
         const declaration = hostImports.find(match => match[2] === specifier);
         assert.ok(declaration, `unexpected host dependency: ${specifier}`);
         const exports = declaration[1].split(",").map(name => name.trim()).filter(Boolean).map(name =>
@@ -144,8 +152,7 @@ async function fixture(target = "chat-room", enabled = true, { readyState = "", 
 }
 const settle = async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); };
 
-const RENEWING_TARGETS = ["system", "inbox", "chat-room", "assistant", "library",
-  "creator", "custody", "marketplace", "elacity-player", "elacity-reader"];
+const RENEWING_TARGETS = ["system", "inbox", "chat-room", "assistant", "library", "marketplace"];
 
 for (const target of RENEWING_TARGETS) {
   test(`Home refresh replaces an expiring open ${target} frame authority`, async () => {
@@ -160,9 +167,28 @@ for (const target of RENEWING_TARGETS) {
   });
 }
 
-// Creator, Player and Reader load the navigation client with a dynamic import
-// that usually resolves after the document's first pageshow.
-for (const target of ["creator", "elacity-player", "elacity-reader"]) {
+test("Home renews the System page without starting the System app", async () => {
+  const f = await fixture("system", false);
+  await f.client.renewAuthority();
+  assert.deepEqual(f.launchQueries, [{ view: "page" }]);
+});
+
+// They have a browser tab of their own. A frame that says it is one of them gets no launch.
+for (const target of OPENS_IN_TAB) {
+  test(`Home gives no frame of ${target} another launch`, async () => {
+    for (const query of [{}, { mint_id: "a".repeat(64) }]) {
+      const f = await fixture(target);
+      f.client.setQuery(query);
+      await assert.rejects(f.client.renewAuthority(), /could not reconnect/);
+      assert.equal(f.launches(), 0);
+      assert.equal(f.token(), "old-frame");
+    }
+  });
+}
+
+// A page can load the navigation client with a dynamic import that resolves
+// after the document's first pageshow.
+for (const target of ["library", "marketplace"]) {
   test(`A ${target} navigation client attached after the page was shown is bound and renewed`, async () => {
     const f = await fixture(target, true, { readyState: "complete" });
     assert.equal(f.old.source, f.frame);
@@ -175,7 +201,7 @@ for (const target of ["creator", "elacity-player", "elacity-reader"]) {
 }
 
 test("A navigation client created while its page loads is bound by its pageshow", async () => {
-  const f = await fixture("elacity-player", true, { readyState: "interactive" });
+  const f = await fixture("library", true, { readyState: "interactive" });
   assert.equal(f.old.source, null);
   // Home renews only frames it has bound.
   await f.context.refreshSignedHomeSession(); await settle();
@@ -212,8 +238,7 @@ for (const target of RENEWING_TARGETS) {
 }
 
 for (const [target, query] of [["chat-room", { conversation_id: "direct:fixture" }],
-  ["library", { uri: "library://fixture/folder" }],
-  ["elacity-player", { mint_id: "a".repeat(64) }], ["elacity-reader", { mint_id: "b".repeat(64) }]]) {
+  ["library", { uri: "library://fixture/folder" }]]) {
   test(`${target} renewal accepts its ${Object.keys(query)[0]} selector`, async () => {
     const f = await fixture(target);
     f.client.setQuery(query);
@@ -222,134 +247,6 @@ for (const [target, query] of [["chat-room", { conversation_id: "direct:fixture"
     assert.deepEqual(JSON.parse(JSON.stringify(f.launchQueries[0])), query);
   });
 }
-
-for (const target of ["elacity-player", "elacity-reader"]) {
-  test(`${target} renewal refuses a mint_id that is not a mint`, async () => {
-    for (const mint_id of ["A".repeat(64), "a".repeat(63), `${"a".repeat(64)}/x`, ""]) {
-      const f = await fixture(target);
-      f.client.setQuery({ mint_id });
-      await assert.rejects(f.client.renewAuthority(), /could not reconnect/);
-      assert.equal(f.launches(), 0, mint_id);
-      assert.equal(f.token(), "old-frame");
-    }
-  });
-}
-
-test("Home GUI renews the open window of every app Home renews, and of no other", async () => {
-  function element() {
-    const node = new Proxy({
-      style: {},
-      dataset: {},
-      classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
-      hidden: false,
-      textContent: "",
-      innerHTML: "",
-      className: "",
-      value: "",
-      children: [],
-    }, {
-      get(target, prop, receiver) {
-        if (prop in target) return target[prop];
-        if (typeof prop !== "string") return undefined;
-        const method = () => receiver;
-        target[prop] = method;
-        return method;
-      },
-      set(target, prop, value) {
-        target[prop] = value;
-        return true;
-      },
-    });
-    node.content = { cloneNode() { return element(); }, firstElementChild: node };
-    node.querySelector = () => element();
-    node.querySelectorAll = () => [];
-    node.closest = () => node;
-    node.appendChild = child => child;
-    node.insertBefore = child => child;
-    node.cloneNode = () => element();
-    node.replaceChildren = () => {};
-    return node;
-  }
-  const documentStub = {
-    addEventListener() {},
-    removeEventListener() {},
-    body: element(),
-    head: element(),
-    documentElement: element(),
-    querySelector() { return element(); },
-    querySelectorAll() { return []; },
-    getElementById() { return element(); },
-    createElement() { return element(); },
-    elementFromPoint() { return null; },
-  };
-  globalThis.document = documentStub;
-  globalThis.window = globalThis;
-  globalThis.location = { href: `${homeOrigin}/apps/home-gui/`, origin: homeOrigin };
-  globalThis.addEventListener = globalThis.addEventListener || function () {};
-  globalThis.removeEventListener = globalThis.removeEventListener || function () {};
-  globalThis.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
-  globalThis.innerWidth = 1280;
-  globalThis.innerHeight = 800;
-  globalThis.requestAnimationFrame = () => 0;
-  globalThis.cancelAnimationFrame = () => {};
-  globalThis.getComputedStyle = () => new Proxy({}, { get: () => () => "" });
-  globalThis.fetch = async () => ({ ok: true, status: 200, text: async () => "<div></div>", json: async () => ({}) });
-  globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} };
-  globalThis.HTMLElement = globalThis.HTMLElement || class HTMLElement {};
-  globalThis.MutationObserver = globalThis.MutationObserver || class { observe() {} disconnect() {} };
-  globalThis.ResizeObserver = globalThis.ResizeObserver || class { observe() {} disconnect() {} };
-  // The gateway serves this sibling Home asset at /apps/home/. Resolve that
-  // route to its source file when Node imports the complete GUI module.
-  const guiURL = new URL("../capsules/home-gui/browser/home-gui.js", import.meta.url);
-  const guiHooks = registerHooks({
-    resolve(specifier, options, nextResolve) {
-      if (options.parentURL === guiURL.href && specifier === "../home/documents-open-refusal.js") {
-        return nextResolve(new URL("../capsules/home/browser/documents-open-refusal.js", import.meta.url).href, options);
-      }
-      return nextResolve(specifier, options);
-    },
-  });
-  let gui;
-  try { gui = await import(guiURL.href); } finally { guiHooks.deregister(); }
-  const shell = await import("../capsules/home-gui/browser/shell-core.js?v=home-20261101d");
-  for (const [target, renews] of [...RENEWING_TARGETS.map(target => [target, true]), ["wallet", false], ["browser", false]]) {
-    const route = token => `/apps/${target}/?home_origin=${encodeURIComponent(homeOrigin)}#home_token=${token}`;
-    const frame = { contentWindow: {}, src: route("old"), dataset: { route: route("old") }, getAttribute: () => route("old") };
-    shell.shellState.windows.clear();
-    shell.shellState.windows.set("window", {
-      id: "window",
-      targetId: target,
-      node: { querySelector: () => frame },
-      homeNavigation: null,
-    });
-    const launched = { target, attach_kind: "iframe", launch_status: "launched", route: route("fresh") };
-    assert.equal(gui.renewHomeGuiFrameAuthority("old", launched, homeOrigin, false), renews, target);
-    // Nothing that a person was asked for in this window is cut off.
-    for (const pending of ["systemRequest", "selectionRequest"]) {
-      const entry = shell.shellState.windows.get("window");
-      entry[pending] = {};
-      assert.equal(gui.renewHomeGuiFrameAuthority("old", launched, homeOrigin, false), false, `${target} ${pending}`);
-      entry[pending] = null;
-    }
-  }
-  // Assistant's room and the Inbox behind the bell stay loaded and are no windows.
-  shell.shellState.windows.clear();
-  const found = documentStub.querySelector;
-  for (const [target, id] of [["assistant", "#assistant-space-frame"], ["inbox", "#inbox-rail-frame"]]) {
-    const route = token => `${homeOrigin}/apps/${target}/?home_origin=x#home_token=${token}`;
-    const frame = { contentWindow: {}, dataset: { route: route("old") } };
-    documentStub.querySelector = selector => selector === id ? frame : element();
-    const launched = { target, attach_kind: "iframe", launch_status: "launched", route: `/apps/${target}/#home_token=fresh` };
-    assert.equal(gui.renewHomeGuiFrameAuthority("another", launched, homeOrigin), false);
-    assert.equal(gui.renewHomeGuiFrameAuthority("old", { ...launched, target: "library" }, homeOrigin), false);
-    assert.equal(gui.renewHomeGuiFrameAuthority("old", launched, homeOrigin, false), true);
-    assert.equal(frame.dataset.route, route("old"), "nothing changes before Home says so");
-    assert.equal(gui.renewHomeGuiFrameAuthority("old", launched, homeOrigin), true);
-    assert.equal(frame.dataset.route, launched.route);
-    assert.equal(gui.renewHomeGuiFrameAuthority("old", launched, homeOrigin), false, "the old access is over");
-  }
-  documentStub.querySelector = found;
-});
 
 test("Home's own refused authority leaves the registered app unchanged", async () => {
   const f = await fixture(); f.authority.signed_in = false;
@@ -381,6 +278,28 @@ for (const invalidation of ["close", "principal", "sign-out"]) {
     assert.equal(f.frames.has("fresh-frame"), false);
   });
 }
+
+test("Home binds a Browser chooser serial to its sealed Library screen", async () => {
+  const root = "localhost://Users/Alice";
+  const f = await fixture("browser", false, {
+    shellState: { currentSummary: { browser_state: { localhost_root: root } }, activeShellRootTarget: "home-gui" },
+  });
+  const sent = [];
+  const picker = { postMessage: data => sent.push(data) };
+  f.context.openTargetFromHomeGui = (target, { query }) => {
+    assert.equal(target, "library");
+    const record = f.old.pickerRequest;
+    assert.equal(query.pickerRequestId, record.id);
+    record.pickerToken = "picker";
+    f.frames.set("picker", { origin: "null", targetId: target, source: picker, screens: {}, pickerOwner: record });
+  };
+  f.message({ type: "home:open-target", target: "library", homeToken: "old-frame",
+    requestId: "file-chooser:1", documentNonce: "document-1", query: { mode: "attach", returnTarget: "browser" } });
+  await settle();
+  assert.equal(f.old.pickerRequest?.requestId, "file-chooser:1");
+  f.message({ type: "home:app-ready", homeToken: "picker" }, picker);
+  assert.deepEqual(sent, [{ type: "home:library-picker", pickerId: f.old.pickerRequest.id, root }]);
+});
 
 async function pickerFixture(renewTarget) {
   const openerTarget = "chat-room";
@@ -554,22 +473,23 @@ test("A launch returns its result to the caller", async () => {
     launchedAppContexts: new Map(),
     rememberLaunchedAppContext(launched) { launches.push({ remembered: launched }); },
     currentLibraryPicker: () => null,
-    homeLaunchTokenFromRoute: (route) => /home_token=([^&]*)/.exec(route)?.[1] || "",
+    homeLaunchTokenFromRoute: (route) => /home_token=([^&]*)/.exec(route)?.[1] || "", asWindow,
     HOME_GUI_SHELL_ID: "home-gui",
     SYSTEM_APP_ID: "system-app",
     createHomeBackgroundImageReader: () => null,
     // The sync's launch binds the remembered context to the current Home authority.
     createHomeAuthorityCheck: () => () => true,
-    homeLockSignal: () => ({ aborted: false }),
+    homeLockSignal: () => new AbortController().signal,
     homeHostLocked: false,
-    showV2App: () => {},
+    showV2App: () => {}, bringHomeV2FrameBack: () => null,
     HOME_CLI_SHELL_ID: "home-cli",
+    HOME_DESK_SHELL_ID: "home-desk",
     UNLISTED_WINDOW_TARGETS: new Set(),
     AbortSignal,
     shellState: { currentSummary: { targets: [{ target: "browser", role: "app", attach_kind: "iframe" }] } },
   });
   vm.runInContext(openingCount(), context);
-  const core = readFileSync(new URL("shell-core.js", hostURL), "utf8");
+  const core = spoken(readFileSync(new URL("shell-core.js", hostURL), "utf8"));
   for (const name of ["allVisibleTargets", "targetById"]) vm.runInContext(sourceFunction(name, core), context);
   vm.runInContext(sourceFunction("launchHomeTarget"), context);
   const launched = await context.launchHomeTarget("browser", {});
@@ -621,32 +541,29 @@ test("Wallet leads back to the open app that asked, and to nothing else", async 
   assert.equal(f.launches(), 0, "it never opens an app");
 });
 
-test("the MetaMask window leads to the window for a wallet on a phone, and no other app does", async () => {
-  const f = await fixture("wallet-metamask");
-  const phone = openApp(f, "phone-frame", "wallet-walletconnect");
-  const answers = [];
-  f.frame.postMessage = data => answers.push(data);
-  const ask = async (message, source) => {
-    f.message({ type: "home:open-target", homeToken: "old-frame", target: "wallet-walletconnect", ...message }, source);
+test("a wallet of this browser has no window: nobody opens one, and a frame that says it is one leads nowhere", async () => {
+  for (const kind of ["wallet-metamask", "wallet-unisat"]) {
+    const wallet = await fixture("wallet");
+    for (const query of [undefined, { start: "1" }]) {
+      wallet.message({ type: "home:open-target", homeToken: "old-frame", target: kind, ...(query && { query }) });
+    }
     await settle();
-    return [f.commands.splice(0).filter(command => command.command === "focus-window").map(command => command.homeToken), answers.splice(0)];
-  };
-  assert.deepEqual(await ask({ requestId: "phone-1" }), [["phone-frame"],
-    [{ type: "home:open-target-result", requestId: "phone-1", target: "wallet-walletconnect", ok: true }]]);
-  // "Use a wallet on your phone" was the press for it.
-  assert.deepEqual(phone.answers.splice(0), [{ type: "home:wallet-connector-event", connectorId: "wallet-walletconnect", event: "start", value: null }]);
-  assert.deepEqual((await ask({ requestId: "phone-2", query: { uri: "wc:abc" } }))[0], [], "exact keys");
-  assert.deepEqual((await ask({ target: "wallet-unisat" }))[0], []);
-  const unisat = openApp(f, "unisat-frame", "wallet-unisat");
-  assert.deepEqual((await ask({ homeToken: "unisat-frame" }, unisat.source))[0], [], "Bitcoin has no wallet on a phone here");
-  // A window that Home cannot open is said, not swallowed.
-  phone.source.closed = true;
-  const [, [refused]] = await ask({ requestId: "phone-3" });
-  assert.deepEqual([refused.requestId, refused.ok], ["phone-3", false]);
+    assert.deepEqual([wallet.launches(), wallet.commands.splice(0)], [0, []], kind);
+
+    const f = await fixture(kind);
+    openApp(f, "phone-frame", "wallet-walletconnect");
+    const answers = [];
+    f.frame.postMessage = data => answers.push(data);
+    f.message({ type: "home:open-target", homeToken: "old-frame", target: "wallet-walletconnect" });
+    // The effects of an extension belong to Home's own question.
+    for (const type of ["home:wallet-connector-effect", "home:wallet-connector-stop"]) f.message({ type, connectorToken: "old-frame", homeToken: "old-frame" });
+    await settle();
+    assert.deepEqual([f.launches(), f.commands.splice(0), answers], [0, [], []], kind);
+  }
 });
 
 test("Connect in Wallet opens the window and starts it, and only Wallet's own words do", async () => {
-  for (const target of ["wallet-metamask", "wallet-unisat", "wallet-walletconnect"]) {
+  for (const target of ["wallet-walletconnect"]) {
     const f = await fixture("wallet");
     const window = openApp(f, "connector-frame", target);
     const ask = async (message, source) => {
@@ -669,7 +586,7 @@ test("Connect in Wallet opens the window and starts it, and only Wallet's own wo
 test("two quick presses on Connect open one window and start it once", async () => {
   const f = await fixture("wallet"), answers = [];
   f.home.crypto = globalThis.crypto; // It names the window that Home hands to the desktop.
-  const press = () => f.message({ type: "home:open-target", homeToken: "old-frame", target: "wallet-metamask", query: { start: "1" } });
+  const press = () => f.message({ type: "home:open-target", homeToken: "old-frame", target: "wallet-walletconnect", query: { start: "1" } });
   press();
   press();
   await settle();
@@ -682,22 +599,39 @@ test("two quick presses on Connect open one window and start it once", async () 
   assert.equal(f.launches(), 1);
 });
 
-test("an open Wallet is told what Home saved, by Home itself", async () => {
-  const told = [], types = { WALLET_CONNECTOR_EFFECT_TYPE: "home:wallet-connector-effect", WALLET_CONNECTOR_STOP_TYPE: "home:wallet-connector-stop" };
-  const handed = [];
-  let saved;
-  const f = await fixture("wallet-metamask", true, { ...types,
-    handleHomeWalletConnectorEffect: (event, context, data, done) => { handed.push([data.type, context.homeToken]); saved = done; return true; },
-    notifyOpenWallets: (context, broadcast) => { told.push(context.targetId); broadcast([{ kind: "wallet.accounts.changed", scope: "wallet", at: 59 }]); },
-  });
-  const wallet = openApp(f, "wallet-frame", "wallet");
-  // The wallet windows name their own token, for the question and for its end.
-  for (const type of Object.values(types)) f.message({ type, connectorToken: "old-frame" });
-  for (const type of Object.values(types)) f.message({ type, connectorToken: "other-frame" });
-  assert.deepEqual(handed, Object.values(types).map(type => [type, "old-frame"]));
-  // The window that asked is gone before the wallet has answered.
-  f.close();
-  saved();
-  assert.deepEqual(told, ["wallet-metamask"]);
-  assert.deepEqual(wallet.answers.map(answer => [answer.type, answer.events?.[0]?.kind]), [["elastos:runtime-events", "wallet.accounts.changed"]]);
+test("a question of Wallet that is still on its way ends with its window", async () => {
+  for (const ends of ["closes", "takes it back"]) {
+    let arrive, opened = false;
+    const posted = [];
+    const number = "a".repeat(32);
+    const f = await fixture("wallet", true, { fetchJson: async (path, { body }) => {
+      posted.push([path.split("wallet-question")[1], JSON.parse(body)]);
+      if (posted.length === 1) await new Promise((done) => { arrive = done; });
+      return { title: "Pay", get parts() { opened = true; return []; } };
+    } });
+    f.frames.get("old-frame").kind = "app-frame";
+    f.message({ type: "elastos.home.wallet-question.request/v1", homeToken: "old-frame", number, requestId: "one" });
+    for (let turns = 0; turns < 50 && !arrive; turns += 1) await new Promise(setImmediate);
+    assert.equal(typeof arrive, "function", "the question never reached Home");
+    if (ends === "closes") f.close();
+    else f.message({ type: "elastos.home.wallet-question.end/v1", homeToken: "old-frame", number });
+    arrive();
+    for (let turns = 0; turns < 50 && posted.length < 2; turns += 1) await new Promise(setImmediate);
+    assert.deepEqual(posted[1], ["/answer", { number, yes: false }], ends);
+    assert.equal(opened, false, `${ends}: nobody is asked any more`);
+  }
+});
+
+test("a question of Wallet goes along when its window is renewed", () => {
+  const [old, fresh, other] = [{}, {}, {}];
+  const context = vm.createContext({ launchedAppContexts: new Map([["a", old]]), pendingBrowserAuthorityRenewals: new Map(), AbortController,
+    ...Object.fromEntries(["homeExternalLinkPrompt", "homeOutsideCopy", "homeShareSheet"].map((name) => [name, { transfer() {} }])), walletQuestionNumber: "" });
+  vm.runInContext(`const walletQuestions = new Map(); ${sourceFunction("endWalletQuestions")} ${sourceFunction("transferFrameAssociations")}
+    this.questions = walletQuestions;`, context);
+  for (const [number, owner] of [["1", old], ["2", other]]) context.questions.set(number, { owner, controller: new AbortController() });
+  context.transferFrameAssociations(old, fresh, "b");
+  context.endWalletQuestions((owner) => owner === old);
+  assert.deepEqual([...context.questions.values()].map(({ controller }) => controller.signal.aborted), [false, false]);
+  context.endWalletQuestions((owner) => owner === fresh);
+  assert.deepEqual([...context.questions.values()].map(({ controller }) => controller.signal.aborted), [true, false]);
 });

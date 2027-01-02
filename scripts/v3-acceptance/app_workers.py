@@ -4,8 +4,10 @@ A Mac starts a private checked copy of the worker, so its name says nothing:
 the worker is found there by the bytes it runs.
 """
 import contextlib
+import ctypes
 import hashlib
 import json
+import os
 from pathlib import Path
 import sys
 import threading
@@ -37,54 +39,97 @@ def workers(home, program=WORKER):
     return found
 
 
-class Watch:
-    """Every worker process that lives while this is open, also one that ends soon: a worker that
-    compiles an app is there for a tenth of a second or more, and this looks many times in that.
+def quick_children(parent):
+    """[(pid, program)] of the processes below this one, asked from the system itself: a thousandth of a second, where
+    `ps` takes a twentieth on a busy computer. A process that is just starting still has the name of its parent."""
+    found, parents = [], [parent]
+    system = ctypes.CDLL(None) if sys.platform == "darwin" else None
+    for one in parents:
+        if system:
+            room = (ctypes.c_int * 4096)()
+            size = system.proc_listpids(6, one, room, ctypes.sizeof(room))  # 6: by the parent
+            pids = [pid for pid in room[:max(size, 0) // ctypes.sizeof(ctypes.c_int)] if pid]
+        else:
+            pids = []
+            with contextlib.suppress(OSError):  # that process has ended
+                for thread in os.listdir(f"/proc/{one}/task"):
+                    with contextlib.suppress(OSError):  # that thread has ended
+                        pids += map(int, Path(f"/proc/{one}/task/{thread}/children").read_text().split())
+        for pid in pids:
+            parents.append(pid)
+            with contextlib.suppress(OSError):
+                if system:
+                    name = ctypes.create_string_buffer(4096)
+                    if system.proc_pidpath(pid, name, 4096) > 0:
+                        found.append((pid, os.fsdecode(name.value)))
+                else:
+                    words = Path(f"/proc/{pid}/cmdline").read_bytes().rstrip(b"\0").split(b"\0")
+                    found.append((pid, os.fsdecode(b" ".join(words))))
+    return found
 
-    One look takes time: it lists the processes first. So the last one begins after the end, or a worker that was
-    started during the look before would be missed. A look that broke is no "nothing was started"."""
+
+class Watch:
+    """Every worker process that lives while this is open, also one that ends soon. A worker that compiles an app is
+    there for a tenth of a second or more. One that only tries an app which is compiled already is there for less, so
+    besides the full look at all processes this looks at Home's own ones every few thousandths of a second.
+
+    A look that broke is no "nothing was started". Nor is one that has not begun: the first look reads the programs that
+    run already, which takes a second on a busy computer, so whoever opens this waits for it."""
 
     def __init__(self, home):
         self.home, self.seen, self.over = home, set(), threading.Event()
         self.broke = None
         self.before = set(workers(home))
-        self.thread = threading.Thread(target=self.look, daemon=True)
+        self.begun = [threading.Event(), threading.Event()]
+        self.threads = [threading.Thread(target=self.look, args=looking, daemon=True) for looking in (
+            (home.children, 0, self.begun[0]),
+            (lambda: quick_children(home.process.pid) if home.process else [], 0.002, self.begun[1]))]
 
-    def look(self):
+    def look(self, children, pause, begun):
         try:
-            self.look_until_over()
+            self.look_until_over(children, pause, begun)
         except Exception as why:  # noqa: BLE001 - told by the thread that waits for this one
             self.broke = why
+        finally:
+            begun.set()
 
-    def look_until_over(self):
-        programs, last = {}, False  # the bytes behind a private copy's path never change
+    def look_until_over(self, children, pause, begun):
+        programs = {}  # the bytes behind a private copy's path never change
         worker = self.home.data / "bin" / WORKER
         if not worker.is_file():
             return  # as workers() says: a program that is not installed runs nowhere, and the path tells that
-        installed = hashlib.sha256(worker.read_bytes()).digest()
+        size, installed = worker.stat().st_size, hashlib.sha256(worker.read_bytes()).digest()
+        last = False
         while not last:
-            last = self.over.is_set()  # one whole look after the end: the last worker may have come during the one before
-            for pid, command in self.home.children():
+            last = self.over.wait(pause)  # one look more at the end: who is there then was seen
+            for pid, command in children():
                 if pid in self.seen or pid in self.before:
                     continue
                 if sys.platform != "darwin":
-                    if command.startswith(str(self.home.data)) and command.endswith(f"/bin/{WORKER}"):
+                    # With what it was told behind its name, or without.
+                    if command.startswith(str(self.home.data)) and f"/bin/{WORKER} " in command + " ":
                         self.seen.add(pid)
                     continue
                 with contextlib.suppress(OSError):
                     if command not in programs:
-                        programs[command] = hashlib.sha256(Path(command).read_bytes()).digest()
-                    if programs[command] == installed:
+                        same = Path(command).stat().st_size == size
+                        programs[command] = same and hashlib.sha256(Path(command).read_bytes()).digest() == installed
+                    if programs[command]:
                         self.seen.add(pid)
+            begun.set()
 
     def __enter__(self):
-        self.thread.start()
+        for thread in self.threads:
+            thread.start()
+        if not all(begun.wait(30) for begun in self.begun) or self.broke:
+            raise NoResult(f"the look at the worker processes did not begin: {self.broke or 'it takes over 30 seconds'}")
         return self
 
     def __exit__(self, failed, *_):
         self.over.set()
-        self.thread.join(30)
-        if not failed and (self.broke or self.thread.is_alive()):
+        for thread in self.threads:
+            thread.join(30)
+        if not failed and (self.broke or any(thread.is_alive() for thread in self.threads)):
             raise NoResult(f"the look at the worker processes did not end: {self.broke or 'it takes over 30 seconds'}")
 
     def split(self):
@@ -113,6 +158,13 @@ def apps(home):
 
     token = ask("/api/auth/attach", {"secret": coords["attach_secret"], "scope": "shell"})["token"]
     return ask("/api/capsules", token=token)["capsules"]
+
+
+def agents(home):
+    """The workers that run agents: Home itself starts them. Those of apps, such as the Inbox where the owner answers an
+    agent, stand below the Runtime for apps, and so do those that compile an app ahead."""
+    rows = table_of_processes()
+    return {pid for pid in workers(home) if rows.get(pid, (0, ""))[0] == home.host}
 
 
 def lasting(home, limit=120):

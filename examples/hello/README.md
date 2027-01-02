@@ -2,7 +2,7 @@
 
 `hello` is a manual, standalone example of a portable Rust capsule. It is an
 ElastOS Component, so one `hello.component.wasm` artifact can run on every host
-that provides the `elastos.component/v1` Runtime ABI.
+that provides the matching core and screen interfaces.
 
 This directory stays outside `capsules/`, `elastos/`, `components.json`, the
 ElastOS Cargo workspace, and all CI, setup, release, and deployment lists. Run
@@ -33,45 +33,22 @@ rustup target add wasm32-unknown-unknown
 
 The builder first compiles a core WebAssembly module for
 `wasm32-unknown-unknown`. It then converts that module to
-`hello.component.wasm`, which implements the checked-in `elastos:bus@v1` WIT
-contract.
-
-This is host portability, not one native binary for every operating system. A
-Component always uses the WebAssembly target. Runtime supplies the host-specific
-execution adapter.
+`hello.component.wasm`. The app uses `elastos:core@0.1` to check the Runtime
+ABI and `elastos:ui@0.2` to show a greeting. The manifest pins each package
+by its own digest.
 
 ## Run
 
-`elastos run` currently accepts a capsule directory or a CID. It does not need
-a filename extension for this local example.
-
-Start the operator Runtime in one terminal:
+From this directory, put the two files in a new bundle folder.
 
 ```bash
-./elastos/target/release/elastos serve
+mkdir -p dist/bundle
+cp capsule.json hello.component.wasm dist/bundle/
 ```
 
-Then run the built capsule from another terminal:
-
-```bash
-./elastos/target/release/elastos run "$PWD/examples/hello"
-```
-
-When your current directory is `examples/hello`, use:
-
-```bash
-../../elastos/target/release/elastos run "$PWD"
-```
-
-The successful path ends with:
-
-```text
-[run] Component capsule 'hello' exited
-```
-
-The Component ABI has no stdout function. The example therefore demonstrates
-successful lifecycle entry, Runtime fact access, and clean exit. The host
-Runtime prints the visible result.
+Follow the [app preview instructions](../../docs/CAPSULE_AUTHORING.md#a-new-app-with-the-installed-program)
+from the signing step. The preview shows **Hello!** after the ABI check passes.
+Close the window and press Ctrl-C in the terminal to end the preview.
 
 ## Verify manually
 

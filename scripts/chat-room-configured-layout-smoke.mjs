@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { checkArtifacts } from "./check-chat-ui-artifacts.mjs";
 import { createServer } from "node:http";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -12,12 +13,13 @@ import { browserWaitTimeoutMs } from "./lib/browser-wait-timeout.mjs";
 const BROWSER_WAIT_TIMEOUT_MS = browserWaitTimeoutMs();
 
 const repoRoot = resolve(fileURLToPath(new URL("../", import.meta.url)));
-const browserRoot = join(repoRoot, "capsules/chat-room/browser");
+const browserRoot = join(repoRoot, "scripts/fixtures/former-pages/chat-room/browser");
 const uiArtifactRoot = process.env.CHAT_LAYOUT_UI_ARTIFACT_ROOT
   ? resolve(process.env.CHAT_LAYOUT_UI_ARTIFACT_ROOT) : browserRoot;
+checkArtifacts(repoRoot, uiArtifactRoot === browserRoot ? undefined : uiArtifactRoot);
 const homeClipboardClient = join(repoRoot, "capsules/home/browser/home-clipboard-client.js");
 const homeClipboardProtocol = join(repoRoot, "capsules/home/browser/home-clipboard-protocol.js");
-const homeLayoutRoot = join(repoRoot, "capsules/home-gui/browser");
+const homeLayoutRoot = join(repoRoot, "capsules/home/browser/gui");
 const homeNavigationClient = join(repoRoot, "capsules/home/browser/home-navigation-client.js");
 const sharedRenderMarker = "Shared message before metadata";
 const communityDeliveryMarker = "Own Community message awaiting delivery";
@@ -138,7 +140,7 @@ async function serveFile(response, pathname) {
   const path = join(artifact ? uiArtifactRoot : browserRoot, relative);
   const root = artifact ? uiArtifactRoot : browserRoot;
   assert(path.startsWith(`${root}/`), "invalid asset path");
-  const body = await readFile(path);
+  const body = await readFile(root === browserRoot && relative === "chat_room_ui_bg.wasm" ? path + ".fixture" : path);
   const contentType = {
     ".css": "text/css",
     ".html": "text/html; charset=utf-8",
@@ -375,7 +377,7 @@ function startServer(scenario) {
         response.writeHead(200, { "content-type":"application/javascript", "content-length":body.length });
         response.end(body); return;
       }
-      if (["/home-external-link.js", "/home-top-question.js", "/home-focus.js", "/byte-format.js", "/yes-no-sheet.js"].includes(url.pathname)) {
+      if (["/home-external-link.js", "/home-top-question.js", "/home-focus.js", "/byte-format.js", "/yes-no-sheet.js", "/words.js"].includes(url.pathname)) {
         const body = await readFile(join(repoRoot, "capsules/home/browser", url.pathname.slice(1)));
         response.writeHead(200, { "content-type": "application/javascript" }); response.end(body); return;
       }
@@ -511,8 +513,8 @@ function startServer(scenario) {
         response.end(body);
         return;
       }
-      if (url.pathname === "/apps/home/home-navigation-client.js") {
-        const body = await readFile(homeNavigationClient);
+      if (["/apps/home/home-navigation-client.js", "/apps/home/words-client.js"].includes(url.pathname)) {
+        const body = await readFile(url.pathname.endsWith("words-client.js") ? join(repoRoot, "capsules/home/browser/words-client.js") : homeNavigationClient);
         response.writeHead(200, {
           "access-control-allow-origin": "null",
           "content-length": body.length,
@@ -720,7 +722,9 @@ function startServer(scenario) {
       if (url.pathname === "/api/apps/chat-room/direct/conversations") {
         trace.directConversations += 1;
         if (trace.directListUnavailable) {
-          return json(response, { error: "direct messaging is unavailable on this Home", code: "direct_service_unavailable" }, 503);
+          return trace.directListUnavailable === "apart"
+            ? json(response, { error: "direct messaging is unavailable on this Home", code: "direct_service_unavailable" }, 503)
+            : json(response, { error: "Home is about to stop" }, 503);
         }
         if (initialDirectRecovery) {
           if (request.headers["x-elastos-home-token"] !== "fresh-token") {
@@ -1492,6 +1496,18 @@ async function runScenario(scenario) {
       trace.directListUnavailable = true;
       await error.waitFor({ state: "visible" });
       assert(await error.innerText() === detail, "later Direct list failure is silent");
+      const danger = await error.evaluate((node) => getComputedStyle(node).color);
+      assert(await error.getAttribute("role") === "alert", "a failure is not announced");
+      // A Home without a connection says how it stands, calmly, and what to look at.
+      trace.directListUnavailable = "apart";
+      const apart = "This Home is not connected to other Homes now. Your conversations with people come back when it is. In System, About shows the connection.";
+      await waitFor(async () => await error.innerText() === apart);
+      assert(await error.getAttribute("role") === "status" && await error.evaluate((node) => getComputedStyle(node).color) !== danger,
+        "a Home without a connection looks like a fault");
+      trace.directListUnavailable = true;
+      await waitFor(async () => await error.innerText() === detail);
+      assert(await error.evaluate((node) => getComputedStyle(node).color) === danger && await error.getAttribute("role") === "alert",
+        "a failure after that looks calm");
       trace.directListUnavailable = false;
       await error.waitFor({ state: "hidden" });
       assert(await frame.locator("#message-input").inputValue() === draft, "second recovery changed the draft");

@@ -33,6 +33,7 @@ fn private_storage_operation(op: &str) -> bool {
             | "runtime_add_local_object"
             | "runtime_export_car"
             | "runtime_remove_stored_copy"
+            | "runtime_spare_content"
             | "runtime_public_import_car"
             | "runtime_public_pin"
             | "runtime_public_provide"
@@ -387,16 +388,6 @@ pub enum ProviderTransfer {
     Bytes,
     /// JSON envelope whose response carries bounded byte chunks.
     Stream,
-}
-
-impl ProviderTransfer {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            ProviderTransfer::Json => "json",
-            ProviderTransfer::Bytes => "bytes",
-            ProviderTransfer::Stream => "stream",
-        }
-    }
 }
 
 const PROVIDER_STREAM_SCHEMA: &str = "elastos.provider.stream/v1";
@@ -836,6 +827,7 @@ pub const RESERVED_RUNTIME_PROVIDER_TARGETS: &[&str] = &[
     "collaboration.history",
     "collaboration.link.status",
     "collaboration.shared",
+    "person-move",
     PUBLIC_IPFS_TARGET,
 ];
 
@@ -2017,6 +2009,13 @@ impl ProviderRegistry {
         }
     }
 
+    /// Only the local store knows which cached blocks are still kept.
+    pub async fn spare_local_ipfs_content(&self, clear: bool) -> Result<u64, ProviderError> {
+        let request = serde_json::json!({"op":"runtime_spare_content","clear":clear});
+        let LocalIpfsResult::Ok { data } = self.send_local_ipfs_preparation(&request).await?;
+        data.ok_or_else(private_ipfs_unavailable)
+    }
+
     /// Release one recorded local wrapper. A false answer means another pin holds the file.
     pub async fn remove_stored_copy(
         &self,
@@ -2927,7 +2926,7 @@ fn provider_byte_range_bounds(
     let start = usize::try_from(range.start).map_err(|_| {
         ProviderError::Provider("provider byte range start is too large".to_string())
     })?;
-    if start >= bytes_len {
+    if start >= bytes_len && (start != 0 || bytes_len != 0) {
         return Err(ProviderError::Provider(format!(
             "provider byte range start {} exceeds payload length {}",
             range.start, bytes_len
@@ -2981,7 +2980,7 @@ fn apply_provider_byte_range(
             ))
         })?;
     let (start, end) = provider_byte_range_bounds(bytes.len(), range)?;
-    let sliced = &bytes[start..=end];
+    let sliced = bytes.get(start..=end).unwrap_or(&[]);
     if let Some(expected) = invocation
         .progress
         .as_ref()
@@ -3017,7 +3016,7 @@ fn apply_provider_stream_response(
     };
     if let Some(range) = invocation.range {
         let (start, end) = provider_byte_range_bounds(bytes.len(), range)?;
-        bytes = bytes[start..=end].to_vec();
+        bytes = bytes.get(start..=end).unwrap_or(&[]).to_vec();
     }
     if let Some(expected) = invocation
         .progress
@@ -3344,6 +3343,32 @@ impl ProviderRegistry {
 #[cfg(test)]
 mod tests {
 
+    /// A capped prefix read of an empty file starts at zero. The range check
+    /// must keep those empty bytes, or the site gateway reports the file missing.
+    #[test]
+    fn a_capped_read_of_an_empty_file_keeps_the_empty_bytes() {
+        use super::*;
+        let invocation = |transfer| ProviderInvocation {
+            source: "content".into(),
+            target: "ipfs".into(),
+            op: "cat".into(),
+            request: serde_json::json!({"op": "cat"}),
+            transfer,
+            range: Some(ProviderByteRange {
+                start: 0,
+                end: Some(10),
+            }),
+            progress: None,
+            transport: ProviderInvocationTransport::Local,
+        };
+        let mut bytes = serde_json::json!({"status": "ok", "data": {"data": ""}});
+        apply_provider_byte_range(&mut bytes, &invocation(ProviderTransfer::Bytes)).unwrap();
+        assert_eq!(bytes["data"]["data"], "");
+        let mut stream = serde_json::json!({"status": "ok", "data": {"data": ""}});
+        apply_provider_stream_response(&mut stream, &invocation(ProviderTransfer::Stream)).unwrap();
+        assert_eq!(stream["data"]["stream"]["total_bytes"], 0);
+    }
+
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn r24_clear_model_ownership_releases_socket_pool_and_actor() {
@@ -3380,9 +3405,6 @@ mod tests {
                 vec!["/tmp/elastos-model-spare.sock".to_string()],
             )
             .await;
-        registry
-            .set_hosted_model_socket("/tmp/elastos-model-hosted.sock".into())
-            .await;
         let mut config = super::super::BridgeProviderConfig {
             extra: serde_json::json!({"offers":[
                 {"id":"local-a","adapter":{"kind":"local_llama_cpp_text"}},
@@ -3390,17 +3412,18 @@ mod tests {
             ]}),
             ..Default::default()
         };
+        config.extra["runtime_hosted_socket"] = serde_json::json!("/manual.sock");
         registry
             .apply_local_model_sockets(&mut config)
             .await
             .unwrap();
+        assert_eq!(config.extra["runtime_hosted_socket"], "/manual.sock");
+        registry
+            .set_hosted_model_socket("/launch.sock".into())
+            .await;
         assert_eq!(
             config.extra["runtime_local_sockets"]["local-a"],
             "/tmp/elastos-model-fixture.sock"
-        );
-        assert_eq!(
-            config.extra["runtime_hosted_socket"],
-            "/tmp/elastos-model-hosted.sock"
         );
         config.extra["offers"]
             .as_array_mut()
@@ -3410,6 +3433,7 @@ mod tests {
             .apply_local_model_sockets(&mut config)
             .await
             .unwrap();
+        assert_eq!(config.extra["runtime_hosted_socket"], "/launch.sock");
         assert_eq!(
             config.extra["runtime_local_sockets"]["local-b"],
             "/tmp/elastos-model-spare.sock"

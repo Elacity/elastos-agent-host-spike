@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Household</title>
+<link rel="stylesheet" href="/household.css">
+<script type="module" src="/door.js"></script>
+</head>
+<body>
+<main>
+  <h1>Household</h1>
+  <p class="soft">Each person here has a Home of their own, with their own passphrase.</p>
+  <p id="said" role="alert" tabindex="-1"></p>
+
+  <section aria-labelledby="who">
+    <h2 id="who">Who lives here</h2>
+    <ul id="people"></ul>
+  </section>
+
+  <section id="waiting" aria-labelledby="invited-title" hidden>
+    <h2 id="invited-title">Invited</h2>
+    <p class="soft">Do you have an invitation? Go to your place and enter its code there.</p>
+    <ul id="invited"></ul>
+  </section>
+
+  <section id="setup" aria-labelledby="setup-title" hidden>
+    <h2 id="setup-title">Set this computer up</h2>
+    <form id="code-form">
+      <p>The setup code is in the window in which the household was started.</p>
+      <label>Setup code <input name="code" autocomplete="off" spellcheck="false" required></label>
+      <button class="main">Continue</button>
+    </form>
+    <div id="with-code" hidden>
+      <form id="invite-form">
+        <p>Invite each person, and yourself first. You get a code for each of them. They choose their passphrase alone, at their own place.</p>
+        <label>Name <input name="name" maxlength="40" required></label>
+        <label>Why they live here
+          <select name="stay">
+            <option value="resident">Part of the household</option>
+            <option value="guest">A guest: hosted here, the stay can end with 30 days' notice</option>
+          </select>
+        </label>
+        <button class="main">Make an invitation</button>
+      </form>
+      <div id="invitation" hidden></div>
+      <h2>Finish the setup</h2>
+      <p>The setup code then has no power any more, and there is no other one. After that, only the first person who lives here can ask for somebody new. It does not let them open another person's place.</p>
+      <button id="finish">Finish and give the power up</button>
+    </div>
+  </section>
+
+  <section aria-labelledby="facts-title">
+    <h2 id="facts-title">How this computer is shared</h2>
+    <ul id="facts"></ul>
+    <details>
+      <summary>What happened here</summary>
+      <ul id="news"></ul>
+    </details>
+  </section>
+</main>
+</body>
+</html>

@@ -102,7 +102,13 @@ pub(super) async fn save(
         };
         (status, "")
     })?
-    .map(view)
+    .map(|saved| {
+        let mut response = view(saved.policy);
+        if saved.publisher_list_skipped {
+            response.0["publisher_list_skipped"] = serde_json::json!(true);
+        }
+        response
+    })
     .ok_or(if changed {
         (StatusCode::CONFLICT, "")
     } else {

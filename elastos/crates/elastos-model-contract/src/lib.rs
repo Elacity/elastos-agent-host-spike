@@ -28,9 +28,9 @@ pub const MODEL_REQUEST_FUTURE_SKEW_MS: u64 = 60_000;
 pub const MODEL_REQUEST_MAX_NONCE_BYTES: usize = 128;
 pub const MODEL_REQUEST_EXPIRED_CODE: &str = "request_expired";
 pub const MODEL_REQUEST_EXPIRED_MESSAGE: &str =
-    "This request is no longer valid. Check your device's clock, then try again.";
+    "This request is no longer valid. Check the clock of this device and of the computer that runs Home, then try again.";
 pub const MODEL_MEMORY_OBSERVATION_UNAVAILABLE_MESSAGE: &str =
-    "This Home could not check the device memory. Ask the Home owner to check the memory limits, then try again.";
+    "This Home could not check the memory of the computer that runs it. Ask the Home owner to check the memory limits, then try again.";
 
 /// New model effects carry a bounded time and nonce. Generic Runtime bindings
 /// remain compatible with legacy IDs retained by an existing owner.
@@ -52,6 +52,19 @@ pub fn model_request_issued_ms(request_id: &str) -> Option<u64> {
         return None;
     }
     issued.parse().ok()
+}
+
+/// The start of the nonce of a request whose answer the provider keeps in its
+/// memory only. Its record on disk holds none of the model's words.
+pub const PRIVATE_MODEL_REQUEST_NONCE: &str = "private.";
+
+/// Whether this request asks the provider to keep the answer off the disk.
+pub fn is_private_model_request(request_id: &str) -> bool {
+    model_request_issued_ms(request_id).is_some()
+        && request_id
+            .splitn(3, ':')
+            .nth(2)
+            .is_some_and(|nonce| nonce.starts_with(PRIVATE_MODEL_REQUEST_NONCE))
 }
 
 /// Call only after looking up the exact retained binding. The durable floor

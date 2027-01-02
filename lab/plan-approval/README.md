@@ -15,7 +15,7 @@ capsule list stay as they were.
 
 This crate calls `agent_conformance::standin_runtime` and does not copy it.
 There is one stand-in and one hasher. The June planner path is an open question
-with Sash via Flint; this crate names no planner and guesses no path.
+with the product owner. This crate names no planner and guesses no path.
 
 `approve` sends the plan hash shown to the owner through the stand-in's
 owner-only grant route. `execute` sends the hash of the exact plan bytes to the
@@ -39,6 +39,6 @@ cargo test --locked
 python3 -I falsify.py
 ```
 
-The two preview plants were hand-run and recorded in `LOG.md`. The binding
+The two preview plants were run by hand. The binding
 plant runs from this lane's falsifier list and restores the source after its
 named test fails.

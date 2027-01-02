@@ -30,7 +30,7 @@ and `viewer_launch_content`, which ask the Runtime for the kept launch):
 - `GET /api/viewers/image-viewer/launch/output/playlist.json`: the playlist the photo core wrote
 - `GET /api/viewers/image-viewer/launch/content/<path>`: a picture of the launched set, by its path
 
-A picture's path comes from the playlist's `uri`, and only a plain path under `elastos://launch/content/` is
+A picture's path comes from the playlist's `uri`, and only a plain path under `localhost://launch/content/` is
 asked for (each part URL-encoded); any other `uri` is listed as not in the set and never asked for. The token
 reaches only that launch, so no path the page builds can name anything outside the set it was opened with.
 Text from the playlist, such as a skipped item's message, is shown with `textContent`, at most 200

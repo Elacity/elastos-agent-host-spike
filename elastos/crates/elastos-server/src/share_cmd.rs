@@ -41,14 +41,19 @@ pub async fn run_share(
     let (tunnel, public_url) =
         crate::start_operator_public_share_tunnel(&ipfs, &cid, public_timeout)
             .await
-            .map_err(|e| anyhow::anyhow!("share succeeded, but --public failed: {}", e))?;
-    println!("  Public link:     {}", public_url);
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    say!("cli.share_succeeded_but_public_failed_value"),
+                    value = e
+                )
+            })?;
+    tell!("cli.public_link_public_url", public_url = public_url);
     println!();
-    println!("  Public link is live. Press Ctrl+C to stop public sharing.");
+    tell!("cli.public_link_is_live_press_ctrl_c_to_stop");
 
     tokio::signal::ctrl_c().await?;
     if let Err(err) = tunnel.shutdown().await {
-        eprintln!("Warning: failed to stop public share cleanly: {}", err);
+        tell_error!("cli.warning_failed_to_stop_public_share_cleanly", err = err);
     }
     Ok(())
 }
@@ -67,7 +72,8 @@ async fn publish_share(
     let existing = catalog.channels.get(&share_id);
     anyhow::ensure!(
         reactivate || existing.is_none_or(|ch| ch.status != ChannelStatus::Revoked),
-        "You revoked the channel '{share_id}', so nothing was shared. Add --reactivate to share on it again, or choose another name with --channel."
+        say!("cli.you_revoked_the_channel_share_id_so_nothing"),
+        share_id = share_id
     );
     let version = existing.map(|ch| ch.latest_version + 1).unwrap_or(1);
     let prev_cid =
@@ -89,10 +95,11 @@ async fn publish_share(
     let preview_cid: LabCid = elastos_server::stage_cmd::bundle_cid(bundle.path())?.parse()?;
     let scratch = tempfile::tempdir()?;
     let signature = scratch.path().join("preview.sig.json");
+    crate::security_cmd::ask_for_signing_keys_here();
     let signed = sign_bundle(&data_dir, bundle.path(), Some(&signature))?;
     anyhow::ensure!(
         signed.cid == preview_cid.to_string(),
-        "Share changed during signing"
+        say!("cli.share_changed_during_signing")
     );
     // Only this preview's staging runtime trusts the local publisher.
     let runtime = crate::create_folder_runtime(data_dir.join("storage")).await?;
@@ -102,7 +109,7 @@ async fn publish_share(
         .configure_capsule_admission(&data_dir, &[public_key], false)
         .await?;
     elastos_server::stage_cmd::stage_bundle(&runtime, &data_dir, bundle.path(), &signature).await?;
-    println!("Sharing '{}'...", path.display());
+    tell!("cli.sharing_path", path = path.display());
     let cid = elastos_server::content::publish_directory_via_provider_with_kind(
         content_registry,
         bundle.path(),
@@ -168,18 +175,22 @@ async fn publish_share(
     save_share_catalog(&catalog)?;
 
     println!();
-    println!("Shared: elastos://{}", cid);
+    tell!("cli.shared_elastos_cid", cid = cid);
     println!();
     println!("{}", preview_lines(&crate::default_data_dir(), &cid).await);
-    println!(
-        "  Public link:     run `elastos share --public {}`",
-        path.display()
+    tell!(
+        "cli.public_link_run_elastos_share_public_path",
+        path = path.display()
     );
     if let Some(pcid) = provenance_cid {
-        println!("  Provenance:      {}", pcid);
+        tell!("cli.provenance_pcid", pcid = pcid);
     }
     println!();
-    println!("  Channel: {}  Version: {}", share_id, meta.version);
+    tell!(
+        "cli.channel_share_id_version_version",
+        share_id = share_id,
+        version = meta.version
+    );
 
     Ok(cid)
 }
@@ -190,12 +201,10 @@ async fn preview_lines(data_dir: &Path, cid: &str) -> String {
     let open_starts = crate::runtime_control::refuse_with_a_passphrase(data_dir).await;
     match open_starts {
         Ok(()) => format!(
-            "  Preview local:   elastos open elastos://{cid} --browser\n  \
-             Use this Home to preview the share with its local publisher signature."
+            say!("cli.preview_local_elastos_open_elastos_cid_2"),
+            cid = cid
         ),
-        Err(_) => "  Preview local:   upload the documents in Library and open them there.\n  \
-             This Home has a passphrase, so `elastos open` starts nothing here."
-            .to_string(),
+        Err(_) => say!("cli.preview_local_upload_the_documents_in_library").to_string(),
     }
 }
 
@@ -313,7 +322,8 @@ async fn open_capsule_dir(
         elastos_server::host_lock::acquire_host_process_lock(&data_dir, "share", addr)?;
     let runtime = crate::create_folder_runtime(data_dir.join("storage")).await?;
     let folders = if local_preview {
-        let cid = expected_cid.ok_or_else(|| anyhow::anyhow!("Missing signed preview CID"))?;
+        let cid =
+            expected_cid.ok_or_else(|| anyhow::anyhow!(say!("cli.missing_signed_preview_cid")))?;
         admit_local_share(&runtime, &data_dir, &capsule_dir, cid).await?
     } else {
         crate::admitted_web_folders(&runtime, &capsule_dir, expected_cid).await?
@@ -328,6 +338,7 @@ async fn admit_local_share(
     capsule_dir: &Path,
     cid: &LabCid,
 ) -> anyhow::Result<crate::AdmittedWebFolders> {
+    crate::security_cmd::ask_for_signing_keys_here();
     let key = open_publisher_key(&publisher_key_data_dir()?)?;
     let public_key = hex::encode(key.signing_key().verifying_key().as_bytes());
     let (config, _) = elastos_runtime::bootstrap::RuntimeConfig::load(data_dir);
@@ -352,7 +363,7 @@ async fn open_release_object_if_applicable(
     }
 
     if browser {
-        println!("Release objects are metadata; showing a terminal summary instead of opening a browser.");
+        tell!("cli.release_objects_are_metadata_showing_a");
         println!();
     }
 
@@ -365,13 +376,13 @@ async fn print_release_object_summary(
     cid: &str,
     manifest: &ContentObjectManifest,
 ) -> anyhow::Result<()> {
-    println!("Release object");
-    println!("  Address:   elastos://{cid}");
+    tell!("cli.release_object");
+    tell!("cli.address_elastos_cid", cid = cid);
     if let Some(object_did) = &manifest.object_did {
-        println!("  Object:    {object_did}");
+        tell!("cli.object_object_did", object_did = object_did);
     }
     if let Some(publisher_did) = &manifest.publisher_did {
-        println!("  Publisher: {publisher_did}");
+        tell!("cli.publisher_publisher_did", publisher_did = publisher_did);
     }
 
     if let Some(file) = manifest
@@ -386,13 +397,13 @@ async fn print_release_object_summary(
         let (envelope, signer_did) =
             elastos_server::crypto::verify_self_signed_json_envelope(&bytes, "elastos.release.v1")?;
         let payload = &envelope["payload"];
-        println!("  Type:      release manifest");
+        tell!("cli.type_release_manifest");
         print_json_field("  Version:   ", payload.get("version"));
         print_json_field("  Channel:   ", payload.get("channel"));
-        println!("  Signer:    {signer_did}");
+        tell!("cli.signer_signer_did", signer_did = signer_did);
         if let Some(platforms) = payload.get("platforms").and_then(|value| value.as_object()) {
             let names = platforms.keys().cloned().collect::<Vec<_>>();
-            println!("  Platforms: {}", names.join(", "));
+            tell!("cli.platforms_names", names = names.join(", "));
         }
     } else if let Some(file) = manifest
         .files
@@ -411,30 +422,30 @@ async fn print_release_object_summary(
             "elastos.release.head.v1",
         )?;
         let payload = &envelope["payload"];
-        println!("  Type:      release head");
+        tell!("cli.type_release_head");
         print_json_field("  Version:   ", payload.get("version"));
         print_json_field("  Channel:   ", payload.get("channel"));
         print_json_field("  Release:   ", payload.get("latest_release_cid"));
         print_json_field("  Object:    ", payload.get("release_object_cid"));
-        println!("  Signer:    {signer_did}");
+        tell!("cli.signer_signer_did", signer_did = signer_did);
     } else if manifest.files.iter().any(|file| file.path == "install.sh") {
-        println!("  Type:      installer script");
+        tell!("cli.type_installer_script");
     } else {
-        println!("  Type:      release-linked object");
+        tell!("cli.type_release_linked_object");
     }
 
     if !manifest.links.is_empty() {
-        println!("  Links:     {} linked CID(s)", manifest.links.len());
+        tell!("cli.links_links_linked_cid_s", links = manifest.links.len());
         for rel in ["head", "head.object", "release", "release.object"] {
             if let Some(link) = manifest.links.iter().find(|link| link.rel == rel) {
-                println!("    {rel}: elastos://{}", link.cid);
+                tell!("cli.rel_elastos_cid", rel = rel, cid = link.cid);
             }
         }
     }
 
     println!();
-    println!("This is release metadata, not a launchable app capsule.");
-    println!("Use `elastos update` from a trusted source to install it.");
+    tell!("cli.this_is_release_metadata_not_a_launchable_app");
+    tell!("cli.use_elastos_update_from_a_trusted_source_to");
     Ok(())
 }
 

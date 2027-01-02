@@ -5,9 +5,7 @@ import { join } from "node:path";
 // Only these bounded observations may leave the private journey log.
 const turnStates = ["prepared", "running", "reconciling", "completed", "cancelled", "failed", "settlement_unknown"];
 const assertionValues = {
-  create_http_ok: "boolean", create_token_cap: "number", create_request_id: "boolean",
-  create_authority: "boolean", create_status: ["ok", "error"], create_run_id: "boolean",
-  events_http_ok: "boolean", stop_create_terminal: "boolean", stop_cancel_http_ok: "boolean",
+  create_token_cap: "number", create_request_id: "boolean", create_authority: "boolean", stop_create_terminal: "boolean", stop_is_said: "boolean",
   stop_terminal_status: turnStates, crash_terminal_status: turnStates, busy_terminal_status: turnStates,
   running_turn_status: turnStates, ended_turn_status: turnStates, crash_create_terminal: "boolean",
   stop_whole_engine_exit: "boolean", stop_runtime_unchanged: "boolean",
@@ -41,61 +39,26 @@ export function assertJourneyEqual(check, actual, expected) {
 
 class ModelUnavailable extends Error {}
 
+/** Words of Marketplace in the place of a model: it has none to show, or it does not know this one. */
 export function checkModelAvailability(text) {
-  if (text.includes("Models are unavailable.") || text.includes("No verified model is available.") ||
-      text.includes("Models are not available right now.")) {
+  if (text.includes("Models are not available right now.") || text.includes("No models to show.") ||
+      text.includes("The state of this model is not known right now.")) {
     throw new ModelUnavailable("Marketplace cannot show the selected model.");
   }
 }
 
-// The Marketplace detail reads the model each time it opens (Refresh shows only
-// after a failed read), so reopening it is the fresh read.
-export async function showModelDetail(marketplace, modelCid, setCheck = () => {}) {
-  setCheck("model_row_click");
-  const close = marketplace.locator('[data-action="close-detail"]').first();
-  if (await close.isVisible()) await close.click();
-  const row = marketplace.locator(`[data-action="model-detail"][data-app="model:${modelCid}"]`);
-  const missing = "Models are not available right now.";
-  const unavailable = marketplace.getByText(missing, { exact: true });
-  const deadline = performance.now() + 30000;
-  await row.or(unavailable).first().waitFor({ state: "visible", timeout: 30000 });
-  if (await unavailable.isVisible()) checkModelAvailability(missing);
-  await row.click({ timeout: Math.max(1, Math.ceil(deadline - performance.now())) });
-  setCheck("model_detail");
-  // The controller stops its two reads at 35 s, inside this 60 s detail wait.
-  // On failure it renders Refresh in place of Get. The empty success status is hidden.
-  const status = marketplace.locator('#detail-modal.active [data-model-management] li[role="status"]:not(:has-text("Loading models…"))');
-  checkModelAvailability(await status.evaluate(node => node.parentElement.innerText, null, { timeout: 60000 }));
-}
-
-// One timestamp per live Playwright request. Retain neither requests nor bodies.
-export function observeModelRequests(page, currentCheck, print = console.log) {
-  const starts = new WeakMap();
-  const start = request => {
-    const url = URL.parse(request.url())?.pathname;
-    const route = url === "/api/capsules/catalog" ? "catalog" :
-      url === "/api/capsules/interfaces" ? "interfaces" :
-      url === "/api/capsules/interfaces/invoke" ? "invoke" : null;
-    if (!route || request.serviceWorker?.() || !URL.parse(request.frame().url())?.pathname.startsWith("/apps/marketplace/")) return;
-    const check = currentCheck();
-    const phase = ["model_row_click", "model_detail", "get_visible"].includes(check) ? "detail" :
-      check === "get" ? "get" : "open";
-    starts.set(request, { route, phase, time: performance.now() });
-  };
-  const end = result => request => {
-    const record = starts.get(request);
-    if (!record) return;
-    starts.delete(request);
-    print(`Marketplace phase=${record.phase} request=${record.route} result=${result} elapsed_ms=${Math.round(performance.now() - record.time)}`);
-  };
-  const finished = end("finished"), failed = end("failed");
-  page.on("request", start);
-  page.on("requestfinished", finished);
-  page.on("requestfailed", failed);
-  return () => {
-    page.off("request", start);
-    page.off("requestfinished", finished);
-    page.off("requestfailed", failed);
+/** How long a step in Marketplace took, also when it failed. Neither words nor names are printed. */
+export function timedPhases(print = console.log) {
+  return async (phase, step) => {
+    const started = performance.now();
+    let result = "failed";
+    try {
+      const answer = await step();
+      result = "finished";
+      return answer;
+    } finally {
+      print(`Marketplace phase=${phase} result=${result} elapsed_ms=${Math.round(performance.now() - started)}`);
+    }
   };
 }
 
@@ -104,7 +67,7 @@ export function observeModelRequests(page, currentCheck, print = console.log) {
 export function journeyFailurePlace(error) {
   const places = [];
   for (const line of String(error?.stack ?? "").split("\n")) {
-    const place = /^\s+at .*\/(ci-installed-home-(?:journey|navigation|model-stop)\.mjs:[1-9][0-9]{0,4}):[0-9]+\)?$/.exec(line);
+    const place = /^\s+at .*\/(ci-installed-home-(?:journey|navigation|model-stop|apps)\.mjs:[1-9][0-9]{0,4}):[0-9]+\)?$/.exec(line);
     if (place) places.push(place[1]);
   }
   return places.length ? { failure_at: places.slice(0, 3) } : {};

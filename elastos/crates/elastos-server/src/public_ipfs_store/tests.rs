@@ -900,7 +900,7 @@ async fn public_start_is_idempotent() {
     assert!(registered(&home.registry).await);
 }
 
-/// User decision 2026-11-12 10:40: a Ready provider whose process exited is
+/// A Ready provider whose process exited is
 /// stopped (unregistered, its Kubo cleared by identity) and spawned fresh.
 #[tokio::test]
 async fn public_start_respawns_a_crashed_provider() {
@@ -971,7 +971,7 @@ async fn public_start_keeps_a_provider_behind_a_fence_refusal() {
         .unwrap();
     let fake = store.last();
     let refusal = elastos_runtime::provider::bridge::BridgeError::DispatchRefused(
-        "Browser internet access has stopped".into(),
+        "Browser web access has stopped".into(),
     );
     fake.fail("ensure_started", &refusal.to_string());
     let error = PublicIpfsStore::start(&home.registry, &home.data_dir, &guard)

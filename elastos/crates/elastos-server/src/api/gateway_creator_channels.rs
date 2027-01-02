@@ -338,8 +338,8 @@ pub(in crate::api::gateway) fn creator_channels_from_directory_payload(
     payload: &serde_json::Value,
 ) -> anyhow::Result<Vec<CreatorChannelEntry>> {
     let entries = CREATOR_CHANNEL_DIRECTORY.rows(payload, "result")?;
-    let mut channels = Vec::with_capacity(entries.len());
-    for entry in entries {
+    let mut channels = Vec::new();
+    for entry in entries.iter().take(CREATOR_CHANNELS_PAGE_LIMIT as usize) {
         let Some(address) = entry
             .get("address")
             .and_then(serde_json::Value::as_str)
@@ -392,8 +392,8 @@ pub(in crate::api::gateway) const CREATOR_CHANNEL_DIRECTORY: OnchainDirectory = 
         },
     ],
     audit_prefix: "creator.channel_directory",
-    request_title: "Creator requests your channel list",
-    request_body: "Creator asks to fetch the list of channels you can publish into. Publishing works without it; you would type a channel address instead.",
+    request_title: say!("server.creator_requests_your_channel_list"),
+    request_body: say!("server.creator_asks_to_fetch_the_list_of_channels"),
     user_agent: "ElastOS-Creator/0.2",
 };
 

@@ -44,6 +44,7 @@ impl AccessGate for Book {
             holder_did: HOLDER.into(),
             block: 44,
             checked_at: now(),
+            copy: None,
         })
     }
 }
@@ -52,30 +53,47 @@ fn now() -> u64 {
     std::time::UNIX_EPOCH.elapsed().unwrap().as_secs()
 }
 
-struct Shown {
+pub(super) struct Shown {
     rt: Arc<Runtime>,
     id: String,
+    person: &'static str,
     revision: u64,
+    /// The first part of the page, and all of it.
     text: String,
+    pub(super) page: String,
 }
 
 impl Shown {
     async fn start(home: &Home, cid: &str) -> Shown {
-        let person = crate::resource_bridge::BridgePrincipal::for_test(PERSON);
+        Shown::start_for(home, cid, PERSON).await
+    }
+
+    pub(super) async fn start_for(home: &Home, cid: &str, person: &'static str) -> Shown {
+        let principal = crate::resource_bridge::BridgePrincipal::for_test(person);
         let (handle, _) = home
             .runtime
-            .start_resident_by_bundle(&home.data(), cid, Some(person))
+            .start_resident_by_bundle(&home.data(), cid, Some(principal))
             .await
             .unwrap();
-        Shown::of(home, &handle).await
+        Shown::of_person(home, &handle, person).await
     }
 
     async fn of(home: &Home, handle: &elastos_compute::CapsuleHandle) -> Shown {
+        Shown::of_person(home, handle, PERSON).await
+    }
+
+    async fn of_person(
+        home: &Home,
+        handle: &elastos_compute::CapsuleHandle,
+        person: &'static str,
+    ) -> Shown {
         let mut shown = Shown {
             rt: home.runtime.clone(),
             id: handle.id.0.clone(),
+            person,
             revision: 0,
             text: String::new(),
+            page: String::new(),
         };
         shown.next().await;
         shown
@@ -83,13 +101,18 @@ impl Shown {
 
     /// Wait for a frame after the last one seen, up to 20 seconds.
     async fn next(&mut self) {
+        self.next_within(200).await;
+    }
+
+    pub(super) async fn next_within(&mut self, tenths: u32) {
         let guests = self.rt.component_guests().unwrap();
-        for _ in 0..200 {
-            let frame = guests.read_v2_frame(Some(PERSON), &self.id).await;
+        for _ in 0..tenths {
+            let frame = guests.read_v2_frame(Some(self.person), &self.id).await;
             if let Some(Frame { revision, nodes }) = frame.filter(|it| it.revision > self.revision)
             {
                 self.revision = revision;
                 self.text = format!("{:?}", &nodes[..1]);
+                self.page = format!("{nodes:?}");
                 return;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -97,10 +120,10 @@ impl Shown {
         panic!("{:?}", self.rt.get_capsule(&self.id).await);
     }
 
-    async fn press(&mut self, action: &str) {
+    pub(super) async fn press(&mut self, action: &str) {
         let guests = self.rt.component_guests().unwrap();
         guests
-            .press_v2_frame(Some(PERSON), &self.id, self.revision, action)
+            .press_v2_frame(Some(self.person), &self.id, self.revision, action)
             .await
             .unwrap();
         self.next().await;
@@ -110,7 +133,7 @@ impl Shown {
         self.text.contains("paid-content-unlocked")
     }
 
-    async fn stop(self) {
+    pub(super) async fn stop(self) {
         self.rt.stop_capsule_by_id(&self.id).await.unwrap();
     }
 }
@@ -253,9 +276,16 @@ async fn a_real_paid_app_checks_its_own_proof_and_notices_a_lost_item() {
     );
 
     // The same program without its policy is a free app. It cannot name the
-    // proof interface, so it is refused before it is compiled.
+    // proof interface. If it hides that, it is refused before it is compiled.
     let mut free = paid;
     free.as_object_mut().unwrap().remove("access");
+    let named = bundle_cid(&app_folder(&home, "named", &free)).unwrap_err();
+    assert!(
+        format!("{named:?}").contains("access_item_missing"),
+        "{named:?}"
+    );
+    let packages = free["wit_interfaces"].as_object_mut().unwrap();
+    assert!(packages.remove(elastos_common::ACCESS_WIT_PIN).is_some());
     let slot = home.plant_folder(&app_folder(&home, "free", &free), &publisher);
     let refusal = start_paid_resident(&home, &slot).await.unwrap_err();
     assert!(
@@ -270,6 +300,116 @@ async fn a_real_paid_app_checks_its_own_proof_and_notices_a_lost_item() {
         .manifest
         .access
         .is_some()));
+}
+
+/// A paid app that a maker writes with the app library: a type and one line.
+#[cfg(unix)]
+const WITH_THE_LIBRARY: &str = r#"
+use elastos_capsule_os::pass::{check, Asked};
+use elastos_capsule_os::{export_paid_app, App, Bus, Document, Event, HostError};
+
+struct Shop(Asked);
+
+impl Default for Shop {
+    fn default() -> Self {
+        Self(Asked::Held)
+    }
+}
+
+impl App for Shop {
+    fn screen(&self) -> Result<Document, String> {
+        let mut page = Document::new();
+        page.paragraph("paid-content-unlocked")?;
+        page.paragraph(&format!("asked later: {:?}", self.0))?;
+        page.button("later", "Ask later")?;
+        Ok(page)
+    }
+
+    async fn on_event<B: Bus>(&mut self, event: Event, home: &mut B) -> Result<(), HostError> {
+        if let Event::Pressed(_) = event {
+            self.0 = check::<elastos_pass::Front>(home).await;
+        }
+        Ok(())
+    }
+}
+
+export_paid_app!(
+    Shop,
+    "local-test:0xabababababababababababababababababababab:7"
+);
+"#;
+
+/// With the app library the second check is there by itself: Home says yes to
+/// the start and no to the app's own question, and the app shows nothing of what
+/// it sells until the answer is a yes.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_paid_app_of_the_library_asks_again_before_it_shows_anything() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let _heavy = crate::test_support::enter_heavy_test().await;
+    let work = tempfile::tempdir().unwrap();
+    crate::init::init_bus2_capsule_in(work.path(), "paid-shop").unwrap();
+    let project = work.path().join("paid-shop");
+    // What it sells is that of the example. It speaks with Home as the library does.
+    let mut manifest = app_manifest();
+    let named = manifest["wit_interfaces"].as_object_mut().unwrap();
+    for (id, digest) in named {
+        *digest = elastos_common::wit_interface_sha256(id).unwrap().into();
+    }
+    fs::write(project.join("capsule.json"), manifest.to_string()).unwrap();
+    fs::write(project.join("src/lib.rs"), WITH_THE_LIBRARY).unwrap();
+    let built = tempfile::tempdir().unwrap();
+    crate::runtime::tests::build_guest_component(&project, built.path());
+
+    let publisher = key(139);
+    let home = Home::trusting(&[&publisher]).await;
+    let data = home.data();
+    empty_installed_inventory(&data);
+    elastos_identity::load_or_create_did(&data).unwrap();
+    let _auth = crate::api::gateway::set_test_home_launch_auth_data_dir(&data);
+    let caps = CapabilityManager::new(Arc::default(), Arc::default(), Arc::default());
+    let pending = Arc::new(PendingRequestStore::new(caps.audit_log().clone()));
+    let registry = Arc::new(ProviderRegistry::new());
+    home.runtime
+        .set_provider_registry(registry.clone(), caps.into(), pending, data.clone())
+        .await;
+    // Yes to the start, no to the running app.
+    let book = Arc::new(Book(true.into(), true.into()));
+    home.runtime.set_access_gate(book.clone()).await;
+    let folder = app_folder(&home, "paid-shop", &manifest);
+    fs::copy(built.path().join(WASM), folder.join(WASM)).unwrap();
+    let cid = home.stage(&folder, &publisher).await;
+
+    let mut shown = Shown::start(&home, &cid).await;
+    while !shown
+        .page
+        .contains("You do not hold the pass for this app now")
+    {
+        assert!(!shown.page.contains("paid-content"), "{}", shown.page);
+        shown.next().await;
+    }
+    assert!(!shown.page.contains("paid-content"), "{}", shown.page);
+    book.1.store(false, SeqCst);
+    shown.press("elastos.ask-for-the-pass-again").await;
+    // First the old answer goes from the screen, then the new one comes.
+    while !shown.open() {
+        assert!(
+            shown.page.contains("asks Home for your pass"),
+            "{}",
+            shown.page
+        );
+        shown.next().await;
+    }
+    // The app asks once more by itself, and decides what a no means.
+    book.1.store(true, SeqCst);
+    shown.press("later").await;
+    assert!(shown.open(), "{}", shown.page);
+    assert!(
+        shown.page.contains("asked later: NotHeld"),
+        "{}",
+        shown.page
+    );
+    shown.stop().await;
 }
 
 /// The other launch route: a signed folder this Home installed.
@@ -469,9 +609,42 @@ impl AccessGate for Says {
                 holder_did: HOLDER.into(),
                 block: 44,
                 checked_at: now(),
+                copy: None,
             }),
         }
     }
+}
+
+/// Buy can inspect the offer without a worker. Install tries the same app in
+/// a worker once the buyer has the pass.
+#[cfg(unix)]
+#[tokio::test]
+async fn buying_waits_for_the_pass_before_starting_a_worker() -> anyhow::Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    let starts = Arc::new(AtomicUsize::new(0));
+    let count = starts.clone();
+    let provider = ComponentProvider::in_workers(Arc::new(move |_, _| {
+        count.fetch_add(1, SeqCst);
+        Box::pin(async { Err("worker unavailable".into()) })
+    }));
+    let publisher = key(160);
+    let home = Home::with_provider(&[&publisher], Arc::new(provider)).await;
+    let folder = home.bundle("offer", &paid_v2_json("paid-app"), &v2_resident_bytes());
+    let (bundle, report) = crate::stage_cmd::staged_walk(&folder)?;
+    let cid = bundle.cid().to_string();
+    let signature = home.dir.path().join("offer.sig.json");
+    fs::write(&signature, signed(&cid, &publisher))?;
+    let data = home.data();
+    let rt = &home.runtime;
+    let check = |unbought| rt.admit_app_offer(&data, &signature, &bundle, &report, unbought);
+
+    check(true).await?;
+    assert_eq!(starts.load(SeqCst), 0);
+    rt.installs_for(PERSON, Arc::new(PaidGate(true))).await;
+    assert_eq!(check(false).await.unwrap_err().code(), "bundle_not_tried");
+    assert_eq!(starts.load(SeqCst), 1);
+    Ok(())
 }
 
 /// An install opens the app once, so the pass is asked for before that. Only a
@@ -485,7 +658,7 @@ async fn a_paid_app_is_installed_only_for_a_person_who_holds_its_item() -> anyho
     let (rt, data) = (&home.runtime, home.data());
     empty_installed_inventory(&data);
     let app = paid_v2_json("paid-app");
-    let broken = wat::parse_str("(component (core module (func (result i32))))")?;
+    let broken = wat::parse_str(BROKEN_PROGRAM)?;
     let broken = home.staged("broken", &app, &broken, &publisher).await;
     let good = home
         .staged("good", &app, &v2_resident_bytes(), &publisher)
@@ -498,11 +671,15 @@ async fn a_paid_app_is_installed_only_for_a_person_who_holds_its_item() -> anyho
     assert_eq!(refusal(&error), Some(BundleRefusal::PaidAppNotInstallable));
 
     let pass = "You need the pass for this app. Add the wallet that holds it to Home, then install the app.";
+    let copy = "You have no copy of this app that you can open now. The app was not installed. Look under Your copies in Marketplace.";
     let later = "Home could not check your pass right now. The app was not installed. Try again.";
     let never = "This Home cannot check the pass for this app. The app was not installed.";
     let owner = "Home may not ask for your pass yet. The app was not installed. An owner can allow it in System > Models > Web access.";
+    let contract = "The pass for this app is in a contract wallet, and this app cannot take its yes. The app was not installed. It opens when an ordinary wallet holds the pass.";
     for (denial, told) in [
         (AccessDenial::OwnershipDenied, pass),
+        (AccessDenial::ContractWallet, contract),
+        (AccessDenial::NoCopy, copy),
         (AccessDenial::NoVerifiedWallet, pass),
         (AccessDenial::Unavailable("later".into()), later),
         (AccessDenial::WebAccess("allow chain.example".into()), owner),
@@ -562,10 +739,12 @@ async fn home_says_why_an_installed_paid_app_does_not_open() -> anyhow::Result<(
     let launch = || APP_RUNTIME.scope(transport.clone(), launch_notes(&router, &data));
     for denial in [
         AccessDenial::OwnershipDenied,
+        AccessDenial::NoCopy,
         AccessDenial::NoVerifiedWallet,
         AccessDenial::Unavailable("later".into()),
         AccessDenial::WebAccess("allow chain.example".into()),
         AccessDenial::UnsupportedChain("base-mainnet".into()),
+        AccessDenial::ContractWallet,
         AccessDenial::NotConfigured,
     ] {
         rt.set_access_gate(Arc::new(Says(Some(denial.clone()))))
@@ -623,10 +802,12 @@ async fn a_refresh_keeps_a_paid_app_and_updates_the_others() -> anyhow::Result<(
     );
     buyer.configure_capsule_admission(&data, &[], false).await?;
     buyer.installs_for(PERSON, Arc::new(Says(None))).await;
+    let mut newest = Vec::new();
     for name in names {
         let cid = home.stage(&app(name, "0.1.0"), key.signing_key()).await;
         install_or_update_staged_app(&buyer, &data, &cid).await?;
-        publish_catalog_app(remote, &app(name, "0.2.0"))?;
+        let list = publish_catalog_app(remote, &app(name, "0.2.0"))?;
+        newest.push(list.entries.last().unwrap().bundle_cid.clone());
     }
     let refresh =
         crate::app_catalog_sync::refresh_publisher_catalog(rt, &data, key.did(), [&source]);
@@ -638,5 +819,27 @@ async fn a_refresh_keeps_a_paid_app_and_updates_the_others() -> anyhow::Result<(
         .collect();
     let now = |name: &str, version: &str| (name.to_string(), version.to_string());
     assert_eq!(versions, [now(names[0], "0.1.0"), now(names[1], "0.2.0")]);
+
+    // Inbox tells the owner about it, and a press on Update asks for their pass.
+    use crate::app_catalog_sync::{load_update, Origin};
+    let paid = || list_installed_apps(&data).unwrap().remove(0);
+    let told = crate::app_update_news::for_person(&data, PERSON)?;
+    let told: Vec<_> = told.into_iter().map(|new| new.id).collect();
+    let id = crate::app_update_news::id_of(key.did(), names[0], &newest[0]);
+    assert_eq!(told, [id]);
+    for (gate, version) in [
+        (Some(AccessDenial::OwnershipDenied), "0.1.0"),
+        (None, "0.2.0"),
+    ] {
+        let has_pass = gate.is_none();
+        buyer.installs_for(PERSON, Arc::new(Says(gate))).await;
+        let app = paid();
+        let places = vec![Origin::Source(&source)];
+        let load = load_update(&buyer, &data, &app, &newest[0], places);
+        let loaded = CATALOG_LOOPBACK.scope(remote.to_owned(), load).await;
+        assert_eq!(loaded.is_ok(), has_pass, "{loaded:?}");
+        assert_eq!(paid().active_version, version);
+    }
+    assert!(crate::app_update_news::for_person(&data, PERSON)?.is_empty());
     Ok(())
 }

@@ -2,9 +2,10 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
+import { spoken } from "./words.mjs";
 
-const source = readFileSync(new URL('../capsules/browser/browser/browser-remote-display.js', import.meta.url), 'utf8');
-const statusSource = readFileSync(new URL('../capsules/browser/browser/browser-status.js', import.meta.url), 'utf8');
+const source = spoken(readFileSync(new URL('../capsules/browser/browser/browser-remote-display.js', import.meta.url), 'utf8'));
+const statusSource = spoken(readFileSync(new URL('../capsules/browser/browser/browser-status.js', import.meta.url), 'utf8'));
 function deferred() {
   let resolve, reject;
   const promise = new Promise((yes, no) => { resolve = yes; reject = no; });

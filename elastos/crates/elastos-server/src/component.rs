@@ -1,8 +1,7 @@
 use std::path::Path;
 
 use elastos_common::{
-    enforce_bus_v1_sunset_for_today, CapsuleManifest, ElastosError, Result,
-    ELASTOS_BUS_V1_CONTRACT, ELASTOS_BUS_V2_CONTRACT,
+    enforce_bus_v1_sunset_for_today, CapsuleManifest, ElastosError, Result, ELASTOS_BUS_V1_CONTRACT,
 };
 use wasmparser::{ComponentTypeRef, Encoding, Parser, Payload};
 
@@ -16,25 +15,16 @@ pub const ALLOWED_BUS_IMPORTS: &[&str] = &[
     "elastos:bus/providers@1.0.0",
 ];
 
-const ALLOWED_BUS_V2_IMPORTS: &[&str] = &[
-    "elastos:bus/types@2.0.0",
-    "elastos:bus/runtime@2.0.0",
-    "elastos:bus/identity@2.0.0",
-    "elastos:bus/capabilities@2.0.0",
-    "elastos:bus/providers@2.0.0",
-    "elastos:bus/clock@2.0.0",
-    "elastos:bus/random@2.0.0",
-    "elastos:bus/ui@2.0.0",
-    "elastos:bus/modules@2.0.0",
-];
-
-/// The proof interface is separate from the free Bus world. Its core module
+/// The proof interface is only for an app that names a paid item. Its core module
 /// exposes only what wit-bindgen makes of `holder` and the asynchronous `check`.
 pub const ELASTOS_ACCESS_IMPORT: &str = "elastos:access/proof@0.1.0";
 const ACCESS_CORE_BUILTINS: &[(&str, &str)] = &[
     (ELASTOS_ACCESS_IMPORT, "holder"),
     (ELASTOS_ACCESS_IMPORT, "[async-lower]check"),
 ];
+
+/// Why a component is refused that has nothing Home could open.
+pub(crate) const NOTHING_TO_OPEN: &str = "component must export elastos:core/lifecycle@0.1.0";
 
 /// Exact core builtins for the generated Bus v2 async guest, by module and name.
 /// wit-component 0.254.2 `src/dummy.rs:423-438` supplies the root names;
@@ -56,30 +46,30 @@ const ALLOWED_V2_CORE_BUILTINS: &[(&str, &str)] = &[
     ("$root", "[context-get-0]"),
     ("$root", "[context-set-0]"),
     ("[export]$root", "[task-cancel]"),
-    ("[export]elastos:bus/lifecycle@2.0.0", "[task-return]run"),
-    ("[export]elastos:bus/lifecycle@2.0.0", "[stream-new-0]run"),
+    ("[export]elastos:core/lifecycle@0.1.0", "[task-return]run"),
+    ("[export]elastos:core/lifecycle@0.1.0", "[stream-new-0]run"),
     (
-        "[export]elastos:bus/lifecycle@2.0.0",
+        "[export]elastos:core/lifecycle@0.1.0",
         "[stream-cancel-read-0]run",
     ),
     (
-        "[export]elastos:bus/lifecycle@2.0.0",
+        "[export]elastos:core/lifecycle@0.1.0",
         "[stream-cancel-write-0]run",
     ),
     (
-        "[export]elastos:bus/lifecycle@2.0.0",
+        "[export]elastos:core/lifecycle@0.1.0",
         "[stream-drop-readable-0]run",
     ),
     (
-        "[export]elastos:bus/lifecycle@2.0.0",
+        "[export]elastos:core/lifecycle@0.1.0",
         "[stream-drop-writable-0]run",
     ),
     (
-        "[export]elastos:bus/lifecycle@2.0.0",
+        "[export]elastos:core/lifecycle@0.1.0",
         "[async-lower][stream-read-0]run",
     ),
     (
-        "[export]elastos:bus/lifecycle@2.0.0",
+        "[export]elastos:core/lifecycle@0.1.0",
         "[async-lower][stream-write-0]run",
     ),
 ];
@@ -91,10 +81,11 @@ const MAX_COMPONENT_FUNCTIONS: u32 = 20_000;
 const MAX_FUNCTION_BODY_BYTES: usize = 512 * 1024;
 /// The same component's largest function declares 35 locals, and it has 5
 /// canonical functions (the lifts and lowers between the component and its
-/// core module, each of which the engine compiles a trampoline for). The
-/// generated Bus v2 async shape has 36.
+/// core module, each of which the engine compiles a trampoline for). An app
+/// with the larger screen that holds its rights as handles has the most:
+/// Assistant has 67.
 const MAX_FUNCTION_LOCALS: u32 = 1_000;
-const MAX_CANONICAL_FUNCTIONS: u32 = 64;
+const MAX_CANONICAL_FUNCTIONS: u32 = 128;
 
 /// The custom section that holds a module's signed record (P2-12). A
 /// component may carry at most one, counted over its whole parse, so no
@@ -178,25 +169,24 @@ pub fn v2_frame_answer(
 /// The public v1 component admission check for capsule kit host tests (kit
 /// item A2). Capsule and bundle starts use the manifest-aware check below.
 pub fn validate_component_imports(bytes: &[u8]) -> std::result::Result<(), String> {
-    validate_component_imports_for_contract(bytes, ELASTOS_BUS_V1_CONTRACT)
+    check_imports(bytes, ALLOWED_BUS_IMPORTS, false, false)
 }
 
-pub(crate) fn validate_component_imports_for_manifest(
+pub fn validate_component_imports_for_manifest(
     bytes: &[u8],
     manifest: &CapsuleManifest,
 ) -> std::result::Result<(), String> {
-    if manifest.is_modular_bus() {
+    if manifest.uses_bounded_bus() {
         manifest.validate()?;
-        return validate_modular_component_imports(bytes, &manifest.wit_interfaces);
+        return validate_component_imports_for_packages(bytes, &manifest.wit_interfaces);
     }
-    let contract = manifest
-        .bus_contract
-        .as_deref()
-        .unwrap_or(ELASTOS_BUS_V1_CONTRACT);
-    if contract == ELASTOS_BUS_V1_CONTRACT {
-        enforce_bus_v1_sunset_for_today()?;
+    match manifest.bus_contract.as_deref() {
+        None | Some(ELASTOS_BUS_V1_CONTRACT) => enforce_bus_v1_sunset_for_today()?,
+        Some(contract) => {
+            return Err(format!("unsupported component bus contract {contract:?}"));
+        }
     }
-    validate_imports(bytes, contract, manifest.access.is_some())
+    validate_component_imports(bytes)
 }
 
 /// The first interface the app itself imports that is not in `provided`. The
@@ -224,68 +214,37 @@ pub(crate) fn interface_outside(bytes: &[u8], provided: &[&str]) -> Option<Strin
     None
 }
 
-fn validate_modular_component_imports(
+/// Holds an app to the interface packages that it names, such as
+/// `elastos:core@0.1`. The build uses it too, so it never reports an app that
+/// Home would refuse.
+pub fn validate_component_imports_for_packages(
     bytes: &[u8],
     pins: &std::collections::BTreeMap<String, String>,
 ) -> std::result::Result<(), String> {
-    // Manifest validation bounds this list to the compiled registry (eight imports).
+    // Manifest validation bounds this list to the compiled registry, and to
+    // one form of all packages.
+    let form = elastos_common::form_of(pins)?;
     let mut names = Vec::new();
-    for pin in pins
-        .keys()
-        .filter_map(|id| elastos_common::pinned_wit_package(id))
-    {
+    let packages = pins.keys().map(String::as_str);
+    for pin in packages.filter_map(elastos_common::pinned_wit_package) {
         let (package, version) = pin.package_name.split_once('@').expect("versioned pin");
-        for interface in pin.imports {
+        for interface in pin.imports_in(form) {
             names.push(format!("{package}/{interface}@{version}"));
         }
     }
-    let allowed: Vec<_> = names.iter().map(String::as_str).collect();
-    check_imports(bytes, &allowed, true, true, false)
-}
-
-pub fn validate_component_imports_for_contract(
-    bytes: &[u8],
-    contract: &str,
-) -> std::result::Result<(), String> {
-    validate_imports(bytes, contract, false)
-}
-
-fn validate_imports(
-    bytes: &[u8],
-    contract: &str,
-    has_access: bool,
-) -> std::result::Result<(), String> {
-    let allowed = match contract {
-        ELASTOS_BUS_V1_CONTRACT => ALLOWED_BUS_IMPORTS,
-        ELASTOS_BUS_V2_CONTRACT => ALLOWED_BUS_V2_IMPORTS,
-        _ => return Err(format!("unsupported component bus contract {contract:?}")),
-    };
-    let (mut v1, mut v2) = (false, false);
-    for payload in Parser::new(0).parse_all(bytes) {
-        if let Ok(Payload::ComponentImportSection(section)) = payload {
-            for import in section.into_iter().flatten() {
-                let name = import.name.name;
-                if name.starts_with("elastos:bus/") {
-                    v1 |= name.ends_with("@1.0.0");
-                    v2 |= name.ends_with("@2.0.0");
-                }
-            }
-        }
-    }
-    if v1 && v2 {
-        return Err("component mixes Bus v1 and Bus v2 imports".to_string());
-    }
-
-    let v2 = contract == ELASTOS_BUS_V2_CONTRACT;
-    check_imports(bytes, allowed, v2, false, v2 && has_access)
+    let mut allowed: Vec<_> = names.iter().map(String::as_str).collect();
+    // The proof has two functions and a list of its own for them. The manifest
+    // names its package only beside a paid item.
+    let every = allowed.len();
+    allowed.retain(|name| *name != ELASTOS_ACCESS_IMPORT);
+    check_imports(bytes, &allowed, true, allowed.len() < every)
 }
 
 fn check_imports(
     bytes: &[u8],
     allowed: &[&str],
-    v2: bool,
     modular: bool,
-    paid_v2: bool,
+    paid: bool,
 ) -> std::result::Result<(), String> {
     let mut depth = 0usize;
     let mut lifecycle = false;
@@ -334,9 +293,9 @@ fn check_imports(
                         }
                         continue;
                     }
-                    if !(allowed.contains(&name) || paid_v2 && name == ELASTOS_ACCESS_IMPORT) {
+                    if !(allowed.contains(&name) || paid && name == ELASTOS_ACCESS_IMPORT) {
                         let mut interfaces = allowed.join(", ");
-                        if paid_v2 {
+                        if paid {
                             interfaces.push_str(", ");
                             interfaces.push_str(ELASTOS_ACCESS_IMPORT);
                         }
@@ -398,22 +357,14 @@ fn check_imports(
                         format!("failed to parse component core import section: {err}")
                     })?;
                     // Keep proof operations out of the module-wide Bus allowlist.
-                    let builtins = if paid_v2 && import.module == ELASTOS_ACCESS_IMPORT {
+                    let builtins = if paid && import.module == ELASTOS_ACCESS_IMPORT {
                         ACCESS_CORE_BUILTINS
-                    } else if v2 {
+                    } else if modular {
                         ALLOWED_V2_CORE_BUILTINS
                     } else {
                         &[]
                     };
-                    validate_core_import(import.module, import.name, allowed, builtins, modular)
-                        .map_err(|err| {
-                            match err.strip_suffix("use elastos:bus component imports only") {
-                                Some(reason) if paid_v2 => format!(
-                                "{reason}use elastos:bus component imports or the proof interface"
-                            ),
-                                _ => err,
-                            }
-                        })?;
+                    validate_core_import(import.module, import.name, allowed, builtins)?;
                 }
             }
             Payload::CustomSection(section) if section.name() == MODULE_RECORD_SECTION => {
@@ -429,7 +380,7 @@ fn check_imports(
     }
 
     if modular && !lifecycle {
-        return Err("component must export elastos:core/lifecycle@0.1.0".into());
+        return Err(NOTHING_TO_OPEN.into());
     }
     if !saw_root_header {
         return Err("component entrypoint is empty".to_string());
@@ -443,7 +394,6 @@ fn validate_core_import(
     name: &str,
     allowed: &[&str],
     builtins: &[(&str, &str)],
-    modular: bool,
 ) -> std::result::Result<(), String> {
     let lower = format!("{module}::{name}").to_ascii_lowercase();
     if FORBIDDEN_AUTHORITY_MARKERS
@@ -455,13 +405,7 @@ fn validate_core_import(
         ));
     }
 
-    if builtins.iter().any(|&(builtin, function)| {
-        let expected = match (modular, builtin) {
-            (true, "[export]elastos:bus/lifecycle@2.0.0") => "[export]elastos:core/lifecycle@0.1.0",
-            _ => builtin,
-        };
-        expected == module && function == name
-    }) {
+    if builtins.contains(&(module, name)) {
         return Ok(());
     }
     if allowed.contains(&module) {
@@ -472,7 +416,7 @@ fn validate_core_import(
     }
 
     Err(format!(
-        "component core module import \"{module}::{name}\" is not allowed; use elastos:bus component imports only"
+        "component core module import \"{module}::{name}\" is not allowed; use only the interfaces that the app names"
     ))
 }
 
@@ -531,8 +475,7 @@ mod tests {
             .join("../../tests/fixtures/components/bus-v1/capsule.json");
         let mut manifest: CapsuleManifest =
             serde_json::from_slice(&std::fs::read(manifest_path).unwrap()).unwrap();
-        manifest.bus_contract = Some(ELASTOS_BUS_V2_CONTRACT.into());
-        manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+        elastos_common::name_app_interfaces(&mut manifest);
         let handle = provider.load_admitted(bytes, manifest).await.unwrap();
         provider
             .testing_hold_grant(&handle.id, "write", "localhost://note", "write")
@@ -619,8 +562,7 @@ mod tests {
             .join("../../tests/fixtures/components/bus-v1/capsule.json");
         let mut manifest: CapsuleManifest =
             serde_json::from_slice(&std::fs::read(manifest_path).unwrap()).unwrap();
-        manifest.bus_contract = Some(ELASTOS_BUS_V2_CONTRACT.into());
-        manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+        elastos_common::name_app_interfaces(&mut manifest);
         let first = provider
             .load_admitted(bytes.clone(), manifest.clone())
             .await
@@ -872,8 +814,7 @@ mod tests {
             .join("../../tests/fixtures/components/bus-v1/capsule.json");
         let mut manifest: CapsuleManifest =
             serde_json::from_slice(&std::fs::read(manifest_path).unwrap()).unwrap();
-        manifest.bus_contract = Some(ELASTOS_BUS_V2_CONTRACT.into());
-        manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+        elastos_common::name_app_interfaces(&mut manifest);
         let handle = provider
             .load_admitted(bytes, manifest)
             .await
@@ -1040,25 +981,6 @@ mod tests {
     /// present is denied.
     #[tokio::test(flavor = "multi_thread")]
     async fn v2_guest_presents_then_a_revoked_grant_denies_the_next_present() {
-        presents_until_the_grant_is_revoked(false).await;
-    }
-
-    /// The pinned UI stores the same frame and checks the same grants.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn pinned_guest_presents_then_a_revoked_grant_denies_the_next_present() {
-        presents_until_the_grant_is_revoked(true).await;
-    }
-
-    /// The journey guest under the names of the pinned packages. The pinned
-    /// UI has no table, card or status badge.
-    fn pinned_journey(wat: &str) -> String {
-        // The pinned packages say the same as the bus until 3.0 is released.
-        wat.replace("elastos:bus/ui@2.0.0", "elastos:ui/ui@0.2.0")
-            .replace("elastos:bus/", "elastos:core/")
-            .replace("@2.0.0", "@0.1.0")
-    }
-
-    async fn presents_until_the_grant_is_revoked(pinned: bool) {
         use crate::resource_bridge::{handle_component_resource_request, BridgeContext};
         use elastos_common::AuthorityBound;
         use elastos_compute::providers::bus2_ui::Block;
@@ -1187,27 +1109,15 @@ mod tests {
         }
 
         let journey = include_str!("../../../tests/fixtures/components/v2-journey.wat");
-        let journey = if pinned {
-            pinned_journey(journey)
-        } else {
-            journey.to_string()
-        };
         let bytes = wat::parse_str(journey).expect("v2-journey.wat parses");
         let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/components/bus-v1/capsule.json");
         let mut manifest: CapsuleManifest =
             serde_json::from_slice(&std::fs::read(manifest_path).unwrap()).unwrap();
-        if pinned {
-            manifest.bus_contract = None;
-            manifest.wit_world_sha256 = None;
-            for id in ["elastos:core@0.1", "elastos:ui@0.2"] {
-                let digest = elastos_common::wit_interface_sha256(id).unwrap();
-                manifest.wit_interfaces.insert(id.to_string(), digest);
-            }
-        } else {
-            manifest.bus_contract = Some(ELASTOS_BUS_V2_CONTRACT.into());
-            manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
-        }
+        manifest.bus_contract = None;
+        manifest.wit_world_sha256 = None;
+        manifest.wit_interfaces =
+            elastos_common::earlier_interfaces(&["elastos:core@0.1", "elastos:ui@0.2"]);
         let handle = provider
             .load_admitted(bytes, manifest)
             .await
@@ -1360,145 +1270,115 @@ mod tests {
             .map(|name| format!("(import \"{name}\" (instance))"))
             .collect::<Vec<_>>()
             .join(" ");
-        wat::parse_str(format!("(component {imports})")).unwrap()
+        wat::parse_str(format!("(component {imports} {LIFECYCLE_EXPORT})")).unwrap()
     }
 
-    /// KIT-2 unit 1: Bus v2 admits the `modules` host interface instance.
-    /// Fails by assertion until `ALLOWED_BUS_V2_IMPORTS` lists
-    /// `elastos:bus/modules@2.0.0`.
-    #[test]
-    fn v2_admits_the_modules_host_interface() {
-        let bytes = component_with_imports(&[(
-            "elastos:bus/modules@2.0.0",
-            EncodedComponentTypeRef::Instance(0),
-        )]);
-        validate_component_imports_for_contract(&bytes, ELASTOS_BUS_V2_CONTRACT)
-            .expect("Bus v2 must admit elastos:bus/modules@2.0.0");
+    /// Without it no app of the named packages is one.
+    const LIFECYCLE_EXPORT: &str =
+        r#"(instance $life) (export "elastos:core/lifecycle@0.1.0" (instance $life))"#;
+
+    /// An app that names core, its screen and its parts.
+    fn check_app(bytes: &[u8]) -> std::result::Result<(), String> {
+        validate_component_imports_for_packages(bytes, &elastos_common::app_interfaces())
     }
 
-    /// Messages have an interface of their own. The Bus v2 contract does not
-    /// pin it, so it does not bring it.
+    const APP_PACKAGES: [&str; 3] = ["elastos:core@0.1", "elastos:ui@0.2", "elastos:modules@0.1"];
+
+    const APP_IMPORTS: &[&str] = &[
+        "elastos:core/types@0.1.0",
+        "elastos:core/runtime@0.1.0",
+        "elastos:core/identity@0.1.0",
+        "elastos:core/capabilities@0.1.0",
+        "elastos:core/providers@0.1.0",
+        "elastos:core/clock@0.1.0",
+        "elastos:core/random@0.1.0",
+        "elastos:ui/ui@0.2.0",
+        "elastos:modules/modules@0.1.0",
+    ];
+
+    /// Messages have an interface of their own, and an app that does not name it
+    /// does not get it. The other names are no interface of Home at all.
     #[test]
-    fn v2_refuses_what_it_does_not_pin() {
+    fn an_app_gets_what_it_names_and_nothing_else() {
+        assert_eq!(check_app(&wat_imports(APP_IMPORTS)), Ok(()));
         for name in [
             "elastos:messaging/types@0.1.0",
             "elastos:messaging/inbox@0.1.0",
-            "elastos:carrier/call@0.1.0",
+            "elastos:access/proof@0.1.0",
+            "elastos:core/credentials@0.1.0",
+            "elastos:bus/runtime@1.0.0",
+            "elastos:bus/ui@2.0.0",
         ] {
-            let err = validate_component_imports_for_contract(
-                &wat_imports(&["elastos:bus/types@2.0.0", name]),
-                ELASTOS_BUS_V2_CONTRACT,
-            )
-            .unwrap_err();
+            let err = check_app(&wat_imports(&["elastos:core/types@0.1.0", name])).unwrap_err();
             assert!(err.contains(name), "{name} was refused as: {err}");
         }
-    }
-
-    #[test]
-    fn v2_refuses_the_removed_credentials_interface() {
-        let err = validate_component_imports_for_contract(
-            &wat_imports(&["elastos:bus/credentials@2.0.0"]),
-            ELASTOS_BUS_V2_CONTRACT,
-        )
-        .unwrap_err();
-        assert!(err.contains("elastos:bus/credentials@2.0.0"), "{err}");
-        let err = validate_component_imports_for_contract(
-            &v2_generated_shape(0, &[("elastos:bus/credentials@2.0.0", "presented")]),
-            ELASTOS_BUS_V2_CONTRACT,
-        )
+        let err = check_app(&v2_generated_shape(
+            0,
+            &[("elastos:core/credentials@0.1.0", "presented")],
+        ))
         .unwrap_err();
         assert!(
-            err.contains("elastos:bus/credentials@2.0.0::presented"),
+            err.contains("elastos:core/credentials@0.1.0::presented"),
             "{err}"
         );
-    }
-
-    #[test]
-    fn v2_refuses_a_mix_with_v1() {
-        let v2_imports = &[
-            "elastos:bus/types@2.0.0",
-            "elastos:bus/runtime@2.0.0",
-            "elastos:bus/identity@2.0.0",
-            "elastos:bus/capabilities@2.0.0",
-            "elastos:bus/providers@2.0.0",
-            "elastos:bus/clock@2.0.0",
-            "elastos:bus/random@2.0.0",
-            "elastos:bus/ui@2.0.0",
-            "elastos:bus/modules@2.0.0",
-        ];
-        assert_eq!(ALLOWED_BUS_V2_IMPORTS, v2_imports);
-        validate_component_imports_for_contract(&wat_imports(v2_imports), ELASTOS_BUS_V2_CONTRACT)
-            .unwrap();
-        let err = validate_component_imports_for_contract(
-            &wat_imports(&["elastos:bus/runtime@1.0.0", "elastos:bus/ui@2.0.0"]),
-            ELASTOS_BUS_V2_CONTRACT,
-        )
-        .unwrap_err();
-        assert_eq!(err, "component mixes Bus v1 and Bus v2 imports");
-        let err = validate_component_imports_for_contract(
-            &wat_imports(&["elastos:bus/runtime@1.0.0"]),
-            ELASTOS_BUS_V2_CONTRACT,
-        )
-        .unwrap_err();
-        assert!(err.contains("runtime@1.0.0"), "{err}");
     }
 
     /// Interface-instance and fixup imports observed in the generated guest.
     /// The exact builtin list is independently pinned in the test below.
     const V2_GENERATED_OTHER_CORE_IMPORTS: &[(&str, &str)] = &[
-        ("elastos:bus/providers@2.0.0", "[async-lower]invoke"),
+        ("elastos:core/providers@0.1.0", "[async-lower]invoke"),
         (
-            "elastos:bus/providers@2.0.0",
+            "elastos:core/providers@0.1.0",
             "[stream-drop-readable-0]invoke",
         ),
         (
-            "elastos:bus/providers@2.0.0",
+            "elastos:core/providers@0.1.0",
             "[async-lower][future-write-2]invoke",
         ),
         (
-            "elastos:bus/providers@2.0.0",
+            "elastos:core/providers@0.1.0",
             "[async-lower][future-read-2]invoke",
         ),
         (
-            "elastos:bus/providers@2.0.0",
+            "elastos:core/providers@0.1.0",
             "[future-cancel-write-2]invoke",
         ),
         (
-            "elastos:bus/providers@2.0.0",
+            "elastos:core/providers@0.1.0",
             "[future-cancel-read-2]invoke",
         ),
         (
-            "elastos:bus/providers@2.0.0",
+            "elastos:core/providers@0.1.0",
             "[future-drop-writable-2]invoke",
         ),
         (
-            "elastos:bus/providers@2.0.0",
+            "elastos:core/providers@0.1.0",
             "[future-drop-readable-2]invoke",
         ),
-        ("elastos:bus/providers@2.0.0", "[future-new-2]invoke"),
+        ("elastos:core/providers@0.1.0", "[future-new-2]invoke"),
         (
-            "elastos:bus/providers@2.0.0",
+            "elastos:core/providers@0.1.0",
             "[async-lower][stream-write-0]invoke",
         ),
         (
-            "elastos:bus/providers@2.0.0",
+            "elastos:core/providers@0.1.0",
             "[async-lower][stream-read-0]invoke",
         ),
         (
-            "elastos:bus/providers@2.0.0",
+            "elastos:core/providers@0.1.0",
             "[stream-cancel-write-0]invoke",
         ),
         (
-            "elastos:bus/providers@2.0.0",
+            "elastos:core/providers@0.1.0",
             "[stream-cancel-read-0]invoke",
         ),
         (
-            "elastos:bus/providers@2.0.0",
+            "elastos:core/providers@0.1.0",
             "[stream-drop-writable-0]invoke",
         ),
-        ("elastos:bus/providers@2.0.0", "[stream-new-0]invoke"),
-        ("elastos:bus/capabilities@2.0.0", "[async-lower]request"),
-        ("elastos:bus/ui@2.0.0", "[async-lower]present"),
+        ("elastos:core/providers@0.1.0", "[stream-new-0]invoke"),
+        ("elastos:core/capabilities@0.1.0", "[async-lower]request"),
+        ("elastos:ui/ui@0.2.0", "[async-lower]present"),
         ("", "0"),
         ("", "1"),
         ("", "2"),
@@ -1518,15 +1398,17 @@ mod tests {
     /// generated `import-type-*` / `import-func-run` imports, the core builtins
     /// and `canonical` canonical functions.
     fn v2_generated_shape(canonical: usize, extra_core: &[(&str, &str)]) -> Vec<u8> {
-        let mut wat = String::from("(component\n  (type $inst (instance))\n");
+        let mut wat = String::from("(component\n");
         for name in [
-            "elastos:bus/types@2.0.0",
-            "elastos:bus/capabilities@2.0.0",
-            "elastos:bus/providers@2.0.0",
-            "elastos:bus/ui@2.0.0",
+            "elastos:core/types@0.1.0",
+            "elastos:core/capabilities@0.1.0",
+            "elastos:core/providers@0.1.0",
+            "elastos:ui/ui@0.2.0",
         ] {
             wat.push_str(&format!("  (import \"{name}\" (instance))\n"));
         }
+        // wit-component gives these to a component inside the app.
+        wat.push_str("  (component\n    (type $inst (instance))\n");
         for name in [
             "import-type-grant-id",
             "import-type-event",
@@ -1534,9 +1416,9 @@ mod tests {
             "import-type-event0",
             "import-type-bus-error0",
         ] {
-            wat.push_str(&format!("  (import \"{name}\" (type (eq $inst)))\n"));
+            wat.push_str(&format!("    (import \"{name}\" (type (eq $inst)))\n"));
         }
-        wat.push_str("  (import \"import-func-run\" (func))\n");
+        wat.push_str("    (import \"import-func-run\" (func)))\n");
         wat.push_str("  (core module $guest\n");
         for (module, name) in ALLOWED_V2_CORE_BUILTINS
             .iter()
@@ -1551,39 +1433,60 @@ mod tests {
                 "  (core func $f{index} (canon waitable-set.new))\n"
             ));
         }
+        wat.push_str(LIFECYCLE_EXPORT);
         wat.push(')');
         wat::parse_str(&wat).unwrap()
     }
 
+    /// An app cannot hide what it uses: neither in the list of its imports nor
+    /// in a component inside it, for each interface that some package has.
+    #[test]
+    fn an_interface_that_an_app_hides_is_refused_by_its_name() {
+        for package in elastos_common::PINNED_WIT_PACKAGES {
+            if APP_PACKAGES.contains(&package.pin_id) {
+                continue;
+            }
+            let (name, version) = package.package_name.split_once('@').unwrap();
+            for interface in package.imports {
+                let hidden = format!("{name}/{interface}@{version}");
+                let import = format!(r#"(import "{hidden}" (instance))"#);
+                for app in [import.clone(), format!("(component {import})")] {
+                    let app = format!("(component {app} {LIFECYCLE_EXPORT})");
+                    let refused = check_app(&wat::parse_str(app).unwrap()).unwrap_err();
+                    let named = refused.contains(&format!("component import \"{hidden}\""));
+                    assert!(named && refused.contains("not allowed"), "{refused}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn v2_admits_generated_imports_with_kind_checks() {
-        // The names are admitted for v2 now, but the kind checks stay: a type
-        // import must be a type and the run import must be a function.
-        let type_import = component_with_imports(&[(
-            "import-type-event",
-            EncodedComponentTypeRef::Type(wasm_encoder::TypeBounds::Eq(0)),
-        )]);
-        validate_component_imports_for_contract(&type_import, ELASTOS_BUS_V2_CONTRACT).unwrap();
-
-        let wrong_kind =
-            component_with_imports(&[("import-type-event", EncodedComponentTypeRef::Func(0))]);
-        let err = validate_component_imports_for_contract(&wrong_kind, ELASTOS_BUS_V2_CONTRACT)
-            .unwrap_err();
-        assert!(err.contains("must be a type import"), "{err}");
-
-        let run_import =
-            component_with_imports(&[("import-func-run", EncodedComponentTypeRef::Func(0))]);
-        validate_component_imports_for_contract(&run_import, ELASTOS_BUS_V2_CONTRACT).unwrap();
-        let wrong_run = component_with_imports(&[(
-            "import-func-run",
-            EncodedComponentTypeRef::Type(wasm_encoder::TypeBounds::Eq(0)),
-        )]);
-        for contract in [ELASTOS_BUS_V1_CONTRACT, ELASTOS_BUS_V2_CONTRACT] {
-            let err = validate_component_imports_for_contract(&wrong_run, contract).unwrap_err();
-            assert_eq!(
-                err,
-                "component generated run import must be a function import"
-            );
+        // The names are admitted inside the app, but the kind checks stay: a
+        // type import must be a type and the run import must be a function.
+        let v1 = |import: &str| {
+            let bytes = wat::parse_str(format!("(component {import})")).unwrap();
+            validate_component_imports(&bytes)
+        };
+        let app = |import: &str| {
+            let body = format!("(component (component {import}) {LIFECYCLE_EXPORT})");
+            check_app(&wat::parse_str(body).unwrap())
+        };
+        let a_type = r#"(type $t (instance)) (import "import-type-event" (type (eq $t)))"#;
+        let a_function = r#"(import "import-func-run" (func))"#;
+        for import in [a_type, a_function] {
+            assert_eq!(app(import), Ok(()));
+            // At the top of the app no name is generated.
+            let top = format!("(component {import} {LIFECYCLE_EXPORT})");
+            assert!(check_app(&wat::parse_str(top).unwrap()).is_err());
+        }
+        let wrong_type = r#"(import "import-type-event" (func))"#;
+        let wrong_run = r#"(type $t (instance)) (import "import-func-run" (type (eq $t)))"#;
+        for check in [&v1 as &dyn Fn(&str) -> _, &app] {
+            let err = check(wrong_type).unwrap_err();
+            assert!(err.contains("must be a type import"), "{err}");
+            let expected = "component generated run import must be a function import";
+            assert_eq!(check(wrong_run).unwrap_err(), expected);
         }
     }
 
@@ -1605,30 +1508,30 @@ mod tests {
                 ("$root", "[context-get-0]"),
                 ("$root", "[context-set-0]"),
                 ("[export]$root", "[task-cancel]"),
-                ("[export]elastos:bus/lifecycle@2.0.0", "[task-return]run"),
-                ("[export]elastos:bus/lifecycle@2.0.0", "[stream-new-0]run"),
+                ("[export]elastos:core/lifecycle@0.1.0", "[task-return]run"),
+                ("[export]elastos:core/lifecycle@0.1.0", "[stream-new-0]run"),
                 (
-                    "[export]elastos:bus/lifecycle@2.0.0",
+                    "[export]elastos:core/lifecycle@0.1.0",
                     "[stream-cancel-read-0]run"
                 ),
                 (
-                    "[export]elastos:bus/lifecycle@2.0.0",
+                    "[export]elastos:core/lifecycle@0.1.0",
                     "[stream-cancel-write-0]run"
                 ),
                 (
-                    "[export]elastos:bus/lifecycle@2.0.0",
+                    "[export]elastos:core/lifecycle@0.1.0",
                     "[stream-drop-readable-0]run"
                 ),
                 (
-                    "[export]elastos:bus/lifecycle@2.0.0",
+                    "[export]elastos:core/lifecycle@0.1.0",
                     "[stream-drop-writable-0]run"
                 ),
                 (
-                    "[export]elastos:bus/lifecycle@2.0.0",
+                    "[export]elastos:core/lifecycle@0.1.0",
                     "[async-lower][stream-read-0]run"
                 ),
                 (
-                    "[export]elastos:bus/lifecycle@2.0.0",
+                    "[export]elastos:core/lifecycle@0.1.0",
                     "[async-lower][stream-write-0]run"
                 ),
             ]
@@ -1638,33 +1541,28 @@ mod tests {
     #[test]
     fn v2_admits_the_generated_async_shape_and_nothing_more() {
         let shape = v2_generated_shape(36, &[]);
-        validate_component_imports_for_contract(&shape, ELASTOS_BUS_V2_CONTRACT).unwrap();
+        check_app(&shape).unwrap();
 
         for (module, name) in [
             ("$root", "[not-a-builtin]"),
             ("[export]$root", "[not-a-builtin]"),
-            ("[export]elastos:bus/lifecycle@2.0.0", "[not-a-builtin]"),
-            ("[export]elastos:bus/lifecycle@2.0.0", "[stream-read-0]run"),
-            ("[export]elastos:bus/lifecycle@2.0.0", "[stream-write-0]run"),
+            ("[export]elastos:core/lifecycle@0.1.0", "[not-a-builtin]"),
+            ("[export]elastos:core/lifecycle@0.1.0", "[stream-read-0]run"),
+            (
+                "[export]elastos:core/lifecycle@0.1.0",
+                "[stream-write-0]run",
+            ),
             ("evil", "[waitable-set-new]"),
-            ("[export]elastos:bus/lifecycle@2.0.1", "[task-return]run"),
+            ("[export]elastos:core/lifecycle@0.1.1", "[task-return]run"),
         ] {
-            let err = validate_component_imports_for_contract(
-                &v2_generated_shape(36, &[(module, name)]),
-                ELASTOS_BUS_V2_CONTRACT,
-            )
-            .unwrap_err();
+            let err = check_app(&v2_generated_shape(36, &[(module, name)])).unwrap_err();
             assert!(err.contains(&format!("{module}::{name}")), "{err}");
             assert!(err.contains("not allowed"), "{err}");
         }
 
-        // The generated shape's 36 canonical functions fit; 65 do not.
-        let err = validate_component_imports_for_contract(
-            &v2_generated_shape(65, &[]),
-            ELASTOS_BUS_V2_CONTRACT,
-        )
-        .unwrap_err();
-        assert_eq!(err, "component has more than 64 canonical functions");
+        // The generated shape's 36 canonical functions fit; 129 do not.
+        let err = check_app(&v2_generated_shape(129, &[])).unwrap_err();
+        assert_eq!(err, "component has more than 128 canonical functions");
     }
 
     #[test]
@@ -1734,15 +1632,19 @@ mod tests {
         serde_json::from_value(value).unwrap()
     }
 
+    const PAID_PACKAGES: [&str; 3] = ["elastos:access@0.1", "elastos:core@0.1", "elastos:ui@0.2"];
+
     fn paid_v2_manifest() -> CapsuleManifest {
         let mut manifest: CapsuleManifest = serde_json::from_str(include_str!(
             "../../../tests/fixtures/components/bus-v2/capsule.json"
         ))
         .unwrap();
+        manifest.wit_interfaces = elastos_common::earlier_interfaces(&PAID_PACKAGES);
         manifest.access = Some(elastos_common::AccessPolicy {
             chain: "base-mainnet".into(),
             contract: format!("0x{}", "ab".repeat(20)),
             item_id: "7".into(),
+            witnesses: Vec::new(),
         });
         manifest.validate().unwrap();
         manifest
@@ -1758,33 +1660,76 @@ mod tests {
             Ok(())
         );
 
+        // Without the package the app cannot ask, though it sells an item.
         let refusal = |allowed: &[&str]| {
             format!(
                 "component import \"{name}\" is not allowed; allowed imports: {}",
                 allowed.join(", ")
             )
         };
+        let mut unnamed = manifest.clone();
+        unnamed.wit_interfaces.remove("elastos:access@0.1");
+        unnamed.validate().unwrap();
+        assert_eq!(
+            validate_component_imports_for_manifest(&wasm, &unnamed),
+            Err(refusal(&APP_IMPORTS[..8]))
+        );
+        // The refusal goes through the packages by their names.
+        let mut app = APP_IMPORTS.to_vec();
+        app.swap(7, 8);
+        assert_eq!(check_app(&wasm), Err(refusal(&app)));
+        // Without an item there is nothing to ask for.
         manifest.access = None;
-        manifest.validate().unwrap();
         assert_eq!(
             validate_component_imports_for_manifest(&wasm, &manifest),
-            Err(refusal(ALLOWED_BUS_V2_IMPORTS))
+            manifest.validate()
         );
-        assert_eq!(
-            validate_component_imports_for_contract(&wasm, ELASTOS_BUS_V2_CONTRACT),
-            Err(refusal(ALLOWED_BUS_V2_IMPORTS))
-        );
+        assert!(manifest.validate().is_err());
         elastos_common::with_utc_ymd_override("2027-03-30", || {
             for contract in [Some(ELASTOS_BUS_V1_CONTRACT), None] {
-                for mut v1 in [bus_manifest(contract), paid_v2_manifest()] {
-                    v1.bus_contract = contract.map(String::from);
-                    assert_eq!(
-                        validate_component_imports_for_manifest(&wasm, &v1),
-                        Err(refusal(ALLOWED_BUS_IMPORTS))
-                    );
-                }
+                assert_eq!(
+                    validate_component_imports_for_manifest(&wasm, &bus_manifest(contract)),
+                    Err(refusal(ALLOWED_BUS_IMPORTS))
+                );
             }
         });
+    }
+
+    /// A new project names the proof as a package. It opens the same one
+    /// interface, with the same two functions, and only beside a paid item.
+    #[test]
+    fn a_paid_app_of_the_new_form_names_the_proof_as_a_package() {
+        let mut paid = paid_v2_manifest();
+        paid.bus_contract = None;
+        paid.wit_world_sha256 = None;
+        paid.wit_interfaces = elastos_common::named_interfaces(&PAID_PACKAGES);
+        let name = "elastos:access/proof@0.1.0";
+        let export = r#"(instance $life) (export "elastos:core/lifecycle@0.1.0" (instance $life))"#;
+        let check = |body: &str, manifest: &CapsuleManifest| {
+            let bytes = wat::parse_str(format!("(component {body} {export})")).unwrap();
+            validate_component_imports_for_manifest(&bytes, manifest)
+        };
+        let import = format!(r#"(import "{name}" (instance))"#);
+        assert_eq!(check(&import, &paid), Ok(()));
+        let core = |function: &str| {
+            let body = format!(r#"(core module (import "{name}" "{function}" (func)))"#);
+            check(&body, &paid)
+        };
+        for function in ["holder", "[async-lower]check"] {
+            assert_eq!(core(function), Ok(()), "{function}");
+        }
+        for function in ["check", "holders", "[async-lower]holder", "[resource-new]x"] {
+            assert!(core(function).unwrap_err().contains(function), "{function}");
+        }
+
+        // Without the package the app cannot ask, though it has a price.
+        let mut unnamed = paid.clone();
+        unnamed.wit_interfaces.remove("elastos:access@0.1");
+        assert!(check(&import, &unnamed).unwrap_err().contains(name));
+        // Without an item there is nothing to ask for.
+        paid.access = None;
+        assert_eq!(check(&import, &paid), paid.validate());
+        assert!(paid.validate().is_err());
     }
 
     #[test]
@@ -1817,7 +1762,7 @@ mod tests {
                 validate_component_imports_for_manifest(&wasm, &paid).unwrap_err(),
                 format!(
                     "component import \"{name}\" is not allowed; allowed imports: {}, elastos:access/proof@0.1.0",
-                    ALLOWED_BUS_V2_IMPORTS.join(", ")
+                    APP_IMPORTS[..8].join(", ")
                 )
             );
         }
@@ -1828,7 +1773,7 @@ mod tests {
         let module = "elastos:access/proof@0.1.0";
         let core = |module: &str, name: &str| {
             wat::parse_str(format!(
-                r#"(component (core module (import "{module}" "{name}" (func))))"#
+                r#"(component (core module (import "{module}" "{name}" (func))) {LIFECYCLE_EXPORT})"#
             ))
             .unwrap()
         };
@@ -1852,21 +1797,12 @@ mod tests {
         ] {
             assert_eq!(
                 validate_component_imports_for_manifest(&core(module, name), &paid).unwrap_err(),
-                format!("component core module import \"{module}::{name}\" is not allowed; use elastos:bus component imports or the proof interface")
+                format!("component core module import \"{module}::{name}\" is not allowed; use only the interfaces that the app names")
             );
         }
-        let refusal = format!("component core module import \"{module}::{check}\" is not allowed; use elastos:bus component imports only");
-        let free = bus_manifest(Some(ELASTOS_BUS_V2_CONTRACT));
-        assert_eq!(
-            validate_component_imports_for_manifest(&wasm, &free).unwrap_err(),
-            refusal
-        );
-        assert_eq!(
-            validate_component_imports_for_contract(&wasm, ELASTOS_BUS_V2_CONTRACT).unwrap_err(),
-            refusal
-        );
-        let mut v1 = paid;
-        v1.bus_contract = Some(ELASTOS_BUS_V1_CONTRACT.into());
+        let refusal = format!("component core module import \"{module}::{check}\" is not allowed; use only the interfaces that the app names");
+        assert_eq!(check_app(&wasm).unwrap_err(), refusal);
+        let v1 = bus_manifest(Some(ELASTOS_BUS_V1_CONTRACT));
         elastos_common::with_utc_ymd_override("2027-03-30", || {
             assert_eq!(
                 validate_component_imports_for_manifest(&wasm, &v1).unwrap_err(),
@@ -1905,10 +1841,7 @@ mod tests {
                 EncodedComponentTypeRef::Instance(0),
             ),
         ]);
-        let v2_bytes = component_with_imports(&[(
-            "elastos:bus/runtime@2.0.0",
-            EncodedComponentTypeRef::Instance(0),
-        )]);
+        let v2_bytes = wat_imports(&["elastos:core/runtime@0.1.0"]);
         let explicit = bus_manifest(Some(ELASTOS_BUS_V1_CONTRACT));
         let defaulted = bus_manifest(None);
         for manifest in [&explicit, &defaulted] {
@@ -1922,10 +1855,11 @@ mod tests {
                 assert!(err.contains("was removed"), "{date}: {err}");
                 assert!(err.contains(elastos_common::BUS_V1_REMOVAL_DATE), "{err}");
                 assert!(err.contains(ELASTOS_BUS_V1_CONTRACT), "{err}");
-                assert!(err.contains(ELASTOS_BUS_V2_CONTRACT), "{err}");
+                assert!(err.contains("elastos capsule init"), "{err}");
             }
         }
-        let v2 = bus_manifest(Some(ELASTOS_BUS_V2_CONTRACT));
+        let mut v2 = bus_manifest(None);
+        elastos_common::name_app_interfaces(&mut v2);
         elastos_common::with_utc_ymd_override(elastos_common::BUS_V1_REMOVAL_DATE, || {
             validate_component_imports_for_manifest(&v2_bytes, &v2).unwrap();
         });
@@ -2099,12 +2033,12 @@ mod tests {
     }
 
     #[test]
-    fn a_component_may_hold_sixty_four_canonical_functions_and_no_more() {
+    fn a_component_may_hold_128_canonical_functions_and_no_more() {
         // The count is over every canonical section of the component together.
-        validate_component_imports(&component_with_canonical_functions(&[40, 24])).unwrap();
-        let err =
-            validate_component_imports(&component_with_canonical_functions(&[40, 25])).unwrap_err();
-        assert_eq!(err, "component has more than 64 canonical functions");
+        validate_component_imports(&component_with_canonical_functions(&[104, 24])).unwrap();
+        let err = validate_component_imports(&component_with_canonical_functions(&[104, 25]))
+            .unwrap_err();
+        assert_eq!(err, "component has more than 128 canonical functions");
     }
 
     #[test]
@@ -2112,7 +2046,7 @@ mod tests {
         let source = include_str!("../../../tests/fixtures/components/v2-random.wat");
         for len in [64, 65_536, 65_537, 131_072] {
             let bytes = wat::parse_str(source.replace("$requested", &len.to_string())).unwrap();
-            validate_component_imports_for_contract(&bytes, ELASTOS_BUS_V2_CONTRACT).unwrap();
+            check_app(&bytes).unwrap();
         }
     }
 
@@ -2133,6 +2067,7 @@ mod tests {
             Ok(())
         );
         manifest.access = None;
+        manifest.wit_interfaces.remove("elastos:access@0.1");
         manifest.validate().unwrap();
         let refusal = validate_component_imports_for_manifest(wasm, &manifest).unwrap_err();
         assert!(
@@ -2162,7 +2097,7 @@ mod tests {
         let bytes = include_bytes!(
             "../../../tests/fixtures/components/bus-v2/bus-v2-conformance.component.wasm"
         );
-        validate_component_imports_for_contract(bytes, ELASTOS_BUS_V2_CONTRACT).unwrap();
+        check_app(bytes).unwrap();
 
         let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/components/bus-v2/capsule.json");
@@ -2216,6 +2151,7 @@ mod tests {
 
     /// A component with custom sections named `top` at its top level, `core`
     /// in an embedded core module, and `nested` in a nested component.
+    /// It also exports the lifecycle, as every app of the named packages does.
     fn component_with_sections(top: &[&str], core: &[&str], nested: &[&str]) -> Vec<u8> {
         let section = |name: &str| wasm_encoder::CustomSection {
             name: name.to_string().into(),
@@ -2242,6 +2178,21 @@ mod tests {
                 data: &inner.finish(),
             });
         }
+        let mut lifecycle = wasm_encoder::ComponentInstanceSection::new();
+        lifecycle.export_items(std::iter::empty::<(
+            &str,
+            wasm_encoder::ComponentExportKind,
+            u32,
+        )>());
+        component.section(&lifecycle);
+        let mut exports = wasm_encoder::ComponentExportSection::new();
+        exports.export(
+            "elastos:core/lifecycle@0.1.0",
+            wasm_encoder::ComponentExportKind::Instance,
+            0,
+            None,
+        );
+        component.section(&exports);
         component.finish()
     }
 
@@ -2253,8 +2204,10 @@ mod tests {
     fn component_with_two_module_records_is_refused() {
         const RECORD: &str = "elastos.module.v1";
         let none: &[&str] = &[];
-        for contract in [ELASTOS_BUS_V1_CONTRACT, ELASTOS_BUS_V2_CONTRACT] {
-            let check = |bytes: &[u8]| validate_component_imports_for_contract(bytes, contract);
+        for (contract, check) in [
+            ("v1", validate_component_imports as fn(&[u8]) -> _),
+            ("v2", check_app),
+        ] {
             let near = [
                 "elastos.module.v1 ",
                 "Elastos.module.v1",
@@ -2391,12 +2344,11 @@ mod tests {
         ] {
             assert!(builtin(near).unwrap_err().contains(near), "{near}");
         }
-        // The new name does not open the older contract either.
+        // The new name does not open Bus v1 either.
         let renamed = r#"(component (core module
             (import "[export]elastos:core/lifecycle@0.1.0" "[task-return]run" (func))))"#;
         let bytes = wat::parse_str(renamed).unwrap();
-        let refusal = validate_component_imports_for_contract(&bytes, ELASTOS_BUS_V2_CONTRACT);
-        assert!(refusal
+        assert!(validate_component_imports(&bytes)
             .unwrap_err()
             .contains("[export]elastos:core/lifecycle@0.1.0"));
         let legacy = "[export]elastos:bus/lifecycle@2.0.0";
@@ -2417,7 +2369,7 @@ mod tests {
     }
 
     /// A validated modular manifest must not fall through to the Bus v1
-    /// import table. Deleting the `is_modular_bus` guard lets this v1
+    /// import table. Deleting the `uses_bounded_bus` guard lets this v1
     /// fixture pass.
     #[test]
     fn modular_manifest_is_refused_before_bus_v1_import_fallback() {
@@ -2437,7 +2389,7 @@ mod tests {
         );
         let manifest: CapsuleManifest = serde_json::from_str(&raw).unwrap();
         manifest.validate().unwrap();
-        assert!(manifest.is_modular_bus());
+        assert!(manifest.uses_bounded_bus());
         let bytes = include_bytes!(
             "../../../tests/fixtures/components/bus-v1/bus-v1-conformance.component.wasm"
         );

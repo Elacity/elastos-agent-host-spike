@@ -42,13 +42,13 @@ function png(width, height, [r, g, b]) {
 const IMAGES = { "images/a.png": png(4, 3, [200, 30, 30]), "images/c d.png": png(3, 5, [30, 30, 200]) };
 const PLAYLIST = {
   schema: "elastos.photo-viewer.playlist/v1",
-  album: "elastos://launch/content/",
+  album: "localhost://launch/content/",
   items: [
-    { order: 0, uri: "elastos://launch/content/images/a.png", mime: "image/png", width: 4, height: 3, duration_ms: 60000 },
-    { order: 2, uri: "elastos://launch/content/images/c d.png", mime: "image/png", width: 3, height: 5, duration_ms: 60000 },
+    { order: 0, uri: "localhost://launch/content/images/a.png", mime: "image/png", width: 4, height: 3, duration_ms: 60000 },
+    { order: 2, uri: "localhost://launch/content/images/c d.png", mime: "image/png", width: 3, height: 5, duration_ms: 60000 },
     { order: 3, uri: "localhost://Users/self/Pictures/secret.png", mime: "image/png", width: 3, height: 5, duration_ms: 60000 },
   ],
-  skipped: [{ order: 1, uri: "elastos://launch/content/images/b.gif", reason: "unsupported", message: HOSTILE }],
+  skipped: [{ order: 1, uri: "localhost://launch/content/images/b.gif", reason: "unsupported", message: HOSTILE }],
 };
 const OUTPUT = "/api/viewers/image-viewer/launch/output/playlist.json";
 const CONTENT = "/api/viewers/image-viewer/launch/content/";

@@ -204,7 +204,7 @@ class Census:
         if not self.linux:
             raw = subprocess.check_output(
                 ["/bin/ps", "-ww", "-axo", "pid=,ppid=,pgid=,rss=,state=,comm="],
-                timeout=2, stderr=subprocess.DEVNULL, text=True)
+                timeout=2, stderr=subprocess.DEVNULL, text=True, errors="replace")
             for line in raw.splitlines():
                 fields = line.split(None, 5)
                 if len(fields) < 6 or fields[4].startswith("Z"):

@@ -1,18 +1,20 @@
 {
   "schema": "elastos.capsule/v1",
   "name": "system",
-  "version": "0.2.0",
-  "description": "Manage your account, appearance, security, apps, and device",
-  "author": "elastos",
+  "version": "0.4.0",
+  "description": "See and change how your Home is set up",
   "role": "app",
   "window_policy": "single",
   "type": "wasm",
-  "runtime_abi": "elastos.runtime-projection/v1",
-  "bus_contract": "elastos.runtime-projection/v1",
-  "execution": "web-projection",
-  "projections": ["web", "facts", "affordances", "gates"],
-  "entrypoint": "browser/index.html",
-  "icon": "browser/icons",
+  "runtime_abi": "elastos.component/v1",
+  "wit_interfaces": {
+    "elastos:core@0.1": "0debcb613a5885b67cdd6cfc38dc176b7322cad5d199e2d044089d5fb5bfe8b5",
+    "elastos:ui@0.3": "29779ab894ee0abd256fa24571644732544955b918634d14a849470e37c0468c"
+  },
+  "execution": "component",
+  "author": "elastos",
+  "entrypoint": "system.component.wasm",
+  "icon": "icons",
   "interfaces": [
     {
       "id": "elastos.system.shell",
@@ -21,76 +23,555 @@
       "methods": [
         {
           "id": "shells.list",
-          "description": "List available Home views",
+          "description": "Read the current Home view and the other views you can open. No charge, sharing or deletion.",
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
           "resource": "localhost://home/shells",
-          "operation": "list"
+          "operation": "list",
+          "input_schema": {"type": "string", "enum": ["views"]},
+          "output_schema": {
+            "type": "object",
+            "properties": {
+              "active": {"type": "string"},
+              "views": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "id": {"type": "string"},
+                    "name": {"type": "string"},
+                    "about": {"type": "string"},
+                    "can_open": {"type": "boolean"}
+                  },
+                  "required": ["id", "name", "about", "can_open"]
+                }
+              }
+            },
+            "required": ["active", "views"]
+          }
         },
         {
           "id": "shell.switch",
-          "description": "Switch the current Home view",
+          "description": "Save the chosen Home view and return the updated list of views. No charge, sharing or deletion.",
           "risk": "privileged",
           "approval": "user",
           "audit": "event",
           "resource": "localhost://home/shell",
-          "operation": "switch"
+          "operation": "switch",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "view": {
+                "type": "object",
+                "properties": {"id": {"type": "string"}},
+                "required": ["id"],
+                "additionalProperties": false
+              }
+            },
+            "required": ["view"],
+            "additionalProperties": false
+          },
+          "output_schema": {
+            "type": "object",
+            "properties": {
+              "active": {"type": "string"},
+              "views": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "id": {"type": "string"},
+                    "name": {"type": "string"},
+                    "about": {"type": "string"},
+                    "can_open": {"type": "boolean"}
+                  },
+                  "required": ["id", "name", "about", "can_open"]
+                }
+              }
+            },
+            "required": ["active", "views"]
+          }
         },
         {
           "id": "settings.update",
-          "description": "Update Home settings",
+          "description": "Save one appearance preference and read the updated settings. No charge, sharing or deletion.",
           "risk": "write",
           "approval": "user",
           "audit": "event",
           "resource": "localhost://system/settings",
-          "operation": "update"
+          "operation": "update",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "theme": {"type": "string", "enum": ["auto", "light", "dark"]},
+              "accent": {
+                "type": "string",
+                "enum": [
+                  "blue",
+                  "purple",
+                  "pink",
+                  "red",
+                  "orange",
+                  "yellow",
+                  "green",
+                  "graphite",
+                  "custom"
+                ]
+              },
+              "accent_custom": {"type": "string", "pattern": "^#[0-9a-fA-F]{6}$", "examples": ["#abcd12"]},
+              "dock_auto_hide": {"type": "boolean"},
+              "sounds": {"type": "boolean"},
+              "focus_mode": {"type": "boolean"}
+            },
+            "minProperties": 1,
+            "maxProperties": 1,
+            "additionalProperties": false
+          },
+          "output_schema": {
+            "type": "object",
+            "properties": {
+              "appearance": {
+                "type": "object",
+                "properties": {
+                  "theme": {"type": "string", "enum": ["auto", "light", "dark"]},
+                  "accent": {
+                    "type": "string",
+                    "enum": [
+                      "blue",
+                      "purple",
+                      "pink",
+                      "red",
+                      "orange",
+                      "yellow",
+                      "green",
+                      "graphite",
+                      "custom"
+                    ]
+                  },
+                  "accent_custom": {"type": "string"},
+                  "dock_auto_hide": {"type": "boolean"},
+                  "sounds": {"type": "boolean"},
+                  "focus_mode": {"type": "boolean"}
+                }
+              }
+            },
+            "required": ["appearance"]
+          }
         },
         {
           "id": "content.use",
-          "description": "Prepare a verified model",
+          "description": "Start or resume preparing a model. Home can request its files from other computers and save a local copy. This is free. It deletes nothing.",
           "risk": "write",
           "approval": "runtime_policy",
           "audit": "summary",
           "resource": "localhost://capsules/*",
-          "operation": "use"
+          "operation": "use",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "cid": {
+                "type": "string",
+                "description": "Use the model package address from the catalog."
+              }
+            },
+            "required": ["cid"],
+            "additionalProperties": false
+          },
+          "output_schema": {
+            "type": "object",
+            "properties": {
+              "operation_id": {"type": "string"},
+              "state": {
+                "type": "string",
+                "enum": [
+                  "capacity_pending",
+                  "reserved",
+                  "preparing",
+                  "verifying",
+                  "admission_pending",
+                  "admitted",
+                  "reclaimed",
+                  "failed",
+                  "uncertain",
+                  "cancelled",
+                  "expired"
+                ]
+              },
+              "total_bytes": {"type": "integer", "minimum": 0},
+              "completed_bytes": {"type": "integer", "minimum": 0},
+              "cancel_requested": {"type": "boolean"},
+              "activation_pending": {"type": "boolean"},
+              "failure_class": {"type": ["string", "null"]},
+              "cid": {"type": "string"},
+              "admitted": {"type": "boolean"},
+              "kept": {"type": "boolean"},
+              "dispatch_ready": {"type": "boolean"},
+              "dispatch_unavailable_reason": {"type": ["string", "null"]},
+              "offer_id": {"type": ["string", "null"]}
+            },
+            "required": [
+              "operation_id",
+              "state",
+              "total_bytes",
+              "completed_bytes",
+              "cancel_requested",
+              "activation_pending",
+              "failure_class",
+              "cid",
+              "admitted",
+              "kept",
+              "dispatch_ready",
+              "dispatch_unavailable_reason",
+              "offer_id"
+            ]
+          }
         },
         {
           "id": "content.status",
-          "description": "Check model preparation",
+          "description": "Check preparation progress. Home can resume the work and request files from other computers. This is free. It deletes nothing.",
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
           "resource": "localhost://capsules/*",
-          "operation": "status"
+          "operation": "status",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "operation_id": {
+                "type": "string",
+                "description": "Use the operation identifier returned by preparation."
+              }
+            },
+            "required": ["operation_id"],
+            "additionalProperties": false
+          },
+          "output_schema": {
+            "type": "object",
+            "properties": {
+              "operation_id": {"type": "string"},
+              "state": {
+                "type": "string",
+                "enum": [
+                  "capacity_pending",
+                  "reserved",
+                  "preparing",
+                  "verifying",
+                  "admission_pending",
+                  "admitted",
+                  "reclaimed",
+                  "failed",
+                  "uncertain",
+                  "cancelled",
+                  "expired"
+                ]
+              },
+              "total_bytes": {"type": "integer", "minimum": 0},
+              "completed_bytes": {"type": "integer", "minimum": 0},
+              "cancel_requested": {"type": "boolean"},
+              "activation_pending": {"type": "boolean"},
+              "failure_class": {"type": ["string", "null"]},
+              "cid": {"type": "string"},
+              "admitted": {"type": "boolean"},
+              "kept": {"type": "boolean"},
+              "dispatch_ready": {"type": "boolean"},
+              "dispatch_unavailable_reason": {"type": ["string", "null"]},
+              "offer_id": {"type": ["string", "null"]}
+            },
+            "required": [
+              "operation_id",
+              "state",
+              "total_bytes",
+              "completed_bytes",
+              "cancel_requested",
+              "activation_pending",
+              "failure_class",
+              "cid",
+              "admitted",
+              "kept",
+              "dispatch_ready",
+              "dispatch_unavailable_reason",
+              "offer_id"
+            ]
+          }
         },
         {
           "id": "content.cancel",
-          "description": "Cancel model preparation",
+          "description": "Request cancellation of preparation. Home can discard incomplete files. Check the returned state. This is free. It sends nothing.",
           "risk": "write",
           "approval": "runtime_policy",
           "audit": "summary",
           "resource": "localhost://capsules/*",
-          "operation": "cancel"
+          "operation": "cancel",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "operation_id": {
+                "type": "string",
+                "description": "Use the operation identifier returned by preparation."
+              }
+            },
+            "required": ["operation_id"],
+            "additionalProperties": false
+          },
+          "output_schema": {
+            "type": "object",
+            "properties": {
+              "operation_id": {"type": "string"},
+              "state": {
+                "type": "string",
+                "enum": [
+                  "capacity_pending",
+                  "reserved",
+                  "preparing",
+                  "verifying",
+                  "admission_pending",
+                  "admitted",
+                  "reclaimed",
+                  "failed",
+                  "uncertain",
+                  "cancelled",
+                  "expired"
+                ]
+              },
+              "total_bytes": {"type": "integer", "minimum": 0},
+              "completed_bytes": {"type": "integer", "minimum": 0},
+              "cancel_requested": {"type": "boolean"},
+              "activation_pending": {"type": "boolean"},
+              "failure_class": {"type": ["string", "null"]},
+              "cid": {"type": "string"},
+              "admitted": {"type": "boolean"},
+              "kept": {"type": "boolean"},
+              "dispatch_ready": {"type": "boolean"},
+              "dispatch_unavailable_reason": {"type": ["string", "null"]},
+              "offer_id": {"type": ["string", "null"]}
+            },
+            "required": [
+              "operation_id",
+              "state",
+              "total_bytes",
+              "completed_bytes",
+              "cancel_requested",
+              "activation_pending",
+              "failure_class",
+              "cid",
+              "admitted",
+              "kept",
+              "dispatch_ready",
+              "dispatch_unavailable_reason",
+              "offer_id"
+            ]
+          }
         },
         {
           "id": "content.retention",
-          "description": "Keep or release a model on this Home",
+          "description": "Set or clear your choice to keep this model. Clearing the choice leaves the files in place. No charge, sharing or deletion.",
           "risk": "write",
           "approval": "runtime_policy",
           "audit": "summary",
           "resource": "localhost://capsules/*",
-          "operation": "retention"
+          "operation": "retention",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "cid": {
+                "type": "string",
+                "description": "Use the model package address from the catalog."
+              },
+              "keep": {"type": "boolean"}
+            },
+            "required": ["cid", "keep"],
+            "additionalProperties": false
+          },
+          "output_schema": {
+            "type": "object",
+            "properties": {
+              "cid": {"type": "string"},
+              "admitted": {"type": "boolean"},
+              "kept": {"type": "boolean"},
+              "dispatch_ready": {"type": "boolean"},
+              "dispatch_unavailable_reason": {"type": ["string", "null"]},
+              "offer_id": {"type": ["string", "null"]}
+            },
+            "required": [
+              "cid",
+              "admitted",
+              "kept",
+              "dispatch_ready",
+              "dispatch_unavailable_reason",
+              "offer_id"
+            ]
+          }
         },
         {
           "id": "content.reclaim",
-          "description": "Remove a model from this Home",
+          "description": "Remove the model files from this Home when the model is idle and nobody else keeps it. This is free. It sends nothing.",
           "risk": "write",
           "approval": "runtime_policy",
           "audit": "summary",
           "resource": "localhost://capsules/*",
-          "operation": "reclaim"
+          "operation": "reclaim",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "cid": {
+                "type": "string",
+                "description": "Use the model package address from the catalog."
+              }
+            },
+            "required": ["cid"],
+            "additionalProperties": false
+          },
+          "output_schema": {
+            "type": "object",
+            "properties": {
+              "operation_id": {"type": "string"},
+              "state": {
+                "type": "string",
+                "enum": [
+                  "capacity_pending",
+                  "reserved",
+                  "preparing",
+                  "verifying",
+                  "admission_pending",
+                  "admitted",
+                  "reclaimed",
+                  "failed",
+                  "uncertain",
+                  "cancelled",
+                  "expired"
+                ]
+              },
+              "total_bytes": {"type": "integer", "minimum": 0},
+              "completed_bytes": {"type": "integer", "minimum": 0},
+              "cancel_requested": {"type": "boolean"},
+              "activation_pending": {"type": "boolean"},
+              "failure_class": {"type": ["string", "null"]},
+              "cid": {"type": "string"},
+              "admitted": {"type": "boolean"},
+              "kept": {"type": "boolean"},
+              "dispatch_ready": {"type": "boolean"},
+              "dispatch_unavailable_reason": {"type": ["string", "null"]},
+              "offer_id": {"type": ["string", "null"]}
+            },
+            "required": [
+              "operation_id",
+              "state",
+              "total_bytes",
+              "completed_bytes",
+              "cancel_requested",
+              "activation_pending",
+              "failure_class",
+              "cid",
+              "admitted",
+              "kept",
+              "dispatch_ready",
+              "dispatch_unavailable_reason",
+              "offer_id"
+            ]
+          }
         }
+      ]
+    },
+    {
+      "id": "elastos.system.home",
+      "version": "0.1.0",
+      "description": "How this Home is set up",
+      "methods": [
+        {
+          "id": "home.look",
+          "description": "Show how this Home is set up",
+          "risk": "read",
+          "approval": "runtime_policy",
+          "audit": "summary",
+          "resource": "localhost://system/home",
+          "operation": "look"
+        },
+        {
+          "id": "home.change",
+          "description": "Change how this Home is set up",
+          "risk": "write",
+          "approval": "runtime_policy",
+          "audit": "event",
+          "resource": "localhost://system/home",
+          "operation": "change"
+        },
+        {
+          "id": "offers.list",
+          "description": "Read the services you share and the offers from your contacts. No charge, sharing or deletion.",
+          "risk": "read",
+          "approval": "runtime_policy",
+          "audit": "summary",
+          "resource": "localhost://services/offers",
+          "operation": "list",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "page": {"type": "integer", "minimum": 0},
+              "person": {"type": ["string", "null"]},
+              "max": {"type": ["integer", "null"], "minimum": 0}
+            },
+            "additionalProperties": false
+          },
+          "output_schema": {
+            "type": "object",
+            "properties": {
+              "mine": {"type": "array", "items": {"type": "object"}},
+              "people": {"type": "array", "items": {"type": "object"}},
+              "page": {"type": "integer", "minimum": 0},
+              "pages": {"type": "integer", "minimum": 0},
+              "total": {"type": "integer", "minimum": 0},
+              "set_up_here": {"type": "array", "items": {"type": "string"}}
+            },
+            "required": ["mine", "people", "page", "pages", "total", "set_up_here"]
+          }
+        },
+        {
+          "id": "offer.change",
+          "description": "Change what you share or ask a contact for a service. Home can send the request or withdraw it. Sharing a paid model can incur charges. It deletes nothing.",
+          "risk": "write",
+          "approval": "runtime_policy",
+          "audit": "event",
+          "resource": "localhost://services/offers",
+          "operation": "change",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "offer_id": {"type": "string"},
+              "section": {"type": "string", "enum": ["mine", "others", "catalog"]},
+              "selected": {"type": "boolean"},
+              "terms_ack": {"type": ["string", "null"]},
+              "model_offer_id": {"type": ["string", "null"]},
+              "model_offer_revision": {"type": ["string", "null"]}
+            },
+            "required": ["offer_id", "section", "selected"],
+            "additionalProperties": false
+          },
+          "output_schema": {"type": "object", "properties": {}, "additionalProperties": false}
+        }
+      ]
+    }
+  ],
+  "asks": [
+    {
+      "resource": "localhost://system/home",
+      "actions": [
+        "read",
+        "write"
+      ]
+    },
+    {
+      "resource": "localhost://services/offers",
+      "actions": [
+        "read",
+        "write"
+      ]
+    },
+    {
+      "resource": "elastos://home/settings",
+      "actions": [
+        "read",
+        "write"
       ]
     }
   ],

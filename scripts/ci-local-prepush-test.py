@@ -1367,7 +1367,7 @@ class PrepushTests(unittest.TestCase):
                 if cargo_file.exists():
                     try:
                         os.killpg(int(cargo_file.read_text()), signal.SIGKILL)
-                    except ProcessLookupError:
+                    except (ProcessLookupError, PermissionError):
                         pass
                 process.kill()
                 process.communicate()
@@ -1393,7 +1393,7 @@ class PrepushTests(unittest.TestCase):
             if child_file.exists():
                 try:
                     os.killpg(int(child_file.read_text()), signal.SIGKILL)
-                except ProcessLookupError:
+                except (ProcessLookupError, PermissionError):
                     pass
             if process.poll() is None:
                 process.send_signal(signal.SIGTERM)

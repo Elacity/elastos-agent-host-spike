@@ -5,6 +5,10 @@ use std::path::Path;
 const BUS_V2_LOCK_TEMPLATE: &str =
     include_str!("../../../tests/fixtures/components/bus-v2/Cargo.lock");
 
+/// The same packages with the ones that check a proof. Each version is one that
+/// the paid test app already uses.
+const PAID_LOCK_TEMPLATE: &str = include_str!("init/paid_app.lock.in");
+
 const BUS_WIT: &str = include_str!("../../../wit/elastos-bus-v1.wit");
 
 fn validate_capsule_name(name: &str) -> anyhow::Result<()> {
@@ -16,9 +20,7 @@ fn validate_capsule_name(name: &str) -> anyhow::Result<()> {
             .bytes()
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-');
     if !valid {
-        anyhow::bail!(
-            "Capsule name must be 1-64 lowercase letters, numbers, or hyphens, without a leading or trailing hyphen"
-        );
+        anyhow::bail!(say!("cli.capsule_name_must_be_1_64_lowercase_letters"));
     }
     Ok(())
 }
@@ -28,7 +30,7 @@ fn component_manifest(name: &str) -> serde_json::Value {
         "schema": elastos_common::SCHEMA_V1,
         "name": name,
         "version": "0.1.0",
-        "description": format!("Run the {} app", name),
+        "description": format!(say!("cli.run_the_name_app"), name = name),
         "author": "local-development",
         "role": "app",
         "type": "wasm",
@@ -112,11 +114,101 @@ pub fn init_bus2_capsule_with_part_in(parent: &Path, name: &str) -> anyhow::Resu
     ] {
         std::fs::write(path, text)?;
     }
-    println!(
-        "Your app has a part in parts/words. The build compiles it and puts it into the app.\n"
-    );
+    tell!("cli.your_app_has_a_part_in_parts_words_the_build");
     Ok(())
 }
+
+/// Create a project whose app is written in C, with a part in C on request.
+/// The caller asks [`crate::c_apps::ensure_on`] first.
+pub fn init_c_capsule_in(parent: &Path, name: &str, with_part: bool) -> anyhow::Result<()> {
+    validate_capsule_name(name)?;
+    let dir = parent.join(name);
+    if dir.exists() {
+        anyhow::bail!(say!("cli.directory_name_already_exists"), name = name);
+    }
+    let starter = include_str!("init/starter.c.in");
+    let starter_with_part = include_str!("init/starter_with_part.c.in");
+    std::fs::create_dir_all(dir.join("src"))?;
+    write_manifest(&dir, &bus2_manifest(name, with_part))?;
+    crate::app_library::write(&dir, crate::app_library::Language::C)?;
+    let app = if with_part {
+        starter_with_part
+    } else {
+        starter
+    };
+    std::fs::write(dir.join("src/app.c"), app)?;
+    if with_part {
+        let part = dir.join("parts/words/src");
+        std::fs::create_dir_all(&part)?;
+        std::fs::write(part.join("words.c"), include_str!("init/part.c.in"))?;
+    }
+    tell!("cli.created_capsule_name_an_app_in_c", name = name);
+    // Said now, before a person has written anything.
+    if let Err(missing) = crate::c_apps::tools(&dir) {
+        println!("{missing}\n");
+    }
+    tell!("cli.next_run_these_commands_one_after_the_other");
+    println!("{}", cd_line(parent, &dir, name));
+    println!("{C_NEXT_STEPS}\n");
+    if with_part {
+        tell!("cli.your_app_has_a_part_in_parts_words_the_build");
+    }
+    Ok(())
+}
+
+/// How to go into the new project, as a person types it.
+fn cd_line(parent: &Path, dir: &Path, name: &str) -> String {
+    if parent == Path::new(".") {
+        return format!("  cd {name}");
+    }
+    let path = crate::install_transaction::shell_quote(&dir.to_string_lossy());
+    format!("  cd -- {path}")
+}
+
+const C_NEXT_STEPS: &str = "  elastos capsule build
+  elastos capsule sign
+  elastos capsule dev
+
+build makes the app, sign signs it with your own key, and dev opens it in your
+browser. To stop the preview, press Ctrl-C in this terminal.
+
+Your app is src/app.c. After you change it, run:
+
+  elastos capsule build --replace
+  elastos capsule sign
+  elastos capsule dev
+
+lib/elastos-c/include/elastos.h says what an app can draw and ask. The library
+beside it is a part of your app. Nothing is downloaded. Keep c.lock, which a
+build writes: with it another computer makes the same app or says that it cannot.
+Apps in C are a first version, and their library can still change.";
+
+/// The same project for an app that opens only for whoever holds its pass. The
+/// item is not in the manifest yet: it exists when the pass is for sale, and
+/// `elastos capsule pass` writes it.
+pub fn init_paid_capsule_in(parent: &Path, name: &str) -> anyhow::Result<()> {
+    validate_capsule_name(name)?;
+    let lock = named_lock(PAID_LOCK_TEMPLATE, name)?;
+    let dir = create_component_project(parent, name, true)?;
+    let mut manifest = bus2_manifest(name, false);
+    let access = elastos_common::ACCESS_WIT_PIN;
+    manifest["wit_interfaces"][access] = elastos_common::wit_interface_sha256(access).into();
+    write_manifest(&dir, &manifest)?;
+    std::fs::write(dir.join("Cargo.lock"), lock)?;
+    let own = "elastos-capsule-os = { path = \"lib/elastos-capsule-os\" }\n";
+    let pass = format!("{own}elastos-pass = {{ path = \"lib/elastos-pass\" }}\n");
+    let dependencies = BUS2_DEPENDENCIES.replacen(own, &pass, 1);
+    std::fs::write(dir.join("Cargo.toml"), cargo_toml(name, &dependencies))?;
+    std::fs::write(
+        dir.join("src/lib.rs"),
+        include_str!("init/starter_paid.rs.in"),
+    )?;
+    print_component_steps(parent, &dir, name, Some(PAID_NEXT_STEPS));
+    Ok(())
+}
+
+/// What comes before the build of a paid app.
+const PAID_NEXT_STEPS: &str = say!("cli.this_app_opens_only_for_a_person_who_holds");
 
 /// The manifest of a Bus v2 app or of one of its parts.
 fn cargo_toml(name: &str, dependencies: &str) -> String {
@@ -157,11 +249,21 @@ fn init_component_capsule(name: &str, bus2: bool) -> anyhow::Result<()> {
 }
 
 fn init_component_capsule_in(parent: &Path, name: &str, bus2: bool) -> anyhow::Result<()> {
+    let dir = create_component_project(parent, name, bus2)?;
+    print_component_steps(parent, &dir, name, bus2.then_some(BUS2_NEXT_STEPS));
+    Ok(())
+}
+
+fn create_component_project(
+    parent: &Path,
+    name: &str,
+    bus2: bool,
+) -> anyhow::Result<std::path::PathBuf> {
     validate_capsule_name(name)?;
     let homes_own = crate::runtime::reserved_resident_name(name);
     anyhow::ensure!(!homes_own, crate::app_install::CHOOSE_ANOTHER_NAME);
     if name.starts_with(|first: char| first.is_ascii_digit()) {
-        anyhow::bail!("The name of an app starts with a letter: Cargo builds no other");
+        anyhow::bail!(say!("cli.the_name_of_an_app_starts_with_a_letter_cargo"));
     }
     if !bus2 {
         // Refuse before any project files exist. The stdout notice below is
@@ -170,18 +272,23 @@ fn init_component_capsule_in(parent: &Path, name: &str, bus2: bool) -> anyhow::R
     }
     let dir = parent.join(name);
     if dir.exists() {
-        anyhow::bail!("Directory '{}' already exists", name);
+        anyhow::bail!(say!("cli.directory_name_already_exists"), name = name);
     }
 
     write_component_capsule(&dir, name, bus2)?;
+    Ok(dir)
+}
 
-    let core_artifact = name.replace('-', "_");
-    if !bus2 {
-        println!("{}", elastos_common::bus_v1_deprecation_notice());
+fn print_component_steps(parent: &Path, dir: &Path, name: &str, steps: Option<&str>) {
+    if steps.is_none() {
+        println!(
+            "{}",
+            crate::words::again(elastos_common::bus_v1_deprecation_notice())
+        );
     }
-    println!("Created capsule '{}'", name);
+    tell!("cli.created_capsule_name", name = name);
     println!();
-    if bus2 {
+    if steps.is_some() {
         let sysroot = std::process::Command::new("rustc")
             .args(["--print", "sysroot"])
             .env("RUSTUP_AUTO_INSTALL", "0")
@@ -204,51 +311,29 @@ fn init_component_capsule_in(parent: &Path, name: &str, bus2: bool) -> anyhow::R
             !cfg!(target_os = "linux") || is_on_path("cc"),
         );
         if !missing.is_empty() {
-            println!("{missing}\n");
+            println!("{}\n", crate::words::again(missing));
         }
-        println!("Next, run these commands one after the other:\n");
+        tell!("cli.next_run_these_commands_one_after_the_other");
     }
-    if parent == Path::new(".") {
-        println!("  cd {name}");
+    println!("{}", cd_line(parent, dir, name));
+    if let Some(steps) = steps {
+        println!("{}", crate::words::again(steps));
     } else {
-        let path = crate::install_transaction::shell_quote(&dir.to_string_lossy());
-        println!("  cd -- {path}");
-    }
-    if bus2 {
-        println!("{}", BUS2_NEXT_STEPS);
-    } else {
-        println!("  cargo build --release --target wasm32-unknown-unknown");
-        println!(
-            "  cargo run --quiet --manifest-path ../elastos/tools/componentize/Cargo.toml -- target/wasm32-unknown-unknown/release/{}.wasm {}.component.wasm",
-            core_artifact, name
+        let core_artifact = name.replace('-', "_");
+        tell!("cli.cargo_build_release_target_wasm32_unknown");
+        tell!(
+            "cli.cargo_run_quiet_manifest_path_elastos_tools",
+            core_artifact = core_artifact,
+            name = name
         );
-        println!("  elastos run .");
+        tell!("cli.elastos_run");
     }
     println!();
-
-    Ok(())
 }
 
 /// What `capsule init` prints after the `cd` line: enough for a person who has
 /// only the installed program and Rust.
-const BUS2_NEXT_STEPS: &str = "  elastos capsule build
-  elastos capsule sign
-  elastos capsule dev
-
-build makes the app, sign signs it with your own key, and dev opens it in your
-browser. To stop the preview, press Ctrl-C in this terminal.
-
-Your app is src/lib.rs. After you change it, run:
-
-  elastos capsule build --replace
-  elastos capsule sign
-  elastos capsule dev
-
-An app can show one picture of at most 12 KiB per screen with the media-surface
-block. A normal photo is larger, and Home refuses it.
-
-The first build downloads a few Rust packages. The app format is still a draft:
-if a later ElastOS refuses this project, run elastos capsule renew in it.";
+const BUS2_NEXT_STEPS: &str = say!("cli.next_steps_of_a_new_app");
 
 fn is_on_path(program: &str) -> bool {
     let name = format!("{program}{}", std::env::consts::EXE_SUFFIX);
@@ -265,15 +350,15 @@ fn missing_tools_text(
 ) -> String {
     let mut lines = Vec::new();
     if !c_compiler {
-        lines.push("Rust needs a C compiler. On Ubuntu or Debian, run:");
+        lines.push(say!("cli.rust_needs_a_c_compiler_on_ubuntu_or_debian"));
         lines.push("  sudo apt install build-essential");
     }
     if !cargo || (!rustup && !has_wasm_target(sysroot)) {
-        lines.push("Install Rust: open https://rustup.rs and follow the step it shows.");
-        lines.push("Then open a new terminal and run:");
+        lines.push(say!("cli.install_rust_open_https_rustup_rs_and_follow"));
+        lines.push(say!("cli.then_open_a_new_terminal_and_run"));
         lines.push("  rustup target add wasm32-unknown-unknown");
     } else if !has_wasm_target(sysroot) {
-        lines.push("Rust needs one more part to build apps. Run:");
+        lines.push(say!("cli.rust_needs_one_more_part_to_build_apps_run"));
         lines.push("  rustup target add wasm32-unknown-unknown");
     }
     lines.join("\n")
@@ -305,9 +390,17 @@ fn lock_text_from(pinned_lock: &str, name: &str) -> anyhow::Result<String> {
          [[package]]\nname = \"elastos-frame-rules\"\nversion = \"0.1.0\"\n";
     let entry = format!("{root}{alone}");
     if pinned_lock.matches(root).count() != 1 || pinned_lock.matches(&entry).count() != 1 {
-        anyhow::bail!("Bus v2 Cargo.lock template must contain the conformance package once");
+        anyhow::bail!(say!("cli.bus_v2_cargo_lock_template_must_contain_the"));
     }
-    let template = &pinned_lock.replace(&entry, &format!("{root}{with_library}"));
+    named_lock(
+        &pinned_lock.replace(&entry, &format!("{root}{with_library}")),
+        name,
+    )
+}
+
+/// The lock of a project named `name`, from one of the conformance package.
+fn named_lock(template: &str, name: &str) -> anyhow::Result<String> {
+    let root = "\nname = \"elastos-bus-v2-conformance\"\n";
     let pinned = format!("\nname = \"{name}\"\n");
     // Reserve the template root, the guest's bindings and any package
     // with the generated app's exact name and version.
@@ -317,10 +410,11 @@ fn lock_text_from(pinned_lock: &str, name: &str) -> anyhow::Result<String> {
             .strip_prefix("version = \"")
             .and_then(|s| s.split_once('"'))
             .map(|(v, _)| v)
-            .ok_or_else(|| anyhow::anyhow!("Missing Bus v2 Cargo.lock version"))?;
+            .ok_or_else(|| anyhow::anyhow!(say!("cli.missing_bus_v2_cargo_lock_version")))?;
         if name == "wit-bindgen" || version == "0.1.0" {
             anyhow::bail!(
-                "Capsule name '{name}' conflicts with a reserved Bus v2 Cargo.lock entry"
+                say!("cli.capsule_name_name_conflicts_with_a_reserved"),
+                name = name
             );
         }
         // Cargo --locked requires qualified references once a name has
@@ -346,7 +440,7 @@ fn write_component_capsule(dir: &Path, name: &str, bus2: bool) -> anyhow::Result
     };
     write_manifest(dir, &manifest)?;
     if let Some(lock) = bus2_lock {
-        crate::app_library::write(dir)?;
+        crate::app_library::write(dir, crate::app_library::Language::Rust)?;
         std::fs::write(dir.join("Cargo.toml"), cargo_toml(name, BUS2_DEPENDENCIES))?;
         std::fs::write(dir.join("Cargo.lock"), lock)?;
         std::fs::write(dir.join("src/lib.rs"), include_str!("init/starter.rs.in"))?;
@@ -405,7 +499,7 @@ pub fn init_content_capsule_in(parent: &Path, name: &str) -> anyhow::Result<()> 
     validate_capsule_name(name)?;
     let dir = parent.join(name);
     if dir.exists() {
-        anyhow::bail!("Directory '{}' already exists", name);
+        anyhow::bail!(say!("cli.directory_name_already_exists"), name = name);
     }
 
     std::fs::create_dir_all(&dir)?;
@@ -421,11 +515,11 @@ pub fn init_content_capsule_in(parent: &Path, name: &str) -> anyhow::Result<()> 
     );
     std::fs::write(dir.join("README.md"), readme)?;
 
-    println!("Created content capsule '{}'", name);
+    tell!("cli.created_content_capsule_name", name = name);
     println!();
-    println!("  cd {}", name);
-    println!("  # Add .md files, then:");
-    println!("  elastos share .");
+    tell!("cli.cd_name", name = name);
+    tell!("cli.add_md_files_then");
+    tell!("cli.elastos_share");
     println!();
 
     Ok(())
@@ -516,8 +610,8 @@ mod tests {
             manifest.wit_interfaces.insert(id.clone(), other);
             let refusal = manifest.validate().unwrap_err();
             let expected =
-                format!("wit_interfaces digest for \"{id}\" does not match the pinned package");
-            assert_eq!(refusal, expected);
+                format!("wit_interfaces digest for \"{id}\" does not match the pinned package. ");
+            assert!(refusal.starts_with(&expected), "{refusal}");
             manifest.wit_interfaces.insert(id.clone(), digest.clone());
         }
         manifest.validate().unwrap();
@@ -533,6 +627,74 @@ mod tests {
         let names: Vec<_> = manifest.wit_interfaces.keys().cloned().collect();
         let expected = ["elastos:core@0.1", "elastos:modules@0.1", "elastos:ui@0.2"];
         assert_eq!(names, expected);
+    }
+
+    /// A paid app starts in the form of every new project. What it has more is
+    /// the package of the proof, the check in `lib/`, and pins that this source
+    /// tree already has.
+    #[test]
+    fn a_paid_app_starts_in_the_form_of_every_new_project() {
+        let temp = tempfile::tempdir().unwrap();
+        init_bus2_capsule_in(temp.path(), "free").unwrap();
+        init_paid_capsule_in(temp.path(), "paid").unwrap();
+        let read = |path: &str| std::fs::read_to_string(temp.path().join(path)).unwrap();
+        let json = |path: &str| serde_json::from_str::<serde_json::Value>(&read(path)).unwrap();
+        let mut manifest = json("paid/capsule.json");
+        assert!(manifest.get("bus_contract").is_none(), "{manifest}");
+        let check = |manifest: &serde_json::Value| {
+            let manifest: CapsuleManifest = serde_json::from_value(manifest.clone()).unwrap();
+            manifest.validate()
+        };
+        // It says that it asks for a proof, and not of what yet.
+        let missing = elastos_common::ACCESS_PACKAGE_WITHOUT_ITEM.to_string();
+        assert_eq!(check(&manifest), Err(missing));
+        manifest["access"] = serde_json::json!({"chain": "base-mainnet",
+            "contract": format!("0x{}", "ab".repeat(20)), "item_id": "7"});
+        assert_eq!(check(&manifest), Ok(()));
+        let keys = manifest.as_object_mut().unwrap();
+        keys.remove("access");
+        let pins = keys["wit_interfaces"].as_object_mut().unwrap();
+        assert!(pins.remove(elastos_common::ACCESS_WIT_PIN).is_some());
+        let named = json("free/capsule.json")
+            .to_string()
+            .replace("free", "paid");
+        assert_eq!(manifest, named.parse::<serde_json::Value>().unwrap());
+
+        let table = |path: &str| toml::from_str::<toml::Table>(&read(path)).unwrap();
+        let (cargo, lock) = (table("paid/Cargo.toml"), table("paid/Cargo.lock"));
+        let own = cargo["dependencies"].as_table().unwrap();
+        assert_eq!(
+            own["elastos-pass"]["path"].as_str(),
+            Some("lib/elastos-pass")
+        );
+        for path in [
+            "elastos-pass/src/lib.rs",
+            "elastos-common/src/access_proof.rs",
+        ] {
+            assert!(temp.path().join("paid/lib").join(path).is_file(), "{path}");
+        }
+        let pins = |lock: &toml::Table| -> std::collections::BTreeSet<String> {
+            let packages = lock["package"].as_array().unwrap().iter();
+            let outside = packages.filter(|package| package.get("source").is_some());
+            let pin = |package: &toml::Value| {
+                let [name, version, sum] =
+                    ["name", "version", "checksum"].map(|key| package[key].as_str().unwrap());
+                format!("{name} {version} {sum}")
+            };
+            outside.map(pin).collect()
+        };
+        let known = include_str!("../../../tests/fixtures/components/bus-v2-paid/Cargo.lock");
+        let known = pins(&toml::from_str(known).unwrap());
+        assert!(
+            pins(&lock).is_subset(&known),
+            "a package from outside is new"
+        );
+        assert!(!read("paid/Cargo.lock").contains("elastos-bus-v2-conformance"));
+
+        for name in ["elastos-pass", "elastos-common"] {
+            assert!(init_paid_capsule_in(temp.path(), name).is_err(), "{name}");
+            assert!(!temp.path().join(name).exists(), "{name}");
+        }
     }
 
     #[test]
@@ -627,10 +789,7 @@ mod tests {
                 error.contains(elastos_common::BUS_V1_REMOVAL_DATE),
                 "{error}"
             );
-            assert!(
-                error.contains(elastos_common::ELASTOS_BUS_V2_CONTRACT),
-                "{error}"
-            );
+            assert!(error.contains("elastos capsule init"), "{error}");
             assert!(
                 !error.contains("will be removed"),
                 "post-date init must not use the future-tense notice: {error}"
@@ -770,13 +929,23 @@ mod tests {
             let library = packages
                 .iter()
                 .find(|package| package["name"].as_str() == Some(name));
-            assert!(library.unwrap().get("source").is_none(), "{name}");
-            assert!(temp
-                .path()
-                .join("lib")
-                .join(name)
-                .join("src/lib.rs")
-                .is_file());
+            let library = library.unwrap();
+            assert!(library.get("source").is_none(), "{name}");
+            let copy = temp.path().join("lib").join(name);
+            assert!(copy.join("src/lib.rs").is_file());
+            // `capsule build` takes the lock file as it is, so it has to name
+            // what the copy asks for, no less and no more.
+            let manifest = std::fs::read_to_string(copy.join("Cargo.toml")).unwrap();
+            let manifest: toml::Value = toml::from_str(&manifest).unwrap();
+            let asks = manifest.get("dependencies").and_then(|it| it.as_table());
+            let asks: Vec<&str> = asks
+                .into_iter()
+                .flatten()
+                .map(|(it, _)| it.as_str())
+                .collect();
+            let named = library.get("dependencies").and_then(|it| it.as_array());
+            let named = named.into_iter().flatten().map(|it| it.as_str().unwrap());
+            assert_eq!(named.collect::<Vec<_>>(), asks, "{name}");
         }
         let guest = std::fs::read_to_string(temp.path().join("src/lib.rs")).unwrap();
         assert!(guest.contains("export_app!(MyApp)"), "{guest}");
@@ -1012,6 +1181,7 @@ mod tests {
     // CI lab-standin runs this exact row after fetching the fixture dependencies.
     #[ignore = "builds a component; run explicitly in CI lab-standin with cached crates and wasm32-unknown-unknown"]
     async fn bus2_generated_guest_builds_admits_and_presents() {
+        use elastos_common::test_process::TestCommand as _;
         use elastos_compute::providers::{ActivationOutcome, ComponentProvider};
         use elastos_compute::{ComputeProvider, ResidentLifecycle};
         use std::time::Duration;
@@ -1033,7 +1203,7 @@ mod tests {
             .args(["metadata", "--format-version", "1", "--locked", "--offline"])
             .env("RUSTUP_AUTO_INSTALL", "0")
             .current_dir(temp.path())
-            .output()
+            .test_output()
             .unwrap();
         assert!(
             metadata.status.success(),

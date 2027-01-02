@@ -1,13 +1,14 @@
-"""Path 13: find, install and update an app that another person published (CC-3).
+"""Path 13: find, install and update an app and a service that another person published (CC-3).
 
-CC-3: An app that one Home publishes is found, installed and updated on another Home. An app from another person cannot
-bring a helper program of its own yet. That refusal is tried by the tests of the installer in elastos-server, not here."""
+CC-3: An app that one Home publishes is found, installed and updated on another Home, and so is a service: a helper
+program of another person, in a box of its own after a yes."""
 import hashlib
 import json
 import os
 import subprocess
 import threading
 
+import notes_service
 import v3home
 from notes_app import APP, SAVE, SHOW, build
 from two_homes import DIRECT, fixed_home, join_homes, publish
@@ -22,23 +23,31 @@ class Market:
     """What the Marketplace page of one Home does."""
 
     def __init__(self, home):
-        self.home, self.token = home, home.open_app("marketplace")
+        self.home, self.opened = home, None
 
-    def offers(self):
+    @property
+    def token(self):
+        """The token of the page. Whoever signs out and in again, as open_from_launcher does for an app that still runs,
+        opens the page again too."""
+        if self.opened is None or self.opened[1] != self.home.token:
+            self.opened = self.home.open_app("marketplace"), self.home.token
+        return self.opened[0]
+
+    def offers(self, name=APP):
         reply = self.home.app(LIST, token=self.token)
         assert reply.status == 200, f"Marketplace cannot list published apps: {reply}"
-        return [offer for offer in reply.json["capsules"] if offer["name"] == APP]
+        return [offer for offer in reply.json["capsules"] if offer["name"] == name]
 
-    def offer(self, version):
+    def offer(self, version, name=APP):
         """The offer of this version, once it has arrived."""
         found = []
 
         def arrived():
-            found[:] = [offer for offer in self.offers() if offer["version"] == version]
+            found[:] = [offer for offer in self.offers(name) if offer["version"] == version]
             return found
 
         if not self.home.until(arrived, 120):
-            raise NoResult(f"version {version} never appeared in the other Home's Marketplace: {self.offers()}")
+            raise NoResult(f"version {version} never appeared in the other Home's Marketplace: {self.offers(name)}")
         return found[0]
 
     def install(self, offer):
@@ -73,9 +82,11 @@ def approve_publisher(home, offer):
     home.ok(base + "approve", {"request_id": card["request_id"], "step_up_token": token})
 
 
-def click_through(home, offer, update=None):
+def click_through(home, offer, uses=None, update=None):
     """The same journey in a real browser: every step is a click on the page of this person's installed Home. It needs
     `node` and a browser library, as run.py finds them. Without them there is no result, never a pass.
+
+    After the app comes `uses`, an app that brings a service.
 
     `update` is (what the new version shows, how its publisher offers it): the publisher does that once the person has
     the first version open, and the person presses Update."""
@@ -83,6 +94,8 @@ def click_through(home, offer, update=None):
     if not node:
         raise Outside("tool", "no node or no browser library here, so nobody clicked through the page")
     about, publisher, failed = {"name": APP, "key": offer["publisher_fingerprint"], "shown": "Your note is saved."}, None, []
+    if uses:
+        about["uses"] = uses
     if update:
         waits = home.folder / "waits-for-the-new-version"
         about["update"] = {"shown": update[0], "waits": str(waits)}
@@ -103,7 +116,7 @@ def click_through(home, offer, update=None):
         raise failed[0]
     if "BROWSER DID NOT START" in done.stderr:
         raise Outside("tool", f"the browser for tests did not start: {one_line(done.stderr)}")
-    assert done.returncode == 0, f"the clicks in a real browser stopped: {(done.stderr or done.stdout)[-1500:]}"
+    assert done.returncode == 0, f"the clicks in a real browser stopped: {(done.stderr or done.stdout)[:4000]}"
     assert (home.data / "capsules/by-cid" / offer["bundle_cid"]).is_dir(), "the clicked app is not on this Home"
     told = [line for line in done.stdout.splitlines() if line.startswith("finds the app")]
     assert told, f"the clicks ended without saying so: {done.stdout[-500:]}"
@@ -114,6 +127,78 @@ def withdrawn(home):
     """Home shows the app as one that cannot be opened, with the publisher's reason."""
     shown = [entry for entry in home.ok("/api/capsules/catalog")["capsules"] if entry["name"] == APP]
     return bool(shown) and shown[0]["launchable"] is False and REASON in shown[0]["description"]
+
+
+def use_a_service(alice, bob, market, names):
+    """Bob gets Alice's app that needs a service of hers. The service runs after his yes, in a box of its own, and his
+    app talks to it. It is updated, withdrawn, and removed with the app that needs it."""
+    word, reader = notes_service.SERVICE, notes_service.READER
+    service, app = market.offer("0.1.0", word), market.offer("0.1.0", reader)
+    assert "it cannot open your files or your keys" in service["human_asks"], f"it says {service['human_asks']}"
+    assert [need["here"] for need in app["needs"]] == [False], f"the app does not name its service: {app['needs']}"
+
+    # 9. The app does not come before its service, and nothing of a service runs before Bob says yes.
+    reply = market.install(app)
+    assert reply.status == 400 and reply.json["code"] == "app_needs_service", f"an app without its service: {reply}"
+    assert f'the service "{word}"' in reply.json["message"], f"it says {reply}"
+    reply = market.install(service)
+    assert reply.status == 200 and reply.json == {"service": word, "waits": True}, f"the service does not come: {reply}"
+    reply = market.install(app)
+    assert reply.status == 200, f"the app does not install: {reply}"
+    assert notes_service.here(bob, market.token)["state"] == "waiting", "the service does not wait for a yes"
+    assert not (bob.data / "other-services").exists(), "a service ran before anybody said yes"
+    card = notes_service.say_yes(bob)
+    assert f'Use the service "{word}" 0.1.0' in card and "cannot reach other computers" in card, f"the card says {card}"
+    for odd in ("did:", "bafy", "provider", "Scheme"):
+        assert odd not in card, f"the card says {odd!r}: {card}"
+    row = notes_service.wait_for(bob, market.token, state="running")
+    assert [user["app_name"] for user in row["used_by"]] == [reader], f"Marketplace names other users: {row}"
+
+    # 10. His app uses it, after he allowed that too. The box is closed.
+    cid = app["bundle_cid"]
+    shown = bob.settle(bob.open_from_launcher(reader, cid), ("DONE ",))
+    assert 'remember ok: {"data":{"remembered":true},' in shown, f"the app does not reach the service: {shown}"
+    assert "a note for all" + notes_service.OPENED.format("0.1.0") in shown, f"the box of the service is open: {shown}"
+    files = bob.data / "other-services" / names["service"] / "files"
+    assert (files / "note.txt").read_text() == "a note for all", "the service keeps its files somewhere else"
+
+    # 11. Alice improves it. Bob's Home takes the new version, which asks for nothing more, and its files stay.
+    newer = notes_service.build_service(alice, "0.2.0", bob)
+    second = publish(alice, newer["bundle_dir"])
+    (files / "of-the-old-version.txt").write_text("kept")
+    bob.run("catalog", "refresh", "--publisher", service["publisher_did"])
+    row = notes_service.wait_for(bob, market.token, state="running", version="0.2.0")
+    assert (files / "of-the-old-version.txt").read_text() == "kept", "the update lost the files of the service"
+
+    def ready():
+        """While Home starts the new program, the app keeps its place among Bob's apps. A press then says to try again."""
+        here = [entry["target"] for entry in bob.ok("/api/apps/home/summary")["targets"]]
+        assert reader in here, f"the app went away while its service starts again: {here}"
+        rows = [row for row in bob.ok("/api/capsules/catalog")["capsules"] if row["name"] == reader]
+        return rows and rows[0]["launchable"]
+    assert bob.until(ready, 60), "the app cannot be opened after its service was updated"
+    again = bob.settle(bob.open_from_launcher(reader, cid), ("DONE ",))
+    assert notes_service.OPENED.format("0.2.0") in again, f"the app does not reach the new version: {again}"
+
+    # 12. Alice withdraws it. It stops, and the app hears that it is not there.
+    alice.run("catalog", "revoke", second["bundle_cid"], "--reason", "It has a fault")
+    bob.run("catalog", "refresh", "--publisher", service["publisher_did"])
+    row = notes_service.wait_for(bob, market.token, state="withdrawn")
+    without = bob.settle(bob.open_from_launcher(reader, cid), ("DONE ",))
+    assert "ok:" not in without, f"a withdrawn service still answers: {without}"
+
+    # 13. Bob removes it. Home names the app that goes with it, and keeps what the service saved.
+    named = {"service": row["service"], "bundle_cid": row["bundle_cid"], "apps": []}
+    reply = bob.app(LIST + "/remove-service", named, token=market.token)
+    assert reply.status == 409 and reply.json["apps"] == row["used_by"], f"Home does not name the app: {reply}"
+    reply = bob.app(LIST + "/remove-service", dict(named, apps=row["used_by"]), token=market.token)
+    assert reply.status == 200 and f"removed with it: {reader}." in reply.json["message"], f"it says {reply}"
+    assert notes_service.here(bob, market.token) is None and installed(bob) == [], "something of it is still listed"
+    assert (files / "note.txt").exists(), "the files of the service are gone without a question"
+    assert not (bob.data / "capsules/by-cid" / second["bundle_cid"]).exists(), "the program of the service stays"
+    return ("an app that needs a service of its publisher brings it: the service runs after the owner's yes with a "
+            "passkey, in a box without the owner's files, keys or other computers, answers the app that the owner "
+            "allowed, keeps its files through an update, stops when it is withdrawn, and goes with its app")
 
 
 def installed(home):
@@ -135,9 +220,15 @@ with Case("CC-3") as case:
         # one port. Only Alice, who publishes, has the second Home beside them.
         join_homes(alice, first=carol, later=[bob, dora])
         one = publish(alice, first)
+        # Alice also makes a service for apps, and an app that uses it.
+        names = notes_service.build_service(alice, "0.1.0", bob)
+        publish(alice, names["bundle_dir"])
+        publish(alice, notes_service.build_reader(alice, names["service"]))
         # Carol finds, approves, installs and opens the app with clicks on her page. Nobody approved the publisher before.
         clicked = click_through(carol, {"publisher_fingerprint": fingerprint(one["publisher_did"]),
-                                        "bundle_cid": one["bundle_cid"]})
+                                        "bundle_cid": one["bundle_cid"]},
+                                {"app": notes_service.READER, "service": notes_service.SERVICE,
+                                 "asks": ["remember", "recall"], "shown": "a note for all"})
         carol.stop()
         bob.start(env=DIRECT)
         bob.enrol("Bob")
@@ -223,6 +314,7 @@ with Case("CC-3") as case:
         reply = market.install(offer)
         assert reply.status == 400 and reply.json["code"] == "offer_ended", f"a withdrawn app was handed out: {reply}"
         assert installed(bob) == [], f"a withdrawn app was installed: {installed(bob)}"
+        served = use_a_service(alice, bob, market, names)
 
         # 9. Dora installs the app with clicks, and has it when Alice publishes a newer one. She presses Update.
         third, fourth = build(alice, project, "0.3.0", SAVE), build(alice, project, "0.4.0", SHOW)
@@ -273,5 +365,5 @@ with Case("CC-3") as case:
                "by refresh and has the note; the owner can remove it, and installing it "
                "again brings the note back; after its publisher withdraws it nobody can install it any more, and the "
                "installed app goes on working until its Home asks again; Home learns that by itself at its next start "
-               "and neither opens nor installs it, and a repaired version installs and has the note; in a real "
-               "browser a third person " + clicked + "; and a fourth one " + updated)
+               "and neither opens nor installs it, and a repaired version installs and has the note; " + served +
+               "; in a real browser a third person " + clicked + "; and a fourth one " + updated)

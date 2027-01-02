@@ -1,10 +1,10 @@
 {
   "$comment": "N1 and N2 messages have not yet had their human security review and may change. Test data grants no authority. All accept labels assume the exact registered source, opaque origin, current token, nonce/generation and lifetime checks pass. N4 fields are additions to an otherwise verified body; N7 summaries are private display projections, not proof.",
   "schema": "elastos.test.wallet-connector-v2-messages/v1",
-  "contractCommit": "27683ace20d8431c181a42ff74f3cd8653318f80",
+  "contractCommit": "0f6a0fe2b2b404c1ad86f22c318b7eebd832be50",
   "contracts": {
-    "docs/HOME_SHELL_HOST_CONTRACT.md": "59231f212ef28538e62aee9779b8f60f4e90c62d95a5606f7d65045e598c26f9",
-    "docs/WALLET_PROVIDER.md": "2a24185be112bfbf3da32b1939c56384111b3dc10eff6f98a3d5eeea457ad1b6"
+    "docs/HOME_SHELL_HOST_CONTRACT.md": "4df9b5ceea3c8af76e3bf7c67da8f09f2f73a908c375676fa92f7ad871e415a3",
+    "docs/WALLET_PROVIDER.md": "ec2a428b37b608c60b6650c4e323fc42d75c9e3283fe346315389ff0a5a9081a"
   },
   "messages": [
     {

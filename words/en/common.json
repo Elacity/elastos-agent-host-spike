@@ -1,0 +1,18 @@
+{
+  "common.home_stopped_reading_the_shared_file": "Home stopped reading the shared file before it finished. Try again.",
+  "common.browser_display_attachment_is_already_pending": "Browser display attachment is already pending.",
+  "common.browser_display_generation_changed": "Browser display generation changed.",
+  "common.browser_page_ownership_changed_during_display": "Browser page ownership changed during display attachment.",
+  "common.browser_engine_does_not_support_display": "Browser Engine does not support display attachment for this page.",
+  "common.browser_display_attachment_failed_the_page": "Browser display attachment failed. The page remains owned by Runtime.",
+  "common.browser_display_attachment_outcome_is": "Browser display attachment outcome is uncertain. Retry the same request.",
+  "common.browser_engine_and_runtime_versions_are": "Browser Engine and Runtime versions are incompatible. Update them to a compatible release.",
+  "common.browser_engine_is_unavailable_choose_an": "Browser Engine is unavailable. Choose an available approved Engine.",
+  "common.the_selected_browser_engine_is_unavailable": "The selected Browser Engine is unavailable. Choose an available approved Engine.",
+  "common.the_selected_browser_engine_does_not_support": "The selected Browser Engine does not support this display and isolation requirement.",
+  "common.an_approved_browser_engine_with_the_required": "An approved Browser Engine with the required display and isolation capabilities is needed.",
+  "common.elastos_bus_v1_contract_is_deprecated_and": "{ELASTOS_BUS_V1_CONTRACT} is deprecated and will be removed on {BUS_V1_REMOVAL_DATE}. Name each interface that the app uses in wit_interfaces, as `elastos capsule init` does.",
+  "common.elastos_bus_v1_contract_was_removed_on_bus_v1": "{ELASTOS_BUS_V1_CONTRACT} was removed on {BUS_V1_REMOVAL_DATE}. Name each interface that the app uses in wit_interfaces, as `elastos capsule init` does.",
+  "common.browser_engine_is_not_ready_reason_prepare": "Browser Engine is not ready: {reason}. Prepare this Engine or choose another approved Engine.",
+  "common.this_folder_is_no_longer_open_to_apps_files": "This folder is no longer open to apps. Files an older app saved there are still on this computer."
+}

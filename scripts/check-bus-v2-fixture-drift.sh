@@ -16,13 +16,15 @@ RUSTC_BIN="${RUSTC_BIN:-rustc}"
 # The paid app links elastos-common, so its bytes change with code it does not
 # use and with the build machine. Its record names the inputs that decide what
 # it does. This part needs no toolchain and runs on every machine.
-PAID="$ROOT/elastos/tests/fixtures/components/bus-v2-paid"
-if ! python3 "$ROOT/scripts/paid-fixture-inputs.py" | cmp -s - "$PAID/built-from.txt"; then
-    echo "bus-v2-paid fixture drift: its files no longer match the committed record" >&2
-    echo "run $PAID/build.sh and commit the refreshed component and built-from.txt" >&2
-    exit 1
-fi
-echo "bus-v2-paid fixture: the committed record matches its inputs (see its stated limit)"
+for name in bus-v2-paid bus-v2-witnessed; do
+    PAID="$ROOT/elastos/tests/fixtures/components/$name"
+    if ! python3 "$ROOT/scripts/paid-fixture-inputs.py" "$name" | cmp -s - "$PAID/built-from.txt"; then
+        echo "$name fixture drift: its files no longer match the committed record" >&2
+        echo "run $PAID/build.sh and commit the refreshed component and built-from.txt" >&2
+        exit 1
+    fi
+    echo "$name fixture: the committed record matches its inputs (see its stated limit)"
+done
 
 FIXTURE="$ROOT/elastos/tests/fixtures/components/bus-v2"
 

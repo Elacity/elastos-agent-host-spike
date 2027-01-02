@@ -2,7 +2,7 @@
 //! real `product-capsule-v1` capsule of `elastos:bus@1.0.0`.
 //!
 //! This is the lab's foundation. The capsule is a small self-contained computer
-//! (Rong's "DigitCapsule"): one flat linear memory, its logic compiled in, and
+//! ("DigitCapsule"): one flat linear memory, its logic compiled in, and
 //! no imports — it traps down to nothing. It exports `digest`, so later tasks
 //! can hash-name it (wc-003), sign that name (wc-004) and run it unchanged on
 //! two engines (wc-005), and it exports the world's `lifecycle.run` through
@@ -61,7 +61,7 @@ wit_bindgen::generate!({
 #[cfg(target_arch = "wasm32")]
 struct Capsule;
 
-/// Rong's contract (28 Oct): `lifecycle.run` is one bounded run,
+/// The contract: `lifecycle.run` is one bounded run,
 /// `func() -> result<_, bus-error>` (`elastos/wit/elastos-bus-v1.wit:84-87`).
 /// This capsule's run does nothing and calls no import, so it gains no
 /// authority: it returns `Ok(())` and never constructs an error.

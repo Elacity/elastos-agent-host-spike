@@ -1,0 +1,31 @@
+[package]
+name = "library"
+version = "0.3.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Library as a sealed app: folders and files of a person, on a screen that Home draws."
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+bitflags = "2"
+# The text check that Documents uses, without the kit's own bindings.
+capsule-kit-guest = { path = "../../../examples/capsule-kit/guest", default-features = false }
+elastos-capsule-os = { path = "../../../elastos/crates/elastos-capsule-os" }
+serde_json = "1.0"
+wit-bindgen = { version = "=0.60.0", default-features = false, features = ["macros", "async", "realloc", "bitflags"] }
+
+[dev-dependencies]
+elastos-capsule-os = { path = "../../../elastos/crates/elastos-capsule-os", features = ["fake"] }
+elastos-frame-rules = { path = "../../../elastos/crates/elastos-frame-rules", features = ["serde"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

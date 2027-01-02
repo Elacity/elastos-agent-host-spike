@@ -6,9 +6,10 @@ import { readFile } from "node:fs/promises";
 import { extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { assertPhoneDrawer, DRAWER_SETTLE_MS, PHONE_VIEWPORT, setPhoneFormFactor } from "./lib/phone-drawer-assert.mjs";
+import { iconFolder } from "./lib/app-page-folder.mjs";
 
 const repoRoot = resolve(fileURLToPath(new URL("../", import.meta.url)));
-const browserRoot = join(repoRoot, "capsules/marketplace/browser");
+const browserRoot = join(repoRoot, "scripts/fixtures/former-pages/marketplace/browser");
 let homeMarks = 0;
 const homeNavigationClientPath = join(repoRoot, "capsules/home/browser/home-navigation-client.js");
 const { chromium } = requireProductSmokePlaywright();
@@ -341,7 +342,7 @@ const modelCid = `bafybei${"m".repeat(52)}`;
 const modelTitle = "Fixture model with a long title for clear phone detail controls";
 const sharedOfferId = "remote:grant-one:model:writer";
 const contactOfferId = "contact-ai";
-const marketplaceManifest = JSON.parse(await readFile(join(repoRoot, "capsules/marketplace/capsule.json"), "utf8"));
+const marketplaceManifest = JSON.parse(await readFile(join(repoRoot, "capsules/marketplace/sealed/capsule.json"), "utf8"));
 // Runtime reports the model download here; the test sets and clears it.
 const modelRuntime = { admitted: false, kept: false, dispatch_ready: false, dispatch_unavailable_reason: null, offer_id: null, preparation: null };
 const modelDownload = {
@@ -654,10 +655,8 @@ async function serveFile(response, pathname) {
 async function serveCapsuleIcon(response, pathname) {
   const match = pathname.match(/^\/apps\/([A-Za-z0-9_.-]+)\/icons\/(icon-(?:32|64|128|256)\.png)$/);
   assert(match, "invalid capsule icon path", { pathname });
-  // A sealed app has no browser folder and keeps its icons beside its manifest.
-  const app = join(repoRoot, "capsules", match[1]);
-  const body = await readFile(join(app, "browser", "icons", match[2]))
-    .catch(() => readFile(join(app, "icons", match[2])));
+  const path = join(repoRoot, iconFolder(match[1]), match[2]);
+  const body = await readFile(path);
   response.writeHead(200, {
     "access-control-allow-origin": "null",
     "content-length": body.length,
@@ -1066,8 +1065,8 @@ function startServer() {
         await serveFile(response, url.pathname);
         return;
       }
-      if (url.pathname === "/apps/home/home-navigation-client.js") {
-        const body = await readFile(homeNavigationClientPath);
+      if (["/apps/home/home-navigation-client.js", "/apps/home/words-client.js"].includes(url.pathname)) {
+        const body = await readFile(url.pathname.endsWith("words-client.js") ? new URL("../capsules/home/browser/words-client.js", import.meta.url) : homeNavigationClientPath);
         response.writeHead(200, {
           "access-control-allow-origin": "null",
           "content-length": body.length,
@@ -1104,7 +1103,7 @@ function startServer() {
       // converted, and each item joined against what this Home holds.
       if (url.pathname === "/api/apps/marketplace/items") {
         const token = String(request.headers["x-elastos-home-token"] || "");
-        requestLog.push({ path: url.pathname, token });
+        requestLog.push({ path: url.pathname, token, query: url.search });
         const scenario = state[token] || {};
         // The first read of a fresh page is held so the loading state can be
         // seen, then answered the way an installed Runtime answers a market
@@ -1261,6 +1260,17 @@ function startServer() {
               item,
               asset: listing.asset,
               access_state: "purchased",
+              access_subject: "ab".repeat(16),
+            });
+            return;
+          }
+          if (!retry && body.card_access === true && body.without_offers === true) {
+            // The card says Buy without them; a press reads the whole listing.
+            json(response, {
+              schema: "elastos.marketplace.card-no-access/v1",
+              item,
+              asset: listing.asset,
+              access_state: "available",
               access_subject: "ab".repeat(16),
             });
             return;
@@ -1776,6 +1786,13 @@ async function waitForMarketplaceFrame(page) {
   }
   throw new Error(`Marketplace iframe did not appear\n${JSON.stringify(page.frames().map((entry) => entry.url()), null, 2)}`);
 }
+
+// The page may draw a card anew at any moment, so it is found and scrolled to in one go.
+const scrollToNow = (frame, selector) => frame.waitForFunction((one) => {
+  const node = document.querySelector(one);
+  node?.scrollIntoView({ block: "center" });
+  return Boolean(node);
+}, selector);
 
 // Poll the current row/detail across animation frames before each click attempt.
 // A Locator resolves again on every attempt; an ElementHandle would retain the
@@ -2421,6 +2438,61 @@ async function runFinalityScenario(browser, port, state, requestLog, notFoundPat
   }
 }
 
+async function runFreeChannelScenario(browser, port, state, requestLog) {
+  const token = "marketplace-free-channel";
+  const ledger = marketListingLedger;
+  const tokenId = marketListingTokenId;
+  const scenario = {
+    catalogItems: [{ ...firstLoadMarketItem, ledger, tokenId, quantity: 0, price: "0" }],
+    channels: [{ address: ledger, name: "Film Club", itemsCount: 1 }],
+    channelAccess: { [ledger]: "subscribed" },
+    refreshedListing: marketListingFixture({ offers: [], access_state: "purchased", access_subject: "ab".repeat(16) }),
+  };
+  state[token] = scenario;
+  const page = await browser.newPage();
+  try {
+    await page.goto(`http://127.0.0.1:${port}/fixture-token/${token}`);
+    const frame = await waitForMarketplaceFrame(page);
+    await frame.locator('[data-destination="media"]').click();
+    const card = frame.locator(`[data-id="${ledger}:${tokenId}"]`);
+    const channel = card.getByRole("button", { name: "Channel access" });
+    await channel.waitFor();
+    await frame.locator('[data-media-tab="shops"]').click();
+    const shop = frame.locator(`.store-row-shop[data-shop="${ledger}"]`);
+    await shop.getByText("Subscribed", { exact: true }).waitFor();
+    await frame.locator('[data-media-tab="explore"]').click();
+    await frame.locator("#import-listing-uri").fill(marketAssetLink);
+    await frame.locator("#import-listing-submit").click();
+    await frame.locator("#detail-modal.active .modal-close").click();
+    const open = card.locator('[data-action="open-market-item"]');
+    await open.waitFor();
+    // Let the viewport observer register the imported card before leaving.
+    await scrollToNow(frame, `[data-id="${ledger}:${tokenId}"] [data-action="open-market-item"]`);
+    await open.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+
+    await frame.evaluate(() => {
+      Object.defineProperty(document, "hidden", { configurable: true, value: true });
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    scenario.channelAccess[ledger] = "none";
+    scenario.refreshedListing = marketListingFixture({ offers: [], access_subject: "cd".repeat(16) });
+    const from = requestLog.length;
+    await frame.evaluate(() => {
+      delete document.hidden;
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await waitForRequestCount(requestLog, token, "/api/apps/marketplace/channel-access", 1, { from });
+    await waitForRequestCount(requestLog, token, "/api/apps/marketplace/listing", 1, { from });
+    await channel.waitFor();
+    assert(await channel.isDisabled() && await open.count() === 0, "The new account cannot open the imported film");
+    await frame.locator('[data-media-tab="shops"]').click();
+    await shop.locator('[data-action="subscribe-channel"]').waitFor();
+    assert(await shop.getByText("Subscribed", { exact: true }).count() === 0, "Shops must show the new account");
+  } finally {
+    await page.close();
+  }
+}
+
 async function runUnpricedOffersScenario(browser, port) {
   const page = await browser.newPage();
   const pending = createBarrier();
@@ -2657,6 +2729,7 @@ async function run() {
     const address = server.address();
     assert(address && typeof address === "object", "fixture server did not bind");
     const port = address.port;
+    await runFreeChannelScenario(browser, port, state, requestLog);
     await runUnpricedOffersScenario(browser, port);
     await runFinalityScenario(browser, port, state, requestLog, notFoundPaths);
     await runCardAccessRetryScenario(browser, port, state, requestLog);
@@ -4949,6 +5022,20 @@ async function run() {
         && !/Couldn’t reach the market/.test(retryText || ""),
       "A first market read that fails must be retried once on its own, and the market shown with this Home's items joined to it",
       { reads: marketReads(marketRetryToken), retryText },
+    );
+    assert(
+      requestLog.filter((entry) => entry.token === marketRetryToken && entry.path === "/api/apps/marketplace/items")
+        .every((entry) => entry.query === "?kept=1"),
+      "A page that opens takes the list that Home kept",
+    );
+    // Only a card on screen is read.
+    await scrollToNow(retryFrame, `.store-row-media[data-id="${firstLoadMarketItemId}"]`);
+    await retryFrame.locator(`.store-row-media[data-id="${firstLoadMarketItemId}"] [data-action="buy-listing"]`).waitFor();
+    await retryFrame.locator('[data-action="refresh-media"]').click();
+    await waitForRequestCount(requestLog, marketRetryToken, "/api/apps/marketplace/items", 3);
+    assert(
+      requestLog.filter((entry) => entry.token === marketRetryToken && entry.path === "/api/apps/marketplace/items").at(-1).query === "",
+      "A refresh asks the market itself",
     );
 
     // A market that stays unreachable says so on Explore, with a way to ask

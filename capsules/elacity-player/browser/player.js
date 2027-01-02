@@ -1,3 +1,4 @@
+import "./words.js";
 const VIEWER_OPEN_SCHEMA = "elastos.library.runtime-custody-viewer/v1";
 const VIEWER_OPEN_SCHEMA_V2 = "elastos.library.runtime-custody-viewer/v2";
 const VIEWER_PART_SCHEMA = "elastos.library.runtime-custody-viewer-part/v1";
@@ -39,8 +40,8 @@ export const MAX_VIEWER_SEGMENT_COUNT_V2 = 1 << 20;
 // How far past the playhead a rendition may be buffered before the next
 // segment is read, so a long item never exhausts the SourceBuffer quota.
 export const LOOKAHEAD_SECONDS = 30;
-const MEDIA_UNAVAILABLE = "Protected media is unavailable.";
-const NOTHING_CHOSEN = "Open something from your Library to play it here.";
+const MEDIA_UNAVAILABLE = say("elacity-player.protected_media_is_unavailable");
+const NOTHING_CHOSEN = say("elacity-player.open_something_from_your_library_to_play_it");
 // Runtime can try up to four servers for a read (35 s each), and walks up to
 // sixteen members to prepare an open before release and cleanup (65 s per
 // control call). An expired read closes up to four sessions before replying.
@@ -49,7 +50,7 @@ const PROVIDER_REQUEST_TIMEOUT_MS = {
   read_viewer: 5 * 60_000,
   close_viewer: 5 * 60_000,
 };
-const RETRY_LABEL = "Try again";
+const RETRY_LABEL = say("elacity-player.try_again");
 // C3: once the local clock says the rights expired, a stalled read is woken
 // at most this many times on its own; then only Retry asks again.
 const LATE_READ_RETRIES = 3;
@@ -59,7 +60,7 @@ const LATE_READ_RETRY_MS = 15_000;
 // until the rights expiry. Try again stays offered the whole time.
 export const EARLY_READ_RETRIES = 3;
 export const EARLY_READ_RETRY_MS = 5_000;
-const HOST_RETRY_COPY = "Reconnecting to another custody Home...";
+const HOST_RETRY_COPY = say("elacity-player.reconnecting_to_another_custody_home");
 const BUYER_INTERNAL_MESSAGE = /\b(runtime|custody|decrypt server|eligible storage)\b/i;
 
 export function buyerFacingPlayerMessage(message, fallback, { code, hostRetryActive } = {}) {
@@ -179,7 +180,7 @@ export function readOpenProgress(payload) {
 /** Terminal open copy for stages this player does not resume. */
 export function terminalOpenDetail(progress) {
   if (progress?.stage === "pool_home_update_required") {
-    return "This pool's Home needs an update.";
+    return say("elacity-player.this_pools_home_needs_an_update");
   }
   return null;
 }
@@ -194,26 +195,26 @@ export function terminalOpenDetail(progress) {
 export function waitingMessage(progress, now = Math.floor(Date.now() / 1000)) {
   if (progress?.stage === "finalizing") {
     const minutes = Math.ceil((progress.readyAt - now) / 60);
-    const when = progress.readyAt && minutes > 0 ? `in about ${minutes} min` : "any moment now";
-    return `Your media is confirmed. It plays on its own when it is ready, ${when}.`;
+    const when = progress.readyAt && minutes > 0 ? say("elacity-player.in_about_minutes_min", { minutes }) : say("elacity-player.any_moment_now");
+    return say("elacity-player.your_media_is_confirmed_it_plays_on_its_own", { when });
   }
   if (progress?.stage !== "rights_approval") {
-    return "This is not ready yet. Trying again...";
+    return say("elacity-player.this_is_not_ready_yet_trying_again");
   }
   return approvalMessage(progress);
 }
 
 function approvalMessage(progress) {
   if (!progress.awaitsPerson) {
-    return "Your wallet is approving this. It plays on its own.";
+    return say("elacity-player.your_wallet_is_approving_this_it_plays_on_its");
   }
   const connector = new Map([
     ["metamask", "MetaMask"],
     ["walletconnect", "WalletConnect"],
   ]).get(progress.connectorId);
   return connector
-    ? `Approve playing this in ${connector}. It plays on its own once you do.`
-    : "Approve playing this in your wallet app. It plays on its own once you do.";
+    ? say("elacity-player.approve_playing_this_in_connector_it_plays_on", { connector })
+    : say("elacity-player.approve_playing_this_in_your_wallet_app_it");
 }
 
 /**
@@ -267,7 +268,7 @@ function requestOpenLibrary({ windowObject, locationObject, homeToken }) {
 function parseJsonObject(text) {
   const value = JSON.parse(text);
   if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new Error("Viewer response is unavailable.");
+    throw new Error(say.english("elacity-player.viewer_response_is_unavailable"));
   }
   return value;
 }
@@ -347,14 +348,14 @@ export function buildViewerMimeType(mimeType, codecs) {
   const mime = String(mimeType || "").trim();
   const codecValue = String(codecs || "").trim();
   if (!mime || !codecValue) {
-    throw new Error("Viewer response is unavailable.");
+    throw new Error(say.english("elacity-player.viewer_response_is_unavailable"));
   }
   return `${mime}; codecs="${codecValue}"`;
 }
 
 export function parseViewerOpenData(data, expectedMintId) {
   if (!hasExactKeys(data, OPEN_RESPONSE_KEYS, OPTIONAL_OPEN_KEYS) || !hasValidReadAhead(data)) {
-    throw new Error("Viewer response is unavailable.");
+    throw new Error(say.english("elacity-player.viewer_response_is_unavailable"));
   }
   const mintId = String(data.mint_id || "");
   const viewerSessionHandle = String(data.viewer_session_handle || "");
@@ -365,7 +366,7 @@ export function parseViewerOpenData(data, expectedMintId) {
   // The player renders media sessions only: an object session's geometry is
   // not a segment ladder, so refuse it here rather than misread its fields.
   if (data.content_kind !== VIEWER_CONTENT_KIND_MEDIA) {
-    throw finalRefusal("Viewer response is unavailable.");
+    throw finalRefusal(say.english("elacity-player.viewer_response_is_unavailable"));
   }
   if (
     data.schema !== VIEWER_OPEN_SCHEMA ||
@@ -381,7 +382,7 @@ export function parseViewerOpenData(data, expectedMintId) {
     !Number.isInteger(expiresAt) ||
     expiresAt <= 0
   ) {
-    throw new Error("Viewer response is unavailable.");
+    throw new Error(say.english("elacity-player.viewer_response_is_unavailable"));
   }
   return {
     mintId,
@@ -405,13 +406,13 @@ function isPositiveInteger(value) {
  */
 export function parseViewerOpenDataV2(data, expectedMintId) {
   if (!hasExactKeys(data, OPEN_RESPONSE_KEYS_V2, OPTIONAL_OPEN_KEYS) || !hasValidReadAhead(data)) {
-    throw new Error("Viewer response is unavailable.");
+    throw new Error(say.english("elacity-player.viewer_response_is_unavailable"));
   }
   const mintId = String(data.mint_id || "");
   const viewerSessionHandle = String(data.viewer_session_handle || "");
   const expiresAt = data.expires_at;
   if (data.content_kind !== VIEWER_CONTENT_KIND_MEDIA) {
-    throw finalRefusal("Viewer response is unavailable.");
+    throw finalRefusal(say.english("elacity-player.viewer_response_is_unavailable"));
   }
   if (
     data.schema !== VIEWER_OPEN_SCHEMA_V2 ||
@@ -423,12 +424,12 @@ export function parseViewerOpenDataV2(data, expectedMintId) {
     data.renditions.length < 1 ||
     data.renditions.length > RENDITION_KINDS.length
   ) {
-    throw new Error("Viewer response is unavailable.");
+    throw new Error(say.english("elacity-player.viewer_response_is_unavailable"));
   }
   const byKind = new Map();
   for (const entry of data.renditions) {
     if (!hasExactKeys(entry, RENDITION_KEYS_V2)) {
-      throw new Error("Viewer response is unavailable.");
+      throw new Error(say.english("elacity-player.viewer_response_is_unavailable"));
     }
     const kind = entry.rendition;
     const segmentCount = entry.segment_count;
@@ -441,7 +442,7 @@ export function parseViewerOpenDataV2(data, expectedMintId) {
       !isPositiveInteger(segmentCount) ||
       segmentCount > MAX_VIEWER_SEGMENT_COUNT_V2
     ) {
-      throw new Error("Viewer response is unavailable.");
+      throw new Error(say.english("elacity-player.viewer_response_is_unavailable"));
     }
     byKind.set(kind, { kind, mimeType: entry.mime_type, codecs: entry.codecs, segmentCount });
   }
@@ -469,39 +470,39 @@ export function parseViewerOpen(data, expectedMintId) {
 function decodeBase64(base64Text) {
   const value = String(base64Text || "");
   if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value)) {
-    throw new Error("Media data is unavailable.");
+    throw new Error(say.english("elacity-player.media_data_is_unavailable"));
   }
   if (value.length > MAX_VIEWER_MEDIA_PART_BASE64_BYTES) {
-    throw new Error("Media data is unavailable.");
+    throw new Error(say.english("elacity-player.media_data_is_unavailable"));
   }
   try {
     if (typeof atob === "function") {
       const binary = atob(value);
       if (btoa(binary) !== value) {
-        throw new Error("Media data is unavailable.");
+        throw new Error(say.english("elacity-player.media_data_is_unavailable"));
       }
       const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
       if (bytes.length > MAX_VIEWER_MEDIA_PART_BYTES) {
-        throw new Error("Media data is unavailable.");
+        throw new Error(say.english("elacity-player.media_data_is_unavailable"));
       }
       return bytes;
     }
     const buffer = Buffer.from(value, "base64");
     if (buffer.toString("base64") !== value) {
-      throw new Error("Media data is unavailable.");
+      throw new Error(say.english("elacity-player.media_data_is_unavailable"));
     }
     if (buffer.length > MAX_VIEWER_MEDIA_PART_BYTES) {
-      throw new Error("Media data is unavailable.");
+      throw new Error(say.english("elacity-player.media_data_is_unavailable"));
     }
     return Uint8Array.from(buffer);
   } catch {
-    throw new Error("Media data is unavailable.");
+    throw new Error(say.english("elacity-player.media_data_is_unavailable"));
   }
 }
 
 export function parseViewerPartData(data, expectedMintId, expectedHandle) {
   if (!hasExactKeys(data, PART_RESPONSE_KEYS)) {
-    throw new Error("Media data is unavailable.");
+    throw new Error(say.english("elacity-player.media_data_is_unavailable"));
   }
   const mintId = String(data.mint_id || "");
   const viewerSessionHandle = String(data.viewer_session_handle || "");
@@ -513,11 +514,11 @@ export function parseViewerPartData(data, expectedMintId, expectedHandle) {
     !MINT_ID_HEX_RE.test(mintId) ||
     !VIEWER_HANDLE_HEX_RE.test(viewerSessionHandle)
   ) {
-    throw new Error("Media data is unavailable.");
+    throw new Error(say.english("elacity-player.media_data_is_unavailable"));
   }
   const bytes = decodeBase64(String(data.data || ""));
   if (!bytes.length) {
-    throw new Error("Media data is unavailable.");
+    throw new Error(say.english("elacity-player.media_data_is_unavailable"));
   }
   return bytes;
 }
@@ -571,7 +572,7 @@ function createDeferred() {
 
 function appendBytes(sourceBuffer, bytes) {
   if (!(bytes instanceof Uint8Array) || !bytes.length) {
-    return Promise.reject(new Error("Media data is unavailable."));
+    return Promise.reject(new Error(say.english("elacity-player.media_data_is_unavailable")));
   }
   const deferred = createDeferred();
   const onUpdateEnd = () => {
@@ -580,7 +581,7 @@ function appendBytes(sourceBuffer, bytes) {
   };
   const onError = () => {
     cleanup();
-    deferred.reject(new Error("Media data is unavailable."));
+    deferred.reject(new Error(say.english("elacity-player.media_data_is_unavailable")));
   };
   const cleanup = () => {
     sourceBuffer.removeEventListener("updateend", onUpdateEnd);
@@ -592,15 +593,15 @@ function appendBytes(sourceBuffer, bytes) {
     sourceBuffer.appendBuffer(bytes);
   } catch (error) {
     cleanup();
-    deferred.reject(error instanceof Error ? error : new Error("Media data is unavailable."));
+    deferred.reject(error instanceof Error ? error : new Error(say.english("elacity-player.media_data_is_unavailable")));
   }
   return deferred.promise;
 }
 
 function responseFallback(op) {
   if (op === "open_viewer") return MEDIA_UNAVAILABLE;
-  if (op === "read_viewer") return "Media data is unavailable.";
-  return "Viewer session is unavailable.";
+  if (op === "read_viewer") return say("elacity-player.media_data_is_unavailable");
+  return say("elacity-player.viewer_session_is_unavailable");
 }
 
 /**
@@ -628,6 +629,8 @@ export function createPlayerController({
   documentObject = document,
   windowObject = window,
   locationObject = window.location,
+  tabStart,
+  returnToHome,
   fetchImpl = fetch,
   mediaSourceClass = globalThis.MediaSource,
   urlObject = URL,
@@ -645,7 +648,13 @@ export function createPlayerController({
   const overlay = documentObject.getElementById("player-overlay");
   const overlayText = documentObject.getElementById("player-overlay-text");
   const openLibraryButton = documentObject.getElementById("player-open-library");
-  const { mintId, homeToken: launchHomeToken } = readLaunchContext(locationObject);
+  const inTab = tabStart !== undefined;
+  if (inTab && (!hasExactKeys(tabStart, ["mint_id"]) || typeof tabStart.mint_id !== "string"
+    || !MINT_ID_HEX_RE.test(tabStart.mint_id))) throw new Error(MEDIA_UNAVAILABLE);
+  const { mintId, homeToken: launchHomeToken } = inTab
+    // The tab names its opening where a window has its launch.
+    ? { mintId: tabStart.mint_id, homeToken: readHashParam(locationObject, "opening") } : readLaunchContext(locationObject);
+  const playButton = inTab && documentObject.getElementById("player-play");
   // Home renews this frame's launch authority before it expires; every
   // request reads the current token.
   let homeToken = launchHomeToken;
@@ -685,9 +694,9 @@ export function createPlayerController({
   }
 
   function setStatus(message, state = "info") {
-    status.textContent = message;
+    status.textContent = say.again(message);
     status.dataset.state = state;
-    overlayText.textContent = message;
+    overlayText.textContent = say.again(message);
   }
 
   function setOpenLibraryVisible(visible) {
@@ -707,7 +716,12 @@ export function createPlayerController({
   function showOverlay(message, state = "info", action = null) {
     setStatus(message, state);
     overlay.hidden = false;
-    setOpenLibraryVisible(false);
+    if (inTab) {
+      status.hidden = true;
+      overlayText.hidden = false;
+      playButton.hidden = true;
+    }
+    setOpenLibraryVisible(inTab && state === "error");
     clearRetry();
     if (!action) return;
     const button = documentObject.createElement("button");
@@ -732,7 +746,8 @@ export function createPlayerController({
     }
   }
 
-  function hideOverlay(message = "Ready") {
+  function hideOverlay(message = say("elacity-player.ready")) {
+    status.hidden = false;
     status.textContent = message;
     status.dataset.state = "ready";
     overlay.hidden = true;
@@ -740,8 +755,10 @@ export function createPlayerController({
   }
 
   openLibraryButton?.addEventListener("click", () => {
+    if (inTab) return returnToHome({ target: "library" });
     requestOpenLibrary({ windowObject, locationObject, homeToken });
   });
+  if (playButton) playButton.addEventListener("click", startMediaPlayback);
 
   function clearMedia() {
     renditionBuffers = [];
@@ -804,11 +821,20 @@ export function createPlayerController({
   }
 
   async function startMediaPlayback() {
+    if (disposed || failed) return;
     try {
       await video.play?.();
-      hideOverlay("Playing");
+      if (!disposed && !failed) hideOverlay(say("elacity-player.playing"));
     } catch {
-      hideOverlay("Tap Play to start");
+      if (disposed || failed) return;
+      if (playButton) {
+        showOverlay(say("elacity-player.tap_play_to_start"));
+        overlayText.hidden = true;
+        playButton.hidden = false;
+        playButton.focus();
+        return;
+      }
+      hideOverlay(say("elacity-player.tap_play_to_start"));
     }
   }
 
@@ -829,7 +855,7 @@ export function createPlayerController({
       options,
     ).catch(() => {
       if (!options.quiet) {
-        throw new Error("Viewer session is unavailable.");
+        throw new Error(say.english("elacity-player.viewer_session_is_unavailable"));
       }
     });
     return closePromise;
@@ -986,11 +1012,12 @@ export function createPlayerController({
         }
         // Kept first, so a refusal below still closes what this opened.
         session = next;
+        closePromise = null;
         cancelResume();
         resumeStage = "";
         attempts = 0;
         if (!sameShape(next, stale)) throw new Error(MEDIA_UNAVAILABLE);
-        hideOverlay("Playing");
+        hideOverlay(say("elacity-player.playing"));
         return;
       } catch (error) {
         if (error?.stopped) throw error;
@@ -1073,7 +1100,7 @@ export function createPlayerController({
         const part = parseViewerPartData(data, current.mintId, current.viewerSessionHandle);
         if (stalled) {
           clearRetry();
-          hideOverlay("Playing");
+          hideOverlay(say("elacity-player.playing"));
         }
         return part;
       } catch (error) {
@@ -1116,7 +1143,7 @@ export function createPlayerController({
         await stallRead(error, wakeInMs, { hostRetryActive });
         cancelResume();
         if (disposed || closed || failed) throw stopped();
-        showOverlay("Loading media...");
+        showOverlay(say("elacity-player.loading_media"));
       }
     }
   }
@@ -1140,7 +1167,7 @@ export function createPlayerController({
       return;
     }
     if (!mediaSourceClass) {
-      showOverlay("This browser cannot play protected media.", "error");
+      showOverlay(say("elacity-player.this_browser_cannot_play_protected_media"), "error");
       return;
     }
     await attemptPlayback();
@@ -1221,7 +1248,7 @@ export function createPlayerController({
     });
     const heldUntil = Math.min(...ends);
     seekTo = segmentFor(heldUntil);
-    if (heldUntil <= time) showOverlay("Loading media...");
+    if (heldUntil <= time) showOverlay(say("elacity-player.loading_media"));
     // A read waiting on the playhead, or stalled, looks at the seek now.
     releaseLookahead();
     wakeReopen();
@@ -1232,14 +1259,11 @@ export function createPlayerController({
   async function reopenAtSeek() {
     const target = seekTo;
     seekTo = null;
-    if (finished) {
-      await closePromise;
-      finished = false;
-      closed = false;
-      closePromise = null;
-    } else {
-      await closeHandle(session);
-    }
+    // A simultaneous exit shares this close until a new handle takes over.
+    closePromise ??= closeHandle(session);
+    await closePromise;
+    finished = false;
+    closed = false;
     await reopenOnce();
     return target;
   }
@@ -1334,7 +1358,7 @@ export function createPlayerController({
 
   async function attemptPlayback() {
     if (disposed) return;
-    showOverlay("Loading media...");
+    showOverlay(say("elacity-player.loading_media"));
     try {
       session = parseViewerOpen(await postProvider("open_viewer", { mint_id: mintId }), mintId);
       // A page that went away while this open was in flight still opened a
@@ -1353,7 +1377,7 @@ export function createPlayerController({
           )
         : [buildViewerMimeType(session.mimeType, session.codecs)];
       if (!mimeTypes.every((mimeType) => mediaSourceSupported(mediaSourceClass, mimeType))) {
-        await fail("This browser cannot play protected media.");
+        await fail(say.english("elacity-player.this_browser_cannot_play_protected_media"));
         return;
       }
       // Only a rendition with neither an image track nor a poster collapses to
@@ -1431,9 +1455,9 @@ export function createPlayerController({
   video.addEventListener("timeupdate", releaseLookahead);
   video.addEventListener("seeking", onSeeking);
   video.addEventListener("error", () => {
-    void fail("Playback failed.", { retry: true, retryLabel: "Retry" });
+    void fail(say.english("elacity-player.playback_failed"), { retry: true, retryLabel: say("elacity-player.retry") });
   });
-  windowObject.addEventListener("pagehide", dispose, { once: true });
+  if (!inTab) windowObject.addEventListener("pagehide", dispose, { once: true });
 
   return {
     startPlayback,
@@ -1502,7 +1526,53 @@ function connectHomeNavigation(controller, locationLike) {
     });
 }
 
+export async function openPlayerTab(createTabClient) {
+  let controller;
+  const video = document.getElementById("player-video");
+  // The film stays where it is when a second tab with the same link opens it too.
+  const tab = createTabClient({ target: "elacity-player", stop: () => controller?.dispose(),
+    keeps: () => Boolean(controller), pause: () => video.pause() });
+  async function returnToHome(choice) {
+    try {
+      if (document.fullscreenElement) await document.exitFullscreen();
+      else if (video.webkitDisplayingFullscreen) video.webkitExitFullscreen();
+    } catch {
+      // A refused fullscreen exit must still let Home end the visit.
+    }
+    await tab.done(choice);
+  }
+  // Accept just the selection. Waiting for the stream here would hold Home's
+  // acknowledgement until the last part of a long film had been read.
+  const ready = await tab.open(tabStart => {
+    controller = createPlayerController({ tabStart, returnToHome });
+  });
+  if (!ready) return;
+  const back = document.getElementById("player-back");
+  Object.assign(back.style, {
+    position: "absolute", insetBlockStart: "max(12px, env(safe-area-inset-top))",
+    insetInlineStart: "12px", zIndex: 3, background: "rgba(6, 10, 16, 0.8)",
+  });
+  back.addEventListener("click", () => returnToHome());
+  back.hidden = false;
+  window.addEventListener("pagehide", event => {
+    if (event.persisted) video.pause();
+  });
+  void controller.startPlayback();
+  return controller;
+}
+
 export function bootstrapPlayer() {
+  if (window.top === window && new URLSearchParams(window.location.hash.slice(1)).has("opening")) {
+    return import("/apps/home/tab-client.js").then(({ createTabClient }) => openPlayerTab(createTabClient), () => {
+      document.getElementById("player-status").hidden = true;
+      document.getElementById("player-overlay-text").textContent = say("home.tab_unavailable");
+      const link = document.createElement("a");
+      link.className = "player-action";
+      link.href = "/home/";
+      link.textContent = say("home.open_home");
+      document.getElementById("player-overlay").appendChild(link);
+    });
+  }
   const controller = createPlayerController();
   void connectHomeNavigation(controller, window.location);
   void controller.startPlayback();

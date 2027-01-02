@@ -101,7 +101,7 @@ exec(compile(sys.stdin.read(), "check", "exec"))' "$@"
         installed.parent.mkdir(parents=True)
         installed.write_bytes(library)
         (self.root / "version").write_text("elastos 1.0.0")
-        # The files Codex found missing from the first digest are listed by name.
+        # Check each input by name so the digest covers every build dependency.
         listed = ("elastos/Cargo.lock", "elastos/crates/elastos-server/src/build_cmd.rs",
                   "elastos/crates/elastos-server/src/component.rs", "elastos/crates/elastos-server/src/stage_cmd.rs")
         source_list = (REPO / SOURCE_LIST).read_text()
@@ -285,7 +285,7 @@ else:
         result = against(other)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("the bundle and component fingerprints match", result.stdout)
-        self.assertIn("(receipt from a Mac Studio, not a live build)", result.stdout)
+        self.assertIn("(local macOS receipt, not a live build)", result.stdout)
         self.assertIn("(built by this job)", result.stdout)
 
         # Two live halves must also name one commit.

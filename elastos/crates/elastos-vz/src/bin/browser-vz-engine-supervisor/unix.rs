@@ -1620,14 +1620,22 @@ fn validate_vz_transport_authority(authority: &Value, require_live: bool) -> Res
     Ok(())
 }
 
+/// 64 bytes in hex, as dm-crypt takes them.
+fn is_disk_key(text: &str) -> bool {
+    text.len() == 128 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 fn validate_vz_transport_secret(authority: &Value, secret: &Value) -> Result<(), String> {
     let object = secret
         .as_object()
         .ok_or_else(|| "Browser VZ transport secret must be an object".to_string())?;
-    if object.len() != 4
+    // The key of the person's sealed disk comes along when their Home has a lock.
+    let disk_key = object.get("profile_disk_key").map(Value::as_str);
+    if object.len() != 4 + usize::from(disk_key.is_some())
         || !["schema", "binding_hash", "credential", "auth_secret"]
             .iter()
             .all(|key| object.contains_key(*key))
+        || !disk_key.is_none_or(|key| key.is_some_and(is_disk_key))
         || secret.get("schema").and_then(Value::as_str) != Some(VZ_TRANSPORT_SECRET_SCHEMA)
         || secret.get("binding_hash") != authority.get("binding_hash")
     {
@@ -4299,7 +4307,7 @@ fn profile_disk_from_request(request: &Value) -> Result<(String, PathBuf), Strin
         || profile.get("storage_posture").and_then(Value::as_str)
             != Some("principal_owned_reset_scoped_unprotected")
         || profile.get("protected_storage").and_then(Value::as_bool) != Some(false)
-        || profile.get("encrypted").and_then(Value::as_bool) != Some(false)
+        || !profile.get("encrypted").is_some_and(Value::is_boolean)
         || profile.get("recoverable").and_then(Value::as_bool) != Some(false)
         || profile.get("recovery").and_then(Value::as_str) != Some("not_recovery_kit_packaged")
         || profile.get("reset").and_then(Value::as_str) != Some("whole_profile")
@@ -4356,6 +4364,11 @@ struct PreparedBrowserProfileDisk {
 
 fn prepare_browser_profile_disk(request: &Value) -> Result<PreparedBrowserProfileDisk, String> {
     let (profile_key, disk_path) = profile_disk_from_request(request)?;
+    // A disk is called encrypted exactly when its key comes with it.
+    let key = request.pointer("/launch_request/transport_secret/profile_disk_key");
+    if request["profile"]["encrypted"] != key.is_some() {
+        return Err("the Browser profile disk and its key do not fit together".to_string());
+    }
     if let Some(parent) = disk_path.parent() {
         fs::create_dir_all(parent)
             .map_err(|err| format!("create Browser profile disk root failed: {err}"))?;
@@ -4568,6 +4581,7 @@ fn browser_vm_manifest(memory_mib: u32, vcpu_count: u8) -> CapsuleManifest {
         agent: None,
         asks: Vec::new(),
         access: None,
+        part_makers: Default::default(),
         signature: None,
     }
 }
@@ -4641,6 +4655,11 @@ async fn open_guest_page(
                 last_error = error;
             }
         }
+        // Nothing answers any more from a machine that has ended.
+        let state = provider.guest_state_label(handle).await;
+        if state == "Stopped" || state == "Error" {
+            break Err(last_error);
+        }
         tokio::time::sleep(
             Duration::from_millis(500).min(deadline.saturating_duration_since(Instant::now())),
         )
@@ -4683,39 +4702,6 @@ fn guest_control_open_request(request: &Value) -> Value {
         launch.remove("vm_id");
     }
     guest_request
-}
-
-fn normalize_display_media_from_offer(display: &mut serde_json::Map<String, Value>) {
-    let video_sdp = display
-        .get("initial_offer")
-        .and_then(|offer| offer.get("sdp"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let audio_sdp = display
-        .get("audio_offer")
-        .and_then(|offer| offer.get("sdp"))
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .or_else(|| video_sdp.clone());
-    if let Some(sdp) = video_sdp {
-        display.insert(
-            "video".to_string(),
-            json!(sdp_has_media_kind(&sdp, "video")),
-        );
-    }
-    if let Some(sdp) = audio_sdp {
-        display.insert(
-            "audio".to_string(),
-            json!(sdp_has_media_kind(&sdp, "audio")),
-        );
-    }
-}
-
-fn sdp_has_media_kind(sdp: &str, kind: &str) -> bool {
-    let prefix = format!("m={kind} ");
-    sdp.lines()
-        .map(|line| line.strip_suffix('\r').unwrap_or(line))
-        .any(|line| line.starts_with(&prefix))
 }
 
 fn is_retryable_guest_control_open_error(error: &str) -> bool {
@@ -5032,7 +5018,7 @@ fn value_contains_transport_secret(value: &Value) -> bool {
         Value::Object(values) => values.iter().any(|(key, value)| {
             matches!(
                 key.as_str(),
-                "credential" | "auth_secret" | "transport_secret"
+                "credential" | "auth_secret" | "transport_secret" | "profile_disk_key"
             ) || value_contains_transport_secret(value)
         }),
         _ => false,
@@ -5906,6 +5892,24 @@ mod tests {
     use std::os::fd::{FromRawFd, IntoRawFd};
     use std::os::unix::ffi::OsStrExt;
     use std::sync::{mpsc, Mutex};
+
+    #[test]
+    fn a_full_file_fits_in_its_encoded_request_and_the_limit_still_holds() {
+        let refusal = |size: usize| {
+            let (mut writer, mut reader) = UnixStream::pair().unwrap();
+            write!(
+                writer,
+                "POST /input HTTP/1.1\r\nContent-Length: {size}\r\n\r\n"
+            )
+            .unwrap();
+            drop(writer);
+            read_one_http_request(&mut reader).unwrap_err()
+        };
+        // A valid length reaches the body read. The fixture sent only the header.
+        let encoded = (16_usize * 1024 * 1024).div_ceil(3) * 4;
+        assert!(refusal(encoded + 1024).contains("closed before body"));
+        assert!(refusal(encoded + 64 * 1024 + 1).contains("too large"));
+    }
 
     #[test]
     fn runtime_selected_data_dir_wins_over_home_resolution() {
@@ -7816,6 +7820,16 @@ mod tests {
         assert!(validate_vz_transport_authority(&substituted, true).is_err());
         assert!(validate_vz_transport_secret(&first.authority, &second.secret).is_err());
 
+        // The key of a sealed disk is whole or refused, and in no answer.
+        let mut sealed = first.secret.clone();
+        sealed["profile_disk_key"] = json!("0123456789abcdef".repeat(8));
+        validate_vz_transport_secret(&first.authority, &sealed).unwrap();
+        for wrong in [json!("0123456789abcdef"), json!("0".repeat(127) + "\n"), json!(1)] {
+            sealed["profile_disk_key"] = wrong;
+            assert!(validate_vz_transport_secret(&first.authority, &sealed).is_err());
+        }
+        assert!(value_contains_transport_secret(&json!([sealed])));
+
         let mut expired = first.authority.clone();
         expired["expires_at_unix_ms"] = json!(1);
         assert!(validate_vz_transport_authority(&expired, true).is_err());
@@ -8255,6 +8269,14 @@ mod tests {
                 "reset": "whole_profile"
             }
         });
+        // Called sealed without a key, and a key for a disk that is not called so.
+        for (encrypted, secret) in [(true, json!({})), (false, json!({"profile_disk_key": ""}))] {
+            let mut wrong = request.clone();
+            wrong["profile"]["encrypted"] = json!(encrypted);
+            wrong["launch_request"] = json!({ "transport_secret": secret });
+            assert!(prepare_browser_profile_disk(&wrong).is_err());
+            assert!(!disk_path.exists());
+        }
         let owner = prepare_browser_profile_disk(&request).unwrap();
         assert!(owner.initialize);
         let lock_path = disk_lifetime_lock_path(&disk_path);
@@ -8281,6 +8303,11 @@ mod tests {
         assert!(prepare_browser_profile_disk(&request).unwrap().initialize);
         fs::write(&disk_path, b"initialized profile bytes").unwrap();
         assert!(!prepare_browser_profile_disk(&request).unwrap().initialize);
+        // Called sealed, and its key comes with it.
+        let mut sealed = request;
+        sealed["profile"]["encrypted"] = json!(true);
+        sealed["launch_request"] = json!({"transport_secret": {"profile_disk_key": "key"}});
+        assert!(prepare_browser_profile_disk(&sealed).is_ok());
     }
 
     #[test]

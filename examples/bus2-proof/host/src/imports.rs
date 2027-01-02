@@ -5,9 +5,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::oneshot;
 use wasmtime::component::{Accessor, FutureReader, HasSelf, StreamReader};
 
-use crate::elastos::bus::{
-    capabilities, clock, credentials, identity, modules, providers, random, runtime, types, ui,
-};
+use crate::elastos::bus2_proof::credentials;
+use crate::elastos::core::{capabilities, clock, identity, providers, random, runtime, types};
+use crate::elastos::modules::modules;
+use crate::elastos::ui::ui;
 use crate::{objects, BusError, Credential, Grant, HostState};
 
 fn now_ms() -> u64 {
@@ -22,7 +23,7 @@ impl types::Host for HostState {}
 impl runtime::Host for HostState {
     fn info(&mut self) -> runtime::RuntimeInfo {
         runtime::RuntimeInfo {
-            abi: "elastos:bus@2.0.0".into(),
+            abi: "elastos:core@0.1.0".into(),
             runtime_version: "bus2-proof-stub".into(),
             capsule_cid: None,
         }
@@ -241,7 +242,7 @@ mod tests {
     /// fails this test.
     #[tokio::test]
     async fn modules_inputs_and_instantiate_are_unavailable() {
-        use crate::elastos::bus::modules::{Host, HostWithStore};
+        use crate::elastos::modules::modules::{Host, HostWithStore};
 
         let mut state = HostState::default();
         let inputs = state.inputs().expect_err("inputs stays unavailable");

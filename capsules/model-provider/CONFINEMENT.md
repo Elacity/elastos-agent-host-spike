@@ -401,12 +401,17 @@ The oracle keeps engine authority with Runtime. A grant that lets a local run
 complete changes the shared file-profile contract: its one check,
 `both_file_profiles_bind_one_storage_parameter_contract` (see Tests), and its
 Runtime half, "The Runtime bridge change" in `../did-provider/CONFINEMENT.md`.
-The Runtime half of any extension is Anders's (P4).
+The Runtime half of any extension belongs to Runtime (P4).
 
 ### The hosted transport
 
-On macOS and Linux, the provider accepts a hosted run only when Runtime
-supplies its Unix socket in `runtime_hosted_socket` at init
+On macOS and Linux, Runtime binds `hosted.sock` with mode `0600` in the private
+launch directory. Runtime serves the launched provider, keeps the path through
+configuration refresh and removes it at shutdown. On Linux the provider's
+filter refuses every `connect`, also to that socket: Runtime opens the
+connection and hands it over on the channel that `runtime_connections` names
+(`src/runtime_socket.rs`). The provider accepts a hosted
+run only when Runtime supplies `runtime_hosted_socket` at init
 (`src/config.rs:116-118`). Without it, the provider refuses every hosted
 adapter itself, before any socket (`require_external_http_containment`,
 `src/adapters.rs:115-132`, and
@@ -452,8 +457,7 @@ count of connections and the control.
   `X-Elastos-Hosted-Access: refused`, which the provider reads as the
   Runtime's refusal before dispatch (`map_effect_http_status`,
   `src/adapters.rs:2799-2834`), and the run settles as
-  `hosted_effect_refused`. Off macOS the provider refuses every hosted run
-  itself, so there the control prints a skip reason.
+  `hosted_effect_refused`. This profile control runs on macOS.
 - `generated_profile_denies_the_hosted_connect` launches the stand-in text,
   the stand-in counts zero connections, and this is not the Runtime's refusal.
 
@@ -482,11 +486,11 @@ these three tests are the checks that hold the count.
 With this profile no model run completes, local or hosted. Only the storage
 operations work.
 
-Granting this transport is part of the same open decision for Sasha and Rong
+Granting this transport is part of the same open decision
 as the local engine. It touches the same two places: the shared check,
 `both_file_profiles_bind_one_storage_parameter_contract` (see Tests), and "The
 Runtime bridge change" in `../did-provider/CONFINEMENT.md`. The Runtime half
-of any extension is Anders's (P4). Hosted routing is not decided here. Until
+of any extension belongs to Runtime (P4). Hosted routing is not decided here. Until
 the decision lands, this profile has no network grant, and
 `model_hosted_run_fails_closed_under_profile` holds the edge closed.
 
@@ -547,7 +551,7 @@ stat'ed. The Linux cell form and its binding are the ones the row check in
 | offers_list | `op` | ok: `status`, `data` (`schema`, `provider`, `protocol_version`, `offers`, `offer_revisions`). error: `status`, `code`, `message`. | none: needs no declared right | the storage tree after `init` is unchanged | `model_provider_ops_under_profile` shows `data.offers` and the configured offer id. The same call answers again in `model_outside_read_denied`, `model_local_offer_metadata_is_accepted_under_profile` and `model_hosted_run_fails_closed_under_profile`. `model_status_offers_and_shutdown_leave_storage_unchanged` shows the storage tree after `init` is the same after this call. The snapshot cannot see a read or a write that restores the original bytes, and it counts no syscalls. The profile still grants `file-read*` on the literal `STORAGE_PARENT`. The same journey runs under the stand-in file, which has no `;;` line. | enforced on the recorded Linux host: `../wallet-provider/tests/confine.rs::linux_model_journey_runs_under_the_seccomp_allow_list` |
 | runs_create | `op`, `offer_id`, `operation`, `input`, `runtime_binding`, `expected_execution_binding_hash` | ok: `status`, `data` (`schema`, `run_id`, `offer_id`, `operation`, `status`, `sequence_cursor`, `terminal` from `RunView`). error: `status`, `code`, `message`. | `storage` | writes one run under `STORAGE_ROOT`. | `model_outside_read_denied` stores one run with this op before `runs_get` reads it back. `model_hosted_run_fails_closed_under_profile` sends `runs_create`, then `runs_get` until the run is terminal, and the hosted Runtime socket stand-in counts zero connections. The run's `status` is `failed` and `terminal.error.code` is `transport_interrupted`. The profile rule is `(deny network*)`. The test does not show which call connects. `generated_profile_denies_the_hosted_connect` launches this denial under the stand-in text, the stand-in counts zero connections, and `terminal.error.code` is `transport_interrupted`. `(allow file-read* file-write* (subpath (param "STORAGE_ROOT")))` for the `STORAGE_ROOT` write. The profile denies the hosted Runtime socket with `(deny network*)`. That denial is not a grant. | enforced on the recorded Linux host: `../wallet-provider/tests/confine.rs::linux_model_journey_runs_under_the_seccomp_allow_list` and `../wallet-provider/tests/confine.rs::linux_model_file_row_is_refused_outside_storage_root` |
 | runs_get | `op`, `run_id`, `runtime_binding` | ok: `status`, `data` (`schema`, `run_id`, `offer_id`, `operation`, `status`, `sequence_cursor`, `terminal` from `RunView`). error: `status`, `code`, `message`. | `storage` | reads inside `STORAGE_ROOT`. refuses that read once the record is outside it. The hosted test settles by reading this op until the run is terminal. | `model_outside_read_denied` shows the read inside `STORAGE_ROOT` and `journal_corrupt` once the record is outside it. A `STORAGE_ROOT` read under `(allow file-read* file-write* (subpath (param "STORAGE_ROOT")))`. The outside read is refused under the fixture profile `READ_FIXTURE_RULE`. That refusal is a denial, not a grant. `model_hosted_run_fails_closed_under_profile` sends `runs_create`, then `runs_get` until the run is terminal, and the hosted Runtime socket stand-in counts zero connections. The run's `status` is `failed` and `terminal.error.code` is `transport_interrupted`. The profile rule is `(deny network*)`. The profile denies the hosted Runtime socket with `(deny network*)`. That denial is not a grant. The test does not show which call connects. | enforced on the recorded Linux host: `../wallet-provider/tests/confine.rs::linux_model_journey_runs_under_the_seccomp_allow_list` and `../wallet-provider/tests/confine.rs::linux_model_file_row_is_refused_outside_storage_root` |
-| runs_events | `op`, `run_id`, `after_sequence`, `runtime_binding` | ok: `status`, `data` (`schema`, `run_id`, `next_cursor`, `has_more`, `events` from `RunEventsPage`). error: `status`, `code`, `message`. | `storage` | reads the stored terminal run and does not write. | `model_terminal_run_page_and_cancel_read_under_profile` shows `schema` `elastos.model.run-events/v1`, `run_id` equal to the create data's `run_id`, `has_more` false, and a last event whose `kind` is `failed`. The storage snapshot after both calls equals the snapshot after create. A live cancel is not shown. The same journey runs under the stand-in file, which has no `;;` line. | enforced on the recorded Linux host: `../wallet-provider/tests/confine.rs::linux_model_journey_runs_under_the_seccomp_allow_list` and `../wallet-provider/tests/confine.rs::linux_model_file_row_is_refused_outside_storage_root` |
+| runs_events | `op`, `run_id`, `after_sequence`, `runtime_binding` | ok: `status`, `data` (`schema`, `run_id`, `next_cursor`, `has_more`, `events` from `RunEventsPage`, while it runs `live_text`, while it waits `ahead`). error: `status`, `code`, `message`. | `storage` | reads the stored terminal run and does not write. | `model_terminal_run_page_and_cancel_read_under_profile` shows `schema` `elastos.model.run-events/v1`, `run_id` equal to the create data's `run_id`, `has_more` false, and a last event whose `kind` is `failed`. The storage snapshot after both calls equals the snapshot after create. A live cancel is not shown. The same journey runs under the stand-in file, which has no `;;` line. | enforced on the recorded Linux host: `../wallet-provider/tests/confine.rs::linux_model_journey_runs_under_the_seccomp_allow_list` and `../wallet-provider/tests/confine.rs::linux_model_file_row_is_refused_outside_storage_root` |
 | runs_cancel | `op`, `run_id`, `runtime_binding` | ok: `status`, `data` (`schema`, `run_id`, `offer_id`, `operation`, `status`, `sequence_cursor`, `terminal` from `RunView`). error: `status`, `code`, `message`. | `storage` | reads the stored terminal run and does not write. | `model_terminal_run_page_and_cancel_read_under_profile` shows the data equals the create data. The storage snapshot after both calls equals the snapshot after create. A live cancel is not shown. The same journey runs under the stand-in file, which has no `;;` line. | enforced on the recorded Linux host: `../wallet-provider/tests/confine.rs::linux_model_journey_runs_under_the_seccomp_allow_list` and `../wallet-provider/tests/confine.rs::linux_model_file_row_is_refused_outside_storage_root` |
 | unsupported | `op` | error: `status`, `code`, `message`. | none: needs no declared right | the storage tree after `init` is unchanged | `model_unknown_op_is_refused_under_profile` sends the request `op` `not_an_op` and shows `code` `unsupported_operation` and the message `unsupported model provider operation`. The storage tree after `init` is unchanged. The snapshot cannot see a read or a write that restores the original bytes, and it counts no syscalls. The profile still grants `file-read*` on the literal `STORAGE_PARENT`. The same journey runs under the stand-in file, which has no `;;` line. | enforced on the recorded Linux host: `../wallet-provider/tests/confine.rs::linux_model_journey_runs_under_the_seccomp_allow_list` |
 
@@ -833,8 +837,7 @@ is absent on a host OS other than macOS. On macOS a missing `sandbox-exec`
 fails the gate. When it is present and the sandbox refuses to launch the bound
 binary, they fail. The unconfined controls need no sandbox and run on every
 Unix host, except `model_hosted_run_reaches_runtime_socket_when_unconfined`:
-off macOS the provider refuses every hosted run before any socket, so that
-control prints a skip reason there and returns.
+that control prints a skip reason and returns on other systems.
 `model_bound_copy_serves_under_profile` is a control that runs under the
 profile, so when `sandbox-exec` is missing on a host OS other than macOS it
 prints a skip reason and returns, as the confined tests do. The three
@@ -855,8 +858,8 @@ It requires `(version 1)` first, `(deny default)` second, `(deny network*)`,
 no network allow, exactly one `process-exec` allow, the shared exec rule,
 only the three parameter tokens, the three shared rules verbatim, and no
 `(allow default)`. An exec added later, such as a model engine's, is its own
-named rule with its own falsifier and removal condition, agreed with Sasha
-and Rong like the network grant, and never widens what `PROVIDER_EXECUTABLE`
+named rule with its own falsifier and removal condition, agreed
+like the network grant, and never widens what `PROVIDER_EXECUTABLE`
 binds. This crate adds no second shape test.
 
 Run from the repository root:
@@ -864,7 +867,7 @@ Run from the repository root:
 ```bash
 cargo test --locked --manifest-path capsules/model-provider/Cargo.toml --test confine
 cargo test --locked --manifest-path capsules/wallet-provider/Cargo.toml --test confine
-python3 -I examples/agent-host/falsify.py --from capsules/model-provider/confine-falsifiers.json
+python3 -I capsules/agent-host/falsify.py --from capsules/model-provider/confine-falsifiers.json
 ```
 
 ## Falsifiers

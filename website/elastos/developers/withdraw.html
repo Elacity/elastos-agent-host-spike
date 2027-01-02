@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src &#x27;none&#x27;; style-src &#x27;self&#x27;; font-src &#x27;self&#x27;; img-src &#x27;self&#x27;; base-uri &#x27;none&#x27;; form-action &#x27;none&#x27;">
+  <meta name="referrer" content="no-referrer">
+  <title>Withdraw an app | ElastOS for developers</title>
+  <link rel="icon" href="../assets/elastos-mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="developers.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header><a href="index.html"><img src="../assets/elastos-mark.svg" width="28" height="28" alt="">ElastOS for developers</a></header>
+  <div class="sides">
+    <nav class="menu" aria-label="Pages">
+<h2>Begin</h2><ul><li><a href="index.html">Make an app for ElastOS</a></li><li><a href="start.html">Your first app</a></li><li><a href="app.html">How an app works</a></li><li><a href="files.html">Files and saved data</a></li><li><a href="test.html">Test an app</a></li></ul>
+<h2>The interface</h2><ul><li><a href="interfaces.html">Overview</a></li><li><a href="interface-core.html">Core</a></li><li><a href="interface-ui.html">Screen</a></li><li><a href="interface-modules.html">Parts</a></li><li><a href="interface-messaging.html">Messages</a></li><li><a href="interface-access.html">Proof of a paid item</a></li></ul>
+<h2>Rules</h2><ul><li><a href="permissions.html">Asking for permissions</a></li><li><a href="manifest.html">capsule.json</a></li><li><a href="limits.html">Limits</a></li></ul>
+<h2>Give it to people</h2><ul><li><a href="publish.html">Publish an app</a></li><li><a href="updates.html">Bring out an update</a></li><li><a href="withdraw.html" aria-current="page">Withdraw an app</a></li><li><a href="paid.html">Sell an app</a></li></ul>
+<h2>Look up</h2><ul><li><a href="commands.html">The commands</a></li><li><a href="bus-v1.html">From Bus v1</a></li><li><a href="refusals.html">Every refusal</a></li><li><a href="examples.html">Examples</a></li></ul>
+    </nav>
+    <main id="main">
+      <h1>Withdraw an app</h1>
+<nav class="here" aria-label="On this page"><ul><li><a href="#what-it-does">What it does</a></li><li><a href="#withdraw-or-update">Withdraw or update?</a></li><li><a href="#after-it">After it</a></li></ul></nav>
+<p>You withdraw a version when it has a mistake that nobody should keep, or when you no longer offer the app. The withdrawal is a signed notice with your reason. It stays for good.</p>
+<figure class="run"><figcaption>Terminal</figcaption><pre tabindex="0"><code>elastos catalog revoke &lt;third-id&gt; --reason "It can lose the last entry"</code></pre></figure>
+<figure class="says"><figcaption>It prints</figcaption><pre tabindex="0"><code>Withdrawn: lists 1.2.0
+You offer no app now.</code></pre></figure>
+<p><strong>Home offers one version of each app.</strong> Version 1.2.0 replaced 1.1.0, which replaced 1.0.0. Withdrawing 1.2.0 leaves this list empty. Earlier versions stay off the list.</p>
+<p>Take the ID that publishing printed. The build printed another one, and with that nothing happens. The command then shows what you offer:</p>
+<figure class="run"><figcaption>Terminal</figcaption><pre tabindex="0"><code>elastos catalog revoke &lt;built-id&gt; --reason "The wrong ID"</code></pre></figure>
+<figure class="says"><figcaption>It prints</figcaption><pre tabindex="0"><code>Error: Nothing was withdrawn. You offer no app with this ID now.
+Publishing can give an app another ID than its build had.</code></pre></figure>
+<h2 id="what-it-does"><a href="#what-it-does">What it does</a></h2>
+<ul><li><strong>At once:</strong> your Home hands the app to nobody any more, and Marketplace refuses it.</li></ul>
+<ul><li><strong>When another Home reads your list:</strong> it closes the version if it is open, and does not open it again. Another Home checks your list automatically when it starts and then every hour while it runs, or right away when its owner runs <code>elastos catalog refresh --publisher &lt;your key&gt;</code>. Until it reads your list, a copy that somebody installed goes on working, because your Home cannot reach into another one.</li><li><strong>The saved data stays.</strong> The person finds it again in your next version.</li></ul>
+<h2 id="withdraw-or-update"><a href="#withdraw-or-update">Withdraw or update?</a></h2>
+<div class="table" tabindex="0"><table><thead><tr><th scope="col">What happened</th><th scope="col">What to do</th></tr></thead><tbody>
+<tr><td>A mistake, and you have a better version</td><td><a href="updates.html">Publish the update</a>, and tell people that it is there.</td></tr>
+<tr><td>A mistake that harms people while they wait</td><td>Publish the update, then withdraw each version that has the mistake.</td></tr>
+<tr><td>You give the app up</td><td>Withdraw each version that people may still have. Tell them what to use instead.</td></tr>
+</tbody></table></div>
+<p>People may still have versions 1.0.0 and 1.1.0. To withdraw each earlier version, use <code>--unlisted</code> with the ID you saved when you published it. Home prints that ID in place of the name and version.</p>
+<figure class="run"><figcaption>Terminal</figcaption><pre tabindex="0"><code>elastos catalog revoke &lt;published-id&gt; --unlisted --reason "Use 2.0 when it is there"</code></pre></figure>
+<figure class="says"><figcaption>It prints</figcaption><pre tabindex="0"><code>Withdrawn: &lt;published-id&gt;
+You offer no app now.</code></pre></figure>
+<figure class="run"><figcaption>Terminal</figcaption><pre tabindex="0"><code>elastos catalog revoke &lt;second-id&gt; --unlisted --reason "Use 2.0 when it is there"</code></pre></figure>
+<figure class="says"><figcaption>It prints</figcaption><pre tabindex="0"><code>Withdrawn: &lt;second-id&gt;
+You offer no app now.</code></pre></figure>
+<h2 id="after-it"><a href="#after-it">After it</a></h2>
+<p>A withdrawn version cannot be published again. The next one needs a higher number:</p>
+<figure class="merge"><figcaption>In capsule.json</figcaption><pre tabindex="0"><code>{
+  "version": "2.0.0"
+}</code></pre></figure>
+<figure class="run"><figcaption>Terminal</figcaption><pre tabindex="0"><code>elastos capsule build --replace
+elastos publish dist/bundle --bundle --key "&lt;publisher-key&gt;"</code></pre></figure>
+<figure class="says"><figcaption>It prints</figcaption><pre tabindex="0"><code>Published. Other people see it while this Home is running.</code></pre></figure>
+<p>Make a new private copy of your <code>publisher</code> folder now. It holds the withdrawals, and other Homes refuse a list that has fewer of them than before.</p>
+      <nav class="turn" aria-label="Pages before and after"><a class="before" href="updates.html">Bring out an update</a><a class="next" href="paid.html">Sell an app</a></nav>
+    </main>
+  </div>
+  <footer>Built from the ElastOS source. These pages load nothing from other places and count nobody.</footer>
+</body>
+</html>

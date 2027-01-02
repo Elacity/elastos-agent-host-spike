@@ -1,0 +1,500 @@
+{
+  "schema": "elastos.capsule/v1",
+  "name": "marketplace",
+  "version": "0.3.0",
+  "description": "Browse apps, viewers, services, and content available in ElastOS",
+  "role": "app",
+  "window_policy": "single",
+  "type": "wasm",
+  "runtime_abi": "elastos.component/v1",
+  "wit_interfaces": {
+    "elastos:core@0.1": "0debcb613a5885b67cdd6cfc38dc176b7322cad5d199e2d044089d5fb5bfe8b5",
+    "elastos:modules@0.1": "513b9e697283a1ee0cfbf210febb00de0278f545ec51d914059b458cd3f5c421",
+    "elastos:ui@0.3": "29779ab894ee0abd256fa24571644732544955b918634d14a849470e37c0468c"
+  },
+  "execution": "component",
+  "author": "elastos",
+  "entrypoint": "marketplace.component.wasm",
+  "icon": "icons",
+  "interfaces": [
+    {
+      "id": "elastos.marketplace.catalog",
+      "version": "0.5.0",
+      "description": "Browse and open available software",
+      "methods": [
+        {
+          "id": "capsules.browse",
+          "description": "Read offers for apps, services and spaces. Home can ask other Homes for current listings. This is free. It deletes nothing.",
+          "risk": "read",
+          "approval": "runtime_policy",
+          "audit": "summary",
+          "resource": "localhost://marketplace/catalog",
+          "operation": "browse",
+          "input_schema": {"type": "object", "properties": {}, "additionalProperties": false},
+          "output_schema": {
+            "type": "object",
+            "properties": {
+              "items": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "id": {"type": "string"},
+                    "name": {"type": "string"},
+                    "version": {"type": "string"},
+                    "about": {"type": "string"},
+                    "paid": {"type": "boolean"},
+                    "state": {"type": "string"},
+                    "needs": {"type": "array", "items": {"type": "object"}}
+                  },
+                  "required": ["id", "name", "version", "paid", "state"]
+                }
+              },
+              "looking": {"type": "boolean"},
+              "services": {"type": "array", "items": {"type": "object"}},
+              "webspaces": {"type": "array", "items": {"type": "object"}},
+              "lists": {"type": "string"}
+            },
+            "required": ["items", "looking", "services", "webspaces", "lists"]
+          }
+        },
+        {
+          "id": "capsule.inspect",
+          "description": "Review verification, payment, and access details",
+          "risk": "read",
+          "approval": "runtime_policy",
+          "audit": "summary",
+          "resource": "localhost://marketplace/capsule",
+          "operation": "inspect"
+        },
+        {
+          "id": "capsule.install",
+          "description": "Request installation of an offer. Home can contact the publisher and replace an older version. Buying access is separate. This is free.",
+          "risk": "privileged",
+          "approval": "user",
+          "audit": "full",
+          "resource": "localhost://marketplace/install",
+          "operation": "install",
+          "input_schema": {
+            "type": "object",
+            "properties": {"id": {"type": "string", "description": "Offer identifier from the catalog."}},
+            "required": ["id"],
+            "additionalProperties": false
+          },
+          "output_schema": {
+            "type": "object",
+            "properties": {
+              "done": {"type": "boolean"},
+              "waiting": {"type": "boolean"},
+              "review": {"type": "boolean"},
+              "said": {"type": "string"}
+            },
+            "required": ["done"]
+          }
+        },
+        {
+          "id": "content.use",
+          "description": "Start or resume preparing a model. Home can request its files from other computers and save a local copy. This is free. It deletes nothing.",
+          "risk": "write",
+          "approval": "runtime_policy",
+          "audit": "summary",
+          "resource": "localhost://capsules/*",
+          "operation": "use",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "cid": {
+                "type": "string",
+                "description": "Use the model package address from the catalog."
+              }
+            },
+            "required": ["cid"],
+            "additionalProperties": false
+          },
+          "output_schema": {
+            "type": "object",
+            "properties": {
+              "operation_id": {"type": "string"},
+              "state": {
+                "type": "string",
+                "enum": [
+                  "capacity_pending",
+                  "reserved",
+                  "preparing",
+                  "verifying",
+                  "admission_pending",
+                  "admitted",
+                  "reclaimed",
+                  "failed",
+                  "uncertain",
+                  "cancelled",
+                  "expired"
+                ]
+              },
+              "total_bytes": {"type": "integer", "minimum": 0},
+              "completed_bytes": {"type": "integer", "minimum": 0},
+              "cancel_requested": {"type": "boolean"},
+              "activation_pending": {"type": "boolean"},
+              "failure_class": {"type": ["string", "null"]},
+              "cid": {"type": "string"},
+              "admitted": {"type": "boolean"},
+              "kept": {"type": "boolean"},
+              "dispatch_ready": {"type": "boolean"},
+              "dispatch_unavailable_reason": {"type": ["string", "null"]},
+              "offer_id": {"type": ["string", "null"]}
+            },
+            "required": [
+              "operation_id",
+              "state",
+              "total_bytes",
+              "completed_bytes",
+              "cancel_requested",
+              "activation_pending",
+              "failure_class",
+              "cid",
+              "admitted",
+              "kept",
+              "dispatch_ready",
+              "dispatch_unavailable_reason",
+              "offer_id"
+            ]
+          }
+        },
+        {
+          "id": "content.status",
+          "description": "Check preparation progress. Home can resume the work and request files from other computers. This is free. It deletes nothing.",
+          "risk": "read",
+          "approval": "runtime_policy",
+          "audit": "summary",
+          "resource": "localhost://capsules/*",
+          "operation": "status",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "operation_id": {
+                "type": "string",
+                "description": "Use the operation identifier returned by preparation."
+              }
+            },
+            "required": ["operation_id"],
+            "additionalProperties": false
+          },
+          "output_schema": {
+            "type": "object",
+            "properties": {
+              "operation_id": {"type": "string"},
+              "state": {
+                "type": "string",
+                "enum": [
+                  "capacity_pending",
+                  "reserved",
+                  "preparing",
+                  "verifying",
+                  "admission_pending",
+                  "admitted",
+                  "reclaimed",
+                  "failed",
+                  "uncertain",
+                  "cancelled",
+                  "expired"
+                ]
+              },
+              "total_bytes": {"type": "integer", "minimum": 0},
+              "completed_bytes": {"type": "integer", "minimum": 0},
+              "cancel_requested": {"type": "boolean"},
+              "activation_pending": {"type": "boolean"},
+              "failure_class": {"type": ["string", "null"]},
+              "cid": {"type": "string"},
+              "admitted": {"type": "boolean"},
+              "kept": {"type": "boolean"},
+              "dispatch_ready": {"type": "boolean"},
+              "dispatch_unavailable_reason": {"type": ["string", "null"]},
+              "offer_id": {"type": ["string", "null"]}
+            },
+            "required": [
+              "operation_id",
+              "state",
+              "total_bytes",
+              "completed_bytes",
+              "cancel_requested",
+              "activation_pending",
+              "failure_class",
+              "cid",
+              "admitted",
+              "kept",
+              "dispatch_ready",
+              "dispatch_unavailable_reason",
+              "offer_id"
+            ]
+          }
+        },
+        {
+          "id": "content.cancel",
+          "description": "Request cancellation of preparation. Home can discard incomplete files. Check the returned state. This is free. It sends nothing.",
+          "risk": "write",
+          "approval": "runtime_policy",
+          "audit": "summary",
+          "resource": "localhost://capsules/*",
+          "operation": "cancel",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "operation_id": {
+                "type": "string",
+                "description": "Use the operation identifier returned by preparation."
+              }
+            },
+            "required": ["operation_id"],
+            "additionalProperties": false
+          },
+          "output_schema": {
+            "type": "object",
+            "properties": {
+              "operation_id": {"type": "string"},
+              "state": {
+                "type": "string",
+                "enum": [
+                  "capacity_pending",
+                  "reserved",
+                  "preparing",
+                  "verifying",
+                  "admission_pending",
+                  "admitted",
+                  "reclaimed",
+                  "failed",
+                  "uncertain",
+                  "cancelled",
+                  "expired"
+                ]
+              },
+              "total_bytes": {"type": "integer", "minimum": 0},
+              "completed_bytes": {"type": "integer", "minimum": 0},
+              "cancel_requested": {"type": "boolean"},
+              "activation_pending": {"type": "boolean"},
+              "failure_class": {"type": ["string", "null"]},
+              "cid": {"type": "string"},
+              "admitted": {"type": "boolean"},
+              "kept": {"type": "boolean"},
+              "dispatch_ready": {"type": "boolean"},
+              "dispatch_unavailable_reason": {"type": ["string", "null"]},
+              "offer_id": {"type": ["string", "null"]}
+            },
+            "required": [
+              "operation_id",
+              "state",
+              "total_bytes",
+              "completed_bytes",
+              "cancel_requested",
+              "activation_pending",
+              "failure_class",
+              "cid",
+              "admitted",
+              "kept",
+              "dispatch_ready",
+              "dispatch_unavailable_reason",
+              "offer_id"
+            ]
+          }
+        },
+        {
+          "id": "content.retention",
+          "description": "Set or clear your choice to keep this model. Clearing the choice leaves the files in place. No charge, sharing or deletion.",
+          "risk": "write",
+          "approval": "runtime_policy",
+          "audit": "summary",
+          "resource": "localhost://capsules/*",
+          "operation": "retention",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "cid": {
+                "type": "string",
+                "description": "Use the model package address from the catalog."
+              },
+              "keep": {"type": "boolean"}
+            },
+            "required": ["cid", "keep"],
+            "additionalProperties": false
+          },
+          "output_schema": {
+            "type": "object",
+            "properties": {
+              "cid": {"type": "string"},
+              "admitted": {"type": "boolean"},
+              "kept": {"type": "boolean"},
+              "dispatch_ready": {"type": "boolean"},
+              "dispatch_unavailable_reason": {"type": ["string", "null"]},
+              "offer_id": {"type": ["string", "null"]}
+            },
+            "required": [
+              "cid",
+              "admitted",
+              "kept",
+              "dispatch_ready",
+              "dispatch_unavailable_reason",
+              "offer_id"
+            ]
+          }
+        },
+        {
+          "id": "content.reclaim",
+          "description": "Remove the model files from this Home when the model is idle and nobody else keeps it. This is free. It sends nothing.",
+          "risk": "write",
+          "approval": "runtime_policy",
+          "audit": "summary",
+          "resource": "localhost://capsules/*",
+          "operation": "reclaim",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "cid": {
+                "type": "string",
+                "description": "Use the model package address from the catalog."
+              }
+            },
+            "required": ["cid"],
+            "additionalProperties": false
+          },
+          "output_schema": {
+            "type": "object",
+            "properties": {
+              "operation_id": {"type": "string"},
+              "state": {
+                "type": "string",
+                "enum": [
+                  "capacity_pending",
+                  "reserved",
+                  "preparing",
+                  "verifying",
+                  "admission_pending",
+                  "admitted",
+                  "reclaimed",
+                  "failed",
+                  "uncertain",
+                  "cancelled",
+                  "expired"
+                ]
+              },
+              "total_bytes": {"type": "integer", "minimum": 0},
+              "completed_bytes": {"type": "integer", "minimum": 0},
+              "cancel_requested": {"type": "boolean"},
+              "activation_pending": {"type": "boolean"},
+              "failure_class": {"type": ["string", "null"]},
+              "cid": {"type": "string"},
+              "admitted": {"type": "boolean"},
+              "kept": {"type": "boolean"},
+              "dispatch_ready": {"type": "boolean"},
+              "dispatch_unavailable_reason": {"type": ["string", "null"]},
+              "offer_id": {"type": ["string", "null"]}
+            },
+            "required": [
+              "operation_id",
+              "state",
+              "total_bytes",
+              "completed_bytes",
+              "cancel_requested",
+              "activation_pending",
+              "failure_class",
+              "cid",
+              "admitted",
+              "kept",
+              "dispatch_ready",
+              "dispatch_unavailable_reason",
+              "offer_id"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "elastos.marketplace.protected-content",
+      "version": "0.1.0",
+      "description": "Buy listed protected content and import it into Library",
+      "methods": [
+        {
+          "id": "content.buy",
+          "description": "Buy a copy of a listed item. Home can pay the seller and record the cost. It deletes nothing.",
+          "risk": "write",
+          "approval": "user",
+          "audit": "full",
+          "resource": "localhost://object/*",
+          "operation": "buy",
+          "input_schema": {
+            "type": "object",
+            "properties": {"mint_id": {"type": "string"}},
+            "required": ["mint_id"],
+            "additionalProperties": false
+          },
+          "output_schema": {
+            "type": "object",
+            "properties": {
+              "schema": {"type": "string"},
+              "mint_id": {"type": "string"},
+              "content_id": {"type": "string"},
+              "cid": {"type": "string"},
+              "availability": {"type": "object"}
+            },
+            "required": ["schema", "mint_id", "content_id", "cid", "availability"]
+          }
+        },
+        {
+          "id": "content.import",
+          "description": "Fetch and verify a listing and save it on this Home. The source can see the request. This does not buy a copy. This is free. It deletes nothing.",
+          "risk": "write",
+          "approval": "user",
+          "audit": "full",
+          "resource": "localhost://object/*",
+          "operation": "import_runtime_custody",
+          "input_schema": {
+            "type": "object",
+            "properties": {"listing_uri": {"type": "string"}},
+            "required": ["listing_uri"],
+            "additionalProperties": false
+          },
+          "output_schema": {
+            "type": "object",
+            "properties": {
+              "schema": {"type": "string"},
+              "listing_uri": {"type": "string"},
+              "mint_id": {"type": "string"},
+              "status": {"type": "string", "enum": ["verified"]}
+            },
+            "required": ["schema", "listing_uri", "mint_id", "status"]
+          }
+        },
+        {
+          "id": "content.list",
+          "description": "Read the protected items listed on this Home. This leaves the listings in place. No charge, sharing or deletion.",
+          "risk": "read",
+          "approval": "runtime_policy",
+          "audit": "summary",
+          "resource": "localhost://object/*",
+          "operation": "list_runtime_custody",
+          "input_schema": {"type": "object", "properties": {}, "additionalProperties": false},
+          "output_schema": {
+            "type": "object",
+            "properties": {
+              "schema": {"type": "string"},
+              "truncated": {"type": "boolean"},
+              "listings": {"type": "array", "items": {"type": "object"}}
+            },
+            "required": ["schema", "truncated", "listings"]
+          }
+        }
+      ]
+    }
+  ],
+  "asks": [
+    {
+      "resource": "elastos://home/catalog",
+      "actions": [
+        "read",
+        "write"
+      ]
+    }
+  ],
+  "resources": {
+    "memory_mb": 64,
+    "gpu": false
+  }
+}

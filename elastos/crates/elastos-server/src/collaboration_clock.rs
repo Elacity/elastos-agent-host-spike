@@ -16,7 +16,7 @@ use elastos_common::collaboration_protocol::MAX_COLLABORATION_CLOCK_SKEW_SECS;
 use crate::collaboration_presence::PRESENCE_TTL_SECS;
 
 pub(crate) const CLOCK_SEEMS_WRONG_DETAIL: &str =
-    "The clock of the computer that runs Home seems to be wrong. Set its date and time to automatic.";
+    say!("server.the_clock_of_the_computer_that_runs_home");
 /// How many other Homes have to be off before the person reads about it.
 const HOMES: usize = 3;
 /// How long one sign counts. Running time, so a corrected clock changes nothing.

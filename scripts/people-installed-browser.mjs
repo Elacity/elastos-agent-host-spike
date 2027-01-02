@@ -4,8 +4,9 @@
 // scripts/v3-acceptance/path-17-people.py starts the installed Homes and calls this.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { pressPhoneIcon } from "./lib/e2e-journey-common.mjs";
+import { copyProfileId } from "./lib/journey.mjs";
 import { productSmokeLaunchOptions, requireProductSmokePlaywright } from "./product-smoke-browser.mjs";
+import { openScreen, readyDesktop } from "./lib/home-place.mjs";
 
 const [base, what, other] = process.argv.slice(2);
 assert(base && ["accept", "write"].includes(what) && other, "usage: people-installed-browser.mjs <Home address> accept|write <the other person's name>");
@@ -24,47 +25,39 @@ try {
 let step = "sign in";
 const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
 const page = await context.newPage();
-const screen = page.locator('#home-v2-frame[data-app="people"]');
 const button = (label) => screen.getByRole("button", { name: label, exact: typeof label === "string" });
+const contact = () => screen.getByRole("listbox", { name: "Contacts" }).getByRole("option", { name: new RegExp(`^${other}\\b`) });
+let screen;
 
-async function desktop() {
-  await page.waitForFunction(() => document.body?.dataset.homeStatus === "ready"
-    && document.body.dataset.homeAuthority === "signed", null, { timeout: 60000 });
-  const shell = await (await page.locator("#active-shell-frame").elementHandle()).contentFrame();
-  await shell.locator('body[data-home-status="ready"] #desktop').waitFor(wait);
-  if (await shell.locator("#setup-sheet").isVisible()) await shell.locator("#setup-sheet-close").click();
-  return shell;
-}
+const desktop = () => readyDesktop(page, wait);
 
 async function openPeople(shell) {
-  // The icon is in the Dock, else on a phone's first screen or among the desktop's apps behind the grid button.
-  const dock = shell.locator('#taskbar-targets .taskbar-item[data-target="people"]').first();
-  if (await dock.isVisible()) {
-    await dock.click();
-  } else if (page.viewportSize().width < 600) {
-    await pressPhoneIcon(shell, "people", { timeout: 30000 });
-  } else {
-    await shell.locator("#launcher-toggle").click();
-    await shell.locator('#launcher-grid [data-target="people"]').click();
-  }
-  // The app runs on, so it can still show where the person was last.
-  const [contacts, back] = [screen.getByText(/^Contacts \(/), button(/^(Back to your|Your) contacts$/)];
+  // Home brings back the windows that were open, so there may be one already. Its icon would put that away.
+  screen = await openScreen(shell, "people", { wait });
+  // Another window can stand over the tabs. Whoever is there already presses nothing.
+  const tab = screen.getByRole("tab", { name: /^People/ });
+  if (await tab.getAttribute("aria-selected", wait) !== "true") await tab.click(wait);
+  // The app goes on where the person left it: on a phone one contact has the whole window.
+  const [contacts, back] = [screen.getByRole("heading", { name: /^Contacts \(/ }), button("Contacts")];
   await contacts.or(back).first().waitFor(wait);
-  if (await back.isVisible()) await back.click();
+  if (await back.isVisible()) await back.click(wait);
   await contacts.waitFor(wait);
-  const wide = await screen.evaluate((frame) => frame.scrollWidth - frame.clientWidth);
-  assert(wide <= 1, `the screen does not scroll sideways: ${wide}`);
+  const { scrollWidth, innerWidth } = await screen.fit();
+  assert(scrollWidth - innerWidth <= 1, `the screen does not scroll sideways: ${scrollWidth - innerWidth}`);
 }
 
-// The other app's window is in front, and People is gone from the page.
-async function windowOf(app) {
-  await screen.waitFor({ state: "hidden", timeout: 60000 });
-  for (let tries = 0; tries < 300; tries += 1) {
-    const found = page.frames().filter((one) => one.url().includes(`/apps/${app}/`) && !one.isDetached()).at(-1);
-    if (found) return found;
-    await page.waitForTimeout(200);
-  }
-  throw new Error(`${app} never opened`);
+async function refusedName() {
+  const field = screen.getByRole("textbox", { name: "Your name", exact: true });
+  const original = await field.inputValue(wait);
+  const long = "x".repeat(200);
+  await field.fill(long, wait);
+  await button("Save").click(wait);
+  await screen.getByRole("alert").filter({ hasText: /^Choose another name/ }).waitFor(wait);
+  assert.equal(await field.inputValue(wait), long, "the refused name was lost");
+  await field.fill(original, wait);
+  await button("Save").click(wait);
+  await screen.getByRole("status").filter({ hasText: /^Profile saved\.$/ }).waitFor(wait);
+  assert.equal(await field.inputValue(wait), original, "the refused name came back");
 }
 
 try {
@@ -87,45 +80,59 @@ try {
   await openPeople(shell);
   if (what === "accept") {
     step = "open Inbox from People";
-    await screen.getByText("1 contact request waiting in Inbox.").waitFor(wait);
-    await button("Open Inbox").click();
-    const inbox = await windowOf("inbox");
+    await screen.getByText(`${other} wants to be your contact.`).waitFor(wait);
+    await button("Answer in Inbox").click();
+    const inbox = await openScreen(shell, "inbox", { press: false, wait });
     step = "accept the request in Inbox";
-    const request = inbox.locator("#entry-rows > *", { hasText: other }).first();
+    const title = `${other} wants to add you`;
+    const request = inbox.getByText(title, { exact: true }).filter({ visible: true }).first();
     await request.waitFor(wait);
-    const accept = inbox.getByRole("button", { name: /^Add( |$)/ });
-    if (!await accept.first().isVisible()) await request.click();
-    await accept.first().click();
+    const add = { name: `Add ${other.split(" ")[0]}`, exact: true };
+    const accept = inbox.getByRole("button", add).filter({ visible: true }).first();
+    if (!await accept.isVisible()) await request.click();
+    await accept.waitFor(wait);
+    // Inbox gives the reader 700 ms before it takes a press on a new card.
+    await page.waitForTimeout(700);
+    await accept.click();
+    const question = inbox.getByRole("dialog");
+    await question.getByText(title).first().waitFor(wait);
+    // Home's question takes no yes in its first half second, so that no press meets it by chance.
+    await page.waitForTimeout(700);
+    await question.getByRole("button", add).click();
+    await question.waitFor({ state: "hidden", timeout: 60000 });
     step = "see the new contact in People";
     await openPeople(shell);
-    await button(new RegExp(`^${other}`)).waitFor(wait);
+    await contact().waitFor(wait);
   } else {
     step = "copy the own ID";
     await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin: base });
-    await button("Your Profile").click();
-    await screen.getByText("Your ID. Give it to somebody who wants to add you.").waitFor(wait);
-    const shown = await screen.locator("code").textContent();
-    assert.match(shown, /^did:key:z/);
-    await button("Copy").click();
-    await screen.getByText("Copied.").waitFor(wait);
-    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), shown, "the ID is on the clipboard");
+    await copyProfileId(page, screen, () => screen.getByText("Give it to somebody who wants to add you.").waitFor(wait));
+    step = "see the new number in the open Profile";
+    const number = screen.locator('[data-id="me.number.is"]');
+    assert.equal(await number.count(), 0);
+    console.log("Profile open");
+    await number.waitFor(wait);
+    console.log("Profile number", await number.innerText());
+    step = "correct a refused name in the same field";
+    await refusedName();
     step = "use People on a phone";
     await page.setViewportSize({ width: 390, height: 844 });
     await page.reload();
     await openPeople(await desktop());
-    await button(new RegExp(`^${other}`)).click();
-    await button("Message").waitFor(wait);
-    await button("Close").click();
-    await screen.waitFor({ state: "hidden", timeout: 60000 });
+    await contact().click();
+    await screen.locator('[data-id="person.chat"]').waitFor(wait);
+    await page.locator('section.window[data-target="people"] [data-action="close"]').click(wait);
+    await page.locator('section.window[data-target="people"]').waitFor({ state: "hidden", timeout: 60000 });
     step = "write to a contact";
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.reload();
     await openPeople(await desktop());
-    await button(new RegExp(`^${other}`)).click();
-    await button("Message").click();
-    const chat = await windowOf("chat-room");
-    assert.match(new URL(chat.url()).search, /[?&]conversation_id=/, "Chat opens with this contact's conversation");
-    await chat.getByText(other).first().waitFor(wait);
+    await contact().click();
+    await screen.locator('[data-id="person.chat"]').click();
+    const chat = await openScreen(await desktop(), "chat-room", { press: false, wait });
+    await chat.getByRole("heading", { name: other, exact: true }).waitFor(wait);
+    await chat.getByRole("status").filter({ hasText: /^Direct message$/ }).waitFor(wait);
+    await chat.getByRole("textbox", { name: "Message", exact: true }).waitFor(wait);
   }
   console.log(`PASS ${name} ${what}`);
 } catch (error) {

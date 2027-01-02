@@ -3,9 +3,11 @@ import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
 import vm from "node:vm";
+import { spoken } from "./words.mjs";
+import { agentReply } from "../capsules/home/browser/settings/agent-screen.js";
 import { LOCAL_RECOVERY_KIT_REFERENCE_SCHEMA, MAX_RECOVERY_KIT_FILE_BYTES, readRecoveryKitFile, recoveryKitKind, RECOVERY_KIT_SIZE_MESSAGE } from "../capsules/home/browser/recovery-kit-file.js";
 
-const source = readFileSync(new URL("../capsules/system/browser/system.js", import.meta.url), "utf8");
+const source = spoken(readFileSync(new URL("../capsules/home/browser/settings/system.js", import.meta.url), "utf8"));
 const controller = source.slice(
   source.indexOf("const RECOVERY_ROOT_CHECKED_SENTENCE"),
   source.indexOf("async function onRecoveryDownload("),
@@ -168,7 +170,7 @@ test("recovery text says agents stay on the Home where they were created", async
   assert.equal(on.refusal({ message: `request failed: 409 ${unreadable}` }), unreadable);
   const wrap = "This Home cannot open the key that wraps an agent's data, so a root-key change is refused.";
   assert.equal(on.refusal({ message: `request failed: 409 ${wrap}` }), wrap);
-  const rust = readFileSync(new URL("../elastos/crates/elastos-server/src/api/auth_gateway.rs", import.meta.url), "utf8");
+  const rust = spoken(readFileSync(new URL("../elastos/crates/elastos-server/src/api/auth_gateway.rs", import.meta.url), "utf8"));
   assert.equal(rust.includes(`const AGENTS_STAY_ON_THIS_HOME: &str = "${STAY}";`), true);
 });
 
@@ -250,7 +252,7 @@ test("an import says what happens to the account in use, and which kit to save f
   assert.equal(asked, "This kit belongs to another Home account (localhost://Users/ab). Recover that account with this passkey? The passkey will then open that account, and no longer the one you use now.");
   const first = "Save this account's Recovery Kit first. Without it you cannot come back to its files and Wallet.";
   assert.equal(page.refusal({ message: `request failed: 409 Conflict ${first}` }), first);
-  const rust = readFileSync(new URL("../elastos/crates/elastos-server/src/api/auth_gateway.rs", import.meta.url), "utf8");
+  const rust = spoken(readFileSync(new URL("../elastos/crates/elastos-server/src/api/auth_gateway.rs", import.meta.url), "utf8"));
   assert.equal(rust.includes(`const SAVE_THIS_KIT_FIRST: &str = "${first}";`), true);
 });
 
@@ -391,7 +393,7 @@ test("a Profile that did not come back is told as that, and not as a first setup
 const LATER = "A later version of Home made this Recovery Kit, and this version cannot check its keys safely. Update Home first.";
 
 test("a kit that only a later version can check is refused with that reason", async () => {
-  const note = readFileSync(new URL("../elastos/crates/elastos-server/src/api/recovery_note.rs", import.meta.url), "utf8");
+  const note = spoken(readFileSync(new URL("../elastos/crates/elastos-server/src/api/recovery_note.rs", import.meta.url), "utf8"));
   assert.ok(note.includes(`"${LATER}"`));
   assert.equal(recoveryPage(false).refusal({ message: `request failed: 422 ${LATER}` }), LATER);
   assert.equal(recoveryPage(false).refusal({ message: "request failed: 403 invalid full recovery bundle password or ciphertext" }),
@@ -611,6 +613,7 @@ test("import and Create Recovery Kit show the refusal, not a raw request failed"
     source.indexOf("async function onRecoveryDownload("),
     source.indexOf("function recoveryImportIsComplete"),
   );
+  context.agentReply = agentReply;
   vm.runInContext(`${readerSource}\n${noteSource}\n${flow}`, context);
   await context.onRecoveryDownload();
   assert.equal(note.textContent, kit);
@@ -723,6 +726,7 @@ test("each named agent refusal is shown as the server said it", async () => {
     source.indexOf("async function onRecoveryDownload("),
     source.indexOf("function recoveryImportIsComplete"),
   );
+  context.agentReply = agentReply;
   vm.runInContext(`${readerSource}\n${noteSource}\n${flow}`, context);
   assert.equal(readerSource.includes("function publicSystemError("), true);
   assert.equal(context.publicSystemError === undefined, false);
@@ -805,6 +809,18 @@ test("a kit without every Wallet key is out of date in System", () => {
   assert.equal(both.note, "Save a new kit that includes your Profile.");
 });
 
+test("after an update System asks once for a new kit, and says why", () => {
+  const asks = ["download_recovery_kit_with_wallet_keys", "name_wallet_keys_of_recovery_kit"];
+  const shown = render({ ...ready, root_encrypted: true, required_actions: asks });
+  assert.deepEqual([shown.status, shown.note, shown.button, shown.disabled], ["Save a new kit",
+    "Save a new Recovery Kit once. From now on Home knows which addresses a kit holds.", "Save complete Recovery Kit", false]);
+  // What a kit lacks comes first.
+  const profile = render({ ...ready, required_actions: ["download_recovery_kit_with_profile", ...asks] });
+  assert.deepEqual([profile.status, profile.note], ["Profile needs backup", "Save a new kit that includes your Profile."]);
+  const part = render({ ...ready, required_actions: ["download_complete_recovery_kit", ...asks] });
+  assert.equal(part.status, "Kit is out of date");
+});
+
 test("System does not call a kit ready when Home cannot read its Wallet keys", () => {
   const shown = render({ ...ready, root_encrypted: true, required_actions: ["check_wallet_keys"] });
   assert.equal(shown.status, "Needs attention");
@@ -840,7 +856,10 @@ function saveFlow(answer) {
     clearRecoveryPending() {}, shellHeaders: () => ({}), recoveryDownloadPassword: () => "",
     recoveryPasswordRepeat: { value: "" }, recoveryPasswordProblem: () => "", clearRecoveryPassword() {},
     readText: value => typeof value === "string" ? value.trim() : "",
-    setRecoveryButton: (label, disabled) => { Object.assign(button, { textContent: label, disabled: disabled || context.recoveryExportBusy }); },
+    setRecoveryButton: (label, disabled, agreed = {}) => {
+      Object.assign(button, { textContent: label, disabled: disabled || context.recoveryExportBusy });
+      context.setRecoveryButton.agreed = agreed;
+    },
     showRecoveryStatus: text => { shown.status = text; },
     showRecoveryNote: text => { shown.note = text; },
     recoveryNoteNode: { get textContent() { return shown.note; } },
@@ -918,7 +937,8 @@ test("only the button that says so makes a Profile or leaves a part out", async 
     const status = context.fetchJson;
     context.fetchJson = async (...asked) => ({ ...await status(...asked), local_archive_export_available: true });
     vm.runInContext(real, context);
-    context.setRecoveryButton(label, false);
+    // What a button agrees to goes with it and not with its words, which are in the person's language.
+    context.setRecoveryButton(label, false, { creates: label.startsWith("Create Profile"), leavesOut: label.endsWith("without contacts") ? ["contacts"] : [] });
     assert.deepEqual([button.textContent, saveLocal.textContent], [label, local]);
     await context.onRecoveryDownload(options);
     const sent = shown.sent[0], approved = shown.approvals[0];
@@ -934,7 +954,7 @@ test("a first kit that cannot have a part asks again with a button that still na
     return { included: { people_identity: true, left_out: body.leave_out } };
   });
   Object.assign(context, { recoveryProfileRequired: true, recoveryProfileName: { value: "Alex" } });
-  button.textContent = "Create Profile and save kit";
+  context.setRecoveryButton("Create Profile and save kit", false, { creates: true });
   assert.equal(await context.onRecoveryDownload(), false);
   assert.equal(button.textContent, "Create Profile and save kit without contacts");
   assert.equal(await context.onRecoveryDownload(), true);
@@ -1001,7 +1021,7 @@ test("a locked kit asks for its password before the passkey, also when the quest
 
 test("System shows Home's own sentence, and its own words for everything else", () => {
   const note = { hidden: true, textContent: "", dataset: {} };
-  const context = vm.createContext({ recoveryNoteNode: note });
+  const context = vm.createContext({ recoveryNoteNode: note, agentReply });
   vm.runInContext([
     recoverySource,
     source.slice(source.indexOf("function readText(value) {"), source.indexOf("const HOSTED_KEY_CHECK_PENDING")),

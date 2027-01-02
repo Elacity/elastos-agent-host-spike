@@ -28,6 +28,6 @@ pub(crate) use gateway_wallet_connectors::{
     ensure_wallet_connector_configured, ensure_wallet_connector_configured_async,
 };
 pub(in crate::api::gateway) use gateway_wallet_prices::*;
-use gateway_wallet_review::*;
+pub(in crate::api::gateway) use gateway_wallet_review::*;
 pub(in crate::api::gateway) use gateway_wallet_send::*;
 pub(in crate::api::gateway) use gateway_wallet_view::*;

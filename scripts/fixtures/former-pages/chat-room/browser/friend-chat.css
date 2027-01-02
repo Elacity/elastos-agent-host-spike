@@ -1,0 +1,706 @@
+/* Chat between friends: what friend-chat.js puts into the rows that Chat
+   draws, and its own search, tray, menu and dialogs. */
+
+.friend-head-button,
+.friend-attach {
+  display: none;
+}
+
+body[data-friend-chat="open"] .friend-attach,
+body:is([data-friend-chat="open"], [data-friend-chat="read"]) .friend-head-button {
+  display: grid;
+}
+
+.friend-head-button svg,
+.friend-more svg,
+.friend-file svg,
+.friend-chip svg {
+  width: 20px;
+  height: 20px;
+  fill: none;
+  stroke: currentColor;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-width: 1.8;
+}
+
+#friend-search-toggle {
+  margin-inline-start: auto;
+}
+
+#friend-quiet-toggle.on {
+  color: var(--accent-deep);
+}
+
+#friend-quiet-toggle.on svg {
+  fill: currentColor;
+}
+
+/* A message */
+.message.friend-message {
+  position: relative;
+  max-width: min(78%, 26rem);
+  padding: 0.45rem 0.8rem 0.4rem;
+}
+
+.message.friend-message.self-message {
+  background: color-mix(in srgb, var(--el-accent) 26%, var(--el-surface-raised));
+}
+
+/* Home says it with ticks. Chat's own words stay where Home gave up. */
+.friend-settled > .message-meta,
+.friend-settled > [data-direct-action] {
+  display: none;
+}
+
+.message-body.friend-wordless {
+  display: none;
+}
+
+.friend-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.35rem;
+  min-height: 1.1rem;
+  margin-top: 0.1rem;
+  color: var(--muted);
+  font-size: 0.7rem;
+  line-height: 1.2;
+}
+
+.friend-foot span {
+  margin-inline-end: auto;
+}
+
+/* Weak on purpose: every button below says what it needs. */
+:where(button.friend-plain) {
+  min-height: 0;
+  padding: 0;
+  background: transparent;
+  color: inherit;
+  font-weight: inherit;
+  text-align: start;
+}
+
+.friend-ticks {
+  position: relative;
+  display: grid;
+  width: 1.15rem;
+  height: 0.8rem;
+  place-items: center;
+}
+
+/* A finger needs more room than the ticks take. */
+.friend-ticks::after {
+  position: absolute;
+  inset: -0.7rem -0.6rem;
+  content: "";
+}
+
+.friend-ticks svg {
+  width: 17px;
+  height: 11px;
+  fill: none;
+  stroke: currentColor;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-width: 1.7;
+}
+
+.friend-ticks[data-ticks="two"] {
+  color: var(--accent-deep);
+}
+
+.friend-more {
+  position: absolute;
+  top: 50%;
+  display: grid;
+  width: 2rem;
+  height: 2rem;
+  place-items: center;
+  border-radius: 999px;
+  color: var(--muted);
+  opacity: 0;
+  transform: translateY(-50%);
+}
+
+.friend-message .friend-more {
+  inset-inline-start: calc(100% + 0.15rem);
+}
+
+.friend-message.self-message .friend-more {
+  inset-inline-end: calc(100% + 0.15rem);
+  inset-inline-start: auto;
+}
+
+.friend-more svg {
+  stroke-width: 3.4;
+}
+
+.friend-message:hover .friend-more,
+.friend-more:focus-visible,
+.friend-more[aria-expanded="true"] {
+  opacity: 1;
+}
+
+.friend-more:hover {
+  background: var(--el-inset);
+  color: var(--ink);
+}
+
+@media (hover: none) {
+  .friend-more {
+    opacity: 0.75;
+  }
+}
+
+.friend-message.friend-found {
+  animation: friend-found 1.6s ease-out;
+}
+
+@keyframes friend-found {
+  0%, 45% { box-shadow: 0 0 0 3px var(--accent); }
+  100% { box-shadow: 0 0 0 3px transparent; }
+}
+
+.friend-unread-line {
+  color: var(--accent-deep);
+}
+
+.friend-unread-line::before,
+.friend-unread-line::after {
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+}
+
+/* The message that another one answers */
+.friend-quote {
+  display: grid;
+  width: 100%;
+  margin: 0.1rem 0 0.35rem;
+  padding: 0.35rem 0.6rem;
+  border-inline-start: 3px solid var(--accent);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--ink) 7%, transparent);
+  font-size: 0.8rem;
+  line-height: 1.35;
+}
+
+.friend-quote:disabled {
+  opacity: 0.75;
+}
+
+.friend-quote b,
+.friend-answer b {
+  color: var(--accent-deep);
+  font-size: 0.76rem;
+  font-weight: 650;
+}
+
+.friend-quote span,
+.friend-answer span {
+  overflow: hidden;
+  color: var(--muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Photos and files. A photo keeps its place while it loads. */
+.friend-photo {
+  display: grid;
+  width: 17rem;
+  max-width: 100%;
+  height: 11.5rem;
+  margin: 0.05rem 0 0.35rem;
+  overflow: hidden;
+  place-items: center;
+  border-radius: 0.8rem;
+  background: var(--el-inset);
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+
+.friend-message:has(> .friend-photo) {
+  padding-right: 0.35rem;
+  padding-left: 0.35rem;
+  padding-top: 0.35rem;
+}
+
+.friend-message:has(> .friend-photo) > :is(.message-body, .friend-foot) {
+  padding: 0 0.5rem;
+}
+
+.friend-photo img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.friend-file {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  width: 17rem;
+  max-width: 100%;
+  align-items: center;
+  column-gap: 0.65rem;
+  margin: 0.1rem 0 0.35rem;
+  padding: 0.55rem 0.7rem;
+  border-radius: 0.7rem;
+  background: color-mix(in srgb, var(--ink) 7%, transparent);
+}
+
+.friend-file svg {
+  grid-row: 1 / span 2;
+  width: 26px;
+  height: 26px;
+}
+
+.friend-file bdi,
+.friend-chip bdi {
+  overflow: hidden;
+  font-size: 0.86rem;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.friend-file small,
+.friend-chip small {
+  color: var(--muted);
+  font-size: 0.74rem;
+}
+
+/* The count in the list takes the place of the dot. */
+.friend-counted > .conversation-unread-dot {
+  display: none;
+}
+
+.friend-counted .conversation-choice-copy {
+  padding-inline-end: 1.6rem;
+}
+
+.friend-count {
+  position: absolute;
+  top: 50%;
+  inset-inline-end: 0.6rem;
+  display: grid;
+  min-width: 1.2rem;
+  height: 1.2rem;
+  place-items: center;
+  transform: translateY(-50%);
+  padding: 0 0.35rem;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-size: 0.7rem;
+  font-weight: 700;
+}
+
+/* What goes with the next message */
+.friend-note {
+  flex: 0 0 auto;
+  padding: 0.4rem 1rem;
+  color: var(--muted);
+  font-size: 0.82rem;
+}
+
+.friend-note.error {
+  color: var(--danger);
+}
+
+.friend-tray {
+  display: grid;
+  flex: 0 0 auto;
+  gap: 0.5rem;
+  padding: 0.6rem 0.9rem 0.2rem;
+  border-top: 1px solid color-mix(in srgb, var(--line) 70%, transparent);
+  background: color-mix(in srgb, var(--el-surface-raised) 92%, transparent);
+}
+
+.friend-tray:not([hidden]) + .composer {
+  border-top: 0;
+}
+
+.friend-answer {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  padding-block: 0.3rem; padding-inline: 0.7rem 0.3rem;
+  border-inline-start: 3px solid var(--accent);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--ink) 6%, transparent);
+}
+
+.friend-answer > div {
+  display: grid;
+  min-width: 0;
+  flex: 1 1 auto;
+  font-size: 0.82rem;
+}
+
+.friend-chosen {
+  display: flex;
+  gap: 0.5rem;
+  overflow-x: auto;
+}
+
+.friend-chip {
+  display: flex;
+  width: 13rem;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 0.55rem;
+  padding: 0.35rem;
+  border-radius: 0.7rem;
+  background: var(--el-inset);
+}
+
+.friend-chip img,
+.friend-chip > svg {
+  width: 2.6rem;
+  height: 2.6rem;
+  flex: 0 0 auto;
+  border-radius: 0.5rem;
+  object-fit: cover;
+}
+
+.friend-chip > svg {
+  padding: 0.5rem;
+}
+
+.friend-chip > div {
+  display: grid;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.friend-drop {
+  display: grid;
+  width: 1.9rem;
+  height: 1.9rem;
+  flex: 0 0 auto;
+  place-items: center;
+  border-radius: 999px;
+  color: var(--muted);
+  font-size: 1.15rem;
+}
+
+.friend-drop:hover {
+  background: color-mix(in srgb, var(--ink) 10%, transparent);
+  color: var(--ink);
+}
+
+#composer-form[data-friend-sending] .composer-send {
+  opacity: 0.55;
+}
+
+.conversation-surface {
+  position: relative;
+}
+
+.conversation-surface[data-friend-drop]::after {
+  position: absolute;
+  z-index: 30;
+  display: grid;
+  place-items: center;
+  border: 2px dashed var(--accent);
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--bg) 82%, transparent);
+  content: attr(data-friend-drop);
+  font-size: 1.05rem;
+  font-weight: 650;
+  inset: 10px;
+  pointer-events: none;
+}
+
+/* Searching one chat */
+.friend-search {
+  display: flex;
+  min-height: 0;
+  flex: 0 1 auto;
+  flex-direction: column;
+  gap: 0.4rem;
+  padding: 0.6rem 0.9rem;
+  border-bottom: 1px solid color-mix(in srgb, var(--line) 70%, transparent);
+  background: color-mix(in srgb, var(--el-surface-raised) 92%, transparent);
+}
+
+.friend-search:has(#friend-search-list:not(:empty)) {
+  flex: 1 1 auto;
+}
+
+.friend-search:has(#friend-search-list:not(:empty)) ~ .messages {
+  display: none;
+}
+
+#friend-search-field {
+  width: 100%;
+  min-height: 2.4rem;
+  padding: 0.45rem 1rem;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--el-inset);
+  color: var(--ink);
+  font-size: 0.92rem;
+}
+
+#friend-search-count {
+  padding: 0 0.4rem;
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+
+#friend-search-count:empty,
+#friend-search-list:empty {
+  display: none;
+}
+
+#friend-search-list {
+  display: flex;
+  min-height: 0;
+  flex-direction: column;
+  gap: 0.3rem;
+  margin: 0;
+  padding: 0;
+  overflow: auto;
+  list-style: none;
+}
+
+.friend-hit {
+  display: grid;
+  width: 100%;
+  gap: 0.15rem;
+  padding: 0.55rem 0.7rem;
+  border-radius: 0.7rem;
+  font-size: 0.88rem;
+  line-height: 1.4;
+}
+
+.friend-hit:hover,
+.friend-hit:focus-visible {
+  background: var(--el-inset);
+}
+
+.friend-hit > div {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.6rem;
+}
+
+.friend-hit b {
+  font-size: 0.8rem;
+}
+
+.friend-hit time {
+  color: var(--muted);
+  font-size: 0.72rem;
+}
+
+.friend-hit > span {
+  overflow-wrap: anywhere;
+}
+
+.friend-hit mark {
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--accent) 45%, transparent);
+  color: inherit;
+}
+
+/* Menu, dialog and photo */
+.friend-menu {
+  position: fixed;
+  z-index: 60;
+  display: grid;
+  min-width: 13rem;
+  max-width: calc(100vw - 16px);
+  padding: 0.35rem;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--el-surface-raised);
+  box-shadow: var(--el-shadow-3);
+}
+
+.friend-menu-item {
+  min-height: 2.5rem;
+  padding: 0 0.8rem;
+  border-radius: 8px;
+  font-size: 0.9rem;
+}
+
+.friend-menu-item:hover,
+.friend-menu-item:focus-visible {
+  background: var(--el-inset);
+  outline: none;
+}
+
+.friend-menu-item.danger {
+  color: var(--danger);
+}
+
+.friend-dialog {
+  width: min(25rem, calc(100vw - 2rem));
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--el-surface-raised);
+  color: var(--ink);
+  box-shadow: var(--el-shadow-3);
+}
+
+.friend-dialog::backdrop,
+.friend-viewer::backdrop {
+  background: color-mix(in srgb, var(--el-bg) 78%, transparent);
+}
+
+.friend-dialog-box {
+  display: grid;
+  gap: 0.8rem;
+  padding: 1.25rem;
+}
+
+.friend-dialog-box h2 {
+  font-size: 1.05rem;
+}
+
+.friend-dialog-box p {
+  color: var(--muted);
+  font-size: 0.9rem;
+  line-height: 1.5;
+}
+
+.friend-dialog-box p.error {
+  padding: 0;
+  color: var(--danger);
+}
+
+.friend-dialog-box p.error:empty {
+  display: none;
+}
+
+.friend-dialog-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 0.5rem;
+}
+
+.friend-danger {
+  min-height: 2.35rem;
+  padding: 0 0.9rem;
+  border-radius: 8px;
+  background: var(--danger);
+  color: var(--bg);
+  font-weight: 650;
+}
+
+.friend-times {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.7rem;
+}
+
+.friend-time {
+  display: grid;
+  gap: 0.3rem;
+  color: var(--muted);
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+
+.friend-time input {
+  min-height: 2.6rem;
+  padding: 0 0.8rem;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--el-inset);
+  color: var(--ink);
+  font-size: 1rem;
+}
+
+.friend-viewer {
+  width: min(64rem, calc(100vw - 2rem));
+  max-height: calc(100vh - 2rem);
+  padding: 0;
+  overflow: hidden;
+  border: 0;
+  border-radius: 14px;
+  background: var(--el-surface-raised);
+  color: var(--ink);
+}
+
+.friend-viewer img {
+  display: block;
+  width: 100%;
+  max-height: calc(100vh - 6.5rem);
+  background: var(--el-bg);
+  object-fit: contain;
+}
+
+.friend-viewer-bar {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0.6rem 0.8rem;
+}
+
+.friend-viewer-bar span {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  font-size: 0.86rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+:root[data-el-form-factor="phone"] :is(.friend-head-button, .friend-attach) {
+  width: 44px;
+  height: 44px;
+}
+
+:root[data-el-form-factor="phone"] :is(#friend-search-field, .friend-time input) {
+  min-height: 44px;
+  font-size: 1rem;
+}
+
+:root[data-el-form-factor="phone"] .friend-menu-item {
+  min-height: 46px;
+}
+
+:root[data-el-form-factor="phone"] .friend-drop {
+  width: 2.5rem;
+  height: 2.5rem;
+}
+
+/* Where the list is only a strip of faces, the count sits at the face's edge. */
+@media (max-width: 760px) {
+  .friend-count {
+    top: 0.1rem;
+    inset-inline-end: 0.1rem;
+    border: 2px solid var(--sidebar-bg);
+    height: 1.35rem;
+    transform: none;
+  }
+
+  .friend-counted .conversation-choice-copy {
+    padding-inline-end: 0;
+  }
+}
+
+@media (max-width: 640px) {
+  .message.friend-message {
+    max-width: calc(100% - 2.4rem);
+  }
+
+  .friend-photo,
+  .friend-file {
+    width: 15.5rem;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .friend-message.friend-found {
+    outline: 2px solid var(--accent);
+    animation: none;
+  }
+}

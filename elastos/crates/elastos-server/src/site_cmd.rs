@@ -287,8 +287,8 @@ fn ensure_site_root() -> anyhow::Result<()> {
 fn validate_site_path(site_path: &Path) -> anyhow::Result<()> {
     if !site_path.exists() {
         anyhow::bail!(
-            "site not staged at {}. Run: elastos site stage <dir>",
-            site_path.display()
+            say!("cli.site_not_staged_at_site_path_run_elastos_site"),
+            site_path = site_path.display()
         );
     }
 
@@ -318,45 +318,54 @@ fn stage_site(source: &Path) -> anyhow::Result<()> {
     let dest = site_root_dir();
     atomic_copy_dir(source, &dest)?;
 
-    println!("Staged MyWebSite");
-    println!("  Local root: {}", MY_WEBSITE_URI);
-    println!("  Path:       {}", dest.display());
-    println!("  Serve:      elastos site serve");
+    tell!("cli.staged_mywebsite");
+    tell!(
+        "cli.local_root_my_website_uri",
+        my_website_uri = MY_WEBSITE_URI
+    );
+    tell!("cli.path_dest", dest = dest.display());
+    tell!("cli.serve_elastos_site_serve");
     Ok(())
 }
 
 fn print_site_path() -> anyhow::Result<()> {
     let path = site_root_dir();
-    println!("Site root:  {}", MY_WEBSITE_URI);
-    println!("Path:       {}", path.display());
+    tell!(
+        "cli.site_root_my_website_uri",
+        my_website_uri = MY_WEBSITE_URI
+    );
+    tell!("cli.path_path", path = path.display());
     if !path.exists() {
-        println!("Staged:     no");
-        println!("Hint:       elastos site stage <dir>");
+        tell!("cli.staged_no");
+        tell!("cli.hint_elastos_site_stage");
         return Ok(());
     }
     if !path.join("index.html").exists() {
-        println!("Staged:     incomplete (missing index.html)");
-        println!("Hint:       elastos site stage <dir>");
+        tell!("cli.staged_incomplete_missing_index_html");
+        tell!("cli.hint_elastos_site_stage");
         return Ok(());
     }
-    println!("Staged:     yes");
+    tell!("cli.staged_yes");
     if let Some(head) = load_site_head(MY_WEBSITE_URI)? {
-        println!("Active:     yes");
+        tell!("cli.active_yes");
         if let Some(channel_name) = head.payload.channel_name.as_deref() {
-            println!("Channel:    {}", channel_name);
+            tell!("cli.channel_channel_name", channel_name = channel_name);
         }
         if let Some(release_name) = head.payload.release_name.as_deref() {
-            println!("Release:    {}", release_name);
+            tell!("cli.release_release_name", release_name = release_name);
         }
         if let Some(bundle_cid) = head.payload.bundle_cid.as_deref() {
-            println!("CID:        {}", bundle_cid);
+            tell!("cli.cid_bundle_cid", bundle_cid = bundle_cid);
         }
-        println!("Digest:     {}", head.payload.content_digest);
-        println!("Signer:     {}", head.signer_did);
+        tell!(
+            "cli.digest_content_digest",
+            content_digest = head.payload.content_digest
+        );
+        tell!("cli.signer_signer_did_2", signer_did = head.signer_did);
         let history = load_site_history(MY_WEBSITE_URI)?;
-        println!("History:    {} activations", history.len());
+        tell!("cli.history_history_activations", history = history.len());
     } else {
-        println!("Active:     no");
+        tell!("cli.active_no");
     }
     Ok(())
 }
@@ -405,14 +414,23 @@ async fn publish_site(target: Option<&str>, release: Option<&str>) -> anyhow::Re
         published = Some((record, release_path));
     }
 
-    println!("Published site");
-    println!("  Target: {}", target);
-    println!("  CID:    {}", bundle_cid);
-    println!("  URI:    elastos://{}", bundle_cid);
-    println!("  Digest: sha256:{}", digest.digest_hex);
+    tell!("cli.published_site");
+    tell!("cli.target_target", target = target);
+    tell!("cli.cid_bundle_cid_2", bundle_cid = bundle_cid);
+    tell!("cli.uri_elastos_bundle_cid", bundle_cid = bundle_cid);
+    tell!(
+        "cli.digest_sha256_digest_hex",
+        digest_hex = digest.digest_hex
+    );
     if let Some((record, release_path)) = published {
-        println!("  Release: {}", record.release_name);
-        println!("  State:   {}", release_path.display());
+        tell!(
+            "cli.release_release_name_2",
+            release_name = record.release_name
+        );
+        tell!(
+            "cli.state_release_path",
+            release_path = release_path.display()
+        );
     }
     Ok(())
 }
@@ -424,7 +442,7 @@ async fn activate_site(
 ) -> anyhow::Result<()> {
     let target = resolve_site_target_uri(target)?;
     if release.is_some() && channel.is_some() {
-        anyhow::bail!("choose either --release or --channel, not both");
+        anyhow::bail!(say!("cli.choose_either_release_or_channel_not_both"));
     }
 
     let payload = if let Some(channel_name) = channel {
@@ -472,20 +490,23 @@ async fn activate_site(
     let envelope = write_site_head(&target, payload)?;
     let head_path = edge_site_head_path(&default_data_dir(), &target);
 
-    println!("Activated site");
-    println!("  Target: {}", target);
+    tell!("cli.activated_site");
+    tell!("cli.target_target", target = target);
     if let Some(channel_name) = envelope.payload.channel_name.as_deref() {
-        println!("  Channel: {}", channel_name);
+        tell!("cli.channel_channel_name_2", channel_name = channel_name);
     }
     if let Some(release_name) = envelope.payload.release_name.as_deref() {
-        println!("  Release: {}", release_name);
+        tell!("cli.release_release_name_2", release_name = release_name);
     }
     if let Some(bundle_cid) = envelope.payload.bundle_cid.as_deref() {
-        println!("  CID:    {}", bundle_cid);
+        tell!("cli.cid_bundle_cid_2", bundle_cid = bundle_cid);
     }
-    println!("  Digest: {}", envelope.payload.content_digest);
-    println!("  Signer: {}", envelope.signer_did);
-    println!("  State:  {}", head_path.display());
+    tell!(
+        "cli.digest_content_digest_2",
+        content_digest = envelope.payload.content_digest
+    );
+    tell!("cli.signer_signer_did_3", signer_did = envelope.signer_did);
+    tell!("cli.state_head_path", head_path = head_path.display());
     Ok(())
 }
 
@@ -513,12 +534,12 @@ fn print_site_channels(target: Option<&str>, json: bool) -> anyhow::Result<()> {
     }
 
     if rows.is_empty() {
-        println!("No site release channels for {}", target);
+        tell!("cli.no_site_release_channels_for_target", target = target);
         return Ok(());
     }
 
-    println!("Site release channels");
-    println!("  Target: {}", target);
+    tell!("cli.site_release_channels");
+    tell!("cli.target_target", target = target);
     for row in rows {
         let marker = if row.active { "*" } else { " " };
         println!(
@@ -552,12 +573,12 @@ fn print_site_releases(target: Option<&str>, json: bool) -> anyhow::Result<()> {
     }
 
     if rows.is_empty() {
-        println!("No named site releases for {}", target);
+        tell!("cli.no_named_site_releases_for_target", target = target);
         return Ok(());
     }
 
-    println!("Named site releases");
-    println!("  Target: {}", target);
+    tell!("cli.named_site_releases");
+    tell!("cli.target_target", target = target);
     for row in rows {
         let marker = if row.active { "*" } else { " " };
         println!(
@@ -594,12 +615,12 @@ fn print_site_history(target: Option<&str>, json: bool) -> anyhow::Result<()> {
     }
 
     if rows.is_empty() {
-        println!("No site activation history for {}", target);
+        tell!("cli.no_site_activation_history_for_target", target = target);
         return Ok(());
     }
 
-    println!("Site activation history");
-    println!("  Target: {}", target);
+    tell!("cli.site_activation_history");
+    tell!("cli.target_target", target = target);
     for row in rows {
         let marker = if row.current { "*" } else { " " };
         println!(
@@ -634,19 +655,22 @@ fn rollback_site(revision: Option<&str>, target: Option<&str>) -> anyhow::Result
         activated_at: current_unix_millis()?,
     };
     let envelope = write_site_head(&target, payload)?;
-    println!("Rolled back site");
-    println!("  Target: {}", target);
+    tell!("cli.rolled_back_site");
+    tell!("cli.target_target", target = target);
     if let Some(channel_name) = envelope.payload.channel_name.as_deref() {
-        println!("  Channel: {}", channel_name);
+        tell!("cli.channel_channel_name_2", channel_name = channel_name);
     }
     if let Some(release_name) = envelope.payload.release_name.as_deref() {
-        println!("  Release: {}", release_name);
+        tell!("cli.release_release_name_2", release_name = release_name);
     }
     if let Some(bundle_cid) = envelope.payload.bundle_cid.as_deref() {
-        println!("  CID:    {}", bundle_cid);
+        tell!("cli.cid_bundle_cid_2", bundle_cid = bundle_cid);
     }
-    println!("  Digest: {}", envelope.payload.content_digest);
-    println!("  Signer: {}", envelope.signer_did);
+    tell!(
+        "cli.digest_content_digest_2",
+        content_digest = envelope.payload.content_digest
+    );
+    tell!("cli.signer_signer_did_3", signer_did = envelope.signer_did);
     Ok(())
 }
 
@@ -694,10 +718,13 @@ fn bind_domain(domain: &str, target: Option<&str>) -> anyhow::Result<()> {
     };
     durable_file::replace(&binding_path, &serde_json::to_vec_pretty(&binding)?, None)?;
 
-    println!("Bound public domain");
-    println!("  Domain: {}", domain);
-    println!("  Target: {}", target);
-    println!("  State:  {}", binding_path.display());
+    tell!("cli.bound_public_domain");
+    tell!("cli.domain_domain", domain = domain);
+    tell!("cli.target_target", target = target);
+    tell!(
+        "cli.state_binding_path",
+        binding_path = binding_path.display()
+    );
     Ok(())
 }
 
@@ -715,12 +742,21 @@ fn promote_site_release(channel: &str, release: &str, target: Option<&str>) -> a
     };
     let channel_path = write_site_channel(&target, &record)?;
 
-    println!("Promoted site release");
-    println!("  Target:  {}", target);
-    println!("  Channel: {}", record.channel_name);
-    println!("  Release: {}", record.release_name);
-    println!("  CID:     {}", record.bundle_cid);
-    println!("  State:   {}", channel_path.display());
+    tell!("cli.promoted_site_release");
+    tell!("cli.target_target_2", target = target);
+    tell!(
+        "cli.channel_channel_name_2",
+        channel_name = record.channel_name
+    );
+    tell!(
+        "cli.release_release_name_2",
+        release_name = record.release_name
+    );
+    tell!("cli.cid_bundle_cid_3", bundle_cid = record.bundle_cid);
+    tell!(
+        "cli.state_channel_path",
+        channel_path = channel_path.display()
+    );
     Ok(())
 }
 
@@ -734,8 +770,8 @@ fn load_site_head(target: &str) -> anyhow::Result<Option<SiteHeadEnvelope>> {
     };
     let head = read().with_context(|| {
         format!(
-            "the file that names the published version is not readable: {}. Write it again with: elastos site activate",
-            head_path.display()
+            say!("cli.the_file_that_names_the_published_version_is"),
+            head_path = head_path.display()
         )
     })?;
     Ok(Some(head))
@@ -756,8 +792,9 @@ fn load_site_release(target: &str, release_name: &str) -> anyhow::Result<SiteRel
     let release_path = publisher_site_release_path(&default_data_dir(), target, &release_name);
     let bytes = fs::read(&release_path).with_context(|| {
         format!(
-            "named site release '{}' not found for {}. Publish it first with: elastos site publish --release {}",
-            release_name, target, release_name
+            say!("cli.named_site_release_release_name_not_found_for"),
+            release_name = release_name,
+            target = target
         )
     })?;
     let release: SiteReleaseRecord = serde_json::from_slice(&bytes)?;
@@ -807,8 +844,9 @@ fn load_site_channel(target: &str, channel_name: &str) -> anyhow::Result<SiteRel
     let channel_path = edge_release_channel_path(&default_data_dir(), target, &channel_name);
     let bytes = fs::read(&channel_path).with_context(|| {
         format!(
-            "site release channel '{}' not found for {}. Promote one first with: elastos site promote {} <release>",
-            channel_name, target, channel_name
+            say!("cli.site_release_channel_channel_name_not_found"),
+            channel_name = channel_name,
+            target = target
         )
     })?;
     let channel: SiteReleaseChannelRecord = serde_json::from_slice(&bytes)?;
@@ -859,6 +897,7 @@ fn load_site_history(target: &str) -> anyhow::Result<Vec<SiteHeadEnvelope>> {
 
 fn write_site_head(target: &str, payload: SiteHeadPayload) -> anyhow::Result<SiteHeadEnvelope> {
     let canonical = serde_json::to_string(&serde_json::to_value(&payload)?)?;
+    crate::security_cmd::ask_for_signing_keys_here();
     let signing_key = load_or_create_share_key()?;
     let (signature, signer_did) =
         domain_separated_sign(&signing_key, SITE_HEAD_DOMAIN, canonical.as_bytes());
@@ -1104,21 +1143,27 @@ async fn serve_site_impl(
         suffix_path(open_subpath)?
     );
 
-    println!("Serving MyWebSite");
-    println!("  Local root:   {}", MY_WEBSITE_URI);
-    println!("  Path:         {}", site_path.display());
-    println!("  Gateway mode: {}", mode);
-    println!("  Local URL:    {}", local_url);
+    tell!("cli.serving_mywebsite");
+    tell!(
+        "cli.local_root_my_website_uri_2",
+        my_website_uri = MY_WEBSITE_URI
+    );
+    tell!("cli.path_site_path", site_path = site_path.display());
+    tell!("cli.gateway_mode_mode", mode = mode);
+    tell!("cli.local_url_local_url", local_url = local_url);
 
     if mode == "local" {
         if let Some(domain) = domain {
-            println!("  Domain hint:  {}", format_domain_hint(domain));
+            tell!(
+                "cli.domain_hint_domain",
+                domain = format_domain_hint(domain)
+            );
         }
         if browser {
             crate::open_browser(&local_url);
         }
         println!();
-        println!("Site is live. Press Ctrl+C to stop.");
+        tell!("cli.site_is_live_press_ctrl_c_to_stop");
         wait_for_stop_signal().await?;
         let _ = site.shutdown().await;
         return Ok(());
@@ -1127,8 +1172,8 @@ async fn serve_site_impl(
     if mode != "ephemeral" {
         let _ = site.shutdown().await;
         anyhow::bail!(
-            "unsupported site mode '{}'. Expected: local, ephemeral",
-            mode
+            say!("cli.unsupported_site_mode_mode_expected_local"),
+            mode = mode
         );
     }
 
@@ -1136,14 +1181,14 @@ async fn serve_site_impl(
     let tunnel = get_tunnel_bridge().await?;
     let public_url = start_public_tunnel(&tunnel, &target, public_timeout).await?;
     let public_url = format!("{}{}", public_url, suffix_path(open_subpath)?);
-    println!("  Public URL:   {}", public_url);
+    tell!("cli.public_url_public_url_2", public_url = public_url);
 
     if browser {
         crate::open_browser(&public_url);
     }
 
     println!();
-    println!("Site is live. Press Ctrl+C to stop.");
+    tell!("cli.site_is_live_press_ctrl_c_to_stop");
     wait_for_stop_signal().await?;
     let _ = tunnel.shutdown().await;
     let _ = site.shutdown().await;
@@ -1183,7 +1228,8 @@ pub(crate) fn missing_site_program(os: &str, name: &str, setup: &str) -> String 
         format!("{name} not found. Run:\n\n  elastos setup --with {setup}")
     } else {
         format!(
-            "{name} is there for Linux only, so this command does not work on this computer. Run it on a Linux computer."
+            say!("cli.name_is_there_for_linux_only_so_this_command"),
+            name = name
         )
     }
 }
@@ -1218,7 +1264,7 @@ async fn get_site_bridge(site_path: &Path) -> anyhow::Result<SiteBridge> {
     };
     let bridge = ProviderBridge::spawn_site(&binary, config)
         .await
-        .map_err(|e| anyhow::anyhow!("Failed to spawn site-provider: {}", e))?;
+        .map_err(|e| anyhow::anyhow!(say!("cli.failed_to_spawn_site_provider_value"), value = e))?;
     Ok(SiteBridge { bridge })
 }
 
@@ -1226,7 +1272,9 @@ async fn get_tunnel_bridge() -> anyhow::Result<TunnelBridge> {
     let binary = get_tunnel_binary()?;
     let bridge = ProviderBridge::spawn_tunnel(&binary, BridgeProviderConfig::default())
         .await
-        .map_err(|e| anyhow::anyhow!("Failed to spawn tunnel-provider: {}", e))?;
+        .map_err(|e| {
+            anyhow::anyhow!(say!("cli.failed_to_spawn_tunnel_provider_value"), value = e)
+        })?;
     Ok(TunnelBridge { bridge })
 }
 
@@ -1307,8 +1355,13 @@ fn parse_tunnel_status_response(resp: serde_json::Value, op: &str) -> anyhow::Re
     }
 
     let data = resp.get("data").cloned().unwrap_or(serde_json::Value::Null);
-    serde_json::from_value(data)
-        .map_err(|e| anyhow::anyhow!("Invalid tunnel-provider {} response: {}", op, e))
+    serde_json::from_value(data).map_err(|e| {
+        anyhow::anyhow!(
+            say!("cli.invalid_tunnel_provider_op_response_value"),
+            op = op,
+            value = e
+        )
+    })
 }
 
 fn parse_site_status_response(resp: serde_json::Value, op: &str) -> anyhow::Result<SiteStatus> {
@@ -1327,8 +1380,13 @@ fn parse_site_status_response(resp: serde_json::Value, op: &str) -> anyhow::Resu
     }
 
     let data = resp.get("data").cloned().unwrap_or(serde_json::Value::Null);
-    serde_json::from_value(data)
-        .map_err(|e| anyhow::anyhow!("Invalid site-provider {} response: {}", op, e))
+    serde_json::from_value(data).map_err(|e| {
+        anyhow::anyhow!(
+            say!("cli.invalid_site_provider_op_response_value"),
+            op = op,
+            value = e
+        )
+    })
 }
 
 fn tunnel_status_detail(status: &TunnelStatus) -> String {

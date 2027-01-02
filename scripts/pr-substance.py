@@ -57,7 +57,9 @@ proc = subprocess.run(
         f"origin/{base_ref}...{head_sha}",
     ],
     capture_output=True,
-    text=True,
+    # A file of bytes that git takes for text (pixels for a test) stands in the diff as it is.
+    encoding="utf-8",
+    errors="replace",
     check=True,
 )
 files = parse_diff(proc.stdout)

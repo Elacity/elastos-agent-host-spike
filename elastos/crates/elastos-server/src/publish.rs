@@ -1,6 +1,7 @@
 use anyhow::Context;
 use elastos_common::localhost::{publisher_publish_state_path, publisher_root_path};
-use elastos_common::{CapsuleManifest, RequirementKind};
+use elastos_common::CapsuleManifest;
+use elastos_server::api::capsule_source;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -18,13 +19,10 @@ const HOME_PUBLISH_CAPSULES: &[&str] = &[
     "object-provider",
     "ipfs-provider",
     "home-cli",
-    "home-gui",
+    "home-desk",
     "home",
     "system",
-    "services",
     "people",
-    "wallet-metamask",
-    "wallet-unisat",
     "wallet-walletconnect",
     "wallet",
     "browser",
@@ -33,15 +31,27 @@ const HOME_PUBLISH_CAPSULES: &[&str] = &[
     "library",
     "marketplace",
     "archive-manager",
+    "file-viewer",
+    "media-viewer",
+    "gba-emulator",
+    "gba-nonogram",
     "inbox",
     "chat-room",
     "assistant",
+    "agent-host",
     "model-provider",
     "creator",
     "elacity-player",
     "elacity-reader",
 ];
-const RETIRED_PRODUCT_CAPSULES: &[&str] = &["agent", "chat", "home-agent"];
+const RETIRED_PRODUCT_CAPSULES: &[&str] = &[
+    "agent",
+    "chat",
+    "home-agent",
+    "home-gui",
+    "wallet-metamask",
+    "wallet-unisat",
+];
 pub(crate) use crate::sources::source_discovery_uri;
 use crate::sources::ALLOWED_RELEASE_CHANNELS;
 
@@ -50,9 +60,9 @@ fn validate_release_channel(channel: &str) -> anyhow::Result<()> {
         Ok(())
     } else {
         anyhow::bail!(
-            "Unsupported release channel '{}'. Allowed channels: {}",
-            channel,
-            ALLOWED_RELEASE_CHANNELS.join(", ")
+            say!("cli.unsupported_release_channel_channel_allowed"),
+            channel = channel,
+            allowed_release_channels = ALLOWED_RELEASE_CHANNELS.join(", ")
         );
     }
 }
@@ -174,11 +184,11 @@ pub(crate) async fn run_publish_release(mut options: PublishReleaseOptions) -> a
         return run_signed_publication(options, &workspace_root).await;
     }
     if options.prepare_only.is_none() && !options.dry_run && !options.preflight_only {
-        anyhow::bail!("Publish the separately signed set with --signed-publication and --publisher-did, or prepare inert inputs with --prepare-only");
+        anyhow::bail!(say!("cli.publish_the_separately_signed_set_with_signed"));
     }
     if !options.platform_inputs.is_empty() {
         let caller_dir =
-            std::env::current_dir().context("Failed to resolve the caller directory")?;
+            std::env::current_dir().context(say!("cli.failed_to_resolve_the_caller_directory"))?;
         resolve_platform_input_paths(&mut options.platform_inputs, &caller_dir)?;
         if let Some(output) = &mut options.prepare_only {
             *output = caller_dir.join(&*output);
@@ -217,7 +227,7 @@ pub(crate) async fn run_publish_release(mut options: PublishReleaseOptions) -> a
 
     if let Some(output) = &options.prepare_only {
         if output.exists() || output.symlink_metadata().is_ok() {
-            anyhow::bail!("Unsigned signing-input output already exists");
+            anyhow::bail!(say!("cli.unsigned_signing_input_output_already_exists"));
         }
         let mut command = Command::new("bash");
         command
@@ -233,7 +243,7 @@ pub(crate) async fn run_publish_release(mut options: PublishReleaseOptions) -> a
                 options
                     .publisher_did
                     .as_deref()
-                    .context("Public signer DID required")?,
+                    .context(say!("cli.public_signer_did_required"))?,
             )
             .env("ELASTOS_PUBLISH_STATE_DIR", publish_state_dir(&data_dir))
             .current_dir(&workspace_root);
@@ -243,17 +253,17 @@ pub(crate) async fn run_publish_release(mut options: PublishReleaseOptions) -> a
         }
         let status = command
             .status()
-            .context("Failed to prepare unsigned signing input")?;
+            .context(say!("cli.failed_to_prepare_unsigned_signing_input"))?;
         if !status.success() {
             anyhow::bail!(
-                "Unsigned signing-input preparation exited with status {}",
-                status
+                say!("cli.unsigned_signing_input_preparation_exited"),
+                status = status
             );
         }
         return Ok(());
     }
 
-    anyhow::bail!("The custodian tool owns release signing; publish its frozen output")
+    anyhow::bail!(say!("cli.the_custodian_tool_owns_release_signing"))
 }
 
 async fn run_signed_publication(
@@ -268,16 +278,16 @@ async fn run_signed_publication(
         options
             .signed_publication
             .as_ref()
-            .context("Signed publication required")?,
+            .context(say!("cli.signed_publication_required"))?,
     );
     let signer = options
         .publisher_did
         .as_deref()
-        .context("Public signer DID required")?;
+        .context(say!("cli.public_signer_did_required"))?;
     let publication = Publication::open_flat(&input, signer)?;
     anyhow::ensure!(
         publication.version() == options.version && publication.channel() == options.channel,
-        "The signed set differs from the requested version or channel"
+        say!("cli.the_signed_set_differs_from_the_requested")
     );
     let data_dir = elastos_server::sources::default_data_dir();
     let state_path = publish_state_path(&data_dir);
@@ -291,16 +301,18 @@ async fn run_signed_publication(
         publication.release_cid(),
     )?;
     if options.dry_run {
-        println!(
-            "Frozen signed publication {} on {} as {}",
-            options.version, options.channel, signer
+        tell!(
+            "cli.frozen_signed_publication_version_on_channel",
+            version = options.version,
+            channel = options.channel,
+            signer = signer
         );
-        println!(
-            "{} admitted artifacts; CID import and publication are pending",
-            publication.artifacts().len()
+        tell!(
+            "cli.artifacts_admitted_artifacts_cid_import_and",
+            artifacts = publication.artifacts().len()
         );
         if needs_confirmation {
-            println!("The complete public DID must be confirmed before changing the saved pin");
+            tell!("cli.the_complete_public_did_must_be_confirmed");
         }
         return Ok(());
     }
@@ -308,20 +320,29 @@ async fn run_signed_publication(
         .ipfs_provider_bin
         .clone()
         .or_else(|| find_ipfs_provider_binary(workspace_root))
-        .context("A qualified ipfs-provider binary is required; pass --ipfs-provider-bin")?;
+        .context(say!("cli.a_qualified_ipfs_provider_binary_is_required"))?;
     anyhow::ensure!(
         is_executable_file(&provider),
         "ipfs-provider must be an executable file"
     );
     let script = workspace_root.join("scripts/publish-release.sh");
-    anyhow::ensure!(script.is_file(), "The publication helper is required");
+    anyhow::ensure!(
+        script.is_file(),
+        say!("cli.the_publication_helper_is_required")
+    );
     if options.preflight_only {
-        println!("Frozen signed publication admission and provider preflight passed");
+        tell!("cli.frozen_signed_publication_admission_and");
         return Ok(());
     }
     if needs_confirmation {
         use std::io::Write;
-        print!("Change the saved release signer to {signer}. Type this complete DID to confirm, or press Enter to cancel: ");
+        print!(
+            "{}",
+            said!(
+                "cli.change_the_saved_release_signer_to_signer",
+                signer = signer
+            )
+        );
         std::io::stdout().flush()?;
         confirm_publication_pin(signer, &mut std::io::stdin().lock())?;
     }
@@ -356,7 +377,7 @@ async fn run_signed_publication(
                 // that provider's own local Kubo endpoint as well.
                 anyhow::ensure!(
                     artifact.size <= 2 * 1024 * 1024,
-                    "Raw publication block exceeds its bounded import size"
+                    say!("cli.raw_publication_block_exceeds_its_bounded")
                 );
                 let bytes = frozen.read_verified_artifact(&artifact.name)?;
                 let raw = preflight.import_raw_block(&artifact.name, bytes).await?;
@@ -400,7 +421,7 @@ async fn run_signed_publication(
     anyhow::ensure!(
         checked.head_bytes() == publication.head_bytes()
             && checked.release_bytes() == publication.release_bytes(),
-        "Frozen metadata changed during import"
+        say!("cli.frozen_metadata_changed_during_import")
     );
     let status = Command::new("bash")
         .arg("-c")
@@ -411,10 +432,10 @@ async fn run_signed_publication(
         .arg(&snapshot)
         .arg(&state_file)
         .current_dir(workspace_root)
-        .status().context("Failed to commit the frozen publication")?;
+        .status().context(say!("cli.failed_to_commit_the_frozen_publication"))?;
     anyhow::ensure!(
         status.success(),
-        "Frozen publication promotion failed; inspect the helper's recovery result"
+        say!("cli.frozen_publication_promotion_failed_inspect")
     );
 
     // The public pin and CID receipt are part of the head-last publication
@@ -430,9 +451,9 @@ async fn run_signed_publication(
         .cloned();
     ledger.upsert(entry.clone());
     save_release_ledger(&ledger_path, &ledger)
-        .context("The signed set is committed; retry publication to record its ledger")?;
+        .context(say!("cli.the_signed_set_is_committed_retry_publication"))?;
     print_release_diff_summary(&entry, earlier.as_ref(), &ledger_path);
-    println!("Release published. Homes find it when they next check for updates.");
+    tell!("cli.release_published_homes_find_it_when_they");
     Ok(())
 }
 
@@ -446,7 +467,10 @@ fn publication_pin_change(
         Some(previous) => previous != candidate,
         None => state.last_release_cid.is_some() || state.last_head_cid.is_some(),
     };
-    anyhow::ensure!(!changing || allow, "Saved public signer pin differs or legacy publication lacks a pin; use --allow-signer-rotation for an approved change");
+    anyhow::ensure!(
+        !changing || allow,
+        say!("cli.saved_public_signer_pin_differs_or_legacy")
+    );
     Ok(changing)
 }
 
@@ -456,7 +480,7 @@ fn confirm_publication_pin(signer: &str, input: &mut impl std::io::BufRead) -> a
     std::io::BufRead::read_line(&mut bounded, &mut answer)?;
     anyhow::ensure!(
         answer.trim_end_matches(['\r', '\n']) == signer,
-        "Public signer change cancelled; the saved pin and publication stay intact"
+        say!("cli.public_signer_change_cancelled_the_saved_pin")
     );
     Ok(())
 }
@@ -475,17 +499,17 @@ fn validate_publication_chain(
         let saved_head = state
             .last_head_cid
             .as_deref()
-            .context("Committed release lacks its head CID receipt")?;
+            .context(say!("cli.committed_release_lacks_its_head_cid_receipt"))?;
         elastos_server::update::verify_release_metadata_cid(saved_head, head_bytes)?;
         return Ok(());
     }
     anyhow::ensure!(
         head["payload"]["prev_head_cid"].as_str() == state.last_head_cid.as_deref(),
-        "Signed head does not continue the saved publication receipt"
+        say!("cli.signed_head_does_not_continue_the_saved")
     );
     anyhow::ensure!(
         release["payload"]["prev_release_cid"].as_str() == state.last_release_cid.as_deref(),
-        "Signed release does not continue the saved publication receipt"
+        say!("cli.signed_release_does_not_continue_the_saved")
     );
     Ok(())
 }
@@ -493,7 +517,7 @@ fn validate_publication_chain(
 fn require_import_cid(actual: &str, expected: &str) -> anyhow::Result<()> {
     anyhow::ensure!(
         actual == expected,
-        "Imported CID differs from its signed reference"
+        say!("cli.imported_cid_differs_from_its_signed")
     );
     Ok(())
 }
@@ -535,11 +559,11 @@ async fn publication_raw_block_put(
 ) -> anyhow::Result<String> {
     anyhow::ensure!(
         bytes.len() <= 2 * 1024 * 1024,
-        "Raw publication block exceeds its bounded import size"
+        say!("cli.raw_publication_block_exceeds_its_bounded")
     );
     let endpoint = status["data"]["api_endpoint"]
         .as_str()
-        .context("Qualified Kubo API endpoint missing")?;
+        .context(say!("cli.qualified_kubo_api_endpoint_missing"))?;
     let base = elastos_server::local_http::LoopbackHttpBaseUrl::parse(endpoint)?;
     let client = elastos_server::tls_provider::reqwest_loopback_client_builder()
         .timeout(std::time::Duration::from_secs(60))
@@ -560,14 +584,14 @@ async fn publication_raw_block_put(
     while let Some(chunk) = response.chunk().await? {
         anyhow::ensure!(
             receipt_bytes.len() + chunk.len() <= 64 * 1024,
-            "Raw block import receipt exceeds its bound"
+            say!("cli.raw_block_import_receipt_exceeds_its_bound")
         );
         receipt_bytes.extend_from_slice(&chunk);
     }
     let receipt: serde_json::Value = serde_json::from_slice(&receipt_bytes)?;
     Ok(receipt["Key"]
         .as_str()
-        .context("Raw block import receipt lacks its CID")?
+        .context(say!("cli.raw_block_import_receipt_lacks_its_cid"))?
         .to_owned())
 }
 
@@ -645,13 +669,16 @@ impl PublicationProvider {
             .kill_on_drop(true);
         let mut child = command
             .spawn()
-            .context("Cannot start the qualified IPFS publication provider")?;
-        let input = child.stdin.take().context("Model provider stdin missing")?;
+            .context(say!("cli.cannot_start_the_qualified_ipfs_publication"))?;
+        let input = child
+            .stdin
+            .take()
+            .context(say!("cli.model_provider_stdin_missing"))?;
         let output = tokio::io::BufReader::new(
             child
                 .stdout
                 .take()
-                .context("Model provider stdout missing")?,
+                .context(say!("cli.model_provider_stdout_missing"))?,
         );
         let mut session = Self {
             child,
@@ -685,18 +712,18 @@ impl PublicationProvider {
                 .await?;
             anyhow::ensure!(
                 !response.is_empty() && response.len() <= 64 * 1024 && response.ends_with(b"\n"),
-                "Model provider response exceeds its bound or ended early"
+                say!("cli.model_provider_response_exceeds_its_bound_or")
             );
             let value: serde_json::Value = serde_json::from_slice(&response)?;
             anyhow::ensure!(
                 value["status"] == "ok",
-                "Qualified model provider refused readiness"
+                say!("cli.qualified_model_provider_refused_readiness")
             );
             Ok(value)
         };
         tokio::time::timeout(std::time::Duration::from_secs(300), operation)
             .await
-            .context("Model provider readiness exceeded five minutes")?
+            .context(say!("cli.model_provider_readiness_exceeded_five"))?
     }
 
     async fn import_file(&mut self, file: &Path) -> anyhow::Result<String> {
@@ -705,8 +732,8 @@ impl PublicationProvider {
             .await?;
         let cid = response["data"]["cid"]
             .as_str()
-            .context("IPFS import receipt lacks a CID")?;
-        cid::Cid::try_from(cid).context("IPFS import receipt has an invalid CID")?;
+            .context(say!("cli.ipfs_import_receipt_lacks_a_cid"))?;
+        cid::Cid::try_from(cid).context(say!("cli.ipfs_import_receipt_has_an_invalid_cid"))?;
         Ok(cid.to_owned())
     }
 
@@ -727,7 +754,7 @@ impl PublicationProvider {
         let status = self.request(serde_json::json!({"op":"status"})).await?;
         let endpoint = status["data"]["api_endpoint"]
             .as_str()
-            .context("Model repository API endpoint missing")?;
+            .context(say!("cli.model_repository_api_endpoint_missing"))?;
         let base = elastos_server::local_http::LoopbackHttpBaseUrl::parse(endpoint)?;
         let client = elastos_server::tls_provider::reqwest_loopback_client_builder()
             .timeout(std::time::Duration::from_secs(10))
@@ -741,7 +768,7 @@ impl PublicationProvider {
         while let Some(chunk) = response.chunk().await? {
             anyhow::ensure!(
                 bytes.len() + chunk.len() <= 64 * 1024,
-                "Model repository status exceeds its bound"
+                say!("cli.model_repository_status_exceeds_its_bound")
             );
             bytes.extend_from_slice(&chunk);
         }
@@ -776,8 +803,11 @@ impl PublicationProvider {
         self.input.shutdown().await?;
         let status = tokio::time::timeout(std::time::Duration::from_secs(5), self.child.wait())
             .await
-            .context("Model import provider did not exit")??;
-        anyhow::ensure!(status.success(), "Model import provider exit failed");
+            .context(say!("cli.model_import_provider_did_not_exit"))??;
+        anyhow::ensure!(
+            status.success(),
+            say!("cli.model_import_provider_exit_failed")
+        );
         Ok(())
     }
 }
@@ -799,7 +829,7 @@ fn publication_storage_budget(
         .try_fold(metadata, |total, artifact| {
             total
                 .checked_add(artifact.size)
-                .context("Publication storage budget overflow")
+                .context(say!("cli.publication_storage_budget_overflow"))
         })?;
     storage_budget(files, publication.artifacts().len() + 3)
 }
@@ -812,17 +842,17 @@ fn storage_budget(files: u64, count: usize) -> anyhow::Result<PublicationStorage
     // the real write smaller; preflight reserves a cold repository.
     let overhead = u64::try_from(count)?
         .checked_mul(1024 * 1024)
-        .context("Publication storage budget overflow")?;
+        .context(say!("cli.publication_storage_budget_overflow"))?;
     let twice = files
         .checked_mul(2)
-        .context("Publication storage budget overflow")?;
+        .context(say!("cli.publication_storage_budget_overflow"))?;
     Ok(PublicationStorageBudget {
         local_bytes: twice
             .checked_add(overhead)
-            .context("Publication storage budget overflow")?,
+            .context(say!("cli.publication_storage_budget_overflow"))?,
         repo_bytes: twice
             .checked_add(overhead)
-            .context("Publication storage budget overflow")?,
+            .context(say!("cli.publication_storage_budget_overflow"))?,
     })
 }
 
@@ -846,12 +876,12 @@ fn storage_observation(path: &Path) -> anyhow::Result<StorageObservation> {
         metadata.is_dir()
             && metadata.uid() == unsafe { libc::geteuid() }
             && metadata.mode() & 0o022 == 0,
-        "Publication storage directory must be owned and protected"
+        say!("cli.publication_storage_directory_must_be_owned")
     );
     let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
     anyhow::ensure!(
         unsafe { libc::fstatvfs(directory.as_raw_fd(), stats.as_mut_ptr()) } == 0,
-        "Publication storage observation failed"
+        say!("cli.publication_storage_observation_failed")
     );
     let stats = unsafe { stats.assume_init() };
     let capacity = u64::try_from(u128::from(stats.f_blocks) * u128::from(stats.f_frsize))?;
@@ -861,7 +891,7 @@ fn storage_observation(path: &Path) -> anyhow::Result<StorageObservation> {
             && free <= capacity
             && stats.f_frsize > 0
             && stats.f_flag & libc::ST_RDONLY == 0,
-        "Publication storage observation refused"
+        say!("cli.publication_storage_observation_refused")
     );
     Ok(StorageObservation {
         volume: metadata.dev(),
@@ -882,7 +912,7 @@ fn storage_observation(_path: &Path) -> anyhow::Result<StorageObservation> {
 fn require_selected_repository(value: &serde_json::Value, repo: &Path) -> anyhow::Result<()> {
     anyhow::ensure!(
         value["RepoPath"].as_str() == repo.to_str() && value["RepoSize"].as_u64().is_some(),
-        "Model API repository differs from the selected Runtime repository"
+        say!("cli.model_api_repository_differs_from_the")
     );
     Ok(())
 }
@@ -897,43 +927,43 @@ fn validate_publication_capacity(
 ) -> anyhow::Result<()> {
     let fields = value
         .as_object()
-        .context("Publication capacity response required")?;
+        .context(say!("cli.publication_capacity_response_required"))?;
     anyhow::ensure!(
         fields.len() == 4
             && fields.keys().all(|key| matches!(
                 key.as_str(),
                 "volume_id" | "capacity_bytes" | "available_bytes" | "required_bytes"
             )),
-        "Publication capacity fields refused"
+        say!("cli.publication_capacity_fields_refused")
     );
     let free = value["available_bytes"]
         .as_u64()
-        .context("Publication capacity free bytes required")?;
+        .context(say!("cli.publication_capacity_free_bytes_required"))?;
     anyhow::ensure!(
         repo.volume > 0
             && value["volume_id"].as_u64() == Some(repo.volume)
             && value["capacity_bytes"].as_u64() == Some(repo.capacity)
             && value["required_bytes"].as_u64() == Some(probe_bytes)
             && free <= repo.capacity,
-        "Publication capacity differs from the selected Runtime repository"
+        say!("cli.publication_capacity_differs_from_the")
     );
     let repo_free = free.min(repo.free);
     let shared = repo.volume == local.volume;
     anyhow::ensure!(
         !shared || repo.capacity == local.capacity,
-        "Publication volume observations disagree"
+        say!("cli.publication_volume_observations_disagree")
     );
     let required = u128::from(repo_bytes) + if shared { u128::from(local_bytes) } else { 0 };
     anyhow::ensure!(
         u128::from(repo_free.min(if shared { local.free } else { repo_free })) >= required,
-        "Publication writes need more free space than the volume has"
+        say!("cli.publication_writes_need_more_free_space_than")
     );
     if !shared {
         anyhow::ensure!(
             local.capacity > 0
                 && local.free <= local.capacity
                 && u128::from(local.free) >= u128::from(local_bytes),
-            "Publication local copies need more free space than the volume has"
+            say!("cli.publication_local_copies_need_more_free_space")
         );
     }
     Ok(())
@@ -996,12 +1026,14 @@ fn load_publish_state(path: &Path) -> anyhow::Result<PublishState> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(PublishState::default())
         }
-        Err(error) => return Err(error).context("Cannot read the saved public publication pin"),
+        Err(error) => {
+            return Err(error).context(say!("cli.cannot_read_the_saved_public_publication_pin"))
+        }
     };
     let metadata = file.metadata()?;
     anyhow::ensure!(
         metadata.is_file(),
-        "Publication state must be a regular file"
+        say!("cli.publication_state_must_be_a_regular_file")
     );
     #[cfg(unix)]
     {
@@ -1010,12 +1042,15 @@ fn load_publish_state(path: &Path) -> anyhow::Result<PublishState> {
             metadata.uid() == unsafe { libc::geteuid() }
                 && metadata.nlink() == 1
                 && metadata.mode() & 0o022 == 0,
-            "Publication state must be owner-controlled with one link"
+            say!("cli.publication_state_must_be_owner_controlled")
         );
     }
     let mut data = Vec::new();
     file.take(64 * 1024 + 1).read_to_end(&mut data)?;
-    anyhow::ensure!(data.len() <= 64 * 1024, "Publication state is too large");
+    anyhow::ensure!(
+        data.len() <= 64 * 1024,
+        say!("cli.publication_state_is_too_large")
+    );
     Ok(serde_json::from_slice(&data)?)
 }
 
@@ -1073,197 +1108,11 @@ fn save_publish_state(path: &Path, state: &PublishState) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn validate_publishable_manifest(path: &Path, manifest: &CapsuleManifest) -> anyhow::Result<()> {
-    manifest
-        .validate()
-        .map_err(anyhow::Error::msg)
-        .with_context(|| format!("Invalid capsule manifest {}", path.display()))?;
-
-    if manifest
-        .description
-        .as_deref()
-        .is_none_or(|value| value.trim().is_empty())
-    {
-        anyhow::bail!(
-            "Capsule manifest {} must declare a description before publishing",
-            path.display()
-        );
-    }
-    let author = manifest
-        .author
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "Capsule manifest {} must declare an author before publishing",
-                path.display()
-            )
-        })?;
-    if matches!(author, "local-development" | "example-publisher") {
-        anyhow::bail!(
-            "Capsule manifest {} still uses placeholder author '{}'",
-            path.display(),
-            author
-        );
-    }
-
-    Ok(())
-}
-
-fn load_capsule_manifests(
-    workspace_root: &Path,
-) -> anyhow::Result<BTreeMap<String, CapsuleManifest>> {
-    let mut manifests = BTreeMap::new();
-    for rel in ["capsules", "elastos/capsules"] {
-        let base = workspace_root.join(rel);
-        if !base.is_dir() {
-            continue;
-        }
-        for entry in std::fs::read_dir(&base)? {
-            let entry = entry?;
-            if !entry.file_type()?.is_dir() {
-                continue;
-            }
-            let capsule_json = entry.path().join("capsule.json");
-            if !capsule_json.is_file() {
-                continue;
-            }
-            let manifest: CapsuleManifest = serde_json::from_slice(
-                &elastos_common::capsule_manifest_file::read(&capsule_json)?,
-            )
-            .with_context(|| format!("Failed to parse {}", capsule_json.display()))?;
-            validate_publishable_manifest(&capsule_json, &manifest)?;
-            if let Some(existing) = manifests.insert(manifest.name.clone(), manifest) {
-                anyhow::bail!(
-                    "Duplicate capsule '{}' discovered while scanning workspace",
-                    existing.name
-                );
-            }
-        }
-    }
-    Ok(manifests)
-}
-
+#[path = "publish_capsules.rs"]
+mod capsule_selection;
+use capsule_selection::{load_capsule_manifests, select_capsules};
 #[cfg(test)]
-fn discover_available_capsules(workspace_root: &Path) -> anyhow::Result<Vec<String>> {
-    Ok(load_capsule_manifests(workspace_root)?
-        .into_keys()
-        .collect::<Vec<_>>())
-}
-
-fn publish_profile_capsules(profile: &str, available: &[String]) -> anyhow::Result<Vec<String>> {
-    let mut selected = match profile {
-        "home" => HOME_PUBLISH_CAPSULES
-            .iter()
-            .map(|name| name.to_string())
-            .collect::<Vec<_>>(),
-        "providers" => vec![
-            "availability-provider".to_string(),
-            "chain-provider".to_string(),
-            "content-block-graph-provider".to_string(),
-            "did-provider".to_string(),
-            "exit-provider".to_string(),
-            "ipfs-provider".to_string(),
-            "net-provider".to_string(),
-            "object-provider".to_string(),
-            "localhost-provider".to_string(),
-            "tunnel-provider".to_string(),
-            "wallet-provider".to_string(),
-            "webspace-provider".to_string(),
-        ],
-        "full" => available
-            .iter()
-            .filter(|name| !RETIRED_PRODUCT_CAPSULES.contains(&name.as_str()))
-            .cloned()
-            .collect(),
-        other => {
-            anyhow::bail!(
-                "Unknown publish profile '{}'. Available profiles: home, providers, full",
-                other
-            );
-        }
-    };
-    selected.sort();
-    selected.dedup();
-    Ok(selected)
-}
-
-fn select_capsules(
-    profile: &str,
-    requested: &[String],
-    manifests: &BTreeMap<String, CapsuleManifest>,
-) -> anyhow::Result<Vec<String>> {
-    let requested = if requested.is_empty() {
-        publish_profile_capsules(profile, &manifests.keys().cloned().collect::<Vec<_>>())?
-    } else {
-        requested
-            .iter()
-            .map(|name| name.trim().to_string())
-            .filter(|name| !name.is_empty())
-            .collect::<Vec<_>>()
-    };
-
-    let mut selected = BTreeSet::new();
-    let mut visiting = BTreeSet::new();
-    let available = manifests.keys().cloned().collect::<Vec<_>>();
-    for name in &requested {
-        expand_capsule_dependencies(name, manifests, &available, &mut visiting, &mut selected)?;
-    }
-    Ok(selected.into_iter().collect())
-}
-
-fn expand_capsule_dependencies(
-    name: &str,
-    manifests: &BTreeMap<String, CapsuleManifest>,
-    available: &[String],
-    visiting: &mut BTreeSet<String>,
-    selected: &mut BTreeSet<String>,
-) -> anyhow::Result<()> {
-    if RETIRED_PRODUCT_CAPSULES.contains(&name) {
-        anyhow::bail!("Capsule '{}' is retired and cannot be published", name);
-    }
-    let Some(manifest) = manifests.get(name) else {
-        anyhow::bail!(
-            "Unknown capsule '{}'. Available capsules: {}",
-            name,
-            available.join(", ")
-        );
-    };
-
-    if selected.contains(name) {
-        return Ok(());
-    }
-    if !visiting.insert(name.to_string()) {
-        anyhow::bail!(
-            "Capsule dependency cycle detected while expanding '{}'",
-            name
-        );
-    }
-
-    for requirement in &manifest.requires {
-        if requirement.kind == RequirementKind::Capsule {
-            if !manifests.contains_key(&requirement.name) {
-                anyhow::bail!(
-                    "Capsule '{}' requires capsule '{}', but it was not found in the workspace",
-                    name,
-                    requirement.name
-                );
-            }
-            expand_capsule_dependencies(
-                &requirement.name,
-                manifests,
-                available,
-                visiting,
-                selected,
-            )?;
-        }
-    }
-
-    visiting.remove(name);
-    selected.insert(name.to_string());
-    Ok(())
-}
+use capsule_selection::{publish_profile_capsules, validate_publishable_manifest};
 
 fn validate_publish_inputs(
     options: &PublishReleaseOptions,
@@ -1272,19 +1121,19 @@ fn validate_publish_inputs(
 ) -> anyhow::Result<()> {
     validate_release_channel(&options.channel)?;
     if options.version.trim().is_empty() {
-        anyhow::bail!("Version cannot be empty");
+        anyhow::bail!(say!("cli.version_cannot_be_empty"));
     }
     if options.version.chars().any(char::is_whitespace) {
-        anyhow::bail!("Version cannot contain whitespace");
+        anyhow::bail!(say!("cli.version_cannot_contain_whitespace"));
     }
     if options.public_with_sudo && !options.public_url {
-        anyhow::bail!("--public-with-sudo requires --public-url");
+        anyhow::bail!(say!("cli.public_with_sudo_requires_public_url"));
     }
     if let Some(ipfs_provider_bin) = &options.ipfs_provider_bin {
         if !ipfs_provider_bin.is_file() {
             anyhow::bail!(
-                "Requested --ipfs-provider-bin does not exist: {}",
-                ipfs_provider_bin.display()
+                say!("cli.requested_ipfs_provider_bin_does_not_exist"),
+                ipfs_provider_bin = ipfs_provider_bin.display()
             );
         }
     }
@@ -1305,11 +1154,11 @@ fn validate_publish_inputs(
         }
         let output = command
             .output()
-            .context("Failed to validate prepared release platform inputs")?;
+            .context(say!("cli.failed_to_validate_prepared_release_platform"))?;
         if !output.status.success() {
             anyhow::bail!(
-                "Prepared release platform input validation failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
+                say!("cli.prepared_release_platform_input_validation"),
+                stderr = String::from_utf8_lossy(&output.stderr).trim()
             );
         }
         return Ok(());
@@ -1318,8 +1167,8 @@ fn validate_publish_inputs(
         let elastos_bin = cargo_target_dir(workspace_root).join("release/elastos");
         if !elastos_bin.is_file() {
             anyhow::bail!(
-                "--skip-build requested but missing {}",
-                elastos_bin.display()
+                say!("cli.skip_build_requested_but_missing_elastos_bin"),
+                elastos_bin = elastos_bin.display()
             );
         }
         if let Some(cross) = &options.cross {
@@ -1327,9 +1176,9 @@ fn validate_publish_inputs(
             let cross_bin = details.binary_path;
             if !cross_bin.is_file() {
                 anyhow::bail!(
-                    "--cross {} with --skip-build requested but missing {}",
-                    cross,
-                    cross_bin.display()
+                    say!("cli.cross_cross_with_skip_build_requested_but"),
+                    cross = cross,
+                    cross_bin = cross_bin.display()
                 );
             }
         }
@@ -1350,8 +1199,8 @@ fn validate_publish_inputs(
             .collect::<Vec<_>>();
         if !missing.is_empty() {
             anyhow::bail!(
-                "--skip-rootfs requested but missing capsule artifacts: {}",
-                missing.join(", ")
+                say!("cli.skip_rootfs_requested_but_missing_capsule"),
+                missing = missing.join(", ")
             );
         }
         if let Some(cross) = &options.cross {
@@ -1371,9 +1220,9 @@ fn validate_publish_inputs(
                 .collect::<Vec<_>>();
             if !missing_cross.is_empty() {
                 anyhow::bail!(
-                    "--cross {} with --skip-rootfs requested but missing cross capsule artifacts: {}",
-                    cross,
-                    missing_cross.join(", ")
+                    say!("cli.cross_cross_with_skip_rootfs_requested_but"),
+                    cross = cross,
+                    missing_cross = missing_cross.join(", ")
                 );
             }
         }
@@ -1386,8 +1235,8 @@ fn validate_publish_inputs(
         .collect::<Vec<_>>();
     if !missing_supported.is_empty() {
         anyhow::bail!(
-            "Selected capsules would ship an incomplete supported release. Missing required capsules: {}",
-            missing_supported.join(", ")
+            say!("cli.selected_capsules_would_ship_an_incomplete"),
+            missing_supported = missing_supported.join(", ")
         );
     }
 
@@ -1407,30 +1256,30 @@ fn validate_prepare_options(options: &PublishReleaseOptions) -> anyhow::Result<(
             || options.public_url
             || options.public_with_sudo
         {
-            anyhow::bail!("Signed publication consumes the custodian's complete frozen set; omit build, capsule and public-URL options");
+            anyhow::bail!(say!("cli.signed_publication_consumes_the_custodians"));
         }
         validate_public_signer_did(
             options
                 .publisher_did
                 .as_deref()
-                .context("--signed-publication requires --publisher-did")?,
+                .context(say!("cli.signed_publication_requires_publisher_did"))?,
         )?;
         return Ok(());
     }
     if options.allow_signer_rotation {
-        anyhow::bail!("--allow-signer-rotation requires --signed-publication");
+        anyhow::bail!(say!("cli.allow_signer_rotation_requires_signed"));
     }
     if options.prepare_only.is_some() {
         if options.platform_inputs.is_empty() || options.public_url || options.public_with_sudo {
-            anyhow::bail!("Unsigned preparation requires native inputs and public signer data; the custodian owns signing");
+            anyhow::bail!(say!("cli.unsigned_preparation_requires_native_inputs"));
         }
         let did = options
             .publisher_did
             .as_deref()
-            .context("--prepare-only requires --publisher-did")?;
+            .context(say!("cli.prepare_only_requires_publisher_did"))?;
         validate_public_signer_did(did)?;
     } else if options.publisher_did.is_some() {
-        anyhow::bail!("--publisher-did requires --prepare-only");
+        anyhow::bail!(say!("cli.publisher_did_requires_prepare_only"));
     }
     Ok(())
 }
@@ -1439,7 +1288,7 @@ fn validate_public_signer_did(did: &str) -> anyhow::Result<()> {
     let key = elastos_server::crypto::decode_did_key(did)?;
     anyhow::ensure!(
         elastos_server::crypto::encode_did_key(&key)? == did,
-        "Canonical public Ed25519 signer DID required"
+        say!("cli.canonical_public_ed25519_signer_did_required")
     );
     Ok(())
 }
@@ -1447,30 +1296,26 @@ fn validate_public_signer_did(did: &str) -> anyhow::Result<()> {
 fn validate_platform_input_options(options: &PublishReleaseOptions) -> anyhow::Result<()> {
     if let Some(platform) = &options.preview_platform {
         if platform != "aarch64-darwin" {
-            anyhow::bail!("--preview-platform supports aarch64-darwin only");
+            anyhow::bail!(say!("cli.preview_platform_supports_aarch64_darwin_only"));
         }
         if options.channel != "canary" {
-            anyhow::bail!("--preview-platform requires --channel canary");
+            anyhow::bail!(say!("cli.preview_platform_requires_channel_canary"));
         }
         if !options.dry_run && !options.preflight_only && options.prepare_only.is_none() {
-            anyhow::bail!(
-                "--preview-platform requires --prepare-only, --dry-run or --preflight-only"
-            );
+            anyhow::bail!(say!("cli.preview_platform_requires_prepare_only_dry"));
         }
         if options.platform_inputs.len() != 1 {
-            anyhow::bail!(
-                "--preview-platform requires exactly one --platform-input aarch64-darwin=DIR"
-            );
+            anyhow::bail!(say!("cli.preview_platform_requires_exactly_one"));
         }
     }
     if options.platform_inputs.is_empty() {
         return Ok(());
     }
     if options.skip_build || options.skip_rootfs || options.cross.is_some() {
-        anyhow::bail!("--platform-input conflicts with --skip-build, --skip-rootfs, and --cross");
+        anyhow::bail!(say!("cli.platform_input_conflicts_with_skip_build_skip"));
     }
     if !options.capsules.is_empty() || options.profile != "home" {
-        anyhow::bail!("--platform-input requires the home profile and the prepared component inventory; omit --capsules");
+        anyhow::bail!(say!("cli.platform_input_requires_the_home_profile_and"));
     }
     let expected = BTreeSet::from(["x86_64-linux", "aarch64-linux", "aarch64-darwin"]);
     let mut supplied = BTreeSet::new();
@@ -1478,19 +1323,22 @@ fn validate_platform_input_options(options: &PublishReleaseOptions) -> anyhow::R
         let (platform, _) = input
             .split_once('=')
             .filter(|(_, directory)| !directory.is_empty())
-            .ok_or_else(|| anyhow::anyhow!("--platform-input requires PLATFORM=DIR: {}", input))?;
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    say!("cli.platform_input_requires_platform_dir_input"),
+                    input = input
+                )
+            })?;
         if !expected.contains(platform) || !supplied.insert(platform) {
-            anyhow::bail!("--platform-input requires each supported platform exactly once: x86_64-linux, aarch64-linux, aarch64-darwin");
+            anyhow::bail!(say!("cli.platform_input_requires_each_supported"));
         }
     }
     if let Some(platform) = &options.preview_platform {
         if !supplied.contains(platform.as_str()) {
-            anyhow::bail!(
-                "--preview-platform requires exactly one --platform-input aarch64-darwin=DIR"
-            );
+            anyhow::bail!(say!("cli.preview_platform_requires_exactly_one"));
         }
     } else if supplied.len() < 2 {
-        anyhow::bail!("--platform-input requires at least two platforms: x86_64-linux, aarch64-linux, aarch64-darwin");
+        anyhow::bail!(say!("cli.platform_input_requires_at_least_two"));
     }
     Ok(())
 }
@@ -1499,12 +1347,12 @@ fn resolve_platform_input_paths(inputs: &mut [String], caller_dir: &Path) -> any
     for input in inputs {
         let (platform, directory) = input
             .split_once('=')
-            .context("--platform-input requires PLATFORM=DIR")?;
+            .context(say!("cli.platform_input_requires_platform_dir"))?;
         // Joining keeps absolute paths and binds relative paths before subprocess cwd changes.
         let directory = caller_dir.join(directory);
         let directory = directory
             .to_str()
-            .context("Prepared platform input paths must use UTF-8")?;
+            .context(say!("cli.prepared_platform_input_paths_must_use_utf_8"))?;
         *input = format!("{platform}={directory}");
     }
     Ok(())
@@ -1529,16 +1377,22 @@ fn append_publish_selection_args(
 
 fn print_publish_selection(options: &PublishReleaseOptions, selected_capsules: &[String]) {
     if options.platform_inputs.is_empty() {
-        println!("  Capsules:  {}", selected_capsules.join(", "));
+        tell!(
+            "cli.capsules_selected_capsules",
+            selected_capsules = selected_capsules.join(", ")
+        );
     } else {
-        println!("  Mode:      import verified native Home platform inputs");
+        tell!("cli.mode_import_verified_native_home_platform");
         if let Some(platform) = &options.preview_platform {
-            println!("  Preview:   {platform} on canary (operator publication)");
+            tell!(
+                "cli.preview_platform_on_canary_operator",
+                platform = platform
+            );
         }
         for input in &options.platform_inputs {
-            println!("  Input:     {}", input);
+            tell!("cli.input_input", input = input);
         }
-        println!("  Inventory: prepared Home apps, providers, and metadata");
+        tell!("cli.inventory_prepared_home_apps_providers_and");
     }
 }
 
@@ -1554,7 +1408,10 @@ fn cross_build_details(arch: &str, ws_root: &Path) -> anyhow::Result<CrossBuildD
             binary_path: target_dir.join("aarch64-unknown-linux-musl/release/elastos"),
             artifacts_dir: "artifacts-aarch64",
         }),
-        other => anyhow::bail!("Unsupported cross architecture: {}", other),
+        other => anyhow::bail!(
+            say!("cli.unsupported_cross_architecture_the_other"),
+            the_other = other
+        ),
     }
 }
 
@@ -1572,7 +1429,10 @@ fn run_publish_preflight(
 ) -> anyhow::Result<PublishPreflight> {
     let script_path = workspace_root.join("scripts/publish-release.sh");
     if !script_path.is_file() {
-        anyhow::bail!("Missing publish script: {}", script_path.display());
+        anyhow::bail!(
+            say!("cli.missing_publish_script_script_path"),
+            script_path = script_path.display()
+        );
     }
 
     if options.platform_inputs.is_empty() && !options.skip_build && which_in_path("cargo").is_none()
@@ -1589,13 +1449,16 @@ fn run_publish_preflight(
     let sha_tool = which_in_path("sha256sum")
         .map(|path| format!("sha256sum={}", path.display()))
         .or_else(|| which_in_path("shasum").map(|path| format!("shasum={}", path.display())))
-        .ok_or_else(|| anyhow::anyhow!("Neither `sha256sum` nor `shasum` found in PATH"))?;
+        .ok_or_else(|| anyhow::anyhow!(say!("cli.neither_sha256sum_nor_shasum_found_in_path")))?;
     available_tools.push(sha_tool);
 
     if options.platform_inputs.is_empty() && !options.skip_rootfs {
         let rootfs_script = workspace_root.join("scripts/build/build-rootfs.sh");
         if !rootfs_script.is_file() {
-            anyhow::bail!("Missing rootfs build script: {}", rootfs_script.display());
+            anyhow::bail!(
+                say!("cli.missing_rootfs_build_script_rootfs_script"),
+                rootfs_script = rootfs_script.display()
+            );
         }
         let mke2fs =
             which_in_path("mke2fs").ok_or_else(|| anyhow::anyhow!("`mke2fs` not found in PATH"))?;
@@ -1606,13 +1469,17 @@ fn run_publish_preflight(
     }
 
     for capsule in selected_capsules {
-        let dir = resolve_capsule_dir(workspace_root, capsule)
-            .ok_or_else(|| anyhow::anyhow!("Capsule '{}' has no workspace directory", capsule))?;
+        let dir = resolve_capsule_dir(workspace_root, capsule).ok_or_else(|| {
+            anyhow::anyhow!(
+                say!("cli.capsule_capsule_has_no_workspace_directory"),
+                capsule = capsule
+            )
+        })?;
         if !dir.join("capsule.json").is_file() {
             anyhow::bail!(
-                "Capsule '{}' is missing {}",
-                capsule,
-                dir.join("capsule.json").display()
+                say!("cli.capsule_capsule_is_missing_dir"),
+                capsule = capsule,
+                dir = dir.join("capsule.json").display()
             );
         }
     }
@@ -1622,9 +1489,7 @@ fn run_publish_preflight(
         None => find_ipfs_provider_binary(workspace_root),
     };
     if ipfs_provider_bin.is_none() {
-        anyhow::bail!(
-            "No ipfs-provider binary found. Build/install it first or pass --ipfs-provider-bin"
-        );
+        anyhow::bail!(say!("cli.no_ipfs_provider_binary_found_build_install"));
     }
     if let Some(path) = &ipfs_provider_bin {
         is_executable_file(path).then_some(()).ok_or_else(|| {
@@ -1642,11 +1507,11 @@ fn run_publish_preflight(
 }
 
 fn resolve_capsule_dir(workspace_root: &Path, capsule: &str) -> Option<PathBuf> {
-    let root = workspace_root.join("capsules").join(capsule);
+    let root = capsule_source(workspace_root.join("capsules").join(capsule));
     if root.is_dir() {
         return Some(root);
     }
-    let core = workspace_root.join("elastos/capsules").join(capsule);
+    let core = capsule_source(workspace_root.join("elastos/capsules").join(capsule));
     if core.is_dir() {
         return Some(core);
     }
@@ -1700,31 +1565,37 @@ fn find_ipfs_provider_binary(workspace_root: &Path) -> Option<PathBuf> {
 }
 
 fn print_preflight_report(options: &PublishReleaseOptions, preflight: &PublishPreflight) {
-    println!("ElastOS publish-release preflight");
-    println!("  Version:   {}", options.version);
-    println!("  Channel:   {}", options.channel);
-    println!("  Profile:   {}", options.profile);
-    println!("  Script:    {}", preflight.script_path.display());
+    tell!("cli.elastos_publish_release_preflight");
+    tell!("cli.version_version_2", version = options.version);
+    tell!("cli.channel_channel_3", channel = options.channel);
+    tell!("cli.profile_profile", profile = options.profile);
+    tell!(
+        "cli.script_script_path",
+        script_path = preflight.script_path.display()
+    );
     if let Some(output) = &options.prepare_only {
-        println!("  Unsigned input: {}", output.display());
-        println!("  Signing: separately installed custodian tool");
+        tell!("cli.unsigned_input_output", output = output.display());
+        tell!("cli.signing_separately_installed_custodian_tool");
     } else {
-        println!("  Signing: separately installed custodian tool");
+        tell!("cli.signing_separately_installed_custodian_tool");
     }
-    println!(
-        "  IPFS bin:  {}",
-        preflight
+    tell!(
+        "cli.ipfs_bin_path",
+        path = preflight
             .ipfs_provider_bin
             .as_ref()
             .map(|path| path.display().to_string())
-            .unwrap_or_else(|| "missing".to_string())
+            .unwrap_or_else(|| told!("cli.missing").to_string())
     );
     print_publish_selection(options, &preflight.selected_capsules);
     if let Some(cross) = &options.cross {
-        println!("  Cross:     {}", cross);
+        tell!("cli.cross_cross", cross = cross);
     }
-    println!("  Tools:     {}", preflight.available_tools.join(", "));
-    println!("  Result:    preflight passed");
+    tell!(
+        "cli.tools_available_tools",
+        available_tools = preflight.available_tools.join(", ")
+    );
+    tell!("cli.result_preflight_passed");
 }
 
 fn build_release_ledger_entry(
@@ -1734,33 +1605,40 @@ fn build_release_ledger_entry(
     selected_capsules: &[String],
 ) -> anyhow::Result<ReleaseLedgerEntry> {
     let release: ReleaseEnvelope = serde_json::from_slice(
-        &std::fs::read(artifacts_dir.join("release.json"))
-            .with_context(|| format!("Missing {}", artifacts_dir.join("release.json").display()))?,
+        &std::fs::read(artifacts_dir.join("release.json")).with_context(|| {
+            format!(
+                say!("cli.missing_artifacts_dir"),
+                artifacts_dir = artifacts_dir.join("release.json").display()
+            )
+        })?,
     )?;
     let head: ReleaseHeadEnvelope = serde_json::from_slice(
         &std::fs::read(artifacts_dir.join("release-head.json")).with_context(|| {
             format!(
-                "Missing {}",
-                artifacts_dir.join("release-head.json").display()
+                say!("cli.missing_artifacts_dir"),
+                artifacts_dir = artifacts_dir.join("release-head.json").display()
             )
         })?,
     )?;
 
     if head.payload.latest_release_cid != release_cid {
         anyhow::bail!(
-            "Release CID mismatch between state ({}) and artifacts ({})",
-            release_cid,
-            head.payload.latest_release_cid
+            say!("cli.release_cid_mismatch_between_state_release"),
+            release_cid = release_cid,
+            latest_release_cid = head.payload.latest_release_cid
         );
     }
 
     let mut platforms = BTreeMap::new();
     for (platform_name, platform) in &release.payload.platforms {
         let components_path = components_artifact_path(artifacts_dir, platform_name);
-        let manifest: elastos_server::setup::ComponentsManifest = serde_json::from_slice(
-            &std::fs::read(&components_path)
-                .with_context(|| format!("Missing {}", components_path.display()))?,
-        )?;
+        let manifest: elastos_server::setup::ComponentsManifest =
+            serde_json::from_slice(&std::fs::read(&components_path).with_context(|| {
+                format!(
+                    say!("cli.missing_components_path"),
+                    components_path = components_path.display()
+                )
+            })?)?;
         let capsules = manifest
             .capsules
             .into_iter()
@@ -1804,32 +1682,39 @@ fn print_release_diff_summary(
     ledger_path: &Path,
 ) {
     println!();
-    println!("Publish summary");
-    println!("  Version: {}", current.version);
-    println!("  Channel: {}", current.channel);
-    println!("  Release: {}", current.release_cid);
+    tell!("cli.publish_summary");
+    tell!("cli.version_version_3", version = current.version);
+    tell!("cli.channel_channel_4", channel = current.channel);
+    tell!("cli.release_release_cid", release_cid = current.release_cid);
     if let Some(cid) = &current.release_object_cid {
-        println!("  Release object: {}", cid);
+        tell!("cli.release_object_cid", cid = cid);
     }
-    println!("  Head:    {}", current.head_cid);
-    println!("  Ledger:  {}", ledger_path.display());
+    tell!("cli.head_head_cid", head_cid = current.head_cid);
+    tell!(
+        "cli.ledger_ledger_path",
+        ledger_path = ledger_path.display()
+    );
 
     match previous {
         Some(previous) => {
-            println!("  Previous: {} ({})", previous.version, previous.head_cid);
+            tell!(
+                "cli.previous_version_head_cid",
+                version = previous.version,
+                head_cid = previous.head_cid
+            );
             for (platform_name, platform) in &current.platforms {
                 let previous_platform = previous.platforms.get(platform_name);
                 let runtime_changed = previous_platform.is_none_or(|prev| {
                     prev.binary_cid != platform.binary_cid
                         || prev.components_cid != platform.components_cid
                 });
-                println!(
-                    "  {} runtime: {}",
-                    platform_name,
-                    if runtime_changed {
-                        "changed"
+                tell!(
+                    "cli.platform_name_runtime_runtime_changed",
+                    platform_name = platform_name,
+                    runtime_changed = if runtime_changed {
+                        told!("cli.changed")
                     } else {
-                        "unchanged"
+                        told!("cli.unchanged")
                     }
                 );
                 let changed_capsules = changed_capsules(
@@ -1837,20 +1722,26 @@ fn print_release_diff_summary(
                     &platform.capsules,
                 );
                 if changed_capsules.is_empty() {
-                    println!("  {} capsules: unchanged", platform_name);
+                    tell!(
+                        "cli.platform_name_capsules_unchanged",
+                        platform_name = platform_name
+                    );
                 } else {
-                    println!(
-                        "  {} capsules: {}",
-                        platform_name,
-                        changed_capsules.join(", ")
+                    tell!(
+                        "cli.platform_name_capsules_changed_capsules",
+                        platform_name = platform_name,
+                        changed_capsules = changed_capsules.join(", ")
                     );
                 }
             }
         }
         None => {
-            println!("  Previous: none recorded for this channel");
+            tell!("cli.previous_none_recorded_for_this_channel");
             for platform_name in current.platforms.keys() {
-                println!("  {} runtime: first recorded publish", platform_name);
+                tell!(
+                    "cli.platform_name_runtime_first_recorded_publish",
+                    platform_name = platform_name
+                );
             }
         }
     }
@@ -1882,7 +1773,7 @@ fn changed_capsules(
 fn now_unix() -> anyhow::Result<u64> {
     Ok(SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .context("System clock is before UNIX_EPOCH")?
+        .context(say!("cli.system_clock_is_before_unix_epoch"))?
         .as_secs())
 }
 
@@ -1893,117 +1784,123 @@ fn print_publish_plan(
     available_capsules: &[String],
     selected_capsules: &[String],
 ) {
-    println!("ElastOS publish-release (dry run)");
-    println!("  Version:   {}", options.version);
-    println!("  Channel:   {}", options.channel);
-    println!("  Profile:   {}", options.profile);
-    println!(
-        "  Signer:    {}",
-        options
+    tell!("cli.elastos_publish_release_dry_run");
+    tell!("cli.version_version_2", version = options.version);
+    tell!("cli.channel_channel_3", channel = options.channel);
+    tell!("cli.profile_profile", profile = options.profile);
+    tell!(
+        "cli.signer_publisher_did",
+        publisher_did = options
             .publisher_did
             .as_deref()
-            .unwrap_or("(operator supplies the public DID)")
+            .unwrap_or(told!("cli.operator_supplies_the_public_did"))
     );
     if let Some(output) = &options.prepare_only {
-        println!("  Unsigned input: {}", output.display());
-        println!("  Signing: separately installed custodian tool");
+        tell!("cli.unsigned_input_output", output = output.display());
+        tell!("cli.signing_separately_installed_custodian_tool");
     } else {
-        println!("  Signing: separately installed custodian tool");
+        tell!("cli.signing_separately_installed_custodian_tool");
     }
     print_publish_selection(options, selected_capsules);
     if options.platform_inputs.is_empty() {
-        println!("  Available: {}", available_capsules.join(", "));
+        tell!(
+            "cli.available_available_capsules",
+            available_capsules = available_capsules.join(", ")
+        );
     }
-    println!(
-        "  Build:     {}",
-        if !options.platform_inputs.is_empty() {
-            "use admitted native binaries"
+    tell!(
+        "cli.build_platform_inputs",
+        platform_inputs = if !options.platform_inputs.is_empty() {
+            told!("cli.use_admitted_native_binaries")
         } else if options.skip_build {
-            "reuse existing binaries (--skip-build)"
+            told!("cli.reuse_existing_binaries_skip_build")
         } else {
-            "build runtime and selected capsules"
+            told!("cli.build_runtime_and_selected_capsules")
         }
     );
-    println!(
-        "  Preflight: {}",
-        if options.preflight_only {
-            "validate prerequisites only"
+    tell!(
+        "cli.preflight_preflight_only",
+        preflight_only = if options.preflight_only {
+            told!("cli.validate_prerequisites_only")
         } else {
-            "not requested"
+            told!("cli.not_requested")
         }
     );
-    println!(
-        "  Rootfs:    {}",
-        if !options.platform_inputs.is_empty() {
-            "use admitted Home archives"
+    tell!(
+        "cli.rootfs_platform_inputs",
+        platform_inputs = if !options.platform_inputs.is_empty() {
+            told!("cli.use_admitted_home_archives")
         } else if options.skip_rootfs {
-            "reuse artifacts/ (*.capsule.tar.gz)"
+            told!("cli.reuse_artifacts_capsule_tar_gz")
         } else {
-            "rebuild selected capsule rootfs artifacts"
+            told!("cli.rebuild_selected_capsule_rootfs_artifacts")
         }
     );
-    println!(
-        "  Public URL: {}",
-        if options.public_url {
+    tell!(
+        "cli.public_url_public_url",
+        public_url = if options.public_url {
             format!(
-                "enabled (addr={}, timeout={}s{})",
-                options.gateway_addr,
-                options.public_timeout,
-                if options.public_with_sudo {
-                    ", sudo"
+                say!("cli.enabled_addr_gateway_addr_timeout_public"),
+                gateway_addr = options.gateway_addr,
+                public_timeout = options.public_timeout,
+                public_with_sudo = if options.public_with_sudo {
+                    told!("cli.sudo")
                 } else {
                     ""
                 }
             )
         } else {
-            "disabled".to_string()
+            told!("cli.disabled").to_string()
         }
     );
     if options.platform_inputs.is_empty() {
-        println!(
-            "  Cross:     {}",
-            options.cross.as_deref().unwrap_or("host platform only")
+        tell!(
+            "cli.cross_cross",
+            cross = options
+                .cross
+                .as_deref()
+                .unwrap_or(told!("cli.host_platform_only"))
         );
     }
-    println!(
-        "  IPFS bin:  {}",
-        options
+    tell!(
+        "cli.ipfs_bin_ipfs_provider_bin",
+        ipfs_provider_bin = options
             .ipfs_provider_bin
             .as_ref()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "auto-detect".to_string())
     );
-    println!(
-        "  Prev head: {}",
-        previous_state
+    tell!(
+        "cli.prev_head_last_head_cid",
+        last_head_cid = previous_state
             .last_head_cid
             .as_deref()
-            .unwrap_or("none recorded")
+            .unwrap_or(told!("cli.none_recorded"))
     );
-    println!(
-        "  Prev rel:  {}",
-        previous_state
+    tell!(
+        "cli.prev_rel_last_release_cid",
+        last_release_cid = previous_state
             .last_release_cid
             .as_deref()
-            .unwrap_or("none recorded")
+            .unwrap_or(told!("cli.none_recorded"))
     );
-    println!(
-        "  Prev ver:  {}",
-        previous_state
+    tell!(
+        "cli.prev_ver_last_version",
+        last_version = previous_state
             .last_version
             .as_deref()
-            .unwrap_or("none recorded")
+            .unwrap_or(told!("cli.none_recorded"))
     );
-    println!("  State:     {}", state_path.display());
+    tell!("cli.state_state_path", state_path = state_path.display());
     println!();
-    println!("No build or upload actions were run.");
+    tell!("cli.no_build_or_upload_actions_were_run");
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         append_publish_selection_args, build_release_ledger_entry, changed_capsules,
-        discover_available_capsules, load_publish_state, publish_profile_capsules,
+        load_capsule_manifests, load_publish_state, publish_profile_capsules, resolve_capsule_dir,
         resolve_platform_input_paths, save_publish_state, select_capsules,
         validate_platform_input_options, validate_prepare_options, validate_publish_inputs,
         validate_publishable_manifest, PublishReleaseOptions, PublishState, ReleaseLedgerPlatform,
@@ -2302,6 +2199,7 @@ mod tests {
             agent: None,
             asks: Vec::new(),
             access: None,
+            part_makers: Default::default(),
             signature: None,
         }
     }
@@ -2328,8 +2226,10 @@ mod tests {
         expected.sort();
         assert_eq!(selected, expected);
         assert!(selected.contains(&"archive-manager".to_string()));
+        assert!(selected.contains(&"file-viewer".to_string()));
         assert!(!selected.iter().any(|name| name == "shell"));
-        assert!(selected.contains(&"services".to_string()));
+        assert!(selected.iter().any(|name| name == "system"));
+        assert!(!selected.iter().any(|name| name == "services"));
         for included in ["creator", "elacity-player", "elacity-reader"] {
             assert!(selected.iter().any(|name| name == included), "{included}");
         }
@@ -2342,7 +2242,10 @@ mod tests {
         assert!(selected.contains(&"ipfs-provider".to_string()));
         assert!(!selected.contains(&"custody-provider".to_string()));
         assert!(selected.contains(&"chat-room".to_string()));
-        assert!(!selected.contains(&"gba-emulator".to_string()));
+        for name in ["media-viewer", "gba-emulator", "gba-nonogram"] {
+            assert!(selected.iter().any(|app| app == name));
+        }
+        assert!(!selected.iter().any(|app| app == "gba-ucity"));
     }
 
     #[test]
@@ -3149,10 +3052,24 @@ finally:
     #[test]
     fn test_discover_available_capsules_reads_workspace_layout() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-        let capsules = discover_available_capsules(&root).unwrap();
-        assert!(capsules.iter().any(|name| name == "chat-room"));
-        assert!(capsules.iter().any(|name| name == "home-cli"));
-        assert!(capsules.iter().any(|name| name == "ipfs-provider"));
+        let manifests = load_capsule_manifests(&root).unwrap();
+        let home = select_capsules("home", &[], &manifests).unwrap();
+        for name in ["chat-room", "home-cli", "ipfs-provider"] {
+            assert!(home.iter().any(|item| item == name), "{name}");
+        }
+        for name in &home {
+            let dir = resolve_capsule_dir(&root, name).unwrap();
+            assert!(dir.join("capsule.json").is_file(), "{name}");
+        }
+        for name in [
+            "library",
+            "marketplace",
+            "assistant",
+            "wallet-walletconnect",
+        ] {
+            assert!(home.iter().any(|item| item == name), "{name}");
+            assert!(manifests[name].is_component_capsule(), "{name}");
+        }
     }
 
     #[test]

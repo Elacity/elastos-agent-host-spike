@@ -962,11 +962,9 @@ pub(super) fn verify_pool_mint_share(
     };
     let mint_share: elastos_protected_content_contracts::SignedPoolMintShareAnyV1 =
         decode_runtime_portable_contract(encoded, MAX_RUNTIME_PORTABLE_LISTING_BYTES as usize)?;
-    let result = match &mint_share {
-        elastos_protected_content_contracts::SignedPoolMintShareAnyV1::V1(_) => {
-            mint_share.verify_for_item(key_envelope, content_access_id)
-        }
-        elastos_protected_content_contracts::SignedPoolMintShareAnyV1::V2(_) => {
+    let result = match mint_share.origin() {
+        None => mint_share.verify_for_item(key_envelope, content_access_id),
+        Some(_) => {
             let policy = rights_policy
                 .ok_or_else(|| anyhow::anyhow!("Runtime custody portable listing is invalid"))?;
             mint_share.verify_for_item_on_origin(
@@ -1295,9 +1293,7 @@ pub(crate) async fn runtime_custody_pool_for_key_envelope(
     elastos_protected_content_runtime::ResolvedPoolV1,
     elastos_protected_content_runtime::PoolResolveError,
 > {
-    crate::custody_pool_resolver::home_pool_resolver(data_dir, registry)
-        .resolve(key_envelope, &[], now)
-        .await
+    crate::custody_pool_resolver::resolve_item_pool(data_dir, registry, key_envelope, now).await
 }
 
 /// [`runtime_custody_pool_for_key_envelope`] from what this Home keeps, with
@@ -2127,35 +2123,21 @@ pub(crate) fn decode_runtime_shared_content_identity(
 pub(crate) const RUNTIME_MARKET_ADOPTION_CONFLICT_MESSAGE: &str =
     "another listing already records this mint";
 
-/// R39: whether `package` sells exactly what `purchase` paid for -- the same
-/// item (chain, network, ledger, token, operative, KID) from the same seller at
-/// the same price, pay token and processor. Addresses compare without regard
-/// to case; quantity is availability, not a term.
-fn runtime_listing_sells_on_market_terms(
-    package: &RuntimePortableListingPackage,
-    purchase: &crate::protected_content_market::RuntimeMarketPurchaseRecord,
+/// R39: whether `held` is a listing of the very item and content that `bought`
+/// names. Its terms -- seller, price, coin, processor, quantity -- are not
+/// compared: what was paid stays in the market purchase's own record.
+fn runtime_listing_names_the_same_item(
+    held: &RuntimePortableListingPackage,
+    bought: &RuntimePortableListingPackage,
 ) -> bool {
-    let item = &purchase.item;
-    let offer = &purchase.offer;
-    let same_address = |left: Option<&str>, right: Option<&str>| match (left, right) {
-        (Some(left), Some(right)) => left.eq_ignore_ascii_case(right),
-        (None, None) => true,
-        _ => false,
-    };
-    package.chain_namespace == item.chain_namespace
-        && package.network == item.network
-        && package.ledger.eq_ignore_ascii_case(&item.ledger)
-        && package.token_id.eq_ignore_ascii_case(&item.token_id)
-        && package.operative.eq_ignore_ascii_case(&item.operative)
-        && crate::protected_content_market::normalize_runtime_market_kid(&package.content_access_id)
-            .is_some_and(|kid| item.kid.as_deref() == Some(kid.as_str()))
-        && package.seller_address.eq_ignore_ascii_case(&offer.seller)
-        && package.price == offer.price
-        && package.pay_token.eq_ignore_ascii_case(&offer.pay_token)
-        && same_address(
-            package.payment_processor.as_deref(),
-            offer.payment_processor.as_deref(),
-        )
+    held.chain_namespace == bought.chain_namespace
+        && held.network == bought.network
+        && held.ledger.eq_ignore_ascii_case(&bought.ledger)
+        && held.token_id.eq_ignore_ascii_case(&bought.token_id)
+        && held.operative.eq_ignore_ascii_case(&bought.operative)
+        && held.content_access_id == bought.content_access_id
+        && held.content_id == bought.content_id
+        && held.content_cid == bought.content_cid
 }
 
 /// The terms an adopted listing states: the offer a market purchase paid, or
@@ -2406,7 +2388,7 @@ pub(crate) async fn adopt_runtime_granted_listing(
 ///
 /// Nothing is written unless every check passed. Returns the listing record
 /// the purchase record is bound to: the adopted one, or (R39) the listing of
-/// the same mint this Home already held on the same terms.
+/// the same item this Home already held, whatever its terms.
 pub(crate) async fn adopt_runtime_market_listing(
     data_dir: &Path,
     registry: &Arc<ProviderRegistry>,
@@ -2451,9 +2433,8 @@ pub(crate) async fn adopt_runtime_market_listing(
     )
     .await?;
     let draft_mint_id = parse_mint_id_hex(&expected.package.mint_id)?;
-    // The listing the purchase record binds to: the adopted one, or (R39) a
-    // listing of this same mint this Home already holds on exactly the terms
-    // the purchase paid.
+    // One listing per mint on a Home. The purchase record binds to the adopted
+    // one or (R39) to the one this Home already holds.
     let expected = match load_runtime_custody_listing(data_dir, draft_mint_id)? {
         Some(existing)
             if existing.origin == expected.origin && existing.package == expected.package =>
@@ -2462,18 +2443,6 @@ pub(crate) async fn adopt_runtime_market_listing(
                 persist_runtime_custody_listing(data_dir, &expected)?;
             }
             expected
-        }
-        // R39: this Home already holds a listing of this mint -- imported from
-        // its published package, say -- on the very terms this purchase paid.
-        // The purchase opens through it, bound to its own package digest;
-        // nothing is overwritten.
-        Some(existing) if runtime_listing_sells_on_market_terms(&existing.package, purchase) => {
-            existing.validate()?;
-            tracing::debug!(
-                mint_id = %existing.package.mint_id,
-                "runtime custody: market purchase bound to the listing already held for its mint"
-            );
-            existing
         }
         // A granted listing states terms nobody offered, so the listing this
         // purchase paid on replaces it. The granted copies bound to it are
@@ -2486,10 +2455,20 @@ pub(crate) async fn adopt_runtime_market_listing(
             persist_runtime_custody_listing(data_dir, &expected)?;
             expected
         }
-        // One listing per mint on a Home. A listing this Home already holds
-        // on other terms -- another seller or price -- is never overwritten by
-        // a purchase that does not match it (per-purchase terms on the open
-        // path are a recorded follow-up).
+        // R39: this Home already holds a listing of this item: from its link,
+        // from a person here who made it, or from what another person here
+        // paid. Whoever paid opens through it, bound to its own package
+        // digest, and nothing is overwritten.
+        Some(existing)
+            if runtime_listing_names_the_same_item(&existing.package, &expected.package) =>
+        {
+            tracing::debug!(
+                mint_id = %existing.package.mint_id,
+                "runtime custody: market purchase bound to the listing already held for its mint"
+            );
+            existing
+        }
+        // The same mint, and another item or other content: never bound.
         Some(_) => anyhow::bail!(RUNTIME_MARKET_ADOPTION_CONFLICT_MESSAGE),
         None => {
             persist_runtime_custody_listing(data_dir, &expected)?;
@@ -2701,19 +2680,16 @@ pub(crate) fn list_runtime_custody_listings(
         // held copy, so it is listed for them (D4, STAB-19) -- the market
         // catalog is one page, and a copy past that page would otherwise be
         // on no Explore surface -- and for nobody else, who would be shown a
-        // mint on terms nobody offered.
-        let held_copy = matches!(
-            record.origin,
-            RuntimeCustodyListingOrigin::Asset {
-                source_listing: None,
-                ..
-            } | RuntimeCustodyListingOrigin::Granted { .. }
-        );
+        // mint on terms nobody offered. Who began to buy it on these terms
+        // finds that purchase here.
+        let held_copy = record.origin.is_held_copy();
         // J2-F6: one record this Home cannot read (a broken purchase file,
         // say) costs its own row, not the whole shelf.
         match runtime_custody_listing_summary(data_dir, principal_id, &record) {
             Ok(summary) => {
-                if held_copy && summary["access_state"] != RUNTIME_CUSTODY_LISTING_ACCESS_PURCHASED
+                if held_copy
+                    && summary["access_state"] != RUNTIME_CUSTODY_LISTING_ACCESS_PURCHASED
+                    && summary["purchase_in_flight"] != true
                 {
                     continue;
                 }
@@ -2784,12 +2760,20 @@ pub(crate) fn runtime_custody_listing_chain_index(
         if record.origin.is_granted() && access_state == RUNTIME_CUSTODY_LISTING_ACCESS_AVAILABLE {
             continue;
         }
+        let of_others = record.origin.is_held_copy()
+            && parse_mint_id_hex(&record.package.mint_id)
+                .and_then(|mint| load_runtime_custody_purchase(data_dir, principal_id, mint))
+                .is_ok_and(|own| own.is_none());
         index.push(RuntimeCustodyListingChainIdentity {
             chain_namespace: record.package.chain_namespace.clone(),
             ledger: record.package.ledger.to_ascii_lowercase(),
             token_id: record.package.token_id.to_ascii_lowercase(),
             mint_id: record.package.mint_id.clone(),
+            price: record.package.price.clone(),
+            pay_token: record.package.pay_token.to_ascii_lowercase(),
+            seller_address: record.package.seller_address.to_ascii_lowercase(),
             access_state: access_state.to_string(),
+            of_others,
         });
     }
     Ok(index)
@@ -2802,7 +2786,15 @@ pub(crate) struct RuntimeCustodyListingChainIdentity {
     pub(crate) ledger: String,
     pub(crate) token_id: String,
     pub(crate) mint_id: String,
+    /// The terms that a purchase of this mint goes by, the price as the chain
+    /// writes it.
+    pub(crate) price: String,
+    pub(crate) pay_token: String,
+    pub(crate) seller_address: String,
     pub(crate) access_state: String,
+    /// Only somebody else here holds it, and no listing was published for it:
+    /// this person buys it on the market and is shown nothing of that copy.
+    pub(crate) of_others: bool,
 }
 
 /// At most `cap` listing files, the smallest mint file names first, and

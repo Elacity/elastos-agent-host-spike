@@ -1,6 +1,144 @@
 use super::*;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tokio::io::{duplex, DuplexStream};
+
+/// As build.rs puts a worker into the program.
+fn packed(bytes: &[u8]) -> Vec<u8> {
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    std::io::Write::write_all(&mut gzip, bytes).unwrap();
+    gzip.finish().unwrap()
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn install_only_preview_uses_the_embedded_worker_until_setup() {
+    use std::fs;
+
+    let (_fixture, data) = crate::update::tests::installer::install_only();
+    let store = tempfile::tempdir().unwrap();
+    let bytes = b"embedded preview worker";
+    assert!(crate::setup::installed_release_source(&data)
+        .unwrap()
+        .is_some());
+    let preview = || Workers::pinned_preview_worker(&data, Some(store.path()), &packed(bytes));
+    let (checked, _) = preview().unwrap();
+    let copy = checked.verify_at_spawn().unwrap();
+    assert_eq!(fs::read(copy.exec_path()).unwrap(), bytes);
+
+    // Either part of a Home installation requires the signed worker.
+    let manifest = data.join("components.json");
+    fs::write(&manifest, b"{}").unwrap();
+    assert!(preview().is_err());
+    fs::remove_file(manifest).unwrap();
+    fs::create_dir_all(data.join("bin")).unwrap();
+    fs::write(data.join("bin").join(WORKER), b"unverified").unwrap();
+    assert!(preview().is_err());
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn concurrent_previews_share_one_complete_embedded_worker() {
+    use std::{fs, sync::Barrier, thread};
+
+    let home = tempfile::tempdir().unwrap();
+    let store = tempfile::tempdir().unwrap();
+    let path = store.path().join(WORKER);
+    let bytes = vec![42; 1024 * 1024];
+    let worker = packed(&bytes);
+    let start = Barrier::new(2);
+    thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                start.wait();
+                let (checked, pin) =
+                    Workers::pinned_preview_worker(home.path(), Some(store.path()), &worker)
+                        .unwrap();
+                assert_eq!(pin, format!("sha256:{:x}", Sha256::digest(&bytes)));
+                let copy = checked.verify_at_spawn().unwrap();
+                assert_eq!(fs::read(copy.exec_path()).unwrap(), bytes);
+            });
+        }
+    });
+    assert_eq!(fs::read_dir(store.path()).unwrap().count(), 1);
+    assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+
+    fs::write(&path, b"changed").unwrap();
+    let (checked, _) =
+        Workers::pinned_preview_worker(home.path(), Some(store.path()), &worker).unwrap();
+    assert!(checked.verify_at_spawn().is_err());
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn install_only_home_uses_embedded_preview_worker_until_components_exist() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = tempfile::tempdir().unwrap();
+    let data = home.path().canonicalize().unwrap();
+    let store = tempfile::tempdir().unwrap();
+    fs::create_dir(data.join("installation")).unwrap();
+    fs::set_permissions(data.join("installation"), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(
+        data.join("sources.json"),
+        serde_json::to_vec(&json!({
+            "schema": "elastos.trusted-sources/v1",
+            "default_source": "fixture",
+            "sources": [{
+                "name": "fixture",
+                "publisher_dids": ["did:key:z6Mkfixture"],
+                "channel": "stable",
+                "installed_version": "3.0.0",
+                "install_path": data.join("elastos"),
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::set_permissions(data.join("sources.json"), fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(crate::setup::installed_release_source(&data)
+        .unwrap()
+        .is_some());
+
+    let bytes = b"embedded preview worker";
+    let worker = packed(bytes);
+    let (checked, pin) =
+        Workers::pinned_preview_worker(&data, Some(store.path()), &worker).unwrap();
+    assert_eq!(pin, format!("sha256:{:x}", Sha256::digest(bytes)));
+    let copy = checked.verify_at_spawn().unwrap();
+    assert_eq!(fs::read(copy.exec_path()).unwrap(), bytes);
+
+    // Without embedded bytes or a preview store, an install-only Home fails closed.
+    for (store_arg, embedded) in [(None, worker.as_slice()), (Some(store.path()), &[][..])] {
+        let err = Workers::pinned_preview_worker(&data, store_arg, embedded)
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("is not installed"), "{err:#}");
+    }
+
+    // Once components.json exists, a missing installed worker refuses instead of falling back.
+    fs::write(data.join("components.json"), b"{}").unwrap();
+    let err = Workers::pinned_preview_worker(&data, Some(store.path()), &worker)
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("is not installed"), "{err:#}");
+    fs::remove_file(data.join("components.json")).unwrap();
+
+    // A dangling symlink at components.json is not treated as absent.
+    std::os::unix::fs::symlink(data.join("missing"), data.join("components.json")).unwrap();
+    let err = Workers::pinned_preview_worker(&data, Some(store.path()), &worker)
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("is not installed"), "{err:#}");
+    fs::remove_file(data.join("components.json")).unwrap();
+
+    // Once bin/elastos-component-worker exists, pinned_worker must still check the release.
+    fs::create_dir(data.join("bin")).unwrap();
+    fs::write(data.join("bin").join(WORKER), b"unsigned").unwrap();
+    assert!(Workers::pinned_preview_worker(&data, Some(store.path()), &worker).is_err());
+}
 
 async fn exchange_work<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     io: T,
@@ -200,6 +338,7 @@ async fn aggregate_deadline_includes_close() {
 ))]
 #[tokio::test]
 async fn confined_worker_eof_exits_or_is_killed_and_reaped() {
+    use elastos_common::test_process::TestCommand as _;
     use elastos_runtime::provider::ProviderBridge;
     use std::{fs, process::Command};
 
@@ -229,7 +368,7 @@ int main(void) {
             .arg(&source)
             .arg("-o")
             .arg(&binary)
-            .status()
+            .test_status()
             .unwrap()
             .success());
         let checked = crate::test_support::fixture_executable(&binary);
@@ -274,7 +413,7 @@ int main(void) {
 async fn maximum_load_round_trips_through_the_worker_protocol() {
     use crate::worker_load_installed_tests::worker_binary;
     use std::{os::unix::process::ExitStatusExt, process::Stdio};
-    let temp = tempfile::tempdir().unwrap();
+    let temp = elastos_common::ProgramDir::new().unwrap();
     let binary = temp.path().join("load-fixture");
     crate::test_support::write_from_child(&binary, worker_binary(), 0o700);
     let mut child = tokio::process::Command::new(binary)
@@ -325,7 +464,7 @@ async fn maximum_load_round_trips_through_the_worker_protocol() {
 async fn direct_worker(
     stop_target_fuel: bool,
 ) -> Result<(
-    tempfile::TempDir,
+    elastos_common::ProgramDir,
     u32,
     elastos_provider_fence::ForkChild,
     impl AsyncRead + AsyncWrite + Unpin + Send,
@@ -342,7 +481,7 @@ async fn direct_worker(
         worker_binary()
     };
 
-    let temp = tempfile::tempdir()?;
+    let temp = elastos_common::ProgramDir::new()?;
     let binary = temp.path().join("stop-fixture");
     crate::test_support::write_from_child(&binary, bytes, 0o700);
     let mut child = Command::new(binary)
@@ -374,7 +513,7 @@ async fn direct_worker(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn resident_escalation_waits_for_the_worker_signal() -> Result<()> {
     let name = "worker_load_home::tests::resident_escalation_waits_for_the_worker_signal";
-    if !crate::binaries::run_isolated(name) {
+    if !crate::binaries::run_isolated_with(name, &[crate::binaries::Needs::Worker]) {
         return Ok(());
     }
     let (_temp, pid, fork, io) = direct_worker(false).await?;
@@ -384,8 +523,7 @@ async fn resident_escalation_waits_for_the_worker_signal() -> Result<()> {
     ))?;
     let json = crate::runtime::tests::component_manifest_json("app");
     let (mut run, started, stop) = request(json.as_bytes(), TestStop::Stall)?;
-    run.manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V2_CONTRACT.into());
-    run.manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+    elastos_common::name_app_interfaces(&mut run.manifest);
     let (done, result) = oneshot::channel();
     let owner = tokio::spawn(exchange_work(
         io,
@@ -516,8 +654,7 @@ async fn resident_escalation_before_guest_ready_is_a_start_error() -> Result<()>
         let json = crate::runtime::tests::component_manifest_json("app");
         let (mut run, started, stop) = request(json.as_bytes(), TestStop::Cooperate)?;
         if bus == 2 {
-            run.manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V2_CONTRACT.into());
-            run.manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+            elastos_common::name_app_interfaces(&mut run.manifest);
         }
         let (io, mut peer) = duplex(4096);
         let (sender, exit) = watch::channel(None);
@@ -573,8 +710,7 @@ async fn resident_ended_before_guest_ready_is_a_start_error() -> Result<()> {
             let json = crate::runtime::tests::component_manifest_json("app");
             let (mut run, start, control) = request(json.as_bytes(), TestStop::Cooperate)?;
             if bus == 2 {
-                run.manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V2_CONTRACT.into());
-                run.manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+                elastos_common::name_app_interfaces(&mut run.manifest);
             }
             let task = tokio::spawn(exchange_work(
                 io,
@@ -623,8 +759,7 @@ async fn resident_guest_ready_after_home_stop_counts_as_running() -> Result<()> 
             let json = crate::runtime::tests::component_manifest_json("app");
             let (mut run, start, control) = request(json.as_bytes(), TestStop::Cooperate)?;
             if bus == 2 {
-                run.manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V2_CONTRACT.into());
-                run.manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+                elastos_common::name_app_interfaces(&mut run.manifest);
             }
             let (signal, mut killed) = tokio::sync::mpsc::unbounded_channel();
             let task = tokio::spawn(exchange_work(
@@ -1310,8 +1445,7 @@ async fn stalled_stop_write_keeps_limited_at_grace() -> Result<()> {
     use std::sync::Arc;
     let json = crate::runtime::tests::component_manifest_json("app");
     let (mut run, started, stop) = request(json.as_bytes(), TestStop::Cooperate)?;
-    run.manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V2_CONTRACT.into());
-    run.manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+    elastos_common::name_app_interfaces(&mut run.manifest);
     let order = run.order.clone();
     let mode = Arc::new(AtomicU8::new(0));
     let (child_out, home_out) = duplex(4096);
@@ -1367,8 +1501,7 @@ async fn clean_status_at_grace_keeps_the_guest_end() -> Result<()> {
     use elastos_common::worker_load::Event::Ended;
     let json = crate::runtime::tests::component_manifest_json("app");
     let (mut run, started, stop) = request(json.as_bytes(), TestStop::Cooperate)?;
-    run.manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V2_CONTRACT.into());
-    run.manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+    elastos_common::name_app_interfaces(&mut run.manifest);
     let (io, mut peer) = duplex(4096);
     let (sender, exit) = watch::channel(None);
     let (done, result) = oneshot::channel();

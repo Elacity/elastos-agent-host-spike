@@ -677,10 +677,24 @@ pub(crate) async fn set_presence_grant(
         PresenceDecision::WhileOpen => Some(PresenceMode::WhileOpen),
         PresenceDecision::Later | PresenceDecision::Never | PresenceDecision::Hidden => None,
     };
+    let as_now = file.grants.iter().any(|grant| {
+        &grant.scope == scope && Some(grant.mode) == mode && grant.profile_did == profile_did
+    });
+    if as_now {
+        return Ok(());
+    }
+    // The new permission first: when nobody can sign it, the earlier answer stays whole.
+    let token = mode.map(|mode| {
+        authority.manager.issue(
+            principal_id,
+            presence_resource(scope, mode),
+            Action::Message,
+            TokenConstraints::default(),
+            None,
+        )
+    });
+    let token = token.transpose()?;
     if let Some(current) = file.grants.iter().find(|grant| &grant.scope == scope) {
-        if Some(current.mode) == mode && current.profile_did == profile_did {
-            return Ok(());
-        }
         let token_id = TokenId::from_hex(&current.token_id)
             .map_err(|error| anyhow::anyhow!("invalid Community presence token id: {error}"))?;
         authority
@@ -691,15 +705,8 @@ pub(crate) async fn set_presence_grant(
     }
     file.grants.retain(|grant| &grant.scope != scope);
     file.requests.retain(|request| &request.scope != scope);
-    match mode {
-        Some(mode) => {
-            let token = authority.manager.grant(
-                principal_id,
-                presence_resource(scope, mode),
-                Action::Message,
-                TokenConstraints::default(),
-                None,
-            );
+    match mode.zip(token) {
+        Some((mode, token)) => {
             file.grants.push(PresenceGrant {
                 scope: scope.clone(),
                 mode,
@@ -1135,6 +1142,34 @@ mod tests {
             .is_err());
         request(data, &principal, &scope(), true, 20).await.unwrap();
         assert_eq!(state(data, &principal, &scope()).unwrap(), Some("hidden"));
+    }
+
+    /// The program that signs is away while the person changes their answer. The answer
+    /// they gave before stays, and still works.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_answer_that_nobody_could_sign_leaves_the_earlier_one() {
+        let (temp, principal) = home();
+        let (data, scope) = (temp.path(), scope());
+        let signer = crate::saved_permission::SignerThatLeaves::here([4; 32]);
+        let authority = Arc::new(PresenceAuthority::new(Arc::new(signer.manager())));
+        let answer = async |decision, at| {
+            set_presence_grant(&authority, data, &principal, ME, &scope, decision, at).await
+        };
+        answer(PresenceDecision::Always, 1).await.unwrap();
+        signer.leaves(true);
+        assert!(answer(PresenceDecision::WhileOpen, 2).await.is_err());
+        assert_eq!(state(data, &principal, &scope).unwrap(), Some("always"));
+        let resource = presence_resource(&scope, PresenceMode::Always);
+        let token = held_token(data, &principal);
+        let works = authority
+            .manager()
+            .validate(&token, &principal, Action::Message, &resource, None)
+            .await;
+        assert!(works.is_ok(), "{works:?}");
+        // To take an answer back needs no signature.
+        answer(PresenceDecision::Hidden, 3).await.unwrap();
+        assert_eq!(state(data, &principal, &scope).unwrap(), Some("hidden"));
     }
 
     /// "Always" in one window has read the file and not saved yet when "Hidden"

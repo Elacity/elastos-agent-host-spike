@@ -6,7 +6,7 @@ requests, owns lifecycle and audit, and delegates provider-backed operations to
 the provider that owns their semantics.
 
 Executable capsules request typed Runtime resources. Components use
-`elastos:bus@v1`; web projections use narrow Runtime adapters. Carrier is an
+the interface packages that they name; web projections use narrow Runtime adapters. Carrier is an
 endpoint-authenticated off-box transport selected below that boundary. It is
 not the capsule API and does not by itself prove application-message
 authorship.

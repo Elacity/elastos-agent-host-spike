@@ -3,6 +3,9 @@ use std::io::Read;
 
 use anyhow::Context as _;
 
+#[cfg(unix)]
+mod parts;
+
 /// Identity of the image executing this process, independent of its install path.
 pub struct RunningExecutable {
     pub sha256: String,
@@ -60,7 +63,7 @@ impl RunningExecutable {
         };
 
         Ok(Self {
-            sha256: sha256_of_all(&mut file).context("read running Runtime image")?,
+            sha256: sha256_of_file(&mut file).context("read running Runtime image")?,
             #[cfg(target_os = "linux")]
             sealed,
             #[cfg(target_os = "macos")]
@@ -98,6 +101,82 @@ const HASH_BUFFER: usize = 16 * 1024;
 /// stays, chosen at build time. A read error is returned as an error.
 pub(crate) fn sha256_of_all(reader: &mut impl Read) -> anyhow::Result<String> {
     Ok(hex::encode(sha256_bytes_of_all(reader)?))
+}
+
+/// SHA-256 of a whole file, from its first byte. A large file whose bytes this
+/// process has read before is read by several threads; see [`parts`].
+pub(crate) fn sha256_of_file(file: &mut std::fs::File) -> anyhow::Result<String> {
+    #[cfg(unix)]
+    {
+        static KNOWN: parts::Known = std::sync::Mutex::new(Vec::new());
+        parts::sha256_of_file(&KNOWN, file)
+    }
+    #[cfg(not(unix))]
+    {
+        use std::io::Seek as _;
+        file.rewind()?;
+        sha256_of_all(file)
+    }
+}
+
+/// The same of bytes that are in memory already.
+pub(crate) fn sha256_of(bytes: &[u8]) -> [u8; 32] {
+    let mut hash = Sha256Stream::new();
+    hash.update(bytes);
+    hash.finish()
+}
+
+/// The same of bytes as they come. `sha2` 0.10 does not use the instructions
+/// that ARM has for this and is several times slower there, so whatever hashes
+/// whole apps, archives or programs goes through here.
+pub(crate) enum Sha256Stream {
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    AwsLc(Box<dyn rustls::crypto::hash::Context>),
+    Plain(sha2::Sha256),
+}
+
+impl Sha256Stream {
+    pub(crate) fn new() -> Self {
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        if let Some(suite) =
+            rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256.tls13()
+        {
+            let sha256 = suite.common.hash_provider;
+            return Self::AwsLc(sha256.start());
+        }
+        Self::Plain(sha2::Sha256::default())
+    }
+
+    pub(crate) fn update(&mut self, bytes: &[u8]) {
+        match self {
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+            Self::AwsLc(hash) => hash.update(bytes),
+            Self::Plain(hash) => sha2::Digest::update(hash, bytes),
+        }
+    }
+
+    pub(crate) fn finish(self) -> [u8; 32] {
+        match self {
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+            Self::AwsLc(hash) => {
+                let mut out = [0; 32];
+                out.copy_from_slice(hash.finish().as_ref());
+                out
+            }
+            Self::Plain(hash) => sha2::Digest::finalize(hash).into(),
+        }
+    }
+}
+
+impl std::io::Write for Sha256Stream {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 fn sha256_bytes_of_all(reader: &mut impl Read) -> anyhow::Result<[u8; 32]> {
@@ -151,7 +230,7 @@ fn sha256_bytes_with_sha2(reader: &mut impl Read) -> anyhow::Result<[u8; 32]> {
 }
 
 #[cfg(target_os = "macos")]
-fn mapped_executable_identity() -> anyhow::Result<(u64, u64)> {
+pub(crate) fn mapped_executable_identity() -> anyhow::Result<(u64, u64)> {
     // Darwin sys/proc_info.h: proc_regioninfo and proc_regionwithpathinfo.
     const PROC_PIDREGIONPATHINFO: libc::c_int = 8;
     #[repr(C)]
@@ -380,6 +459,8 @@ mod tests {
         let target = dir.path().join("target");
         let link = dir.path().join("link");
         std::fs::copy(&source, &target).unwrap();
+        // It is replaced right after its start, so macOS checks it before that.
+        elastos_common::first_check::let_macos_check([target.clone()]);
         let launch = if replace {
             &target
         } else {
@@ -410,7 +491,7 @@ mod tests {
             }
             child.stdin.take().unwrap().write_all(b"x")
         })();
-        let output = child.wait_with_output().unwrap();
+        let output = elastos_common::test_process::finish(&mut child, None).unwrap();
         preparation.unwrap();
         assert!(
             output.status.success(),

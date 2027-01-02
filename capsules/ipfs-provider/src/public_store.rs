@@ -426,7 +426,7 @@ impl<'a> Cbor<'a> {
 }
 
 /// A binary CID in the string form Kubo writes.
-fn cid_string(bytes: &[u8]) -> Result<String, String> {
+pub(super) fn cid_string(bytes: &[u8]) -> Result<String, String> {
     if bytes.len() == 34 && bytes[..2] == [0x12, 0x20] {
         return Ok(base58btc(bytes));
     }

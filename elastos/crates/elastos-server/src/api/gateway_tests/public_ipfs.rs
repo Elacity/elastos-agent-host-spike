@@ -986,6 +986,44 @@ async fn ids_seen_until(
     seen
 }
 
+type Repair = (
+    tokio::task::JoinHandle<(StatusCode, Value)>,
+    tokio::sync::oneshot::Receiver<()>,
+);
+
+/// The fixture holds the state lock. Wait until every detached repair has
+/// reached it. Each channel closes when that repair leaves.
+async fn waiting_repairs<const N: usize>(fixture: &PublicIpfsFixture) -> [Repair; N] {
+    let mut starts = super::super::gateway_public_ipfs::test_repair_events::observe();
+    let requests: [_; N] = std::array::from_fn(|_| {
+        let (app, launch) = (fixture.app.clone(), fixture.inbox.clone());
+        tokio::spawn(async move {
+            public_ipfs_call(
+                &app,
+                &launch,
+                "POST",
+                ACTION,
+                Some(json!({ "action_id": STOP_ACTION })),
+            )
+            .await
+        })
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut repairs = Vec::new();
+        for request in requests {
+            let mut finished = starts.recv().await.unwrap();
+            assert!(matches!(
+                finished.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ));
+            repairs.push((request, finished));
+        }
+        repairs.try_into().unwrap()
+    })
+    .await
+    .unwrap()
+}
+
 /// Two Stops repair the same unreadable marker: exactly one fresh marker is
 /// installed, and the other Stop keeps it.
 #[tokio::test]
@@ -1007,21 +1045,7 @@ async fn public_marker_repairs_race_keep_one_withdrawal_id() {
     let held = acquire_public_state_lock(&fixture.data_dir, STATE_LOCK_BUDGET)
         .await
         .unwrap();
-    let spawn_stop = || {
-        let (app, launch) = (fixture.app.clone(), fixture.inbox.clone());
-        tokio::spawn(async move {
-            public_ipfs_call(
-                &app,
-                &launch,
-                "POST",
-                ACTION,
-                Some(json!({ "action_id": STOP_ACTION })),
-            )
-            .await
-        })
-    };
-    let (first, second) = (spawn_stop(), spawn_stop());
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    let [(first, _), (second, _)] = waiting_repairs(&fixture).await;
     drop(held);
     let both = Arc::new(AtomicUsize::new(0));
     let (first, second) = {
@@ -1067,20 +1091,7 @@ async fn public_marker_repair_races_stop_keeps_valid_marker() {
     let held = acquire_public_state_lock(&fixture.data_dir, STATE_LOCK_BUDGET)
         .await
         .unwrap();
-    let repair = {
-        let (app, launch) = (fixture.app.clone(), fixture.inbox.clone());
-        tokio::spawn(async move {
-            public_ipfs_call(
-                &app,
-                &launch,
-                "POST",
-                ACTION,
-                Some(json!({ "action_id": STOP_ACTION })),
-            )
-            .await
-        })
-    };
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    let [(repair, _)] = waiting_repairs(&fixture).await;
     // The other Stop's marker, written whole.
     let other = crate::public_metadata_consent::WithdrawalMarker {
         withdrawal_id: format!("withdrawal:{}", "ab".repeat(16)),
@@ -1117,20 +1128,7 @@ async fn public_marker_repair_after_completion_touches_nothing() {
     let held = acquire_public_state_lock(&fixture.data_dir, STATE_LOCK_BUDGET)
         .await
         .unwrap();
-    let repair = {
-        let (app, launch) = (fixture.app.clone(), fixture.inbox.clone());
-        tokio::spawn(async move {
-            public_ipfs_call(
-                &app,
-                &launch,
-                "POST",
-                ACTION,
-                Some(json!({ "action_id": STOP_ACTION })),
-            )
-            .await
-        })
-    };
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    let [(repair, finished)] = waiting_repairs(&fixture).await;
     write_consent(
         &fixture.data_dir,
         ConsentState::Disabled,
@@ -1143,7 +1141,10 @@ async fn public_marker_repair_after_completion_touches_nothing() {
     drop(held);
     let (status, answer) = repair.await.unwrap();
     assert_eq!(status, StatusCode::OK, "{answer}");
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::timeout(Duration::from_secs(5), finished)
+        .await
+        .unwrap()
+        .unwrap_err();
     assert_eq!(read_withdrawal_marker(&fixture.data_dir).unwrap(), None);
     assert_eq!(read_consent(&fixture.data_dir).unwrap(), after);
 }
@@ -1158,20 +1159,7 @@ async fn public_marker_repair_never_clobbers_later_enable() {
     let held = acquire_public_state_lock(&fixture.data_dir, STATE_LOCK_BUDGET)
         .await
         .unwrap();
-    let repair = {
-        let (app, launch) = (fixture.app.clone(), fixture.inbox.clone());
-        tokio::spawn(async move {
-            public_ipfs_call(
-                &app,
-                &launch,
-                "POST",
-                ACTION,
-                Some(json!({ "action_id": STOP_ACTION })),
-            )
-            .await
-        })
-    };
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    let [(repair, finished)] = waiting_repairs(&fixture).await;
     write_consent(
         &fixture.data_dir,
         ConsentState::Disabled,
@@ -1190,7 +1178,10 @@ async fn public_marker_repair_never_clobbers_later_enable() {
     drop(held);
     let (status, answer) = repair.await.unwrap();
     assert_eq!(status, StatusCode::OK, "{answer}");
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::timeout(Duration::from_secs(5), finished)
+        .await
+        .unwrap()
+        .unwrap_err();
     assert_eq!(read_withdrawal_marker(&fixture.data_dir).unwrap(), None);
     assert_eq!(read_consent(&fixture.data_dir).unwrap(), Some(later));
 }
@@ -1468,4 +1459,56 @@ async fn public_gate_closed_read_and_card() {
     let (status, read) = public_ipfs_call(&fixture.app, &fixture.token, "GET", READ, None).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{read}");
     assert_eq!(read["code"], "protected_content_off", "{read}");
+}
+
+/// A `config.toml` that cannot be read turns protected content on for nobody,
+/// and Inbox tells the admin why the items of this Home are hidden.
+#[tokio::test]
+async fn inbox_says_that_an_unreadable_config_hides_protected_items() {
+    let fixture = public_ipfs_fixture();
+    let dir = fixture.data_dir.as_path();
+    let config = dir.join("config.toml");
+    let guest = app_token_for_authority(dir, "inbox", &guest(dir));
+    let told = async |launch: &str| {
+        let (status, summary) = public_ipfs_call(&fixture.app, launch, "GET", SUMMARY, None).await;
+        assert_eq!(status, StatusCode::OK, "{summary}");
+        summary["notifications"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["kind"] == "home_config_unreadable")
+            .map(|entry| entry["body"].as_str().unwrap().to_owned())
+    };
+    std::fs::write(&config, "protected_content = [\n").unwrap();
+    assert_eq!(told(&fixture.inbox).await, None, "this Home holds no item");
+
+    let buyer = crate::home_of_2_1_fixture::HomeOf21::open_rc5("buyer-v3");
+    let purchases = "protected-content/runtime-purchases";
+    for (path, bytes) in buyer.files() {
+        if path.starts_with(purchases) {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        }
+    }
+    assert!(!crate::protected_content_runtime::protected_content_enabled(dir));
+    let body = told(&fixture.inbox).await.expect("Inbox says why");
+    assert!(body.starts_with("Nothing is deleted."), "{body}");
+    assert!(body.contains("config.toml"), "{body}");
+    assert_eq!(told(&guest).await, None);
+    assert_eq!(
+        std::fs::read_to_string(&config).unwrap(),
+        "protected_content = [\n"
+    );
+
+    std::fs::remove_file(&config).unwrap();
+    std::fs::create_dir(&config).unwrap();
+    assert!(told(&fixture.inbox).await.is_some());
+    std::fs::remove_dir(&config).unwrap();
+    assert_eq!(told(&fixture.inbox).await, None);
+    assert!(crate::protected_content_runtime::protected_content_enabled(
+        dir
+    ));
+    std::fs::write(&config, "protected_content = false\n").unwrap();
+    assert_eq!(told(&fixture.inbox).await, None);
 }

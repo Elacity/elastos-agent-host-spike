@@ -47,7 +47,8 @@ for _ in {1..100}; do [[ -s "$tmp_dir/site-port" ]] && break; sleep 0.05; done
 site_port="$(cat "$tmp_dir/site-port")"
 export BROWSER_SMOKE_URL="http://127.0.0.1:$site_port/"
 
-cargo build --quiet --manifest-path elastos/tools/browser-local-exit/Cargo.toml
+local_exit_target="${CARGO_TARGET_DIR:-$repo_root/elastos/tools/browser-local-exit/target}"
+cargo build --quiet --manifest-path elastos/tools/browser-local-exit/Cargo.toml --target-dir "$local_exit_target"
 
 local_exit_socket="$tmp_dir/local-exit.sock"
 control_socket="$tmp_dir/playwright-control.sock"
@@ -66,7 +67,7 @@ console.log(JSON.stringify({
 }));
 NODE
 )" \
-  elastos/tools/browser-local-exit/target/debug/browser-local-exit \
+  "$local_exit_target/debug/browser-local-exit" \
   >"$tmp_dir/local-exit.out" 2>"$tmp_dir/local-exit.err" &
 local_exit_pid="$!"
 

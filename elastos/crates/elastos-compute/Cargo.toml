@@ -7,16 +7,18 @@ description = "Compute abstraction layer for ElastOS"
 
 [dependencies]
 elastos-common = { path = "../elastos-common" }
-elastos-frame-rules = { path = "../elastos-frame-rules" }
+elastos-frame-rules = { path = "../elastos-frame-rules", features = ["serde"] }
 elastos-guest = { path = "../elastos-guest" }
+elastos-home-desk = { path = "../elastos-home-desk" }
 elastos-module-record = { path = "../elastos-module-record" }
 wasmparser = "=0.254.2"
 async-trait = "0.1"
 serde_json = "1"
 tokio = { version = "1.0", features = ["macros", "sync", "rt-multi-thread", "time", "fs", "io-util"] }
 # RA2 compiles async support for the separate Bus v2 engine. The v1 engine stays
-# synchronous. `gc`, `threads`, `stack-switching`, `parallel-compilation` and
-# `cache` remain outside this feature set.
+# synchronous. `gc`, `threads`, `stack-switching` and `cache` remain outside this
+# feature set. `parallel-compilation` comes with `shared-compile` below, which
+# only the component worker turns on.
 wasmtime = { version = "=48.0.12", default-features = false, features = [
     "runtime",
     "cranelift",
@@ -30,12 +32,18 @@ uuid = { version = "1.0", features = ["v4"] }
 tracing = "0.1"
 
 [features]
+# Lets the worker compile an app on several threads.
+shared-compile = ["wasmtime/parallel-compilation"]
 test-fixtures = []
 test-hooks = []
+# For `tools/lasting`: an app runs with the limits of a release in any build.
+test-release-limits = []
 # Test-only. The component worker README owns the rule.
 stop-test-fuel = []
 
 [dev-dependencies]
+elastos-capsule-os = { path = "../elastos-capsule-os" }
+elastos-common = { path = "../elastos-common", features = ["test-fixtures", "test-hooks"] }
 ed25519-dalek = { version = "3.0.0", default-features = false }
 wasm-encoder = "=0.254.2"
 tokio = { version = "1.0", features = ["full", "test-util"] }

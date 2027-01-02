@@ -214,6 +214,7 @@ mod tests {
             agent: None,
             asks: Vec::new(),
             access: None,
+            part_makers: Default::default(),
             signature: None,
         }
     }
@@ -490,6 +491,7 @@ mod tests {
             chain: "base-mainnet".into(),
             contract: contract.clone(),
             item_id: "7".into(),
+            witnesses: Vec::new(),
         };
 
         // Present: in the signed text, and the signature covers it.
@@ -515,6 +517,25 @@ mod tests {
         let mut removed = paid.clone();
         removed.access = None;
         assert_eq!(verified(&removed), None);
+
+        // Whom the app believes is signed too: one witness exchanged, or all
+        // of them taken away so that it believes its Home again.
+        let witness = |name: &str| elastos_common::access_witness::AccessWitness {
+            key: format!("did:key:{name}"),
+            address: format!("https://{name}.example"),
+        };
+        let mut witnessed = create_test_manifest();
+        witnessed.access = Some(elastos_common::AccessPolicy {
+            witnesses: ["a", "b", "c"].map(witness).into(),
+            ..policy.clone()
+        });
+        sign_capsule(&key, &mut witnessed, &content_hash).unwrap();
+        assert_eq!(verified(&witnessed), Some(key.verifying_key()));
+        for witnesses in [vec![], ["a", "b", "d"].map(witness).into()] {
+            let mut changed = witnessed.clone();
+            changed.access.as_mut().unwrap().witnesses = witnesses;
+            assert_eq!(verified(&changed), None);
+        }
 
         // Added to a manifest signed without it: refused.
         let mut free = create_test_manifest();

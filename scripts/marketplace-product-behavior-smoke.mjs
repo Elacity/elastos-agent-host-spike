@@ -2,7 +2,8 @@
 
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { catalogCardControl } from "../capsules/marketplace/browser/src/market-card.js";
+import { spoken } from "./words.mjs";
+import { catalogCardControl } from "../scripts/fixtures/former-pages/marketplace/browser/src/market-card.js";
 
 function assert(condition, message, details = undefined) {
   if (!condition) {
@@ -10,22 +11,22 @@ function assert(condition, message, details = undefined) {
   }
 }
 
-const html = readFileSync(resolve("capsules/marketplace/browser/index.html"), "utf8");
-const js = readFileSync(resolve("capsules/marketplace/browser/marketplace.js"), "utf8");
+const html = spoken(readFileSync(resolve("scripts/fixtures/former-pages/marketplace/browser/index.html"), "utf8"));
+const js = spoken(readFileSync(resolve("scripts/fixtures/former-pages/marketplace/browser/marketplace.js"), "utf8"));
 // The protected-item listing contract lives in its own module so that the
 // tests beside it can import it. This file pins the contract in that module
 // and pins marketplace.js to importing it rather than keeping a second copy.
-const listingJs = readFileSync(resolve("capsules/marketplace/browser/src/listing.js"), "utf8");
-const listingTests = readFileSync(resolve("capsules/marketplace/browser/src/listing.test.mjs"), "utf8");
-const css = readFileSync(resolve("capsules/marketplace/browser/marketplace.css"), "utf8");
-const marketListingJs = readFileSync(resolve("capsules/marketplace/browser/src/market-listing.js"), "utf8");
-const marketListingTests = readFileSync(resolve("capsules/marketplace/browser/src/market-listing.test.mjs"), "utf8");
+const listingJs = spoken(readFileSync(resolve("scripts/fixtures/former-pages/marketplace/browser/src/listing.js"), "utf8"));
+const listingTests = spoken(readFileSync(resolve("scripts/fixtures/former-pages/marketplace/browser/src/listing.test.mjs"), "utf8"));
+const css = readFileSync(resolve("scripts/fixtures/former-pages/marketplace/browser/marketplace.css"), "utf8");
+const marketListingJs = spoken(readFileSync(resolve("scripts/fixtures/former-pages/marketplace/browser/src/market-listing.js"), "utf8"));
+const marketListingTests = spoken(readFileSync(resolve("scripts/fixtures/former-pages/marketplace/browser/src/market-listing.test.mjs"), "utf8"));
 // The control every Explore card offers lives in its own module, beside its
 // render tests.
-const cardJs = readFileSync(resolve("capsules/marketplace/browser/src/market-card.js"), "utf8");
-const cardTests = readFileSync(resolve("capsules/marketplace/browser/src/market-card.test.mjs"), "utf8");
-const marketFinalityJs = readFileSync(resolve("capsules/marketplace/browser/src/market-finality.js"), "utf8");
-const layoutSmoke = readFileSync(resolve("scripts/marketplace-product-layout-smoke.mjs"), "utf8");
+const cardJs = spoken(readFileSync(resolve("scripts/fixtures/former-pages/marketplace/browser/src/market-card.js"), "utf8"));
+const cardTests = spoken(readFileSync(resolve("scripts/fixtures/former-pages/marketplace/browser/src/market-card.test.mjs"), "utf8"));
+const marketFinalityJs = spoken(readFileSync(resolve("scripts/fixtures/former-pages/marketplace/browser/src/market-finality.js"), "utf8"));
+const layoutSmoke = spoken(readFileSync(resolve("scripts/marketplace-product-layout-smoke.mjs"), "utf8"));
 const vendorScript = readFileSync(resolve("scripts/vendor-ui-tokens.sh"), "utf8");
 
 const letterSpacingValues = [...css.matchAll(/letter-spacing:\s*([^;]+);/g)].map((match) => match[1].trim());
@@ -445,9 +446,9 @@ assert(
 // subscription): access is Open, never Buy; no answer yet is a neutral
 // control, never Buy; another Home's custody is neither. Card and sheet read
 // one answer, and every market read shares the same two slots.
-const cardAccessTests = readFileSync(resolve("capsules/marketplace/browser/src/market-card-access.test.mjs"), "utf8");
-const marketAccessJs = readFileSync(resolve("capsules/marketplace/browser/src/market-access.js"), "utf8");
-const marketAccessTests = readFileSync(resolve("capsules/marketplace/browser/src/market-access.test.mjs"), "utf8");
+const cardAccessTests = spoken(readFileSync(resolve("scripts/fixtures/former-pages/marketplace/browser/src/market-card-access.test.mjs"), "utf8"));
+const marketAccessJs = spoken(readFileSync(resolve("scripts/fixtures/former-pages/marketplace/browser/src/market-access.js"), "utf8"));
+const marketAccessTests = spoken(readFileSync(resolve("scripts/fixtures/former-pages/marketplace/browser/src/market-access.test.mjs"), "utf8"));
 assert(
   js.includes('import { createAccessWatch, createReadSlots, listingReadOutcome } from "./src/market-access.js";')
     && js.includes("const marketReadSlots = createReadSlots(FINALITY_CHECK_CONCURRENCY);")

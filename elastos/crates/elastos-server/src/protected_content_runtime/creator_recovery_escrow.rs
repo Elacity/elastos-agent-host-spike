@@ -91,7 +91,7 @@ impl CreatorRecoveryWrapReservation {
 /// decrypts; only the derived public key crosses the provider boundary.
 pub(super) struct CreatorRecoveryAuthority {
     public_key: [u8; PQ_HYBRID_WRAP_PUBLIC_KEY_BYTES],
-    data_key: crate::home_key_custody::SecretKey32,
+    data_key: crate::auth::RootDataKey,
     principal_id: String,
     localhost_root: String,
 }
@@ -106,6 +106,18 @@ impl CreatorRecoveryAuthority {
     pub(super) const fn public_key(&self) -> &[u8; PQ_HYBRID_WRAP_PUBLIC_KEY_BYTES] {
         &self.public_key
     }
+
+    fn opens(&self, commitment: Digest32, wrap: &CreatorRecoveryWrapV1) -> anyhow::Result<bool> {
+        let (person, root) = (&self.principal_id, &self.localhost_root);
+        self.data_key
+            .opens_creator_wrap(person, root, commitment, wrap)
+    }
+
+    fn mark(&self, mint_id: Digest32, canonical_wrap: &[u8]) -> anyhow::Result<[u8; 32]> {
+        let (person, root) = (&self.principal_id, &self.localhost_root);
+        self.data_key
+            .creator_wrap_mark(person, root, mint_id, canonical_wrap)
+    }
 }
 
 /// A provider wrap whose public key and envelope commitment were checked at
@@ -117,6 +129,91 @@ pub(super) struct ValidatedCreatorRecoveryWrap {
 impl std::fmt::Debug for ValidatedCreatorRecoveryWrap {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("ValidatedCreatorRecoveryWrap([redacted])")
+    }
+}
+
+/// What Creator does with the key of a person's files. With a key keeper the key is
+/// there, and so is each of these steps.
+impl crate::auth::RootDataKey {
+    /// The key that this person's published keys are wrapped for.
+    pub(crate) fn creator_public_key(
+        &self,
+        principal_id: &str,
+        localhost_root: &str,
+    ) -> anyhow::Result<[u8; PQ_HYBRID_WRAP_PUBLIC_KEY_BYTES]> {
+        #[cfg(unix)]
+        if let Self::Kept { keeper, token } = self {
+            return keeper.creator_public_key(token, principal_id, localhost_root);
+        }
+        elastos_protected_content_custody::derive_creator_recovery_public_key(
+            self.here()?,
+            principal_id,
+            localhost_root,
+        )
+        .map_err(|_| anyhow::anyhow!("Creator recovery key derivation failed"))
+    }
+
+    /// Whether this person's Kit gets the published key out of `wrap`, and it is the
+    /// one of `commitment`. An error says that nobody could look.
+    pub(crate) fn opens_creator_wrap(
+        &self,
+        principal_id: &str,
+        localhost_root: &str,
+        commitment: Digest32,
+        wrap: &CreatorRecoveryWrapV1,
+    ) -> anyhow::Result<bool> {
+        #[cfg(unix)]
+        if let Self::Kept { keeper, token } = self {
+            let Ok(wrap) = wrap.canonical_bytes() else {
+                return Ok(false);
+            };
+            let commitment = *commitment.as_bytes();
+            return keeper.opens_creator_wrap(
+                token,
+                principal_id,
+                localhost_root,
+                commitment,
+                &wrap,
+            );
+        }
+        Ok(
+            elastos_protected_content_custody::verify_creator_backup_cek(
+                wrap,
+                commitment,
+                self.here()?,
+                principal_id,
+                localhost_root,
+            )
+            .is_ok(),
+        )
+    }
+
+    /// The mark that ties a wrap from a Kit to what was published with it.
+    pub(crate) fn creator_wrap_mark(
+        &self,
+        principal_id: &str,
+        localhost_root: &str,
+        mint_id: Digest32,
+        canonical_wrap: &[u8],
+    ) -> anyhow::Result<[u8; 32]> {
+        #[cfg(unix)]
+        if let Self::Kept { keeper, token } = self {
+            let mint_id = *mint_id.as_bytes();
+            return keeper.creator_wrap_mark(
+                token,
+                principal_id,
+                localhost_root,
+                mint_id,
+                canonical_wrap,
+            );
+        }
+        Ok(creator_recovery_wrap_mint_binding(
+            self.here()?,
+            principal_id,
+            localhost_root,
+            mint_id,
+            canonical_wrap,
+        ))
     }
 }
 
@@ -143,21 +240,15 @@ pub(super) fn creator_recovery_authority(
     else {
         return Ok(None);
     };
-    let kit = crate::auth::recovery_kit_from_archive(&auth_data_dir, archive)?;
-    crate::auth::verify_recovery_kit_material(&kit)?;
+    let kit = crate::auth::stored_recovery_kit(&auth_data_dir, principal_id, archive)?;
+    let data_key = crate::auth::verify_recovery_kit_material(&kit)?;
     if kit.principal_id != principal_id
         || kit.localhost_root != localhost_root
         || kit.data_key_id != protection.data_key_id
     {
         anyhow::bail!("Creator recovery key is not bound to this principal root");
     }
-    let data_key = crate::auth::recovery_kit_data_key(&kit)?;
-    let public_key = elastos_protected_content_custody::derive_creator_recovery_public_key(
-        &data_key,
-        principal_id,
-        &localhost_root,
-    )
-    .map_err(|_| anyhow::anyhow!("Creator recovery key derivation failed"))?;
+    let public_key = data_key.creator_public_key(principal_id, &localhost_root)?;
     Ok(Some(CreatorRecoveryAuthority {
         public_key,
         data_key,
@@ -198,14 +289,10 @@ fn validate_creator_recovery_wrap_binding(
     {
         anyhow::bail!("Runtime custody creator recovery output is invalid");
     }
-    elastos_protected_content_custody::verify_creator_backup_cek(
-        &wrap,
-        envelope_commitment,
-        &authority.data_key,
-        &authority.principal_id,
-        &authority.localhost_root,
-    )
-    .map_err(|_| anyhow::anyhow!("Runtime custody creator recovery output is invalid"))?;
+    anyhow::ensure!(
+        authority.opens(envelope_commitment, &wrap)?,
+        "Runtime custody creator recovery output is invalid"
+    );
     Ok(Some(ValidatedCreatorRecoveryWrap { wrap }))
 }
 
@@ -427,15 +514,14 @@ pub(crate) fn prepare_creator_recovery_wraps_with_budget(
         anyhow::anyhow!("full recovery bundle creator_recovery_wraps must be an array")
     })?;
 
-    crate::auth::verify_recovery_kit_material(kit)?;
-    let data_key = zeroize::Zeroizing::new(crate::auth::recovery_kit_data_key(kit)?);
-    let expected_public_key =
-        elastos_protected_content_custody::derive_creator_recovery_public_key(
-            &data_key,
-            &kit.principal_id,
-            &kit.localhost_root,
-        )
-        .map_err(|_| anyhow::anyhow!("full recovery bundle creator recovery key is invalid"))?;
+    let data_key = crate::auth::verify_recovery_kit_material(kit)?;
+    if entries.is_empty() {
+        return Ok(PreparedCreatorRecoveryWraps {
+            entries: BTreeMap::new(),
+        });
+    }
+    let (person, root) = (&kit.principal_id, &kit.localhost_root);
+    let expected_public_key = data_key.creator_public_key(person, root)?;
     let mut prepared = BTreeMap::new();
     let mut remaining = file_budget.saturating_sub(1);
     for entry in entries {
@@ -488,21 +574,11 @@ pub(crate) fn prepare_creator_recovery_wraps_with_budget(
         if wrap.creator_recovery_public_key() != &expected_public_key {
             anyhow::bail!("full recovery bundle creator recovery wrap key is invalid");
         }
-        elastos_protected_content_custody::verify_creator_backup_cek(
-            &wrap,
-            wrap.envelope_commitment(),
-            &data_key,
-            &kit.principal_id,
-            &kit.localhost_root,
-        )
-        .map_err(|_| anyhow::anyhow!("full recovery bundle creator recovery wrap is invalid"))?;
-        let mint_binding = creator_recovery_wrap_mint_binding(
-            &data_key,
-            &kit.principal_id,
-            &kit.localhost_root,
-            mint_id,
-            &canonical,
+        anyhow::ensure!(
+            data_key.opens_creator_wrap(person, root, wrap.envelope_commitment(), &wrap)?,
+            "full recovery bundle creator recovery wrap is invalid"
         );
+        let mint_binding = data_key.creator_wrap_mark(person, root, mint_id, &canonical)?;
         if prepared
             .insert(
                 mint_id,
@@ -775,14 +851,9 @@ fn verify_owned_wrap_exportable(
     match (authority, load_creator_recovery_wrap(data_dir, mint_id)) {
         (Some(authority), Ok(Some(wrap))) => {
             wrap.creator_recovery_public_key() == authority.public_key()
-                && elastos_protected_content_custody::verify_creator_backup_cek(
-                    &wrap,
-                    expected_commitment,
-                    &authority.data_key,
-                    &authority.principal_id,
-                    &authority.localhost_root,
-                )
-                .is_ok()
+                && authority
+                    .opens(expected_commitment, &wrap)
+                    .is_ok_and(|opens| opens)
         }
         _ => false,
     }
@@ -971,22 +1042,9 @@ fn scan_imported_wrap_coverage(
                             let mint_hex = hex::encode(mint_id.as_bytes());
                             if ids.binary_search(&mint_hex).is_err() {
                                 status.missing_count += 1;
-                                let expected = creator_recovery_wrap_mint_binding(
-                                    &authority.data_key,
-                                    &authority.principal_id,
-                                    &authority.localhost_root,
-                                    mint_id,
-                                    &bytes,
-                                );
+                                let expected = authority.mark(mint_id, &bytes)?;
                                 let exportable = bool::from(binding.ct_eq(&expected))
-                                    && elastos_protected_content_custody::verify_creator_backup_cek(
-                                        &wrap,
-                                        wrap.envelope_commitment(),
-                                        &authority.data_key,
-                                        &authority.principal_id,
-                                        &authority.localhost_root,
-                                    )
-                                    .is_ok();
+                                    && authority.opens(wrap.envelope_commitment(), &wrap)?;
                                 status.unavailable_count += usize::from(!exportable);
                             }
                         }
@@ -1121,13 +1179,7 @@ pub(crate) fn export_creator_recovery_wraps_with_budget(
                 else {
                     continue;
                 };
-                let expected = creator_recovery_wrap_mint_binding(
-                    &authority.data_key,
-                    &authority.principal_id,
-                    &authority.localhost_root,
-                    mint_id,
-                    &bytes,
-                );
+                let expected = authority.mark(mint_id, &bytes)?;
                 if !bool::from(binding.ct_eq(&expected)) {
                     anyhow::bail!(
                         "Runtime custody creator recovery sidecar mint binding is invalid"
@@ -1143,16 +1195,10 @@ pub(crate) fn export_creator_recovery_wraps_with_budget(
         // only storage protects the boundary, but disk corruption or same-user
         // modification must fail now instead of producing a bundle that fails
         // only during disaster recovery.
-        elastos_protected_content_custody::verify_creator_backup_cek(
-            &wrap,
-            envelope_commitment,
-            &authority.data_key,
-            &authority.principal_id,
-            &authority.localhost_root,
-        )
-        .map_err(|_| {
-            anyhow::anyhow!("Runtime custody creator recovery sidecar is not recoverable")
-        })?;
+        anyhow::ensure!(
+            authority.opens(envelope_commitment, &wrap)?,
+            "Runtime custody creator recovery sidecar is not recoverable"
+        );
         let entry = creator_recovery_bundle_entry(mint_id, &bytes);
         charge_creator_recovery_entry(&mut remaining, &entry)?;
         exported.push(entry);
@@ -1162,7 +1208,7 @@ pub(crate) fn export_creator_recovery_wraps_with_budget(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn configured_authority(data_dir: &Path, principal_id: &str) -> CreatorRecoveryAuthority {
@@ -1183,6 +1229,34 @@ mod tests {
             .unwrap()
             .unwrap();
         (authority, kit)
+    }
+
+    /// A backup that this Home makes, takes in from a kit and gives out again.
+    #[cfg(feature = "passphrase-unlock")]
+    pub(crate) fn a_backup_goes_out_as_it_came(data_dir: &Path, principal_id: &str) {
+        let authority = creator_recovery_authority(data_dir, principal_id)
+            .unwrap()
+            .unwrap();
+        let (commitment, wrap) = valid_wrap(&authority);
+        let bytes = wrap.canonical_bytes().unwrap();
+        assert!(authority.opens(commitment, &wrap).unwrap());
+        assert!(!authority.opens(Digest32::new([9; 32]), &wrap).unwrap());
+        let root = crate::auth::principal_localhost_root(principal_id);
+        let protection = crate::auth::load_principal_root_protection(data_dir, principal_id, &root)
+            .unwrap()
+            .unwrap();
+        let archive = protection.protectors[0].archive.as_ref().unwrap();
+        let kit = crate::auth::stored_recovery_kit(data_dir, principal_id, archive).unwrap();
+        let entry = creator_recovery_bundle_entry(Digest32::new([7; 32]), &bytes);
+        let bundle = json!({"creator_recovery_wraps": [entry]});
+        let prepared = prepare_creator_recovery_wraps_from_bundle(&bundle, &kit).unwrap();
+        restore_prepared_creator_recovery_wraps(data_dir, prepared).unwrap();
+        let out = export_creator_recovery_wraps_with_budget(
+            data_dir,
+            principal_id,
+            MAX_RECOVERY_KIT_FILE_BYTES,
+        );
+        assert_eq!(out.unwrap(), vec![entry]);
     }
 
     fn valid_wrap(authority: &CreatorRecoveryAuthority) -> (Digest32, CreatorRecoveryWrapV1) {
@@ -1243,7 +1317,7 @@ mod tests {
         .unwrap();
         let data_key = crate::auth::recovery_kit_data_key(&kit).unwrap();
         let expected = elastos_protected_content_custody::derive_creator_recovery_public_key(
-            &data_key,
+            data_key.here().unwrap(),
             principal_id,
             &crate::auth::principal_localhost_root(principal_id),
         )

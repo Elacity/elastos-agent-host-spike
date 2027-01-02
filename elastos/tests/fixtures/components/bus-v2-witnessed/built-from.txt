@@ -1,0 +1,14 @@
+# These files were committed together. A change to one of them without a new record fails the drift check.
+# Limit: this does not prove that the app was built from these sources. Its bytes differ by build machine, so
+# nobody can check that by rebuilding it. Other code it links, such as the rest of elastos-common, is not listed.
+# The installed test, scripts/v3-acceptance/path-05-paid-content.py, builds the app from source instead.
+1becdaf3a8a3ffcaaec75a3ff29b0b8b5cfa6a2cb1a7a0781fe2f216b02fc5ab tests/fixtures/components/bus-v2-witnessed/src/lib.rs
+4cf1ab358bb2505d72429dbe9ba5f256d66a6189496e5f429f204bf669a2ac60 tests/fixtures/components/bus-v2-witnessed/Cargo.toml
+c685c9732345c760a72441eb343d04afbf1348f03d6fc45984caa54812a00506 tests/fixtures/components/bus-v2-witnessed/Cargo.lock
+86077cff8170574b32a6ce9cfa0842b4a360f3c575bee25cb0bd17be35eed4d8 tests/fixtures/components/bus-v2-witnessed/bus-v2-witnessed.component.wasm
+def3f1dd9c8604801aebbc6d3b0863400f2538fb1c5a1c07b205b8e71aa66db7 wit/packages-earlier/access-0.1/package.wit
+462ea00fa860b685541e9ebf9eef16f3cdf1d3aeda61e15f914d69b0263166f3 wit/packages-earlier/core-0.1/package.wit
+0090bfe0f995818c645fab183395999925d3ce4d2438caf5240b4c31bbf61db7 wit/packages-earlier/ui-0.2/package.wit
+58baee69dbe8dbbae98fdda2fa4180b7707f82e0e739b660d66060b58e084917 crates/elastos-common/src/access_proof.rs
+5c519c4279e3053466ac3c0c39343d5615d9808bb3fe3937b22f2e74539e7980 crates/elastos-common/src/access_witness.rs
+91f9e477d5b749e113b52937c2621b8cb4eb9b853f4e751745229ec1496bdafb tests/fixtures/components/bus-v2-witnessed/capsule.json

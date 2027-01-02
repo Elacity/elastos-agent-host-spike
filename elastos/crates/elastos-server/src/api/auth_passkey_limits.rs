@@ -31,9 +31,13 @@ impl CeremonyKind {
             | "/api/auth/owner-recovery/complete" => Some(Self::Registration),
             "/api/auth/passkey/authenticate/begin" => Some(Self::Authentication),
             "/api/auth/wallet/signin/begin" => Some(Self::WalletAuthentication),
+            // Each of these takes a passphrase that somebody may guess.
             "/api/auth/home/unlock"
             | "/api/auth/home/wrap-keys"
-            | "/api/auth/home/change-passphrase" => Some(Self::HomeUnlock),
+            | "/api/auth/home/change-passphrase"
+            | "/api/auth/home/key-store/turn-on"
+            | "/api/auth/home/key-store/turn-off"
+            | "/api/auth/home/open-by-itself" => Some(Self::HomeUnlock),
             _ => None,
         }
     }
@@ -125,12 +129,16 @@ fn begin_limit_response(kind: CeremonyKind, retry: Duration) -> Response {
         CeremonyKind::Registration => "passkey sign-up",
         CeremonyKind::Authentication => "passkey sign-in",
         CeremonyKind::WalletAuthentication => "wallet sign-in",
-        CeremonyKind::HomeUnlock => "Home unlock",
+        CeremonyKind::HomeUnlock => say!("server.home_unlock"),
     };
     (
         StatusCode::TOO_MANY_REQUESTS,
         [("retry-after", seconds.to_string())],
-        format!("Too many {action} attempts. Try again in {seconds} seconds."),
+        format!(
+            say!("server.too_many_action_attempts_try_again_in_seconds"),
+            action = action,
+            seconds = seconds
+        ),
     )
         .into_response()
 }
@@ -153,7 +161,7 @@ pub(in crate::api) fn admit_passkey_begin(
         return Err(Box::new(
             (
                 StatusCode::SERVICE_UNAVAILABLE,
-                "Passkey setup is unavailable. Try again later.",
+                say!("server.passkey_setup_is_unavailable_try_again_later"),
             )
                 .into_response(),
         ));

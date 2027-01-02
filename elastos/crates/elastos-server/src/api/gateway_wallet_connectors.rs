@@ -168,7 +168,10 @@ pub(in crate::api::gateway) async fn wallet_connector_approval_approve(
     {
         Ok(outcome) => {
             let mut summary = system_wallet_approvals_summary(&state, &authority, false).await;
-            summary.note = Some(format!("Approved. Continue in {connector_label}."));
+            summary.note = Some(format!(
+                say!("server.approved_continue_in_connector_label"),
+                connector_label = connector_label
+            ));
             summary.handoff = outcome.handoff;
             let mut response = serde_json::to_value(summary).expect("wallet summary serialization");
             if let Some(binding) = binding {
@@ -210,34 +213,11 @@ pub(in crate::api::gateway) async fn wallet_connector_approval_complete(
     let context = authority.home_launch_context();
     // A no, or a stop before the wallet was asked, signs nothing. It is bound to
     // its request where it is recorded, and counts after the request's end too.
-    if wallet_connector == WALLET_WALLETCONNECT_CAPSULE_ID && !input.declined {
-        let binding = match walletconnect_request_binding(
-            &state,
-            &authority,
-            &request_id,
-            "approved",
-        )
-        .await
+    if wallet_connector == WALLET_WALLETCONNECT_CAPSULE_ID {
+        if let Err(err) =
+            check_walletconnect_completion(&state, &authority, &request_id, &input).await
         {
-            Ok(binding) => binding,
-            Err(err) => return system_error_response(err),
-        };
-        if binding["payload_hash"].as_str() != Some(input.payload_hash.as_str())
-            || !binding["address"]
-                .as_str()
-                .is_some_and(|address| address.eq_ignore_ascii_case(&input.signer))
-            || input
-                .transaction_hash
-                .as_deref()
-                .is_some_and(|hash| !walletconnect_hash(hash))
-            || (binding["intent"] == "transaction_intent"
-                && (input.transaction_hash.is_none() || input.signature.is_some()))
-            || (binding["intent"] != "transaction_intent"
-                && (input.signature.is_none() || input.transaction_hash.is_some()))
-        {
-            return system_error_response(anyhow::anyhow!(
-                "WalletConnect completion binding or transaction hash is invalid"
-            ));
+            return system_error_response(err);
         }
     }
     let connector_label = wallet_connector_label(wallet_connector.as_str());
@@ -256,9 +236,12 @@ pub(in crate::api::gateway) async fn wallet_connector_approval_complete(
             summary.note = Some(if summary.receipt_status.as_deref() == Some("declined") {
                 "Declined by wallet".to_string()
             } else if summary.receipt_status.as_deref() == Some("sent_after_dismissal") {
-                "Request dismissed. Your wallet reported this transaction as sent.".to_string()
+                say!("server.request_dismissed_your_wallet_reported_this").to_string()
             } else {
-                format!("Signed by {connector_label}.")
+                format!(
+                    say!("server.signed_by_connector_label"),
+                    connector_label = connector_label
+                )
             });
             Json(summary).into_response()
         }
@@ -288,10 +271,7 @@ pub(in crate::api::gateway) async fn require_wallet_connector_launch_context(
     }
     ensure_wallet_connector_configured_async(data_dir, connector_id).await?;
     if connector_id == WALLET_WALLETCONNECT_CAPSULE_ID {
-        Ok(
-            gateway_walletconnect::connector_launch_authority(data_dir, headers)?
-                .home_launch_context(),
-        )
+        Ok(gateway_walletconnect::page_launch_authority(data_dir, headers)?.home_launch_context())
     } else {
         require_home_launch_token_context(data_dir, headers, connector_id)
     }
@@ -307,7 +287,7 @@ pub(in crate::api::gateway) async fn require_wallet_connector_launch_authority(
     }
     ensure_wallet_connector_configured_async(data_dir, connector_id).await?;
     if connector_id == WALLET_WALLETCONNECT_CAPSULE_ID {
-        gateway_walletconnect::connector_launch_authority(data_dir, headers)
+        gateway_walletconnect::page_launch_authority(data_dir, headers)
     } else {
         require_runtime_wallet_authority(data_dir, headers, &[connector_id])
     }
@@ -413,6 +393,9 @@ fn ensure_wallet_connector_configured_with_cache(
 ) -> anyhow::Result<()> {
     let config = load_walletconnect_connector_config(data_dir)?;
     validate_walletconnect_connector_config(&config)?;
+    if sealed_walletconnect(data_dir) {
+        return Ok(());
+    }
     let sdk_path = data_dir.join(WALLETCONNECT_SDK_PATH);
     let file = open_walletconnect_sdk(&sdk_path)?;
     let stamp = walletconnect_sdk_stamp(&file)?;
@@ -452,6 +435,31 @@ fn ensure_wallet_connector_configured_with_cache(
     } else {
         Err(mismatch())
     }
+}
+
+/// Whether the installed WalletConnect is the screen that Home draws. Home
+/// itself talks to the phone for it, so it needs no SDK of the page.
+pub(in crate::api::gateway) fn sealed_walletconnect(data_dir: &FsPath) -> bool {
+    const ENTRY: &str = "wallet-walletconnect.component.wasm";
+    let dir = data_dir
+        .join("capsules")
+        .join(WALLET_WALLETCONNECT_CAPSULE_ID);
+    let regular = |name: &str| {
+        std::fs::symlink_metadata(dir.join(name)).is_ok_and(|file| file.file_type().is_file())
+    };
+    if !cfg!(unix) || !regular("capsule.json") || !regular(ENTRY) {
+        return false;
+    }
+    let manifest = gateway_walletconnect::read_bytes(&dir.join("capsule.json"), 64 * 1024);
+    let manifest = manifest.ok().flatten();
+    let manifest =
+        manifest.and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+    manifest.is_some_and(|manifest| {
+        manifest["name"] == WALLET_WALLETCONNECT_CAPSULE_ID
+            && manifest["execution"] == "component"
+            && manifest["entrypoint"] == ENTRY
+            && manifest["wit_interfaces"]["elastos:ui@0.3"].is_string()
+    })
 }
 
 pub(in crate::api::gateway) fn load_walletconnect_connector_config(
@@ -511,7 +519,36 @@ fn walletconnect_hash(value: &str) -> bool {
         && value[2..].bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-async fn walletconnect_request_binding(
+/// A result belongs to the request that was approved: its hash, its address and
+/// its kind. A no, or a stop before the wallet was asked, passes; it signs nothing.
+pub(in crate::api::gateway) async fn check_walletconnect_completion(
+    state: &GatewayState,
+    authority: &RuntimeWalletAuthority,
+    request_id: &str,
+    input: &WalletApprovalCompleteRequest,
+) -> anyhow::Result<()> {
+    if input.declined {
+        return Ok(());
+    }
+    let binding = walletconnect_request_binding(state, authority, request_id, "approved").await?;
+    let payment = binding["intent"] == "transaction_intent";
+    anyhow::ensure!(
+        binding["payload_hash"].as_str() == Some(input.payload_hash.as_str())
+            && binding["address"]
+                .as_str()
+                .is_some_and(|address| address.eq_ignore_ascii_case(&input.signer))
+            && input
+                .transaction_hash
+                .as_deref()
+                .is_none_or(walletconnect_hash)
+            && input.transaction_hash.is_some() == payment
+            && input.signature.is_some() != payment,
+        "WalletConnect completion binding or transaction hash is invalid"
+    );
+    Ok(())
+}
+
+pub(in crate::api::gateway) async fn walletconnect_request_binding(
     state: &GatewayState,
     authority: &RuntimeWalletAuthority,
     request_id: &str,
@@ -564,7 +601,7 @@ async fn walletconnect_request_binding(
     Ok(request.clone())
 }
 
-fn validate_walletconnect_handoff(
+pub(in crate::api::gateway) fn validate_walletconnect_handoff(
     request_id: &str,
     binding: &serde_json::Value,
     approved: &Option<serde_json::Value>,

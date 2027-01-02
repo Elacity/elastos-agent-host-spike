@@ -64,7 +64,7 @@ Apply one mutation at a time and restore its exact bytes after its named test.
 Use the offline environment and shared build lease above. The provider lane owns
 the shared runner's future `lab` command arm; until then, run these by hand.
 F-ac1d uses a synthetic parent environment, so its deliberate environment leak
-captures fixture values only. [LOG.md](LOG.md) records the commands and results.
+captures fixture values only.
 
 Select each named test with `cargo test --locked --manifest-path
 lab/agent-conformance/Cargo.toml TEST_NAME -- --nocapture`. A caught mutation

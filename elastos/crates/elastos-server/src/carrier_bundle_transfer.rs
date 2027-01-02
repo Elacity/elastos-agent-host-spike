@@ -323,8 +323,7 @@ async fn serve_in_pool<S: AsyncWrite + Unpin>(
     };
     let data = data_dir.to_owned();
     let prepared = tokio::task::spawn_blocking(move || {
-        // Only what this Home offers now. A withdrawn app is handed to nobody.
-        if !offered(&data).contains(&cid.to_string()) {
+        if !available_for_download(&data, &cid.to_string()) {
             return None;
         }
         Some((slot, snapshot(&data, &cid).ok()?))
@@ -611,6 +610,31 @@ async fn idle_io<T>(future: impl std::future::Future<Output = std::io::Result<T>
         .map_err(Into::into)
 }
 
+/// An update replaces the listing, but current apps can still pin the old bytes.
+/// Withdrawal removes the notice. A pin only lasts as long as its direct offer.
+fn available_for_download(home: &Path, cid: &str) -> bool {
+    use crate::marketplace_capsule_discovery::verify_notice;
+    let current = offered(home);
+    if current.iter().any(|id| id == cid) {
+        return true;
+    }
+    let Some(part) = notice(home, cid) else {
+        return false;
+    };
+    newest(notices(home, &current).into_iter())
+        .iter()
+        .any(|app| {
+            app.publisher_did() == part.publisher_did()
+                && app
+                    .payload
+                    .dependencies
+                    .iter()
+                    .any(|(name, pin)| pin == cid && *name == part.payload.name)
+                && verify_notice(app).is_ok()
+                && verify_notice(&part).is_ok()
+        })
+}
+
 /// The apps this Home offers now, by content ID.
 pub(crate) fn offered(home: &Path) -> Vec<String> {
     let mut cids = PublishedCapsuleStore::load(home).map_or_else(|_| vec![], |store| store.cids);
@@ -622,20 +646,24 @@ pub(crate) fn offered(home: &Path) -> Vec<String> {
 }
 
 // Announce again only this Home's own signed notices whose app is still in the
-// bounded publication index, dated today so they are not dropped as old.
-pub(super) fn restore(home: &Path) -> Vec<super::CapsuleAnnouncementV1> {
+// bounded publication index, dated today so they are not dropped as old. Beside
+// them stands what has been announced now. A locked Home cannot sign them, so it
+// has announced nothing, and they go out soon after it is open.
+pub(super) fn restore(
+    home: &Path,
+    offered: Vec<String>,
+) -> (Vec<super::CapsuleAnnouncementV1>, Vec<String>) {
     use crate::marketplace_capsule_discovery::*;
-    let Ok(store) = PublishedCapsuleStore::load(home) else {
-        return vec![];
+    let store = PublishedCapsuleStore::load(home);
+    let Some(store) = store.ok().filter(|store| !store.cids.is_empty()) else {
+        return (vec![], offered);
     };
-    if store.cids.is_empty() {
-        return vec![];
-    }
-    let Ok(key) = crate::publisher_key::open_publisher_key(home) else {
-        return vec![];
+    let Ok(key) = crate::publisher_key::publisher_signer(home) else {
+        return (vec![], vec![]);
     };
     let renewed = notices(home, &store.cids).into_iter();
-    newest(renewed.filter_map(|n| renew_notice(&key, n).ok()))
+    let renewed = newest(renewed.filter_map(|n| renew_notice(&key, n).ok()));
+    (renewed, offered)
 }
 
 /// The names of the apps this Home offers now.
@@ -864,6 +892,31 @@ mod tests {
         assert!(cids.iter().all(|cid| store.cids.contains(&cid.to_string())));
     }
 
+    /// The lock covers the key that signs the notices. A locked Home announces
+    /// nothing and does not note that it has, so its apps are back at the unlock
+    /// and not a quarter of an hour later.
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    #[test]
+    fn a_maker_offers_apps_again_as_soon_as_home_is_open() {
+        use crate::marketplace_capsule_publish as market;
+        let (_temp, home) = crate::home_secrets::tests::home();
+        let work = tempfile::tempdir().unwrap();
+        let app = market::tests::built_from_init(work.path(), "notes").unwrap();
+        crate::home_secrets::tests::unlock(&home, "test Home passphrase");
+        let holder = crate::publisher_key::open_publisher_key(&home).unwrap();
+        let holder = holder.did().to_owned();
+        market::publish_signed_third_party_bundle(&home, holder, &app).unwrap();
+        let offer = offered(&home);
+        assert_eq!(offer.len(), 1);
+        crate::HomeKeyVault::lock(&home);
+        let (notices, announced) = restore(&home, offer.clone());
+        assert!(notices.is_empty() && announced != offer);
+        crate::home_secrets::tests::unlock(&home, "test Home passphrase");
+        let (notices, announced) = restore(&home, offer.clone());
+        assert_eq!((notices.len(), &announced), (1, &offer));
+        crate::HomeKeyVault::lock(&home);
+    }
+
     #[test]
     fn a_withdrawn_app_gives_its_place_back() {
         let home = tempfile::tempdir().unwrap();
@@ -1087,6 +1140,39 @@ mod tests {
         assert!(wire.ends_with(b"abc"));
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn paid_app_pin_survives_an_update_only_while_needed() -> Result<()> {
+        use crate::marketplace_capsule_publish::tests::{built_from_init, publish, version};
+        static POOL: Pool = Mutex::new(BTreeMap::new());
+        let (home, work) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let home = home.path().canonicalize()?;
+        let tools = built_from_init(work.path(), "notes-tools")?;
+        let first = publish(&home, &tools)?;
+        let pin = first.bundle_cid();
+        let app = built_from_init(work.path(), "notes")?;
+        let file = app.join("capsule.json");
+        let mut manifest: serde_json::Value = serde_json::from_slice(&fs::read(&file)?)?;
+        manifest["requires"] = json!([{"kind":"capsule","name":"notes-tools","cid":pin}]);
+        manifest["access"] = json!({"chain":"base-mainnet","contract":format!("0x{}", "ab".repeat(20)),"item_id":"7"});
+        fs::write(file, manifest.to_string())?;
+        let offer = publish(&home, &app)?;
+        let next = publish(&home, &version(&tools, "9.0.0")?)?;
+        assert_eq!(offered(&home), [offer.bundle_cid(), next.bundle_cid()]);
+        let request = json!({"cid": pin});
+        let mut wire = Vec::new();
+        let slot = serve_in_pool(&POOL, &mut wire, &home, "buyer", &request).await?;
+        assert!(slot.is_some(), "the buyer needs the original dependency");
+        receive_published_bundle(&mut wire.as_slice(), &pin.parse()?).await?;
+        drop(slot);
+        crate::app_catalog::withdraw_app(&home, offer.bundle_cid(), "Ended", false)?;
+        wire.clear();
+        assert!(serve_in_pool(&POOL, &mut wire, &home, "buyer", &request)
+            .await?
+            .is_none());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn bundle_dispatch_holds_only_successful_transfers_through_finish() {
         use super::super::tests::bundle_fetch_reply;
@@ -1244,6 +1330,8 @@ mod tests {
                 certificate: None,
                 lan_discovery: false,
                 module: None,
+                #[cfg(unix)]
+                same_computer: None,
             },
             Some(([127, 0, 0, 1], 0).into()),
             &[],

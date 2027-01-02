@@ -28,6 +28,7 @@ fn test_inbox_wallet_approval_is_given_in_wallet_only() {
                 created_at: 10,
                 expires_at: 20,
                 completed_at: None,
+                rejected_at: None,
                 approved_at: None,
                 transaction_hash: None,
                 signed_transaction_hash: None,
@@ -390,6 +391,15 @@ impl CapabilityRuntime {
                                         json!(format!("elastos://messaging/inbox/{}", asked[3]));
                                     row["action"] = json!("message");
                                     row["principal_did"] = json!(asked[4]);
+                                } else if let Some(asked) = request_id.strip_prefix("old-files:") {
+                                    // `old-files:<launch>|<app>|<publisher>|<person>`
+                                    let asked: Vec<_> = asked.split('|').collect();
+                                    row["session_id"] = json!(asked[0]);
+                                    row["app"] = json!(asked[1]);
+                                    row["publisher_did"] = json!(asked[2]);
+                                    row["principal_did"] = json!(asked[3]);
+                                    row["place"] = json!(crate::old_app_files::PLACE);
+                                    row["action"] = json!("read");
                                 } else if let Some(root) = request_id.strip_prefix("files:") {
                                     row["resource"] = json!(format!("{root}/Documents/*"));
                                     row["action"] = json!("read");
@@ -1077,6 +1087,11 @@ async fn test_system_takes_back_one_right_and_inbox_says_so_when_the_app_asks_ag
     // An app that Home has no record of asks in Inbox too, so it is here too.
     let library = format!("wants:{person}|read|localhost://object/*");
     approve(&library).await;
+    // Home asks whose files of version 2.0.2 these are. A yes gives the app no right.
+    let old = format!("old-files:app-1|letters|{did}|{person}");
+    let asks = approve(&old).await;
+    let (place, yours) = (crate::old_app_files::PLACE, crate::old_app_files::YOURS);
+    assert_eq!(asks, format!("{name} asks to read {place}. {yours}"));
     let sends = json!({"id": send, "does": "send messages to your contacts as you",
         "unfinished": false});
     let reads = json!({"id": next, "does": "read messages that your contacts send to your apps",
@@ -1110,7 +1125,8 @@ async fn test_system_takes_back_one_right_and_inbox_says_so_when_the_app_asks_ag
     assert_eq!(done, StatusCode::OK);
     assert_eq!(answer, json!({"apps": [reader, letters(json!([reads]))]}));
     assert_eq!(*runtime.revoked.lock().await, [send.as_str()]);
-    assert_eq!(*runtime.granted.lock().await, [next.as_str(), &library]);
+    let granted = [next.as_str(), &library, &old];
+    assert_eq!(*runtime.granted.lock().await, granted);
 
     let asks = approve(&again).await;
     let says = "wants to send messages to your contacts as you. This right was taken back, \
@@ -1760,6 +1776,75 @@ fn test_wallet_activity_summary_preserves_approval_and_late_receipt() {
         summary["transaction_hash"],
         request["signed_result"]["transaction_hash"]
     );
+}
+
+/// Of two requests in one second Activity names the later one first, whatever
+/// their ids are. What waits for the person stands before both.
+#[test]
+fn test_wallet_activity_goes_by_the_order_in_which_the_requests_came() {
+    let request = |id: &str, status: &str, at: u64| {
+        let mut request = json!({"request_id":id, "status":status, "intent":"sign_message",
+            "requested_by_actor":"browser", "resource":"elastos://wallet", "reason":"A question",
+            "account_id":"fixture", "address":"0xabc", "created_at":at, "expires_at":90});
+        if status != "pending" {
+            request["completed_at"] = json!(at);
+        }
+        system_wallet_approval_summary(&request).unwrap()
+    };
+    let mut requests = vec![
+        request("c", "pending", 5),
+        request("a", "completed", 10),
+        request("z", "completed", 20),
+        request("b", "completed", 20),
+        request("y", "rejected", 20),
+    ];
+    gateway_wallet_service::newest_first(&mut requests);
+    let ids: Vec<_> = requests.iter().map(|one| one.request_id.as_str()).collect();
+    assert_eq!(ids, ["c", "y", "b", "z", "a"]);
+    // The clock was put back before the second one was answered.
+    let mut requests = vec![
+        request("before", "completed", 20),
+        request("after", "completed", 20),
+    ];
+    requests[1].completed_at = Some(18);
+    gateway_wallet_service::newest_first(&mut requests);
+    assert_eq!(requests[0].request_id, "after");
+}
+
+/// Two requests wait at the same time. The one that was answered last stands
+/// first, whether the answer was a yes or a no. One that nobody answered has no
+/// later place than its question.
+#[test]
+fn test_wallet_activity_names_the_last_answer_first() {
+    let request = |id: &str, status: &str, asked: u64, ended: u64| {
+        let mut request = json!({"request_id":id, "status":status, "intent":"sign_message",
+            "requested_by_actor":"browser", "resource":"elastos://wallet", "reason":"A question",
+            "account_id":"fixture", "address":"0xabc", "created_at":asked, "expires_at":90,
+            "resolved_at":ended});
+        if status == "completed" {
+            request["completed_at"] = json!(ended);
+        }
+        system_wallet_approval_summary(&request).unwrap()
+    };
+    for first in ["completed", "rejected"] {
+        for second in ["completed", "rejected"] {
+            for (one, two, order) in [(20, 30, ["two", "one"]), (30, 20, ["one", "two"])] {
+                let mut requests = vec![
+                    request("one", first, 10, one),
+                    request("two", second, 11, two),
+                ];
+                gateway_wallet_service::newest_first(&mut requests);
+                let ids: Vec<_> = requests.iter().map(|one| one.request_id.as_str()).collect();
+                assert_eq!(ids, order, "{first} at {one}, {second} at {two}");
+            }
+        }
+    }
+    let mut requests = vec![
+        request("late", "expired", 10, 40),
+        request("no", "rejected", 11, 12),
+    ];
+    gateway_wallet_service::newest_first(&mut requests);
+    assert_eq!(requests[0].request_id, "no");
 }
 
 /// Activity tells what a finished payment sent and to whom. Of an instruction

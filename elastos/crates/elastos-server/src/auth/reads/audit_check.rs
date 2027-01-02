@@ -16,12 +16,11 @@ const SAVE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 #[cfg(unix)]
 const PART_LIMIT: u64 = 64 * 1024 * 1024;
 #[cfg(unix)]
-const NOT_READABLE: &str = "The audit record cannot be read. Check the owner of its files, and that no link or other kind of file is in their place.";
-const MARK_MISSING: &str = "The signed end mark of the audit record is missing. Without it, a removed newest record cannot be noticed.";
+const NOT_READABLE: &str = say!("server.the_audit_record_cannot_be_read_check_the");
+const MARK_MISSING: &str = say!("server.the_signed_end_mark_of_the_audit_record_is");
 #[cfg(unix)]
-const SAVING: &str = "Home is saving new records right now. Run this check again.";
-const MARK_CHANGED: &str =
-    "The signed end mark of the audit record was changed or damaged, or another key signed it.";
+const SAVING: &str = say!("server.home_is_saving_new_records_right_now_run_this");
+const MARK_CHANGED: &str = say!("server.the_signed_end_mark_of_the_audit_record_was");
 
 /// The kept part of the record, after every check passed.
 pub struct HomeAuditRecord {
@@ -42,16 +41,18 @@ pub struct HomeAuditRecord {
 
 /// Check the record saved in `data_dir`.
 pub fn check_home_audit(data_dir: &Path) -> anyhow::Result<HomeAuditRecord> {
-    let record = saved_record(data_dir)?.ok_or_else(|| {
-        anyhow!("This Home has no audit record yet. Home writes the first record when its owner is set up.")
-    })?;
+    let record = saved_record(data_dir)?
+        .ok_or_else(|| anyhow!(say!("server.this_home_has_no_audit_record_yet_home_writes")))?;
     anyhow::ensure!(record.owners_fit, owner_audit::FINDING);
     Ok(record)
 }
 
 /// The first sentence of every refusal, for the owner's command and for a start.
 pub fn not_intact(why: &anyhow::Error) -> String {
-    format!("This Home's audit record is not intact. {why}")
+    format!(
+        say!("server.this_homes_audit_record_is_not_intact_why"),
+        why = why
+    )
 }
 
 /// What a person reads when Home did not start and its audit record is the reason.
@@ -81,7 +82,7 @@ pub(crate) fn saved_record(data_dir: &Path) -> anyhow::Result<Option<HomeAuditRe
     let Some(state) = state else {
         anyhow::ensure!(
             mark.is_none(),
-            "The audit record is gone, but its signed end mark is still there."
+            say!("server.the_audit_record_is_gone_but_its_signed_end")
         );
         return Ok(None);
     };
@@ -89,9 +90,7 @@ pub(crate) fn saved_record(data_dir: &Path) -> anyhow::Result<Option<HomeAuditRe
         observe_runtime_device_key_file_identity(data_dir),
         Ok(Some(_))
     ) {
-        anyhow::bail!(
-            "This Home's device key cannot be read, so its audit record cannot be checked."
-        );
+        anyhow::bail!(say!("server.this_homes_device_key_cannot_be_read_so_its"));
     }
     if verify_audit_chain(data_dir, &state).is_err() {
         anyhow::bail!(what_is_wrong(&state));
@@ -100,7 +99,7 @@ pub(crate) fn saved_record(data_dir: &Path) -> anyhow::Result<Option<HomeAuditRe
         state.audit_chain_state.as_ref(),
         audit_chain_checkpoint(&state)?,
     ) else {
-        anyhow::bail!("The audit record was removed from this Home's sign-in file.");
+        anyhow::bail!(say!("server.the_audit_record_was_removed_from_this_homes"));
     };
     let Some(mark) = mark else {
         anyhow::bail!(MARK_MISSING);
@@ -108,9 +107,9 @@ pub(crate) fn saved_record(data_dir: &Path) -> anyhow::Result<Option<HomeAuditRe
     anyhow::ensure!(mark_holds(&mark, &chain.signer_did), MARK_CHANGED);
     if checkpoint.head_sequence < mark.checkpoint.head_sequence {
         anyhow::bail!(
-            "The newest records are missing. The record ends at {}, and its signed end mark says {}. An older copy was put back.",
-            checkpoint.head_sequence,
-            mark.checkpoint.head_sequence
+            say!("server.the_newest_records_are_missing_the_record"),
+            head_sequence = checkpoint.head_sequence,
+            head_sequence_2 = mark.checkpoint.head_sequence
         );
     }
     // Home saves a record before its end mark, so the record may be ahead of the mark.
@@ -122,7 +121,7 @@ pub(crate) fn saved_record(data_dir: &Path) -> anyhow::Result<Option<HomeAuditRe
         || validate_checkpoint_progress(&mark.checkpoint, &checkpoint).is_err()
         || marked.is_some_and(|link| link.chain_hash != mark.checkpoint.head_hash)
     {
-        anyhow::bail!("The audit record and its signed end mark do not belong together. One of them was replaced.");
+        anyhow::bail!(say!("server.the_audit_record_and_its_signed_end_mark_do"));
     }
     let (Some(first), Some(last), Some(event)) = (
         state.audit_chain.first(),
@@ -203,12 +202,24 @@ pub(crate) fn has_saved_state(data_dir: &Path) -> anyhow::Result<bool> {
     Ok(auth_state_path(data_dir)?.try_exists()?)
 }
 
+/// Whether Home has no sign-in folder yet. A link in its place is an error. When the
+/// folder of Home itself is away, nobody knows what stood in it: that is no yes.
+pub(in crate::auth) fn has_no_folder(data_dir: &Path) -> anyhow::Result<bool> {
+    #[cfg(unix)]
+    return Ok(data_dir.is_dir() && open_folder(data_dir)?.is_none());
+    #[cfg(not(unix))]
+    {
+        let _ = data_dir;
+        Ok(false)
+    }
+}
+
 /// The end mark, not yet checked, and the sign-in file with the record.
 type Saved = (Option<AuditChainActivationV2>, Option<AuthState>);
 
 #[cfg(not(unix))]
 fn read_saved(_data_dir: &Path) -> anyhow::Result<Saved> {
-    anyhow::bail!("This computer's system cannot check the audit record.")
+    anyhow::bail!(say!("server.this_computers_system_cannot_check_the_audit"))
 }
 
 /// Both files are read from one opened folder, so nothing put in their place can
@@ -231,9 +242,9 @@ fn read_saved(data_dir: &Path) -> anyhow::Result<Saved> {
     let mark = mark.map(|bytes| serde_json::from_slice(&bytes));
     let mark = mark.transpose().map_err(|_| anyhow!(MARK_CHANGED))?;
     let state = state.map(|bytes| parse_auth_state(data_dir, &bytes));
-    let state = state.transpose().map_err(|_| {
-        anyhow!("The audit record cannot be read. Its file was changed or damaged.")
-    })?;
+    let state = state
+        .transpose()
+        .map_err(|_| anyhow!(say!("server.the_audit_record_cannot_be_read_its_file_was")))?;
     Ok((mark, state))
 }
 
@@ -322,27 +333,42 @@ fn what_is_wrong(state: &AuthState) -> String {
     let mut expected = start.saturating_add(1);
     for (index, link) in links.iter().enumerate() {
         if link.sequence != expected {
-            return format!("Record {expected} is missing or out of order.");
+            return format!(
+                say!("server.record_expected_is_missing_or_out_of_order"),
+                expected = expected
+            );
         }
         let Some(event) = events.get(index) else {
-            return format!("Record {expected} is missing.");
+            return format!(
+                say!("server.record_expected_is_missing"),
+                expected = expected
+            );
         };
         if event.event_id != link.event_id {
-            return format!("Record {expected} is missing or out of order.");
+            return format!(
+                say!("server.record_expected_is_missing_or_out_of_order"),
+                expected = expected
+            );
         }
         let hash = serde_json::to_vec(event).map(|bytes| hex::encode(Sha256::digest(bytes)));
         if !hash.is_ok_and(|hash| link.event_hash == format!("sha256:{hash}")) {
-            return format!("Record {expected} was changed.");
+            return format!(
+                say!("server.record_expected_was_changed"),
+                expected = expected
+            );
         }
         expected = expected.saturating_add(1);
     }
     let last = expected - 1;
     match state.audit_chain_state.as_ref() {
-        _ if events.len() > links.len() => "It holds a record that Home did not sign.".into(),
+        _ if events.len() > links.len() => {
+            say!("server.it_holds_a_record_that_home_did_not_sign").into()
+        }
         Some(head) if head.head_sequence > last => format!(
-            "The newest records are missing. The record ends at {last}, and its signature covers {}.",
-            head.head_sequence
+            say!("server.the_newest_records_are_missing_the_record_2"),
+            last = last,
+            head_sequence = head.head_sequence
         ),
-        _ => "It was changed, or another key signed it.".into(),
+        _ => say!("server.it_was_changed_or_another_key_signed_it").into(),
     }
 }

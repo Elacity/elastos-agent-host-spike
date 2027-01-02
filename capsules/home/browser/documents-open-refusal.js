@@ -1,4 +1,5 @@
 // Home owns the visible response for senders whose web Documents receiver retired.
+import "./words.js";
 export function refuseDocumentsAttachment(documentRef = document) {
   const existing = documentRef.querySelector("#documents-attachment-refusal");
   if (existing) { existing.focus(); return false; }
@@ -8,9 +9,9 @@ export function refuseDocumentsAttachment(documentRef = document) {
   dialog.setAttribute("aria-labelledby", "documents-attachment-refusal-title");
   const title = documentRef.createElement("h2");
   title.id = "documents-attachment-refusal-title";
-  title.textContent = "Open attachment in Documents";
+  title.textContent = say("home.open_attachment_in_documents");
   const body = documentRef.createElement("p");
-  body.textContent = "Documents cannot open Chat Room or Assistant attachments yet. Save the attachment to Library, then open the saved text file in Documents.";
+  body.textContent = say("home.documents_cannot_open_chat_room_or_assistant");
   const dismiss = documentRef.createElement("button");
   dismiss.type = "button";
   dismiss.textContent = "OK";

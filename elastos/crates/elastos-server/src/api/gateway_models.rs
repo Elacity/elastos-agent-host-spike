@@ -144,6 +144,10 @@ struct HomePeopleSummary {
     contact_count: usize,
     #[serde(default)]
     contacts: Vec<HomePeopleContactSummary>,
+    /// Whoever is blocked is no contact. They are only here, and only People
+    /// shows them.
+    #[serde(skip)]
+    blocked: Vec<HomePeopleContactSummary>,
     service_offer_count: usize,
     #[serde(default)]
     service_offers: Vec<HomeServiceOfferSummary>,
@@ -155,6 +159,7 @@ impl Default for HomePeopleSummary {
             schema: "elastos.people.contacts/v1".to_string(),
             contact_count: 0,
             contacts: Vec::new(),
+            blocked: Vec::new(),
             service_offer_count: 0,
             service_offers: Vec::new(),
         }
@@ -263,6 +268,9 @@ struct HomeServicesSummary {
     /// The names of the contacts whose offers are listed, by contact id.
     #[serde(skip)]
     contact_names: BTreeMap<String, String>,
+    /// Sharing can stop this saved selection even when Home has no engine to offer.
+    #[serde(skip)]
+    unavailable_engine_shared: bool,
     grant_model: String,
     carrier_contract: String,
     capsule_contract: String,
@@ -282,9 +290,11 @@ impl Default for HomeServicesSummary {
             available_remote_offers: Vec::new(),
             model_catalogs: BTreeMap::new(),
             contact_names: BTreeMap::new(),
+            unavailable_engine_shared: false,
             grant_model: "principal_scoped_provider_grant".to_string(),
-            carrier_contract: "People discovers trusted offers; Carrier carries signed offer envelopes; providers enforce grants.".to_string(),
-            capsule_contract: "capsule -> runtime capability -> provider grant -> service".to_string(),
+            carrier_contract: say!("server.people_discovers_trusted_offers_carrier").to_string(),
+            capsule_contract: "capsule -> runtime capability -> provider grant -> service"
+                .to_string(),
         }
     }
 }
@@ -354,6 +364,10 @@ struct HomeActiveShellState {
     principal_id: String,
     localhost_root: String,
     active: String,
+    /// Counts the choices. A page that looks once a second hears so of a view
+    /// that was left and taken again meanwhile.
+    #[serde(default)]
+    choice: u64,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -403,6 +417,8 @@ struct HomeAppearancePreferencesUpdate {
     sounds: Option<bool>,
     #[serde(default)]
     focus_mode: Option<bool>,
+    #[serde(default)]
+    language: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -529,6 +545,7 @@ struct HomeCapsuleIdentity {
 
 #[derive(Serialize)]
 struct SystemSummaryResponse {
+    storage: Option<gateway_storage::Space>,
     identity: HomeIdentitySummary,
     authority: HomeAuthoritySummary,
     access: SystemAccessSummary,
@@ -608,6 +625,10 @@ struct HomeAppearanceSummary {
     dock_auto_hide: bool,
     sounds: bool,
     focus_mode: bool,
+    /// Only when the person chose one: a page that was open before an update
+    /// knows no such field.
+    #[serde(skip_serializing_if = "gateway_home_system::home_language_is_automatic")]
+    language: String,
     #[serde(default)]
     background_image_url: Option<String>,
     background_overlay_enabled: bool,
@@ -636,6 +657,9 @@ struct RuntimeCapabilityPendingRequest {
     resource: String,
     action: String,
     requested_at: u64,
+    /// The app went on. It gets the answer when it asks again.
+    #[serde(default)]
+    stands: bool,
     #[serde(flatten)]
     asking: crate::runtime::AskingApp,
 }
@@ -724,6 +748,9 @@ struct SystemWalletApprovalSummary {
     expires_at: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     completed_at: Option<u64>,
+    /// When it ended with a no, or was put away.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rejected_at: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     approved_at: Option<u64>,
     /// A payment that was sent: the chain answered for it, or the outside
@@ -793,6 +820,8 @@ struct GatewayAuditLogResponse {
 #[derive(Serialize)]
 struct HomeRuntimeSummary {
     running: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    start_with_computer: Option<bool>,
     #[serde(default)]
     kind: Option<String>,
     #[serde(default)]
@@ -814,6 +843,7 @@ impl Default for HomeRuntimeSummary {
     fn default() -> Self {
         Self {
             running: false,
+            start_with_computer: None,
             kind: None,
             version: Some(GATEWAY_VERSION.to_string()),
             api_url: None,
@@ -931,6 +961,10 @@ struct HomeNotificationsSummary {
     attention_count: usize,
     #[serde(default)]
     entries: Vec<HomeNotificationEntrySummary>,
+    /// The hours in which a friend's message raises no notice, in the clock of
+    /// the page. Named only while there is such a message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    quiet_hours: Option<crate::collaboration_direct_messages::notes::QuietHours>,
 }
 
 #[derive(Default, Serialize)]
@@ -967,6 +1001,16 @@ struct HomeNotificationEntrySummary {
     /// What the entry's passkey approval signs. Inbox hands it on unchanged.
     #[serde(skip_serializing_if = "Option::is_none")]
     step_up_request: Option<serde_json::Value>,
+    /// The answers to choose from, when they are not only yes and no. The last
+    /// one is no.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    answers: Vec<HomeNotificationAnswerSummary>,
+}
+
+#[derive(Clone, Serialize)]
+struct HomeNotificationAnswerSummary {
+    action_id: String,
+    label: String,
 }
 
 #[derive(Default, Serialize)]
@@ -1009,6 +1053,9 @@ struct HomeTargetSummary {
     viewer: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     viewer_title: Option<String>,
+    /// "tab" for the apps that open in a browser tab of their own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    destination: Option<&'static str>,
     /// Empty when the capsule declares no icon; the shell then draws its own
     /// generic glyph rather than guessing at an asset route.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1021,6 +1068,9 @@ struct HomeLaunchRequest {
     target: String,
     #[serde(default)]
     query: BTreeMap<String, String>,
+    /// The name of the window that asked, for the way back of a tab.
+    #[serde(default)]
+    source: String,
 }
 
 #[derive(Deserialize)]
@@ -1078,10 +1128,31 @@ struct HomeLaunchResponse {
     launch_detail: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     capsule_id: Option<String>,
+    /// "tab" when `opening` is the name for a tab of its own (`gateway_home_tab`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    destination: Option<&'static str>,
     /// The running app this launch opened, by its own id. A document opening
     /// starts a new one, so the page can tell its frame from the last one's.
     #[serde(skip_serializing_if = "Option::is_none")]
     opening: Option<String>,
+    #[serde(flatten)]
+    drawn: Option<HomeLaunchDrawn>,
+}
+
+/// What Home's page needs to draw this launch in a window: the larger screen of
+/// an app, or Home's own page for System.
+#[derive(Serialize)]
+struct HomeLaunchDrawn {
+    /// The app that has the screen. A game runs in its viewer.
+    app: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    run: Option<String>,
+    /// The first window. The app opens its further ones itself.
+    window: u32,
+    app_token: String,
+    /// The place in Home's own page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    query: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1362,159 +1433,5 @@ impl GatewayRoomPollView {
     }
 }
 
-impl From<crate::room_service::RoomSummary> for GatewayRoomSummary {
-    fn from(summary: crate::room_service::RoomSummary) -> Self {
-        Self {
-            room_slug: summary.room_slug,
-            pending_count: summary.pending_count,
-            active_session_count: summary.active_session_count,
-            latest_request_name: summary.latest_request_name,
-            latest_request_device: summary.latest_request_device,
-            pending_requests: summary.pending_requests,
-            active_sessions: summary
-                .active_sessions
-                .into_iter()
-                .map(GatewayActiveSessionSummary::from)
-                .collect(),
-            room_control: GatewayRoomControlSummary::from(summary.room_control),
-            local_runtime_role: summary.local_runtime_role,
-            canonical_hosted_guest_url: summary.canonical_hosted_guest_url,
-            ephemeral_hosted_guest_url: summary.ephemeral_hosted_guest_url,
-            browser_access_allowed: summary.browser_access_allowed,
-            browser_access_block_reason: summary.browser_access_block_reason,
-            transport: summary.transport,
-        }
-    }
-}
-
-impl From<crate::room_service::ActiveSessionView> for GatewayActiveSessionSummary {
-    fn from(session: crate::room_service::ActiveSessionView) -> Self {
-        Self {
-            session_id: session.session_id,
-            display_name: session.display_name,
-            device_label: session.device_label,
-            approved_at: session.approved_at,
-            expires_at: session.expires_at,
-            last_seen_at: session.last_seen_at,
-            capabilities: session.capabilities,
-            member_bound: session.member_did.is_some(),
-        }
-    }
-}
-
-impl From<crate::room_service::RoomControlSummary> for GatewayRoomControlSummary {
-    fn from(summary: crate::room_service::RoomControlSummary) -> Self {
-        Self {
-            access_policy: summary.access_policy,
-            members: summary
-                .members
-                .into_iter()
-                .map(GatewayRoomMemberSummary::from)
-                .collect(),
-            pending_invites: summary
-                .pending_invites
-                .into_iter()
-                .map(GatewayRoomInviteSummary::from)
-                .collect(),
-        }
-    }
-}
-
-impl From<crate::room_service::RoomMemberView> for GatewayRoomMemberSummary {
-    fn from(view: crate::room_service::RoomMemberView) -> Self {
-        Self {
-            role: gateway_room_role_label(view.role),
-            added_at: view.added_at,
-            profile_card: view.profile_card.map(GatewayRoomProfileCardSummary::from),
-        }
-    }
-}
-
-impl From<crate::room_service::RoomProfileCardView> for GatewayRoomProfileCardSummary {
-    fn from(view: crate::room_service::RoomProfileCardView) -> Self {
-        Self {
-            display_name: view.display_name,
-        }
-    }
-}
-
-impl From<crate::room_service::RoomInviteView> for GatewayRoomInviteSummary {
-    fn from(view: crate::room_service::RoomInviteView) -> Self {
-        Self {
-            invite_id: view.invite_id,
-            role: gateway_room_role_label(view.role),
-            created_at: view.created_at,
-            expires_at: view.expires_at,
-        }
-    }
-}
-
-impl From<crate::room_service::RoomPollView> for GatewayRoomPollView {
-    fn from(view: crate::room_service::RoomPollView) -> Self {
-        Self {
-            room_slug: view.room_slug,
-            display_name: view.display_name,
-            latest_seq: view.latest_seq,
-            participants: view
-                .participants
-                .into_iter()
-                .map(GatewayParticipantView::from)
-                .collect(),
-            objects: view
-                .objects
-                .into_iter()
-                .map(GatewayConversationObjectView::from)
-                .collect(),
-            transport: view.transport,
-            own_delivery: view.own_delivery,
-            community_presence: None,
-        }
-    }
-}
-
-impl From<crate::room_service::ConversationObjectView> for GatewayConversationObjectView {
-    fn from(view: crate::room_service::ConversationObjectView) -> Self {
-        Self {
-            seq: view.seq,
-            message_id: view.message_id,
-            conversation_id: view.conversation_id,
-            sender: view.sender,
-            sender_member_did: view.sender_member_did,
-            sender_ref: None,
-            sender_profile_verified: view.sender_profile_verified,
-            from_current_session: view.from_current_session,
-            kind: view.kind,
-            body: view.body,
-            emoji: view.emoji,
-            link: view.link,
-            attachment: view.attachment,
-            created_at: view.created_at,
-            delivery_state: view.delivery_state,
-        }
-    }
-}
-
-impl From<crate::room_service::ParticipantView> for GatewayParticipantView {
-    fn from(view: crate::room_service::ParticipantView) -> Self {
-        Self {
-            member_did: view.member_did,
-            card: None,
-            display_name: view.display_name,
-            profile_verified: view.profile_verified,
-            device_label: view.device_label,
-            last_seen_at: view.last_seen_at,
-            role: view.role.map(gateway_room_role_label),
-            local_session_count: view.local_session_count,
-            is_current_session: view.is_current_session,
-        }
-    }
-}
-
-fn gateway_room_role_label(role: crate::room_service::RoomRole) -> String {
-    match role {
-        crate::room_service::RoomRole::Owner => "owner",
-        crate::room_service::RoomRole::Admin => "admin",
-        crate::room_service::RoomRole::Member => "member",
-    }
-    .to_string()
-}
+#[path = "gateway_room_views.rs"]
+mod room_views;

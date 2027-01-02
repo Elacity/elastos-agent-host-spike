@@ -36,7 +36,7 @@ use app_worker::{worker_binary, WORKER};
 #[path = "fixtures/held_port.rs"]
 mod held_port;
 
-const SUBMIT: &str = "elastos://inspect/submit_agent_plan";
+const SUBMIT: &str = "localhost://inspect/submit_agent_plan";
 /// The one name under which Home asks the owner.
 const SUBMIT_ASKED: &str = "localhost://inspect/submit_agent_plan";
 const RP: &str = "localhost";
@@ -173,9 +173,13 @@ fn install_signed_agent_host_release(data_dir: &Path, runtime_bin: &Path) {
     )
     .unwrap();
     let wasm_bytes = plan_guest();
-    let manifest: Value =
-        serde_json::from_str(include_str!("../../../../examples/agent-host/capsule.json")).unwrap();
+    let mut manifest: Value =
+        serde_json::from_str(include_str!("../../../../capsules/agent-host/capsule.json")).unwrap();
     assert_eq!(manifest["name"], AGENT_HOST_NAME);
+    // This guest stands in for the shipped program and speaks Bus v1.
+    manifest.as_object_mut().unwrap().remove("wit_interfaces");
+    manifest["bus_contract"] = json!(elastos_common::ELASTOS_BUS_V1_CONTRACT);
+    manifest["wit_world_sha256"] = json!(elastos_common::elastos_bus_v1_wit_sha256());
     let entrypoint_name = manifest["entrypoint"].as_str().unwrap();
     assert_eq!(entrypoint_name, "agent-host.component.wasm");
     std::fs::write(host_dir.join(entrypoint_name), &wasm_bytes).unwrap();
@@ -747,6 +751,9 @@ async fn live_default_binary_enables_agents_creates_signed_identity_and_enforces
     std::fs::create_dir(runtime_bin.parent().unwrap()).unwrap();
     std::fs::copy(env!("CARGO_BIN_EXE_elastos"), &runtime_bin).unwrap();
     std::fs::set_permissions(&runtime_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // A failed wait ends it and removes its folder, so macOS checks it first.
+    #[cfg(target_os = "macos")]
+    elastos_common::first_check::let_macos_check([runtime_bin.clone()]);
     install_signed_agent_host_release(&data_dir, &runtime_bin);
 
     let mut cmd = Command::new(&runtime_bin);
@@ -776,7 +783,9 @@ async fn live_default_binary_enables_agents_creates_signed_identity_and_enforces
         .expect("gateway startup exceeded 30 seconds")
         .expect("gateway output reader stopped");
     if !started {
-        let status = child.child.wait().unwrap();
+        let status = elastos_common::test_process::finish(&mut child.child, None)
+            .unwrap()
+            .status;
         panic!("live elastos gateway exited early ({status})");
     }
     // Home serves from the moment it prints the line, so one request is enough.

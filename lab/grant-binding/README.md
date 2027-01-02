@@ -1,7 +1,7 @@
 # grant-binding lab: one verifier stand-in for grant binding
 
 This crate is the pure-Rust reference model for Bus v2 grade point A5 and for
-Rong's GB-1 and GB-2. One `Verifier` owns the instance registry, the grant store
+GB-1 and GB-2. One `Verifier` owns the instance registry, the grant store
 and the ledger. The host registers an instance with its identity and session,
 binds a `UsersAI/<agent>/...` owned root and the append, overwrite and
 child-journal rights to an opaque `Handle`, and gives the guest only that
@@ -9,7 +9,7 @@ handle. The guest may carry claims; `use_grant` reads the handle and nothing
 else. The stored binding and the registry record for the call's instance decide
 every use.
 
-reference model, not the Runtime; counts toward no M1 check; the Runtime half is Anders's (#464, #463, #181)
+reference model, not the Runtime; counts toward no M1 check; the Runtime half belongs to Runtime (#464, #463, #181)
 
 `Verifier::bind_grant` is the stand-in entry for a capability ask, and the stand-in's `seed_bound_grant` calls it too. The asker is the registered instance principal. A Home principal is refused and does not mint. An app principal stores the binding. A caller claim is not the principal and no caller names the asker. This is a lab stand-in. It is not the Runtime. It does not count toward an M1 check.
 

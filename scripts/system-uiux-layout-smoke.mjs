@@ -234,14 +234,14 @@ async function readControlMetrics(frame, selector) {
 
 // The models view fetches /api/capsules/catalog and /api/capsules/interfaces
 // together when it becomes visible, and aborts both when the tab changes
-// (capsules/system/browser/model-management.js load() and stopRead()). A tab
+// (capsules/home/browser/settings/model-management.js load() and stopRead()). A tab
 // change before they answer reports them as net::ERR_ABORTED request failures,
 // so let the pair answer before the smoke activates the next tab.
 const MODELS_REQUESTS = ["/api/capsules/catalog", "/api/capsules/interfaces"];
 // This fixture answers /api/capsules/interfaces with an empty registry
 // (scripts/system-uiux-fixture.mjs), while bindMethods() requires five methods
 // for this capsule, so load() takes its catch path and renders this fixed
-// message (capsules/system/browser/model-management.js). Two 2xx answers plus
+// message (capsules/home/browser/settings/model-management.js). Two 2xx answers plus
 // this exact text is the settled state; any other text, or a missing or
 // non-2xx answer, is a failure rather than a settled view.
 // This wait only lets the layout check leave the Models tab after its two
@@ -321,7 +321,7 @@ async function assertScenario(page, width, height, screenshotPath) {
     await ensureSidebarVisible(frame);
   }
 
-  const tabs = ["account", "personalization", "shell", "security", "models", "sharing", "agents", "about"];
+  const tabs = ["account", "personalization", "shell", "security", "permissions", "models", "storage", "sharing", "agents", "about"];
   const sidebarTabs = await frame.evaluate(() =>
     [...document.querySelectorAll(".settings-sidebar-item")].map((node) => node.dataset.settings));
   assert(sidebarTabs.join() === tabs.join(), "System sidebar tabs changed", { sidebarTabs });
@@ -352,9 +352,10 @@ async function assertScenario(page, width, height, screenshotPath) {
   await frame.fill("#settings-search", "");
   await frame.waitForFunction(
     () =>
-      document.querySelector("#accent-custom-popover")?.hidden === false &&
-      document.querySelector('#accent-picker [data-accent-option="custom"]')
-        ?.classList.contains("active") === true,
+      document.querySelector("#language-choice:enabled")?.value === "auto" &&
+      document.querySelector("#open-appearance")?.disabled === false &&
+      document.documentElement.dataset.elAccent === "custom" &&
+      document.documentElement.style.getPropertyValue("--el-accent") === "#336699",
   );
 
   const metrics = await readLayoutMetrics(frame);
@@ -384,9 +385,9 @@ async function assertScenario(page, width, height, screenshotPath) {
   );
 
   for (const [name, selector] of [
-    ["System theme segment", "#theme-segment"],
-    ["System accent controls", "#accent-picker"],
-    ["System custom accent popover", "#accent-custom-popover"],
+    ["System language choice", "#language-choice"],
+    ["System language hint", "#language-hint"],
+    ["System Appearance button", "#open-appearance"],
   ]) {
     await scrollControlIntoView(frame, selector);
     const controlMetrics = await readControlMetrics(frame, selector);
@@ -420,6 +421,16 @@ async function assertScenario(page, width, height, screenshotPath) {
   }
   await frame.locator("#connection").screenshot({ path: screenshotPath.replace(/\.png$/, "-connection.png") });
 
+  for (const part of ["own", "note", "give-back", "typed", "whose", "keeper"]) {
+    const selector = `#number [data-number=${part}]`;
+    await frame.locator(selector).waitFor({ state: "visible" });
+    await scrollControlIntoView(frame, selector);
+    const metrics = await readControlMetrics(frame, selector);
+    assertRectWithinViewport(`System number ${part}`, metrics.target, metrics);
+    assertRectWithinRect(`System number ${part}`, metrics.target, metrics.content, metrics);
+  }
+  await frame.locator("#number").screenshot({ path: screenshotPath.replace(/\.png$/, "-number.png") });
+
   await frame.evaluate(() => {
     const content = document.querySelector(".settings-content-container");
     if (content instanceof HTMLElement) {
@@ -430,28 +441,33 @@ async function assertScenario(page, width, height, screenshotPath) {
   await frame.locator("body").screenshot({ path: screenshotPath });
 }
 
-// Closing the file picker refocuses the hidden file input. In a short window
-// the input sits below the fold; focusing it must not scroll the settings
-// container (which is overflow: hidden, so the content would stay shifted).
-async function assertFileInputFocusKeepsLayout(page) {
-  await page.setViewportSize({ width: 1280, height: 620 });
+async function assertFocusKeepsLayout(page, tab, selector, height) {
+  await page.setViewportSize({ width: 1280, height });
   await page.goto(page.url(), { waitUntil: "networkidle" });
   const frame = await waitForSystemFrame(page);
-  await activateTab(frame, "personalization");
-  const shift = await frame.evaluate(() => {
+  await activateTab(frame, tab);
+  const shift = await frame.evaluate((selector) => {
     const container = document.querySelector(".settings-container");
     const content = document.querySelector(".settings-content-container");
     const sidebar = document.querySelector(".settings-sidebar");
-    const input = document.querySelector("#background-input");
+    const input = document.querySelector(selector);
     if (
       !(container instanceof HTMLElement) ||
       !(content instanceof HTMLElement) ||
       !(sidebar instanceof HTMLElement) ||
       !(input instanceof HTMLElement)
     ) {
-      throw new Error("missing settings container, content, sidebar or #background-input");
+      throw new Error(`missing settings container, content, sidebar or ${selector}`);
     }
     content.scrollTo({ top: 0, left: 0 });
+    // Closing the picker refocuses the hidden input even when its row is off screen.
+    if (selector === "#recovery-import") {
+      const row = input.closest(".recovery-actions");
+      if (!(input instanceof HTMLInputElement) || input.type !== "file" ||
+          !row || row.getBoundingClientRect().top < content.getBoundingClientRect().bottom) {
+        throw new Error("Expected the Recovery Kit file input in a row below the fold");
+      }
+    }
     const before = {
       containerScrollTop: container.scrollTop,
       contentScrollTop: content.scrollTop,
@@ -468,13 +484,16 @@ async function assertFileInputFocusKeepsLayout(page) {
       focused: document.activeElement === input,
       inputPosition: getComputedStyle(input).position,
     };
-  });
-  assert(shift.focused, "System background file input did not take focus", shift);
+  }, selector);
+  assert(shift.focused, `${selector} did not take focus`, shift);
+  if (selector === "#recovery-import") {
+    assert(shift.inputPosition === "fixed", "Recovery Kit file input must stay fixed", shift);
+  }
   assert(
     shift.after.containerScrollTop === shift.before.containerScrollTop &&
       shift.after.contentScrollTop === shift.before.contentScrollTop &&
       Math.abs(shift.after.sidebarTop - shift.before.sidebarTop) < 0.5,
-    "Focusing the hidden background file input scrolls the System content",
+    `Focusing ${selector} scrolls the System content`,
     shift,
   );
 }
@@ -566,7 +585,8 @@ async function main() {
     await assertScenario(page, 1280, 900, desktopScreenshot);
     await assertScenario(page, 640, 900, narrowScreenshot);
     await assertPhoneTitleRow(page, phoneScreenshot);
-    await assertFileInputFocusKeepsLayout(page);
+    await assertFocusKeepsLayout(page, "personalization", "#open-appearance", 620);
+    await assertFocusKeepsLayout(page, "security", "#recovery-import", 180);
 
     assert(
       server.requestFailures.length === 0,

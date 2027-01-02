@@ -136,7 +136,7 @@ fn gba_nonogram_manifest_parses_through_canonical_capsule_schema() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn home_content_launch_uses_the_bound_gba_viewer_without_compute() {
+async fn a_game_reads_and_saves_through_its_bound_viewer() {
     let dir = tempfile::tempdir().unwrap();
     let state = library_test_state(dir.path()).await;
     write_test_viewer_capsule(
@@ -148,42 +148,14 @@ async fn home_content_launch_uses_the_bound_gba_viewer_without_compute() {
     );
     let app = gateway_router(state);
 
-    let launched = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/apps/home/launch")
-                .header(HOST, "localhost:61180")
-                .header("origin", "http://localhost:61180")
-                .header("sec-fetch-site", "same-origin")
-                .header("referer", "http://localhost:61180/home/")
-                .header("x-elastos-home-token", granted_home_app_token(dir.path()))
-                .header(CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"target":"gba-ucity"}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let status = launched.status();
-    let body = axum::body::to_bytes(launched.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
-    let launch: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert!(launch["route"].as_str().is_some_and(
-        |route| route.contains("/apps/gba-emulator/") && route.contains("capsule=gba-ucity")
-    ));
-    assert!(launch["status"].is_null());
-
-    let route = url::Url::parse("http://localhost")
-        .unwrap()
-        .join(launch["route"].as_str().unwrap())
-        .unwrap();
-    assert_eq!(route.host_str(), Some("localhost"));
-    let token = url::form_urlencoded::parse(route.fragment().unwrap().as_bytes())
-        .find_map(|(key, value)| (key == "home_token").then(|| value.into_owned()))
-        .unwrap();
+    let context = bind_device_session_grant(dir.path(), &[HOME_CAPSULE_ID]).unwrap();
+    let token = issue_home_projection_launch_token_with_context(
+        dir.path(),
+        "gba-ucity",
+        GBA_EMULATOR_CAPSULE_ID,
+        &context,
+    )
+    .unwrap();
     let content = app
         .clone()
         .oneshot(
@@ -268,7 +240,7 @@ async fn home_content_launch_uses_the_bound_gba_viewer_without_compute() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn home_launches_gba_nonogram_through_the_bound_viewer() {
+async fn gba_nonogram_is_read_through_the_bound_viewer() {
     let dir = tempfile::tempdir().unwrap();
     let state = library_test_state(dir.path()).await;
     write_test_viewer_capsule(
@@ -280,40 +252,14 @@ async fn home_launches_gba_nonogram_through_the_bound_viewer() {
     );
     let app = gateway_router(state);
 
-    let launched = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/apps/home/launch")
-                .header(HOST, "localhost:61180")
-                .header("origin", "http://localhost:61180")
-                .header("sec-fetch-site", "same-origin")
-                .header("referer", "http://localhost:61180/home/")
-                .header("x-elastos-home-token", granted_home_app_token(dir.path()))
-                .header(CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"target":"gba-nonogram"}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let status = launched.status();
-    let body = axum::body::to_bytes(launched.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
-    let launch: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert!(launch["route"].as_str().is_some_and(
-        |route| route.contains("/apps/gba-emulator/") && route.contains("capsule=gba-nonogram")
-    ));
-
-    let route = url::Url::parse("http://localhost")
-        .unwrap()
-        .join(launch["route"].as_str().unwrap())
-        .unwrap();
-    let token = url::form_urlencoded::parse(route.fragment().unwrap().as_bytes())
-        .find_map(|(key, value)| (key == "home_token").then(|| value.into_owned()))
-        .unwrap();
+    let context = bind_device_session_grant(dir.path(), &[HOME_CAPSULE_ID]).unwrap();
+    let token = issue_home_projection_launch_token_with_context(
+        dir.path(),
+        "gba-nonogram",
+        GBA_EMULATOR_CAPSULE_ID,
+        &context,
+    )
+    .unwrap();
     let content = app
         .oneshot(
             Request::builder()
@@ -431,40 +377,13 @@ async fn old_install_upgrade_encrypts_ucity_save_and_state_before_normal_round_t
     crate::api::auth_gateway::verify_configured_principal_roots_ready(dir.path()).unwrap();
 
     let app = gateway_router(state);
-    let launched = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/apps/home/launch")
-                .header(HOST, "localhost:61180")
-                .header("origin", "http://localhost:61180")
-                .header("sec-fetch-site", "same-origin")
-                .header("referer", "http://localhost:61180/home/")
-                .header(
-                    "x-elastos-home-token",
-                    issue_home_launch_token_with_context(dir.path(), HOME_CAPSULE_ID, &context)
-                        .unwrap(),
-                )
-                .header(CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"target":"gba-ucity"}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let status = launched.status();
-    let body = axum::body::to_bytes(launched.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
-    let launch: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    let route = url::Url::parse("http://localhost")
-        .unwrap()
-        .join(launch["route"].as_str().unwrap())
-        .unwrap();
-    let token = url::form_urlencoded::parse(route.fragment().unwrap().as_bytes())
-        .find_map(|(key, value)| (key == "home_token").then(|| value.into_owned()))
-        .unwrap();
+    let token = issue_home_projection_launch_token_with_context(
+        dir.path(),
+        "gba-ucity",
+        GBA_EMULATOR_CAPSULE_ID,
+        &context,
+    )
+    .unwrap();
 
     for (scope, name, before, after) in [
         (
@@ -1007,9 +926,9 @@ async fn home_launch_requires_the_signed_viewer_to_match_the_content_pin() {
     let matching = signed_gba_home(Some).await;
     let (status, launch, signed) = launch_signed_nonogram(&matching.data).await;
     assert_eq!(status, StatusCode::OK, "{launch}");
-    assert!(launch["route"].as_str().is_some_and(
-        |route| route.contains("/apps/gba-emulator/") && route.contains("capsule=gba-nonogram")
-    ));
+    assert_eq!(launch["attach_kind"], "screen", "{launch}");
+    assert_eq!(launch["target"], "gba-nonogram");
+    assert_eq!(launch["viewer"], "gba-emulator");
     assert!(signed > 0);
 
     // Sign the same content with a different valid pin. The viewer stays intact.
@@ -1033,7 +952,7 @@ async fn home_launch_requires_the_signed_viewer_to_match_the_content_pin() {
 #[cfg(unix)]
 #[tokio::test]
 async fn home_launch_refuses_a_tampered_gba_emulator_dependency_before_a_token() {
-    let home = crate::setup::release_closure_tests::installed_signed_gba_viewer().await;
+    let home = crate::setup::release_closure_tests::signed_gba_home(|_| None).await;
     std::fs::write(
         home.data.join("capsules/object-provider/payload.bin"),
         b"tampered",

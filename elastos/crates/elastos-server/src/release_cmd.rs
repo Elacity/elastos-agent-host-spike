@@ -32,7 +32,10 @@ pub async fn run_source(cmd: crate::sources::SourceCommand) -> anyhow::Result<()
 }
 
 pub fn run_version(current_version: &str) {
-    println!("ElastOS Runtime v{}", current_version);
+    tell!(
+        "cli.elastos_runtime_v_current_version",
+        current_version = current_version
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -57,9 +60,7 @@ pub async fn run_update_command(
     .await
 }
 
-const NO_WAY_BACK: &str =
-    "Home cannot go back to an older version by itself. This Home was not changed. \
-    Ask the people you got it from for the install command of the older version.";
+const NO_WAY_BACK: &str = say!("cli.home_cannot_go_back_to_an_older_version_by");
 
 #[allow(clippy::too_many_arguments)]
 async fn run_update_command_for_data_dir(
@@ -81,7 +82,7 @@ async fn run_update_command_for_data_dir(
     let source_config = sources
         .default_source()
         .cloned()
-        .ok_or_else(|| anyhow::anyhow!("No trusted source configured"))?;
+        .ok_or_else(|| anyhow::anyhow!(say!("cli.no_trusted_source_configured")))?;
     // Show the repair hint before any network work can mask it.
     if !force {
         update::installed_release_version(&source_config.installed_version)?;
@@ -174,11 +175,13 @@ impl SourceCarrier {
             // once more; a refused source configuration or identity is final.
             Err(error) if elastos_server::carrier::is_trusted_source_unreachable(&error) => Err(
                 anyhow::Error::new(update::UpdateSourceUnavailable).context(format!(
-                    "The connection to the release source failed: {error}"
+                    say!("cli.the_connection_to_the_release_source_failed"),
+                    error = error
                 )),
             ),
             Err(error) => Err(anyhow::anyhow!(
-                "The connection to the release source failed: {error:#}"
+                say!("cli.the_connection_to_the_release_source_failed"),
+                error = format_args!("{:#}", error)
             )),
         }
     }
@@ -607,8 +610,9 @@ mod tests {
         use elastos_common::localhost::{
             publisher_release_head_path, publisher_release_manifest_path,
         };
+        use elastos_common::test_process::TestCommand as _;
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-        let fixture = tempfile::tempdir().unwrap();
+        let fixture = elastos_common::ProgramDir::new().unwrap();
         let root = std::fs::canonicalize(fixture.path()).unwrap();
         let data = root.join("data");
         let binary = root.join("bin/elastos");
@@ -704,7 +708,7 @@ mod tests {
         );
         let output = std::process::Command::new(binary)
             .arg("--version")
-            .output()
+            .test_output()
             .unwrap();
         assert!(output.status.success());
         assert_eq!(output.stdout, b"elastos 0.7.0\n");

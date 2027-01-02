@@ -2,6 +2,7 @@
 // A code is { size, dark }: `dark` holds size x size bytes, row by row, 1 for a dark square.
 
 // Per level L, M, Q, H, for version 1 to 40: how many check bytes a block has, and how many blocks there are.
+import "./words.js";
 const CHECK_BYTES = [
   [7, 10, 15, 20, 26, 18, 20, 24, 30, 18, 20, 24, 26, 30, 22, 24, 28, 30, 28, 28,
     28, 28, 30, 30, 26, 28, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30],
@@ -55,7 +56,7 @@ export function encodeQrCode(text, { level = "M", mask } = {}) {
   const rank = LEVELS.indexOf(level);
   let version = 1;
   while (version <= 40 && 4 + lengthBits(4, version) + bytes.length * 8 > dataBytes(version, rank) * 8) version += 1;
-  if (version > 40) throw new RangeError("The text is too long for one code.");
+  if (version > 40) throw new RangeError(say.english("home.the_text_is_too_long_for_one_code"));
 
   const bits = [];
   const put = (value, count) => {

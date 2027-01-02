@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title data-say="marketplace.marketplace_elastos">Marketplace · ElastOS</title>
+  <script type="module" src="./words.js"></script>
+  <script src="./elastos-theme.js"></script>
+  <script defer src="./elastos-keyboard.js"></script>
+  <script src="./yes-no-sheet.js?v=yes-no-sheet-1"></script>
+  <link rel="stylesheet" href="./transfer-progress.css">
+  <link rel="stylesheet" href="./elastos-ui.css">
+  <script type="module" src="./model-management.js?v=download-progress-20261112"></script>
+  <script src="./elastos-drawer.js"></script>
+  <link rel="stylesheet" href="marketplace.css?v=marketplace-20261227a">
+  <link rel="stylesheet" href="media-studio.css?v=marketplace-20261125a">
+</head>
+<body>
+  <!-- The design's own icon sprite, from `media-studio.html`, so the shelf
+       draws the icons it was drawn with rather than approximations. -->
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <symbol id="i-search"   viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></symbol>
+    <symbol id="i-discover" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m15.5 8.5-2 5-5 2 2-5z"/></symbol>
+    <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4v11m0 0-4-4m4 4 4-4M5 20h14"/></symbol>
+    <symbol id="i-media"    viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="m10 9.5 5 2.5-5 2.5z"/></symbol>
+    <symbol id="i-box"      viewBox="0 0 24 24"><path d="M12 3 20 7.5v9L12 21 4 16.5v-9z"/><path d="M4 7.5 12 12l8-4.5M12 12v9"/></symbol>
+    <symbol id="i-viewer"   viewBox="0 0 24 24"><path d="M7 5v14l11-7z"/></symbol>
+    <symbol id="i-file"     viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></symbol>
+    <symbol id="i-server"   viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="7" rx="2"/><rect x="4" y="13" width="16" height="7" rx="2"/><path d="M8 7.5h.01M8 16.5h.01"/></symbol>
+    <symbol id="i-grid"     viewBox="0 0 24 24"><rect x="3" y="3" width="8" height="8" rx="2"/><rect x="13" y="3" width="8" height="8" rx="2"/><rect x="3" y="13" width="8" height="8" rx="2"/><rect x="13" y="13" width="8" height="8" rx="2"/></symbol>
+    <symbol id="i-shop"     viewBox="0 0 24 24"><path d="M4 9h16l-1.5-5h-13z"/><path d="M5 9v11h14V9"/><path d="M10 20v-5h4v5"/></symbol>
+    <symbol id="i-share"    viewBox="0 0 24 24"><path d="M12 3v12M8 7l4-4 4 4"/><path d="M5 12v7a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-7"/></symbol>
+    <symbol id="i-plus"     viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-link"     viewBox="0 0 24 24"><path d="M10 14a4 4 0 0 0 5.66 0l3-3a4 4 0 0 0-5.66-5.66l-1 1"/><path d="M14 10a4 4 0 0 0-5.66 0l-3 3a4 4 0 0 0 5.66 5.66l1-1"/></symbol>
+    <!-- An image is looked at rather than played; the design's sprite has no
+         eye, so this one is drawn in its style. -->
+    <!-- Drawn in the sprite's style; the design has no refresh glyph. -->
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.6-5.9"/><path d="M20 4v5h-5"/></symbol>
+    <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12Z"/><circle cx="12" cy="12" r="3.2"/></symbol>
+    <symbol id="i-play"     viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></symbol>
+    <symbol id="i-more"     viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></symbol>
+  </svg>
+
+  <div class="store-shell">
+    <aside id="store-sidebar" class="store-sidebar" aria-label="Marketplace" data-el-drawer data-say-aria-label="marketplace.marketplace">
+      <div class="store-product-name" data-say="marketplace.marketplace">Marketplace</div>
+      <p class="store-product-context" style="visibility:hidden" data-say="marketplace.apps_on_this_home_and_protected_content">Apps on this Home and protected content</p>
+      <label class="store-search">
+        <span class="store-search-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="11" cy="11" r="8"></circle>
+            <path d="m21 21-4.35-4.35"></path>
+          </svg>
+        </span>
+        <input
+          id="search-input"
+          class="store-search-input"
+          type="search"
+          placeholder="Search"
+          aria-label="Search Marketplace"
+          autocomplete="off" data-say-placeholder="marketplace.search" data-say-aria-label="marketplace.search_marketplace"
+        >
+      </label>
+
+      <nav class="store-nav" aria-label="Marketplace" data-el-drawer-close data-say-aria-label="marketplace.marketplace">
+        <button
+          type="button"
+          class="store-nav-item selected"
+          data-destination="discover"
+          aria-current="page"
+        >
+          <span class="store-nav-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"></polygon>
+            </svg>
+          </span>
+          <span class="store-nav-label-text" data-say="marketplace.discover">Discover</span>
+        </button>
+        <button type="button" class="store-nav-item" data-destination="installed">
+          <span class="store-nav-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+              <polyline points="7 10 12 15 17 10"></polyline>
+              <line x1="12" y1="15" x2="12" y2="3"></line>
+            </svg>
+          </span>
+          <span class="store-nav-label-text" data-say="marketplace.installed">Installed</span>
+          <span id="installed-badge" class="store-nav-badge hidden">0</span>
+        </button>
+        <button type="button" class="store-nav-item" data-destination="copies" hidden>
+          <span class="store-nav-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M6 3h11a1 1 0 0 1 1 1v17l-6.5-4L5 21V4a1 1 0 0 1 1-1Z"></path>
+              <path d="M9 8h6M9 12h4"></path>
+            </svg>
+          </span>
+          <span class="store-nav-label-text" data-say="marketplace.your_copies">Your copies</span>
+        </button>
+        <button type="button" class="store-nav-item" data-destination="media" hidden>
+          <span class="store-nav-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <rect x="3" y="5" width="18" height="14" rx="2"></rect>
+              <path d="m10 9 5 3-5 3V9Z" fill="currentColor" stroke="none"></path>
+            </svg>
+          </span>
+          <span class="store-nav-label-text" data-say="marketplace.media">Media</span>
+        </button>
+        <button type="button" class="store-nav-item" id="open-paid-apps" aria-haspopup="dialog">
+          <span class="store-nav-icon" aria-hidden="true">
+            <svg fill="none" stroke="currentColor" stroke-width="2"><use href="#i-shop"/></svg>
+          </span>
+          <span class="store-nav-label-text" data-say="marketplace.paid_apps">Paid apps</span>
+        </button>
+        <p id="media-off-note" class="store-nav-policy-note" hidden data-say="marketplace.media_is_hidden_because_protected_content_is">Media is hidden because protected content is turned off in Home configuration.</p>
+      </nav>
+
+      <div class="store-nav-section-label" data-say="marketplace.categories">Categories</div>
+      <nav id="category-list" class="store-nav store-nav-categories" aria-label="Categories" data-el-drawer-close data-say-aria-label="marketplace.categories"></nav>
+    </aside>
+
+    <main id="store-main" class="store-main" data-el-drawer-room="store-sidebar">
+      <div class="store-main-head">
+        <button type="button" class="el-drawer-toggle" data-el-drawer-toggle="store-sidebar" aria-label="Show sidebar" data-say-aria-label="marketplace.show_sidebar"></button>
+        <h1 id="store-title" class="store-title" data-say="marketplace.discover">Discover</h1>
+      </div>
+      <!-- Media is three surfaces behind one title: the items this Home can
+           open, the channels that publish them, and the ones it listed
+           itself. They load separately, because one being unreachable must
+           not hide the others. -->
+      <div id="media-head" class="page-head media-head hidden">
+        <nav id="media-tabs" class="segmented" role="tablist" aria-label="Media views" data-say-aria-label="marketplace.media_views">
+          <button role="tab" aria-selected="true" type="button" data-media-tab="explore" data-say="marketplace.explore">Explore</button>
+          <button role="tab" aria-selected="false" type="button" data-media-tab="shops" data-say="marketplace.shops">Shops</button>
+          <button role="tab" aria-selected="false" type="button" data-media-tab="mine" data-say="marketplace.my_listings">My listings</button>
+        </nav>
+        <!-- Items listed on another Home reach this one by their link. The
+             control lives in the page rather than in the rendered shelf so
+             that a refresh finishing mid-typing cannot empty the field. -->
+        <form id="import-listing" class="add-form hidden" autocomplete="off">
+          <div class="add-field">
+            <label class="add-input" for="import-listing-uri">
+              <svg class="icon" style="width:16px;height:16px" aria-hidden="true"><use href="#i-link"/></svg>
+              <span class="sr-only" data-say="marketplace.open_link">Open link</span>
+              <input
+                id="import-listing-uri"
+                type="text"
+                name="listing_uri"
+                inputmode="url"
+                placeholder="Paste an elastos:// or base.ela.city link"
+                spellcheck="false"
+                autocomplete="off"
+                aria-describedby="import-listing-hint" data-say-placeholder="marketplace.paste_an_elastos_or_base_ela_city_link"
+              >
+            </label>
+            <p id="import-listing-hint" class="add-hint" data-say="marketplace.open_link_to_inspect_or_buy_a_listing_from">Open link to inspect or buy a listing from its share URL.</p>
+          </div>
+          <button id="import-listing-submit" class="btn btn-primary btn-lg" type="submit" data-say="marketplace.open_link">Open link</button>
+        </form>
+      </div>
+      <div id="media-toolbar" class="toolbar hidden">
+        <div id="media-chips" class="chips" role="group" aria-label="Filter by type" data-say-aria-label="marketplace.filter_by_type"></div>
+        <button id="media-refresh" class="btn btn-icon" type="button" data-action="refresh-media"
+                title="Read the market again" aria-label="Refresh" data-say-title="marketplace.read_the_market_again" data-say-aria-label="marketplace.refresh">
+          <svg class="icon" style="width:16px;height:16px" aria-hidden="true"><use href="#i-refresh"/></svg>
+        </button>
+        <label class="toolbar-sort">
+          <span class="sr-only" data-say="marketplace.sort">Sort</span>
+          <select id="media-sort" class="select">
+            <option value="newest" data-say="marketplace.newest_first">Newest first</option>
+            <option value="price-asc" data-say="marketplace.price_low_to_high">Price: low to high</option>
+            <option value="price-desc" data-say="marketplace.price_high_to_low">Price: high to low</option>
+            <option value="title" data-say="marketplace.title_a_z">Title A–Z</option>
+          </select>
+        </label>
+      </div>
+      <section id="loading-state" class="store-loading" aria-label="Loading" data-say-aria-label="marketplace.loading"></section>
+      <section id="load-error" class="store-error hidden" aria-live="polite"></section>
+      <div id="store-sections" class="store-sections"></div>
+    </main>
+  </div>
+
+  <div id="detail-modal" class="modal-overlay" role="dialog" aria-modal="true" aria-label="App details" data-say-aria-label="marketplace.app_details">
+    <article id="detail-content" class="app-detail-modal" tabindex="-1"></article>
+  </div>
+  <dialog id="fee-replacement-dialog" class="app-detail-modal" aria-labelledby="fee-replacement-title">
+    <form novalidate>
+      <div class="modal-body">
+        <label id="fee-replacement-title" class="modal-section-title" for="fee-replacement-hash" data-say="marketplace.replacement_transaction_hash">Replacement transaction hash</label>
+        <p class="store-inline-note" data-say="marketplace.use_the_new_hash_from_your_wallet_if_you_sped">Use the new hash from your wallet if you sped up this purchase.</p>
+        <input id="fee-replacement-hash" name="replacement_hash" class="store-import-input" type="text" maxlength="128" autocomplete="off" autocapitalize="off" spellcheck="false">
+        <p class="store-inline-note" role="status"></p>
+      </div>
+      <footer class="modal-footer">
+        <div class="modal-footer-actions">
+          <button class="modal-btn secondary" type="button" data-close-replacement data-say="marketplace.cancel">Cancel</button>
+          <button class="modal-btn primary" type="submit" data-say="marketplace.check_transaction">Check transaction</button>
+        </div>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- `src/paid-apps.js` fills it. -->
+  <dialog id="paid-apps-dialog" class="app-detail-modal" aria-label="Paid apps" data-say-aria-label="marketplace.paid_apps"></dialog>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <script type="module" src="marketplace.js?v=marketplace-20261227x"></script>
+</body>
+</html>

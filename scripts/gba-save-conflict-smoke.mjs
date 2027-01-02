@@ -3,8 +3,9 @@ import { createHash, webcrypto } from "node:crypto";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
+import { spoken } from "./words.mjs";
 
-const source = readFileSync(new URL("../capsules/gba-emulator/browser/emulator.js", import.meta.url), "utf8")
+const source = spoken(readFileSync(new URL("../examples/gba-viewer/page/browser/emulator.js", import.meta.url), "utf8"))
   .replace(/^import .*\n/gm, "").split("async function loadInstalledGames()")[0];
 const revision = (bytes) => `"${createHash("sha256").update(bytes).digest("hex")}"`;
 const deferred = () => { let resolve; const promise = new Promise((done) => { resolve = done; }); return { promise, resolve }; };

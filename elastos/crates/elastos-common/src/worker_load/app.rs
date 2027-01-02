@@ -5,6 +5,7 @@
 //! Each side sends one message at a time, and a lifecycle record may stand
 //! between two parts. Home decides every call. The worker holds no authority.
 use super::{check_length, WireError, MAX_FRAME_BODY};
+use crate::command_set::{Command, CommandError, MediaCall, Outcome, Service};
 use serde::{Deserialize, Serialize};
 
 /// The engine crate derives on its own types with this crate's serde.
@@ -38,12 +39,17 @@ pub struct Context {
     /// Only for an app whose signed manifest names a paid item, which may ask
     /// for a proof: its person, or an empty name that no proof fits.
     pub holder: Option<String>,
-    /// The interface packages this app pins, one by one. None is an app of a
-    /// whole bus contract. Home has checked the app's imports against them.
-    pub pins: Option<Vec<String>>,
+    /// The interface packages this app names. An app of ElastOS 2.0.2 names
+    /// none. Home has checked the app's imports against them.
+    pub pins: Vec<String>,
+    /// The app holds its rights as handles: see [`crate::Form`].
+    pub handles: bool,
     /// Whose signature Home accepted for this app's parts. The worker checks
     /// the parts it got against that signature once more.
     pub creators: Vec<String>,
+    /// What this app may hold. Zero means one app's full share.
+    #[serde(default)]
+    pub may: u64,
 }
 
 /// What a compiling worker is given: the app's own bytes, then its parts.
@@ -67,6 +73,32 @@ pub struct Program {
     pub parts: Vec<(String, Result<usize, String>)>,
     /// The programs do not fit into [`MAX_MESSAGE`], so none follows.
     pub too_large: bool,
+}
+
+/// What Home sends a program that answers questions. The bytes stand beside it.
+/// Home asks the next question after the answer to this one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum ToAnswerer {
+    Asked {
+        number: u64,
+    },
+    /// What the program wanted for the question with this number.
+    Given {
+        number: u64,
+    },
+}
+
+/// What such a program sends about the question with this number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum FromAnswerer {
+    /// The bytes are the answer.
+    Said { number: u64 },
+    /// It came to no answer. The bytes say why, in the worker's words.
+    Broke { number: u64 },
+    /// It wants something from Home first. Only a part may.
+    Wants { number: u64 },
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -96,6 +128,8 @@ pub enum Ask<Block> {
     Present {
         blocks: Vec<Block>,
     },
+    /// The scene of Home's desktop view. The bytes are the scene.
+    ShowDesk {},
     /// A message to a person. The bytes are its text. Home names it.
     SendMessage {
         to: String,
@@ -106,11 +140,87 @@ pub enum Ask<Block> {
     NextMessage {
         finished: Option<u64>,
     },
+    /// The same and more in the agreed form of the interfaces, where an app
+    /// names a person by a handle and lends the right of each call.
+    Messaging {
+        call: Messaging,
+    },
     /// A signed proof that this app's person holds its paid item. The app names
     /// only its challenge.
     AccessProof {
         nonce: Vec<u8>,
     },
+    /// One call of the larger screen, as `elastos-frame-rules` writes it. Its
+    /// long bytes travel beside it.
+    Screen {
+        call: serde_json::Value,
+    },
+    /// A command of `elastos:commands`, with the grant that the app names.
+    /// `events` belongs to no one service.
+    Command {
+        service: Option<Service>,
+        capability: String,
+        command: Command,
+    },
+    /// A frame, or a wait for one.
+    Media {
+        capability: String,
+        call: MediaCall,
+    },
+}
+
+/// One call about people and messages. `permission` is the name of a right in
+/// Home's book of this run. A person is named by the conversation that this app
+/// has with them. Home looks at both again.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Messaging {
+    /// The bytes are the app's reason.
+    Choose {},
+    Again {
+        conversation: String,
+    },
+    /// The bytes are the text.
+    Send {
+        conversation: String,
+        permission: String,
+        attachments: Vec<String>,
+    },
+    /// As [`Ask::NextMessage`].
+    NextEvent {
+        permission: String,
+        finished: Option<u64>,
+    },
+    LookUp {
+        permission: String,
+        message: String,
+    },
+    Shown {
+        permission: String,
+        message: String,
+    },
+}
+
+impl<Block> Ask<Block> {
+    /// Whether this is the app's one wait for a message.
+    pub fn waits_for_a_message(&self) -> bool {
+        let next = |call: &Messaging| matches!(call, Messaging::NextEvent { .. });
+        match self {
+            Self::NextMessage { .. } => true,
+            Self::Messaging { call } => next(call),
+            _ => false,
+        }
+    }
+
+    /// Whether this is a question to the person. An app that stops waiting for
+    /// it takes it back.
+    pub fn asks_a_person(&self) -> bool {
+        match self {
+            Self::Request { .. } => true,
+            Self::Messaging { call } => matches!(call, Messaging::Choose {}),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -120,8 +230,8 @@ pub enum FromWorker<Block> {
         id: u64,
         ask: Ask<Block>,
     },
-    /// The app no longer waits for this call of [`Ask::NextMessage`]. Its
-    /// answer still comes, and nobody reads it.
+    /// The app no longer waits for this call, for a message or for a person.
+    /// Its answer still comes, and nobody reads it.
     GaveUp {
         id: u64,
     },
@@ -132,6 +242,19 @@ pub enum FromWorker<Block> {
     EndedSaying {
         why: String,
     },
+    /// The app stands still, as [`FromHome::Rest`] asked, and holds this many
+    /// bytes of memory.
+    Rested {
+        holds: u64,
+    },
+    /// The app is at work, so it does not rest now.
+    Works {},
+    /// That work is done. Sent once after each [`FromWorker::Works`], unless the
+    /// app had to rest in the meantime.
+    Idle {},
+    /// Something of the app's own is ready while it rests, such as a timer.
+    /// Sent at most once for each rest.
+    Stirred {},
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -177,17 +300,32 @@ pub enum Answer {
         status: String,
         audit: Option<String>,
     },
-    Presented {},
+    /// The revision of the screen, or 0 for the desktop of a view.
+    Presented {
+        revision: u64,
+    },
     MessageSent {
         id: String,
     },
     /// The bytes are the event, with the number of its loan.
     MessageEvent {},
+    /// What came of [`Ask::Messaging`]. The bytes are what Home said.
+    Messaging {},
     /// The bytes are the signed fields, their signature and the time of the check.
     AccessProof {},
+    /// The answer to a call of the larger screen, with its long bytes beside it.
+    Screen {
+        reply: serde_json::Value,
+    },
     MessageRefused {
         why: Undelivered,
         message: String,
+    },
+    /// What came of a [`Ask::Command`] or an [`Ask::Media`].
+    Commanded(Outcome),
+    CommandRefused {
+        why: CommandError,
+        words: String,
     },
     Refused {
         why: Refusal,
@@ -228,9 +366,27 @@ pub enum FromHome {
         id: u64,
         answer: Answer,
     },
-    Event(Input),
+    /// `revision` is the screen on which a person did it, or 0.
+    Event {
+        revision: u64,
+        input: Input,
+    },
     /// Every grant this app holds ended together.
     RevokedAll {},
+    /// How much an app of the larger screen may work from now on, in steps a
+    /// second. Home decides by who looks at it.
+    Work {
+        per_second: u64,
+    },
+    /// The app is to stand still where it is. Nothing of it is lost. Unless it
+    /// must do so `now`, it finishes its work first.
+    Rest {
+        now: bool,
+    },
+    /// The app has a place again and goes on. It may hold this many bytes.
+    Wake {
+        may: u64,
+    },
 }
 
 /// One message: the JSON length, the JSON, then the bytes beside it.

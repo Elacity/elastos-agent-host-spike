@@ -17,8 +17,8 @@ const ASSISTANT_CAPSULE_ID: &str = "assistant";
 /// launch token was issued for.
 const HOME_AGENT_CAPSULE_ID: &str = "home-agent";
 const MODEL_TEXT_OUTPUT_SCHEMA: &str = "elastos.model.output.text/v1";
-const MODEL_OBJECT_OUTPUT_SCHEMA: &str = "elastos.model.output.object/v1";
-const MODEL_CONTENT_OUTPUT_SCHEMA: &str = "elastos.model.output.content/v1";
+pub(super) const MODEL_OBJECT_OUTPUT_SCHEMA: &str = "elastos.model.output.object/v1";
+pub(super) const MODEL_CONTENT_OUTPUT_SCHEMA: &str = "elastos.model.output.content/v1";
 const MODEL_OUTPUT_URI_MAX_BYTES: usize = 4 * 1024;
 
 #[derive(Debug, Deserialize)]
@@ -870,8 +870,7 @@ pub(super) fn provider_proxy_runtime_metadata_field(request: &serde_json::Value)
         .map(String::as_str)
 }
 
-const HOSTED_RUN_ADMIN_ONLY: &str =
-    "Hosted AI on this Home is for admins. Local models are still available.";
+const HOSTED_RUN_ADMIN_ONLY: &str = say!("server.hosted_ai_on_this_home_is_for_admins_local");
 
 fn launch_principal_is_admin(data_dir: &std::path::Path, context: &HomeLaunchTokenContext) -> bool {
     context
@@ -889,7 +888,7 @@ fn launch_principal_is_admin(data_dir: &std::path::Path, context: &HomeLaunchTok
 pub(crate) const HOSTED_AGENT_RUN_REFUSED: &str = "hosted_agent_run_refused";
 
 pub(crate) const HOSTED_AGENT_RUN_SENTENCE: &str =
-    "An agent's hosted run needs its stored owner to be an admin with a current approval of this offer.";
+    say!("server.an_agents_hosted_run_needs_its_stored_owner");
 
 /// `None` when the hosted run is allowed. An admin's own hosted run is
 /// allowed. An admitted agent whose stored owner is an admin and has
@@ -1367,9 +1366,23 @@ fn library_operation_needs_runtime_coordinator(op: &str) -> bool {
 }
 
 fn library_request_targets_webspace(request: &serde_json::Value) -> bool {
-    ["uri", "parent_uri", "target_uri", "target_parent_uri"]
-        .iter()
-        .filter_map(|field| request.get(field).and_then(|value| value.as_str()))
+    let named = [
+        "uri",
+        "parent_uri",
+        "target_uri",
+        "target_parent_uri",
+        "destination_uri",
+    ]
+    .iter()
+    .filter_map(|field| request.get(field).and_then(|value| value.as_str()));
+    let listed = request
+        .get("uris")
+        .and_then(|value| value.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|value| value.as_str());
+    named
+        .chain(listed)
         .map(str::trim)
         .map(|value| value.trim_end_matches('/'))
         .any(|value| {
@@ -1410,6 +1423,35 @@ mod tests {
                 "R4 buyer profile root"
             );
         }
+    }
+
+    #[test]
+    fn a_library_request_with_a_space_destination_or_uris_goes_to_the_runtime() {
+        assert!(
+            super::library_request_targets_webspace(&serde_json::json!({
+                "op": "archive_extract_entries",
+                "uri": "localhost://Users/me/Documents/pack.zip",
+                "destination_uri": "localhost://WebSpaces/Drive",
+            })),
+            "extraction into a Space must use the Runtime coordinator"
+        );
+        assert!(
+            super::library_request_targets_webspace(&serde_json::json!({
+                "op": "compress_archive",
+                "uris": [
+                    "localhost://Users/me/Documents/a.txt",
+                    "localhost://WebSpaces/Drive/b.txt",
+                ],
+            })),
+            "compress of a Space file must use the Runtime coordinator"
+        );
+        assert!(!super::library_request_targets_webspace(
+            &serde_json::json!({
+                "op": "archive_extract_entries",
+                "uri": "localhost://Users/me/Documents/pack.zip",
+                "destination_uri": "localhost://Users/me/Documents",
+            })
+        ));
     }
 
     #[test]

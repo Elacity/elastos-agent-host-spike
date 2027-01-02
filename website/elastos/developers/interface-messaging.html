@@ -1,0 +1,251 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src &#x27;none&#x27;; style-src &#x27;self&#x27;; font-src &#x27;self&#x27;; img-src &#x27;self&#x27;; base-uri &#x27;none&#x27;; form-action &#x27;none&#x27;">
+  <meta name="referrer" content="no-referrer">
+  <title>Messages to people | ElastOS for developers</title>
+  <link rel="icon" href="../assets/elastos-mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="developers.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header><a href="index.html"><img src="../assets/elastos-mark.svg" width="28" height="28" alt="">ElastOS for developers</a></header>
+  <div class="sides">
+    <nav class="menu" aria-label="Pages">
+<h2>Begin</h2><ul><li><a href="index.html">Make an app for ElastOS</a></li><li><a href="start.html">Your first app</a></li><li><a href="app.html">How an app works</a></li><li><a href="files.html">Files and saved data</a></li><li><a href="test.html">Test an app</a></li></ul>
+<h2>The interface</h2><ul><li><a href="interfaces.html">Overview</a></li><li><a href="interface-core.html">Core</a></li><li><a href="interface-ui.html">Screen</a></li><li><a href="interface-modules.html">Parts</a></li><li><a href="interface-messaging.html" aria-current="page">Messages</a></li><li><a href="interface-access.html">Proof of a paid item</a></li></ul>
+<h2>Rules</h2><ul><li><a href="permissions.html">Asking for permissions</a></li><li><a href="manifest.html">capsule.json</a></li><li><a href="limits.html">Limits</a></li></ul>
+<h2>Give it to people</h2><ul><li><a href="publish.html">Publish an app</a></li><li><a href="updates.html">Bring out an update</a></li><li><a href="withdraw.html">Withdraw an app</a></li><li><a href="paid.html">Sell an app</a></li></ul>
+<h2>Look up</h2><ul><li><a href="commands.html">The commands</a></li><li><a href="bus-v1.html">From Bus v1</a></li><li><a href="refusals.html">Every refusal</a></li><li><a href="examples.html">Examples</a></li></ul>
+    </nav>
+    <main id="main">
+      <h1>Messages to people</h1>
+<nav class="here" aria-label="On this page"><ul><li><a href="#add-the-package">Add the package</a></li><li><a href="#peoplechoose">people.choose</a></li><li><a href="#peopleagain">people.again</a></li><li><a href="#inboxsend">inbox.send</a></li><li><a href="#inboxnext-event">inbox.next-event</a></li><li><a href="#what-became-of-a-message">What became of a message</a></li><li><a href="#inboxlook-up">inbox.look-up</a></li><li><a href="#inboxshown">inbox.shown</a></li><li><a href="#the-refusals">The refusals</a></li><li><a href="#a-question-with-an-answer">A question with an answer</a></li><li><a href="#try-it">Try it</a></li></ul></nav>
+<p><code>elastos:messaging@0.1</code>. An app sends a message to a contact of its person, and hears of the ones that come in. The person chooses who gets it, in a list that Home shows. The app gets a name to show and never learns who that is or how they are reached. Home finds the way, tries again when the other Home is off, and says who the sender is.</p>
+<p>Both people need a Home, and they have to be contacts of each other in People.</p>
+<h2 id="add-the-package"><a href="#add-the-package">Add the package</a></h2>
+<figure class="run"><figcaption>Terminal</figcaption><pre tabindex="0"><code>elastos capsule init postcard
+cd postcard</code></pre></figure>
+<p>Copy <a href="examples.html#postcard">the example</a> into <code>src/lib.rs</code>, and its three <code>asks</code> into <code>capsule.json</code>. Its last line says <code>export_app!(Postcard, messages);</code>. The app now calls a package that its manifest does not name, and the build says which line is missing:</p>
+<figure class="run"><figcaption>Terminal</figcaption><pre tabindex="0"><code>elastos capsule build</code></pre></figure>
+<figure class="says"><figcaption>It prints</figcaption><pre tabindex="0"><code>Error: component import elastos:messaging/types@0.1.0 is not pinned. If the app needs it, add this line to wit_interfaces in capsule.json: "elastos:messaging@0.1": "&lt;messaging-digest&gt;"</code></pre></figure>
+<figure class="merge"><figcaption>In capsule.json</figcaption><pre tabindex="0"><code>{
+  "wit_interfaces": {
+    "elastos:messaging@0.1": "&lt;messaging-digest&gt;"
+  }
+}</code></pre></figure>
+<h2 id="peoplechoose"><a href="#peoplechoose">people.choose</a></h2>
+<figure class="from"><figcaption>The interface</figcaption><pre tabindex="0"><code>choose: async func(reason: string) -&gt; result&lt;person, messaging-error&gt;;</code></pre></figure>
+<figure class="from"><pre tabindex="0"><code>Event::Pressed(action) if action == "choose" =&gt; {
+    // Home shows the contacts. This app learns the name of one of them.
+    match home.choose_person("write a postcard to").await {
+        Ok(person) =&gt; self.to = Some(person),
+        Err(why) =&gt; self.said = format!("Nobody was chosen: {why}"),
+    }
+}</code></pre></figure>
+<p>A person is a handle, as a right is: Home gave it to this app for this run. It gives no right to write to them. Two things can be read from it: <code>name</code>, as your person calls them, and <code>conversation</code>, a word that you may keep.</p>
+<h2 id="peopleagain"><a href="#peopleagain">people.again</a></h2>
+<figure class="from"><figcaption>The interface</figcaption><pre tabindex="0"><code>again: async func(conversation: string) -&gt; result&lt;person, messaging-error&gt;;</code></pre></figure>
+<p>A handle ends with the app, and the conversation does not. Keep its word in your saved data. The next time, <code>home.person_again(&amp;word)</code> gives the same person, as long as they are a contact. The word is another one in every app, and nobody can be reached with it by itself. The app library asks for you when you send to a word that you kept.</p>
+<figure class="from"><pre tabindex="0"><code>Event::Opened if self.to.is_some() =&gt; {
+    // The word of the conversation finds the same person again. Saved, it does so
+    // after a restart too. This one may not be a contact any more.
+    let word = self.to.take().map(|to| to.conversation).unwrap_or_default();
+    self.to = home.person_again(&amp;word).await.ok();
+}</code></pre></figure>
+<h2 id="inboxsend"><a href="#inboxsend">inbox.send</a></h2>
+<p>Sending, receiving, and telling that a message was shown are three permissions. The app asks for each when it is first needed, keeps it while it runs, and lends it to each call:</p>
+<figure class="from"><pre tabindex="0"><code>/// Each question disturbs the person, so the app keeps the right while it runs. It is a right for
+/// one kind of call, and it says nothing about whom the app may write to.
+async fn keep&lt;B: Bus&gt;(
+    kept: &amp;mut Option&lt;String&gt;,
+    home: &amp;mut B,
+    right: &amp;str,
+    why: &amp;str,
+) -&gt; Result&lt;String, HostError&gt; {
+    match kept {
+        Some(right) =&gt; Ok(right.clone()),
+        None =&gt; {
+            let grant = home.request_grant(right, &amp;[MESSAGE], why).await?;
+            Ok(kept.insert(grant.id).clone())
+        }
+    }
+}</code></pre></figure>
+<figure class="from"><figcaption>The interface</figcaption><pre tabindex="0"><code>send: async func(to: borrow&lt;person&gt;, permission: borrow&lt;grant&gt;, body: string, attachments: list&lt;webspace-ref&gt;) -&gt; result&lt;message-id, messaging-error&gt;;</code></pre></figure>
+<figure class="from"><pre tabindex="0"><code>impl Postcard {
+    async fn send&lt;B: Bus&gt;(&amp;mut self, home: &amp;mut B, right: &amp;str, card: &amp;str) -&gt; String {
+        let Some(to) = &amp;self.to else {
+            return "Choose a contact first.".into();
+        };
+        // The last value names files that this app may read. The other person gets the names, not the files.
+        match home.send_message(&amp;to.conversation, right, card, &amp;[]).await {
+            // Your Home has it and takes care of it. What becomes of it comes to `on_message`.
+            Ok(id) =&gt; {
+                let said = format!("{id} is on its way to {}.", to.name);
+                self.sent.push((id, said.clone()));
+                said
+            }
+            // Nobody knows yet whether Home has it. The app must not send it again by itself.
+            Err(MessageError::Timeout(id)) =&gt; {
+                let said = format!("Not certain yet: {id}");
+                self.sent.push((id, said.clone()));
+                said
+            }
+            Err(why) =&gt; format!("Not sent: {why}"),
+        }
+    }
+
+    fn became(&amp;mut self, id: &amp;str, state: Delivery) -&gt; String {
+        let said = say(id, state);
+        if let Some(card) = self.sent.iter_mut().find(|(sent, _)| sent == id) {
+            card.1 = said.clone();
+        }
+        said
+    }
+}</code></pre></figure>
+<ul><li><code>body</code> has at most 32 KiB.</li><li><code>attachments</code> names up to 16 files that this app may read. The other person gets the names. No file and no right goes along.</li><li>The answer is the name of the message. Your own Home has stored it by then and takes care of it, also after a restart.</li></ul>
+<h2 id="inboxnext-event"><a href="#inboxnext-event">inbox.next-event</a></h2>
+<figure class="from"><figcaption>The interface</figcaption><pre tabindex="0"><code>next-event: async func(permission: borrow&lt;grant&gt;) -&gt; result&lt;inbox-event, messaging-error&gt;;</code></pre></figure>
+<figure class="from"><figcaption>The interface</figcaption><pre tabindex="0"><code>variant inbox-event {
+  received(message),
+  changed(tuple&lt;message-id, delivery&gt;),
+}</code></pre></figure>
+<p>The app library waits beside the other events. Your app says with which right, and gets one message or one piece of news at a time:</p>
+<figure class="from"><pre tabindex="0"><code>/// While this names a right, each message comes to `on_message`.
+fn messages(&amp;self) -&gt; Option&lt;String&gt; {
+    self.may_receive.clone()
+}
+
+/// When this returns, the app is finished with the message.
+async fn on_message&lt;B: Bus&gt;(
+    &amp;mut self,
+    event: MessageEvent,
+    _home: &amp;mut B,
+) -&gt; Result&lt;(), HostError&gt; {
+    self.said = match event {
+        MessageEvent::Received(card) =&gt; {
+            let said = format!("{} writes: {}", card.sender.name, card.body);
+            self.to = Some(card.sender);
+            self.came = Some(card.id);
+            said
+        }
+        // It can be a card from before the last one.
+        MessageEvent::Changed(id, state) =&gt; self.became(&amp;id, state),
+    };
+    Ok(())
+}</code></pre></figure>
+<ul><li>When <code>on_message</code> returns, the app is finished with the message. So keep what has to last before that.</li><li>An app that ends earlier gets the same message again when it is opened.</li></ul>
+<h2 id="what-became-of-a-message"><a href="#what-became-of-a-message">What became of a message</a></h2>
+<figure class="from"><figcaption>The interface</figcaption><pre tabindex="0"><code>variant delivery {
+  // This Home goes on trying, also after it was started again.
+  waiting,
+  // The other person's Home has stored it on its disk. It is there after a
+  // restart of that Home. Nobody has to have seen it.
+  delivered,
+  // An app of the other person says that its screen showed it, and that
+  // person allowed it to tell. Without that it stays at `delivered`, and
+  // nobody is told why.
+  shown,
+  // This Home has stopped trying. The text says why. It can still have
+  // arrived, when only the answer was lost.
+  failed(string),
+  // The same, because its seven days are over.
+  expired,
+}</code></pre></figure>
+<div class="table" tabindex="0"><table><thead><tr><th scope="col">Word</th><th scope="col">What it means</th><th scope="col">What it does not say</th></tr></thead><tbody>
+<tr><td>an answer to <code>send</code></td><td>Your Home has the message on its disk.</td><td>That the other Home is on.</td></tr>
+<tr><td><code>waiting</code></td><td>Not there yet. Home tries again after 15 seconds, then less often, at least every 5 minutes.</td><td>When it arrives.</td></tr>
+<tr><td><code>delivered</code></td><td>The other Home has it on its disk.</td><td>That anybody saw it.</td></tr>
+<tr><td><code>shown</code></td><td>An app there had it on the screen while the person looked, and they let it say so.</td><td>That they read or understood it.</td></tr>
+<tr><td><code>failed</code>, <code>expired</code></td><td>Your Home has stopped, for the reason in the text or after 7 days.</td><td>That it did not arrive: only the answer may have been lost.</td></tr>
+</tbody></table></div>
+<p>No screen may say more than that. When it stays at <code>delivered</code>, the other person may not allow more, and nobody tells you.</p>
+<figure class="from"><pre tabindex="0"><code>/// No more than what is known.
+fn say(id: &amp;str, state: Delivery) -&gt; String {
+    match state {
+        Delivery::Waiting =&gt; format!("{id} waits in your Home."),
+        Delivery::Delivered =&gt; format!("{id} is in the other Home."),
+        // An app there may say so only when its person allows it.
+        Delivery::Shown =&gt; format!("{id} was on their screen."),
+        Delivery::Failed(why) =&gt; format!("{id} did not go: {why}"),
+        Delivery::Expired =&gt; format!("{id} waited for seven days."),
+    }
+}</code></pre></figure>
+<h2 id="inboxlook-up"><a href="#inboxlook-up">inbox.look-up</a></h2>
+<figure class="from"><figcaption>The interface</figcaption><pre tabindex="0"><code>look-up: async func(permission: borrow&lt;grant&gt;, message: message-id) -&gt; result&lt;delivery, messaging-error&gt;;</code></pre></figure>
+<p>With the right to receive. It answers for this app's own messages only, also from an earlier run: for all that wait, and for the last 512 whose end is known. An older one is <code>rejected</code>, and that says nothing about what became of it. So keep the word that you heard.</p>
+<figure class="from"><pre tabindex="0"><code>Event::Pressed(action) if action == "where" =&gt; {
+    if let (Some(right), Some((id, _))) = (&amp;self.may_receive, self.sent.last()) {
+        let id = id.clone();
+        match home.message_state(right, &amp;id).await {
+            Ok(state) =&gt; self.said = self.became(&amp;id, state),
+            Err(why) =&gt; self.said = why.to_string(),
+        }
+    }
+}</code></pre></figure>
+<h2 id="inboxshown"><a href="#inboxshown">inbox.shown</a></h2>
+<figure class="from"><figcaption>The interface</figcaption><pre tabindex="0"><code>shown: async func(permission: borrow&lt;grant&gt;, message: message-id) -&gt; result&lt;_, messaging-error&gt;;</code></pre></figure>
+<p>With a right of its own, <code>elastos://messaging/inbox/shown</code>. Call it when the message is on the screen. Home passes it on only while the person has your app in front of them. A window that lies open beside the one in front does not count. When Home refuses it, call it again with the next thing that the person does in your app.</p>
+<figure class="from"><pre tabindex="0"><code>Event::ToggleChanged { on, .. } =&gt; {
+    self.tell = on;
+    if !on {
+        return Ok(());
+    }
+    let why = "tell senders that you saw their card";
+    let right = match keep(&amp;mut self.may_tell, home, MAY_TELL, why).await {
+        Ok(right) =&gt; right,
+        Err(why) =&gt; {
+            self.tell = false;
+            self.said = format!("Not allowed: {why}");
+            return Ok(());
+        }
+    };
+    // Keep the card until Home accepts the report.
+    if let Some(id) = &amp;self.came {
+        if home.message_shown(&amp;right, id).await.is_ok() {
+            self.came = None;
+        }
+    }
+}</code></pre></figure>
+<h2 id="the-refusals"><a href="#the-refusals">The refusals</a></h2>
+<figure class="from"><figcaption>The interface</figcaption><pre tabindex="0"><code>variant messaging-error {
+  unreachable(string),
+  busy(string),
+  rejected(string),
+  no-capability(string),
+  offline(string),
+  timeout(string),
+  payload-too-large(string),
+}</code></pre></figure>
+<div class="table" tabindex="0"><table><thead><tr><th scope="col">Case</th><th scope="col">What it means</th></tr></thead><tbody>
+<tr><td><code>timeout</code></td><td>From <code>choose</code>: the person has not chosen yet. Their list stays in Inbox, and the next <code>choose</code> waits for it again or gets the person at once. From <code>send</code>: nobody knows yet whether Home has it. The text is the name of the message. Show it as not certain, and do not send it again by yourself. From <code>next-event</code>: nothing came.</td></tr>
+<tr><td><code>rejected</code></td><td>Nobody was chosen, this person is not a contact any more, or Home knows no such message, or not any more.</td></tr>
+<tr><td><code>no-capability</code></td><td>The right that you lent is not the one for this call, or it is over.</td></tr>
+<tr><td><code>payload-too-large</code></td><td>More than 32 KiB, or too many attachments</td></tr>
+<tr><td><code>busy</code></td><td>Home has no room for more messages now, or the app already waits</td></tr>
+<tr><td><code>unreachable</code>, <code>offline</code></td><td>Messages are not running here.</td></tr>
+</tbody></table></div>
+<h2 id="a-question-with-an-answer"><a href="#a-question-with-an-answer">A question with an answer</a></h2>
+<p>A message waits until somebody reads it. A question goes to an app that is open now, and its answer comes back in the same call. It has a package of its own, in <code>wit/carrier-0.1</code>. Each side needs a permission for one service, which its own person gives in Inbox: <code>elastos://connections/ask/</code> and the name of the service, or <code>elastos://connections/answer/</code> and the name.</p>
+<figure class="from"><figcaption>The interface</figcaption><pre tabindex="0"><code>ask: async func(permission: borrow&lt;grant&gt;, to: borrow&lt;person&gt;, service: string, operation: string, body: list&lt;u8&gt;) -&gt; result&lt;reply, bus-error&gt;;</code></pre></figure>
+<figure class="from"><figcaption>The interface</figcaption><pre tabindex="0"><code>next: async func(permission: borrow&lt;grant&gt;, service: string) -&gt; result&lt;question, bus-error&gt;;</code></pre></figure>
+<figure class="from"><figcaption>The interface</figcaption><pre tabindex="0"><code>answer: async func(permission: borrow&lt;grant&gt;, service: string, id: question-id, answer: reply) -&gt; result&lt;_, bus-error&gt;;</code></pre></figure>
+<p>Home says who asks. Only a contact can be asked, and nothing is stored. When the line breaks, the app hears <code>timeout</code>: nobody knows whether it was done, so do not show it as a no.</p>
+<h2 id="try-it"><a href="#try-it">Try it</a></h2>
+<figure class="run"><figcaption>Terminal</figcaption><pre tabindex="0"><code>cargo test
+elastos capsule build
+elastos capsule sign</code></pre></figure>
+<figure class="says"><figcaption>It prints</figcaption><pre tabindex="0"><code>Signed your app with your own key.
+  bundle_cid:     &lt;postcard-id&gt;
+  signer_did:     &lt;your-key&gt;
+  fingerprint:    &lt;fingerprint&gt;</code></pre></figure>
+<p>Install it in your Home as in <a href="files.html#try-it">Files and saved data</a>, choose your friend, and write. Inbox asks the first time whether postcard may "send messages to your contacts as you", and names your key beside the app. For receiving it asks whether postcard may "read messages that your contacts send to your apps".</p>
+<p>Your friend needs the same app, or another one that waits for messages:</p>
+      <nav class="turn" aria-label="Pages before and after"><a class="before" href="interface-modules.html">Parts of an app</a><a class="next" href="interface-access.html">The proof of a paid item</a></nav>
+    </main>
+  </div>
+  <footer>Built from the ElastOS source. These pages load nothing from other places and count nobody.</footer>
+</body>
+</html>

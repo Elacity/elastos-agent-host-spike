@@ -13,7 +13,7 @@
 //! compositions. A change in the installed composition must preserve the
 //! exact bundles and member routes already in the descriptor.
 //!
-//! Item 10 (user 2026-11-12 22:50; DEC-F1): the owner signs only the
+//! Item 10 (DEC-F1): the owner signs only the
 //! ticketless v2 descriptor, and each member route is the member's peer DID.
 //! A buyer reaches a member through Carrier discovery; a pool member uses the
 //! node card it kept. Readers (a member's copy, `describe`, the pool address
@@ -403,9 +403,7 @@ fn members_for(
     data_dir: &Path,
     composition: &InstalledComposition,
 ) -> anyhow::Result<Vec<PoolMemberV2>> {
-    let own_home = elastos_identity::load_existing_did(data_dir)
-        .map(|(_, did)| did)
-        .ok();
+    let own_home = elastos_identity::existing_runtime_did(data_dir).ok();
     composition
         .bundle
         .signed_epoch()
@@ -587,7 +585,7 @@ fn sign_descriptor(
 fn duplicate_epoch_refusal() -> crate::custody_pool_setup::CustodyRefusal {
     crate::custody_pool_setup::CustodyRefusal::with_detail(
         "duplicate_epoch",
-        "To renew this pool, rotate at least one node's custody key or replace a committee node.",
+        say!("server.to_renew_this_pool_rotate_at_least_one_nodes"),
     )
 }
 
@@ -871,7 +869,7 @@ pub(crate) fn served_entry_names_custody_pool(
         .is_some_and(|descriptor| descriptor_names_custody_pool(&descriptor, pool))
 }
 
-/// MEMBER-COPIES (lead ruling 2026-11-16): the members a listing of the
+/// MEMBER-COPIES: the members a listing of the
 /// custody pool `pool` is copied to: every member's Carrier DID in the
 /// current descriptor of this Home's own pool, of a pool it serves, or of a
 /// pool it uses, that names `pool`, this Home excluded. Empty when no
@@ -883,9 +881,7 @@ pub(crate) fn pool_copy_holders(
     pool: elastos_protected_content_contracts::CustodyPoolIdentityV1,
     now: u64,
 ) -> Vec<String> {
-    let own = elastos_identity::load_existing_did(data_dir)
-        .map(|(_, did)| did)
-        .unwrap_or_default();
+    let own = elastos_identity::existing_runtime_did(data_dir).unwrap_or_default();
     load_owner_descriptor(data_dir)
         .ok()
         .flatten()
@@ -916,9 +912,7 @@ pub(crate) fn pool_copy_holders(
 /// With the creator offline, a member then still finds its fellow members'
 /// copies. The bytes are still checked against their CIDs, as for any holder.
 pub(crate) fn pool_member_content_holder_peer_dids(data_dir: &Path, now: u64) -> Vec<String> {
-    let own = elastos_identity::load_existing_did(data_dir)
-        .map(|(_, did)| did)
-        .unwrap_or_default();
+    let own = elastos_identity::existing_runtime_did(data_dir).unwrap_or_default();
     let served = served_descriptors_for_release_continuity(data_dir, now).unwrap_or_else(|error| {
         tracing::debug!(error = %format!("{error:#}"), "served pools are unreadable for holders");
         Vec::new()
@@ -1242,7 +1236,7 @@ pub(crate) fn owner_pool_address(data_dir: &Path) -> Option<String> {
     )
     .ok()?;
     let authority = CustodyEpochIssuerKeyV1::new(key).ok()?;
-    let (_, home) = elastos_identity::load_existing_did(data_dir).ok()?;
+    let home = elastos_identity::existing_runtime_did(data_dir).ok()?;
     let address = PoolAddressV2::new(
         PoolDidV1::from_issuer(authority),
         PoolMemberRouteV2::new(home).ok()?,

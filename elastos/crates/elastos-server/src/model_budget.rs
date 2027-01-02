@@ -2378,9 +2378,7 @@ mod tests {
         let mut rows: serde_json::Value = serde_json::from_slice(&decisions_a).unwrap();
         let rows_b: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&decisions).unwrap()).unwrap();
-        rows["decisions"][0]["id"] = serde_json::Value::String("model-egress-plant-a".into());
-        let mut row_b = rows_b["decisions"][0].clone();
-        row_b["id"] = serde_json::Value::String("model-egress-plant-b".into());
+        let row_b = rows_b["decisions"][0].clone();
         rows["decisions"].as_array_mut().unwrap().push(row_b);
         crate::auth::atomic_write(&decisions, &serde_json::to_vec_pretty(&rows).unwrap()).unwrap();
     }

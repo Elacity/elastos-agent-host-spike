@@ -263,7 +263,7 @@ test('musl-check-linux compiles inside the test-elastos memory cap', () => {
   assertMuslMemoryCap(musl, MUSL_CAPPED, false);
 });
 
-const muslArm = workflow.split('\n  musl-check-linux-arm64:\n')[1].split('\n  required:\n')[0];
+const muslArm = workflow.split('\n  musl-check-linux-arm64:\n')[1].split(/\n  [\w-]+:\n/)[0]; // up to the next job
 const MUSL_ARM_CAPPED = {
   'check native musl release crates': 'bash scripts/check-release-musl.sh aarch64-unknown-linux-musl',
   'start musl helpers under the fence': 'bash scripts/musl-helper-fence.sh aarch64-unknown-linux-musl',

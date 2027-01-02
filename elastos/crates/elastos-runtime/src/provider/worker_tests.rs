@@ -1,4 +1,5 @@
 use super::*;
+use elastos_common::test_process::TestCommand as _;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 
@@ -24,7 +25,7 @@ async fn provider_worker_plant_cannot_read_home_key_foreign_app_or_inherited_fd(
             .args(["--exact", test, "--nocapture", "--test-threads=1"])
             .env(ISOLATED, "1")
             .env("RUST_BACKTRACE", "1")
-            .output()
+            .test_output()
             .unwrap();
         assert!(
             result.status.success(),
@@ -51,7 +52,7 @@ async fn provider_worker_plant_cannot_read_home_key_foreign_app_or_inherited_fd(
         .args(["-Wall", "-Werror", "-o"])
         .arg(&foreign)
         .arg(&foreign_source)
-        .output()
+        .test_output()
         .expect("compile foreign app control");
     assert!(
         foreign_compiled.status.success(),
@@ -63,7 +64,7 @@ async fn provider_worker_plant_cannot_read_home_key_foreign_app_or_inherited_fd(
     assert!(std::fs::read(&key).is_ok());
     assert!(std::fs::read(&foreign).is_ok());
     let foreign_control = std::process::Command::new(&foreign)
-        .output()
+        .test_output()
         .expect("run foreign app outside worker fence");
     assert!(
         foreign_control.status.success(),
@@ -204,7 +205,7 @@ int main(int argc, char **argv) {
         .args(["-Wall", "-Werror", "-pthread", "-o"])
         .arg(&binary)
         .arg(&source)
-        .output()
+        .test_output()
         .unwrap();
     assert!(
         compiled.status.success(),
@@ -315,7 +316,7 @@ async fn p213_worker_outlives_retired_spawn_thread() {
         .args(["-Wall", "-Werror", "-o"])
         .arg(&binary)
         .arg(source)
-        .output()
+        .test_output()
         .unwrap();
     assert!(
         output.status.success(),
@@ -425,7 +426,7 @@ async fn worker_dies_when_launch_parent_exits_linux_only() {
         .args(["-Wall", "-Werror", "-o"])
         .arg(root.path().join("worker"))
         .arg(source)
-        .output()
+        .test_output()
         .unwrap();
     assert!(
         result.status.success(),
@@ -496,7 +497,7 @@ async fn p213_worker_survives_launcher_request_panic() {
                 "--nocapture",
             ])
             .env(CHILD, "1")
-            .output()
+            .test_output()
             .unwrap();
         assert!(
             output.status.success(),
@@ -514,7 +515,7 @@ async fn p213_worker_survives_launcher_request_panic() {
         .args(["-Wall", "-Werror", "-o"])
         .arg(&binary)
         .arg(source)
-        .output()
+        .test_output()
         .unwrap();
     assert!(
         output.status.success(),

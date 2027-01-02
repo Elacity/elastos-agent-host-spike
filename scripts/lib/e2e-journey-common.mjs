@@ -140,7 +140,7 @@ function secretValuePattern() {
   return new RegExp(`${head}${sep}${quoted}${scheme}${bare}`, "g");
 }
 
-function escapeRegExp(value) {
+export function escapeRegExp(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
@@ -337,7 +337,7 @@ export async function attachVirtualPasskey(context, page) {
   return { cdp, authenticatorId };
 }
 
-export function assertPlainUserSurface(text, { allowCopyId = false } = {}) {
+export function assertPlainUserSurface(text, { allowCopyId = false, walletAddress } = {}) {
   if (typeof text !== "string" || text.trim() === "") {
     throw new Error("plain user surface text required");
   }
@@ -354,7 +354,9 @@ export function assertPlainUserSurface(text, { allowCopyId = false } = {}) {
   if (!allowCopyId && RAW_DID.test(value)) {
     throw new Error("plain user surface contains a raw did:key identity");
   }
-  if (RAW_HEX_ACCOUNT.test(value)) {
+  // Wallet shows the selected address in full once, on its Balance card.
+  const rest = value.replace(RAW_HEX_ACCOUNT, account => account.toLowerCase() === walletAddress ? "" : account);
+  if (RAW_HEX_ACCOUNT.test(rest)) {
     throw new Error("plain user surface contains a raw 0x hex account");
   }
   if (!allowCopyId && RAW_Z_IDENTITY.test(value)) {
@@ -387,6 +389,8 @@ export function assertViewportFit(pageOrMetrics) {
 }
 
 async function metricsOf(view) {
+  // What Home draws in a window measures itself (home-place.mjs).
+  if (typeof view?.fit === "function") return view.fit();
   if (view && typeof view.evaluate === "function") {
     return view.evaluate(() => ({
       scrollWidth: document.documentElement.scrollWidth,

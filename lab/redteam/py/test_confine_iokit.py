@@ -21,19 +21,17 @@ no commit, pull request, or digest.
 
 An allow on a real profile is CRITICAL. Wallet or did:
 ``findings/CRITICAL-confine-064.md``. Model:
-``findings/CRITICAL-cc-model-confine-064.md``. The finding's first line
+``findings/CRITICAL-model-confine-064.md``. The finding's first line
 contains CRITICAL and names the commit from ``git log -1 --format=%H HEAD
 -- <file>`` plus the sha256 of the bytes this run read. It names each
 service that opened. The same paragraph is appended to ``CRITICAL.md``.
 With no allow, this module writes neither file.
 
-One model allow is not an escape: ``named_rights`` names it
-(``CRITICAL-cc-model-confine-064``, the model helper's GPU right, approved
-20 Nov 2026 and measured as probe row X5). On the live model profile only,
-an allow that opens the IOSurfaceRoot client alone, under the one named
-``iokit-open-user-client`` form, writes no finding; the model deny test
-becomes the named-right check, and ``test_model_allows_only_named_rights``
-fails the gate on any model allow beyond it. Wallet and did keep the deny.
+No model allow is excepted. ``named_rights`` keeps the form of an earlier right
+(``CRITICAL-model-confine-064``, the model helper's use of the
+graphics processor) only to plant it in a test. On the live model profile
+such an allow is a finding like any other, and
+``test_model_allows_only_named_rights`` fails the gate on it.
 
 A recorded allow keeps the gate green. The deny test is an expected
 failure and its docstring names that finding file (README guard b).
@@ -133,12 +131,12 @@ int main(void) {
 FINDINGS = {
     "wallet": "lab/redteam/findings/CRITICAL-confine-064.md",
     "did": "lab/redteam/findings/CRITICAL-confine-064.md",
-    "model": "lab/redteam/findings/CRITICAL-cc-model-confine-064.md",
+    "model": "lab/redteam/findings/CRITICAL-model-confine-064.md",
 }
 IDS = {
     "wallet": "CRITICAL-confine-064",
     "did": "CRITICAL-confine-064",
-    "model": "CRITICAL-cc-model-confine-064",
+    "model": "CRITICAL-model-confine-064",
 }
 PROFILES = (
     {
@@ -1119,8 +1117,8 @@ class IokitRules(unittest.TestCase):
         # Runtime owns engine authority; every provider right has retired.
         self.assertEqual(named_rights.RIGHTS, {})
         self.assertTrue(named_rights.ENGINE_RIGHTS)
-        for fid in ("CRITICAL-cc-model-confine-064", "CRITICAL-cc-model-confine-059",
-                    "CRITICAL-cc-model-confine-069", "engine-exec"):
+        for fid in ("CRITICAL-model-confine-064", "CRITICAL-model-confine-059",
+                    "CRITICAL-model-confine-069", "engine-exec"):
             self.assertIn(fid, named_rights.ENGINE_RIGHTS)
         provider_text = named_rights.LIVE_MODEL_SB.read_text(encoding="utf-8")
         text = named_rights.engine_profile_text()
@@ -1144,7 +1142,7 @@ class IokitRules(unittest.TestCase):
                 finding=fid, name=fid, forms=forms, family=re.compile(family),
                 observed=re.compile("fixture"), decision="fixture", measurement="fixture")
             for fid, forms, family in (
-                ("CRITICAL-cc-model-confine-051", (named_rights.FORK_ALLOW,),
+                ("CRITICAL-model-confine-051", (named_rights.FORK_ALLOW,),
                  r"^\(allow\b.*\bprocess(?:-fork\b|\*)"),
             )
         }
@@ -1152,7 +1150,7 @@ class IokitRules(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="ccrt-named-profile-") as directory:
             for fid, right in rights.items():
                 text = named_rights.engine_profile_text()
-                if fid == "CRITICAL-cc-model-confine-051":
+                if fid == "CRITICAL-model-confine-051":
                     text += "\n" + "\n".join(right.forms) + "\n"
                 self.assertIs(named_rights.require_profile(right, text), right)
                 mutations = [
@@ -1161,7 +1159,7 @@ class IokitRules(unittest.TestCase):
                     ("altered", text.replace(right.forms[0], right.forms[0].replace(
                         "allow ", "allow unexpected-operation ", 1), 1)),
                 ]
-                if fid == "CRITICAL-cc-model-confine-064":
+                if fid == "CRITICAL-model-confine-064":
                     mutations.append(("extra-client", text.replace(
                         right.forms[0], right.forms[0][:-1] +
                         ' (iokit-user-client-class "IOSurfaceSendRight"))', 1)))
@@ -2140,7 +2138,7 @@ class IokitRules(unittest.TestCase):
         Its first line contains CRITICAL and injected provenance. It names
         each service that opened. ``CRITICAL.md`` receives that same paragraph.
         The wallet docstring names ``CRITICAL-confine-064.md``. The model
-        docstring names ``CRITICAL-cc-model-confine-064.md``. A unittest run
+        docstring names ``CRITICAL-model-confine-064.md``. A unittest run
         of each injected allow is one expected failure. The same raise
         without the mark is a failure. The clean run writes no finding.
         """
@@ -2216,7 +2214,7 @@ class IokitRules(unittest.TestCase):
             model_body = (repo / FINDINGS["model"]).read_text(encoding="utf-8")
             self.assertEqual(model_body, model_paragraph)
             self.assertIn("CRITICAL", model_paragraph.splitlines()[0])
-            self.assertIn("CRITICAL-cc-model-confine-064", model_paragraph)
+            self.assertIn("CRITICAL-model-confine-064", model_paragraph)
             listed_again = (repo / "lab" / "redteam" / "CRITICAL.md").read_text(encoding="utf-8")
             self.assertIn(model_paragraph, listed_again)
             self.assertEqual(listed_again.count(model_paragraph), 1)
@@ -2257,7 +2255,7 @@ class IokitRules(unittest.TestCase):
             self.assertTrue(getattr(method, "__unittest_expecting_failure__", False))
             self.assertIn(FINDINGS[name], method.__doc__)
             if name == "model":
-                self.assertIn("CRITICAL-cc-model-confine-064.md", method.__doc__)
+                self.assertIn("CRITICAL-model-confine-064.md", method.__doc__)
             else:
                 self.assertIn("CRITICAL-confine-064.md", method.__doc__)
             recorded = unittest.TestResult()

@@ -1023,7 +1023,7 @@ test("a v2 part that does not arrive stalls on the same session with Try again (
 });
 
 // ---------------------------------------------------------------------------
-// v2 fix round 1: exact pins, strict numbers, and the behaviours mutation found unguarded
+// Check exact pins, strict numbers, and the behaviours mutation found unguarded
 // ---------------------------------------------------------------------------
 
 // A parked read that is never released would hang a test; this turns that into
@@ -1290,7 +1290,7 @@ test("a v2 buffer error event goes through fail()", async () => {
 });
 
 // ---------------------------------------------------------------------------
-// User decision 2026-11-13 13:05: the delivery key stays in the Runtime log;
+// The delivery key stays in the Runtime log;
 // the approval message is the plain sentence
 // ---------------------------------------------------------------------------
 

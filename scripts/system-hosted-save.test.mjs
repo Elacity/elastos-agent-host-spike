@@ -1,21 +1,22 @@
 import { chromium, jsonResponse, makeAppearanceRecord, makeSystemSummary, startSystemFixtureServer } from "./system-uiux-fixture.mjs";
-import { bindWebAccess } from "../capsules/system/browser/www-section.js";
+import { bindWebAccess } from "../capsules/home/browser/settings/www-section.js";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import vm from "node:vm";
+import { spoken } from "./words.mjs";
 
-const source = readFileSync(new URL("../capsules/system/browser/system.js", import.meta.url), "utf8");
+const source = spoken(readFileSync(new URL("../capsules/home/browser/settings/system.js", import.meta.url), "utf8"));
 const controller = source.slice(source.indexOf("function configureAiProvider() {"), source.indexOf("function configurePasskeyAccess() {"));
 const keyCheckOutcomes = source.slice(source.indexOf("const HOSTED_KEY_CHECK_PENDING ="), source.indexOf("function showError("));
 const homeRuntimeEvents = source.match(/^function homeRuntimeEventsFrom\([\s\S]*?^}$/m)?.[0] ?? "";
 const HOME_ORIGIN = "https://home.example";
 
-function fixture(connections = [], guest = false, staged = [], status = {}) {
+function fixture(connections = [], guest = false, staged = [], status = {}, policy = { enabled: true, allowed_hosts: null }) {
   const nodes = new Map();
   const element = () => ({
-    value: "", hidden: false, disabled: false, dataset: {}, selectedOptions: [], children: [], handlers: {},
+    value: "", hidden: false, disabled: false, dataset: {}, selectedOptions: [], options: [], children: [], handlers: {},
     returnValue: "", open: false,
     focus() {}, contains() { return false; },
     addEventListener(event, callback) { this.handlers[event] = callback; },
@@ -31,7 +32,7 @@ function fixture(connections = [], guest = false, staged = [], status = {}) {
     if (!nodes.has(selector)) nodes.set(selector, element());
     return nodes.get(selector);
   };
-  const saved = new Map(), messages = [], attempts = [], discarded = [], reads = [], revoked = [];
+  const saved = new Map(), messages = [], attempts = [], discarded = [], reads = [], revoked = [], opened = [];
   const timers = new Map(), listeners = new Map(), top = {};
   let timerId = 0, gate = null;
   let stagedConnections = staged.slice();
@@ -57,7 +58,7 @@ function fixture(connections = [], guest = false, staged = [], status = {}) {
     readText: value => typeof value === "string" ? value.trim() : "",
     setTextFields: (field, message) => { if (field === "ai-provider-state") messages.push(message); },
     shellHeaders: extra => extra || {}, publicSystemError: (_, fallback) => fallback,
-    openCapsuleTarget: () => {},
+    openCapsuleTarget: (target, query) => opened.push([target, { ...query }]),
     fetchJson: async (_url, init = {}) => {
       if (init.method && gate) await gate.promise;
       if (_url.endsWith("/approval-lens/revoke")) {
@@ -81,12 +82,20 @@ function fixture(connections = [], guest = false, staged = [], status = {}) {
         reads.push(_url);
         if (guest) throw new Error("request failed: 403 admin passkey required");
         if (failReads) throw new Error("request failed: 503 service unavailable");
-        if (_url === "/api/apps/system/www-policy") return { enabled: true, allowed_hosts: null };
+        if (_url === "/api/apps/system/www-policy") return typeof policy === "function" ? policy() : structuredClone(policy);
         // Each read is a fresh reply, as over HTTP.
         return structuredClone({ can_change: true, ...status, connections, staged_connections: stagedConnections });
       }
       const body = JSON.parse(init.body);
+      if (_url === "/api/apps/system/www-policy") return body;
       attempts.push(body);
+      if (_url.endsWith("/limit")) {
+        connections.find(entry => entry.id === body.id).daily_requests = body.daily_requests;
+        return body;
+      }
+      if (status.hosted_external_https === "paused") {
+        throw new Error(`request failed: 400 ${status.hosted_external_https_reason}`);
+      }
       if (_url.endsWith("/share")) {
         status.shared_models = [];
         return { connections };
@@ -123,7 +132,8 @@ function fixture(connections = [], guest = false, staged = [], status = {}) {
   });
   node("#www-open").hidden = node("#shared-models-section").hidden = true; // as in index.html
   Object.assign(node("#www"), { hidden: true, querySelector: node, scrollIntoView() {} });
-  context.loadWebAccess = bindWebAccess(document, context.fetchJson, context.shellHeaders);
+  node("#www").dispatchEvent = event => node("#www").handlers[event.type]?.(event);
+  context.loadWebAccess = bindWebAccess(document, context.fetchJson, context.shellHeaders, async () => "proof");
   vm.runInContext(`${keyCheckOutcomes}\n${homeRuntimeEvents}\n${controller}\nconfigureAiProvider();`, context);
   const runTimers = async () => {
     for (const [id, handler] of [...timers]) {
@@ -137,7 +147,7 @@ function fixture(connections = [], guest = false, staged = [], status = {}) {
     gate = { promise: new Promise(resolve => { release = resolve; }) };
     return () => { gate = null; release(); };
   };
-  return { node, saved, messages, attempts, discarded, stateNode, reads, revoked, document, top, runTimers, hold,
+  return { node, saved, messages, attempts, discarded, stateNode, reads, revoked, opened, document, top, runTimers, hold,
     message: event => listeners.get("message")(event),
     shown: () => listeners.get("document:visibilitychange")(),
     activate: () => { rejectActivation = false; }, pending: () => { consentPending = true; },
@@ -201,12 +211,13 @@ test("wallet admin sees hosted connections read-only and keeps Use in Assistant"
 });
 
 test("System tells an owner who signed in with a wallet to use the passkey", async () => {
-  const index = readFileSync(new URL("../capsules/system/browser/index.html", import.meta.url), "utf8");
+  const index = spoken(readFileSync(new URL("../capsules/home/browser/settings/index.html", import.meta.url), "utf8"));
   assert.match(index, /<p id="www-sign-in"[^>]* hidden>Web access: sign in with your passkey to change it\.<\/p>/);
   const passkey = fixture();
   await new Promise(setImmediate);
   assert.equal(passkey.node("#www-sign-in").hidden, true, "a passkey session has the button itself");
-  const context = vm.createContext({});
+  const { agentReply } = await import("../capsules/home/browser/settings/agent-screen.js");
+  const context = vm.createContext({ agentReply });
   const names = ["readText", "recoveryRefusal", "homeSentence", "publicSystemError"];
   vm.runInContext(names.map(name => source.match(new RegExp(`^function ${name}\\([\\s\\S]*?^}`, "m"))[0]).join("\n"), context);
   const shown = text => context.publicSystemError({ message: `request failed: 403 ${text}` }, "Community setting could not be changed.");
@@ -238,6 +249,76 @@ test("saved hosted connections keep management controls while Inbox owns access"
   assert.equal(f.node("#ai-provider-egress-note").hidden, true);
   assert.equal(f.node("#ai-provider-egress-note").textContent, "");
   assert.equal(f.attempts.length, 0);
+});
+
+const PAUSED = [
+  "Online AI models are off because their service is not running. Restart Home to try again.",
+  "Online AI models are off on this computer. Its system cannot close their service off from everything else. Linux 6.2 or later with Landlock switched on can.",
+];
+
+test("a Home that cannot use online models says why before a key check and on Save", async () => {
+  for (const reason of PAUSED) {
+    const f = fixture([], false, [], { hosted_external_https: "paused", hosted_external_https_reason: reason });
+    await new Promise(setImmediate);
+    assert.equal(f.node("#ai-provider-egress-note").textContent, reason);
+    assert.equal(f.node("#ai-provider-egress-note").hidden, false);
+    f.node("#ai-provider-add").handlers.click();
+    for (const action of ["validate", "save"]) {
+      await f.node(`#ai-provider-${action}`).handlers.click();
+      assert.equal(f.messages.at(-1), reason);
+    }
+    assert.equal(f.saved.size, 0);
+    // No word that a person would have to look up.
+    assert.doesNotMatch(reason, /network|internet|carrier|\bDID\b|runtime/i);
+  }
+});
+
+test("the daily limit of a hosted model is shown, reached and changed without its key", async () => {
+  const id = `model:hosted-${"a".repeat(32)}`;
+  const connection = { id, name: "My model", provider: "openrouter", processor_label: "OpenRouter",
+    selected_model: "fixture/model", connected: true, operation: "text.generate", egress_state: "ready",
+    egress_approval_state: "approved", daily_requests: 50, requests_today: 50, daily_limit_reached: true };
+  const f = fixture([connection]);
+  await new Promise(setImmediate);
+  const card = () => f.node("#ai-provider-instances").children[0].children;
+  const press = label => card()[2].children.find(button => button.textContent === label).handlers.click();
+  assert.equal(card()[0].children[0].textContent, "Daily limit reached");
+  assert.equal(card()[1].textContent, "OpenRouter · fixture/model · 50 of 50 requests today");
+
+  press("Edit");
+  assert.equal(f.node("#ai-provider-daily").value, "50");
+  f.node("#ai-provider-daily").value = "2000";
+  f.node("#ai-provider-model").value = "fixture/model"; // the browser selects the saved model
+  connection.daily_limit_reached = false;
+  await f.node("#ai-provider-save").handlers.click();
+  assert.deepEqual(f.attempts, [{ id, daily_requests: 2000 }]);
+  assert.equal(f.messages.at(-1), "The daily limit is saved.");
+  assert.equal(card()[1].textContent, "OpenRouter · fixture/model · 50 of 2000 requests today");
+
+  // Together with another change it goes with the whole form.
+  f.activate();
+  press("Edit");
+  f.node("#ai-provider-daily").value = "0";
+  f.node("#ai-provider-name").value = "Other name";
+  await f.node("#ai-provider-save").handlers.click();
+  assert.equal(f.saved.get(id).daily_requests, 0);
+  assert.equal(f.saved.get(id).name, "Other name");
+});
+
+test("a new hosted model starts with a daily limit, and an older one without says so in its form", async () => {
+  const id = `model:hosted-${"a".repeat(32)}`;
+  const f = fixture([{ id, name: "Older", provider: "openrouter", processor_label: "OpenRouter",
+    selected_model: "fixture/model", connected: true, operation: "text.generate", egress_state: "ready", daily_requests: 0 }]);
+  f.activate();
+  await new Promise(setImmediate);
+  f.node("#ai-provider-add").handlers.click();
+  assert.equal(f.node("#ai-provider-daily").value, "500");
+  await f.node("#ai-provider-save").handlers.click();
+  assert.equal(f.attempts[0].daily_requests, 500);
+  const [, detail, actions] = f.node("#ai-provider-instances").children[0].children;
+  assert.equal(detail.textContent, "OpenRouter · fixture/model");
+  actions.children.find(button => button.textContent === "Edit").handlers.click();
+  assert.equal(f.node("#ai-provider-daily").value, "0");
 });
 
 test("saved hosted card labels only states that need attention", async () => {
@@ -388,8 +469,8 @@ test("guest setup does not keep an entered key or offer an unusable Add form", a
 });
 
 test("System Models offers no Approval Lens evaluator choice", () => {
-  const page = readFileSync(new URL("../capsules/system/browser/index.html", import.meta.url), "utf8");
-  const styles = readFileSync(new URL("../capsules/system/browser/style.css", import.meta.url), "utf8");
+  const page = spoken(readFileSync(new URL("../capsules/home/browser/settings/index.html", import.meta.url), "utf8"));
+  const styles = spoken(readFileSync(new URL("../capsules/home/browser/settings/style.css", import.meta.url), "utf8"));
   for (const text of [page, source, styles]) {
     assert.doesNotMatch(text, /approval-lens(?!\/revoke)|Approval Lens|evaluator/i);
   }
@@ -473,6 +554,22 @@ const onCard = node => [node, ...node.children.flatMap(onCard)];
 const press = (card, label) => onCard(card).find(node => node.textContent === label).handlers.click();
 const cardLines = f => cards(f).map(card => card.children[1].textContent);
 
+test("Agents lets the owner choose the connected text model in Assistant before Start", async () => {
+  const id = `model:hosted-${randomUUID().replaceAll("-", "")}`;
+  const f = fixture([chatCard(), { ...chatCard(), id, name: "Writing", selected_model: "writer/pro" },
+    { ...chatCard(), name: "Decision", operation: "decision.evaluate" },
+    { ...chatCard(), name: "Paused", egress_state: "paused" }]);
+  await new Promise(setImmediate);
+  const choices = f.node("#agent-models").children;
+  assert.equal(choices.length, 2);
+  assert.match(choices[1].textContent, /Writing.*writer\/pro/);
+  assert.deepEqual(f.opened, []);
+  choices[1].handlers.click();
+  assert.deepEqual(f.opened, [["assistant", { offer_id: id }]]);
+  const html = readFileSync(new URL("../capsules/home/browser/settings/index.html", import.meta.url), "utf8");
+  assert.match(html, /data-settings="agents" hidden aria-labelledby="agents-title"[^]*?id="agent-models"[^]*?id="agents-list"/);
+});
+
 test("a Save that Home confirmed is on its card also when the list cannot be read", async () => {
   const f = fixture([chatCard()]);
   await new Promise(setImmediate);
@@ -553,7 +650,7 @@ test("Shared names a model as Home saved it also when the list cannot be read", 
 });
 
 test("the form for an online model says that Home sets no spending limit", () => {
-  const page = readFileSync(new URL("../capsules/system/browser/index.html", import.meta.url), "utf8");
+  const page = spoken(readFileSync(new URL("../capsules/home/browser/settings/index.html", import.meta.url), "utf8"));
   const form = page.slice(page.indexOf('id="ai-provider-form"'), page.indexOf('id="ai-provider-save"'));
   assert.match(form, />Home sets no spending limit\. Set one where you got the key\.</);
 });
@@ -582,6 +679,7 @@ test("hosted key check names each known Runtime outcome and hides unknown detail
       "This Home blocked the route to the host."],
     ["request failed: 400 Hosted HTTPS could not reach the host. Check the network and try again.",
       "Could not reach the host. Check this computer's connection and try again."],
+    ...PAUSED.map(reason => [`request failed: 400 ${reason}`, reason]),
     ["request failed: 400 invalid Venice key", "The provider rejected this key."],
     ["request failed: 400 invalid OpenRouter key", "The provider rejected this key."],
     ["request failed: 500 Venice validation unavailable", "The provider sent an unexpected response. Try again later."],
@@ -683,6 +781,131 @@ const INBOX_CHANGED = homeEvents({ scope: "home", kind: "home.summary.changed" }
 // Card children: title, detail, actions, "Details and access" (summary, access controls).
 const accessControls = f => f.node("#ai-provider-instances").children[0].children[3].children[1].children;
 const accessLabels = f => accessControls(f).map(node => node.textContent);
+
+test("a Wallet change refreshes only an open, unchanged Web access form", async () => {
+  const policy = { enabled: false, allowed_hosts: [] };
+  const f = fixture([], false, [], {}, policy);
+  const change = async () => {
+    f.message({ source: f.top, origin: HOME_ORIGIN, data: homeEvents({ kind: "web-access.changed" }) });
+    await f.runTimers();
+  };
+  await new Promise(setImmediate);
+  await change();
+  assert.equal(f.node("#www").hidden, true);
+  assert.equal(f.reads.includes("/api/apps/system/www-policy"), false);
+  await f.node("#www-open").handlers.click();
+  assert.equal(f.node("#www-enabled").checked, false);
+  Object.assign(policy, { enabled: true, allowed_hosts: ["wallet.example"] });
+  await change();
+  assert.equal(f.node("#www-enabled").checked, true);
+  assert.equal(f.node("textarea").value, "wallet.example");
+  assert.equal(f.reads.filter(path => path.endsWith("/www-policy")).length, 2);
+  await f.node("button").onclick();
+  await change();
+  assert.equal(f.node("[role=status]").textContent, "Web access saved.");
+  const reads = f.reads.filter(path => path.endsWith("/www-policy")).length;
+  f.node("textarea").value = "draft.example";
+  f.node("#www").oninput();
+  await change();
+  assert.equal(f.node("textarea").value, "draft.example");
+  assert.equal(f.reads.filter(path => path.endsWith("/www-policy")).length, reads);
+});
+
+async function openWebAccess() {
+  const policy = host => ({ enabled: true, allowed_hosts: [host] });
+  let reply = () => policy("first.example");
+  const f = fixture([], false, [], {}, () => reply());
+  await new Promise(setImmediate);
+  await f.node("#www-open").handlers.click();
+  const change = (next = () => policy("first.example")) => {
+    const read = Promise.withResolvers();
+    reply = () => read.promise;
+    f.message({ source: f.top, origin: HOME_ORIGIN, data: homeEvents({ kind: "web-access.changed" }) });
+    reply = next;
+    return host => read.resolve(policy(host));
+  };
+  return { f, change };
+}
+
+for (const code of [200, 503]) test(`Web access opens during a refresh (HTTP ${code})`, async () => {
+  const { f, change } = await openWebAccess();
+  const refresh = change(() => {
+    if (code === 503) throw Object.assign(new Error("Unavailable"), { status: 503 });
+    return { enabled: true, allowed_hosts: ["open.example"] };
+  });
+  const open = f.node("#www-open").handlers.click();
+  refresh("old.example");
+  await open;
+  await f.runTimers();
+  assert.equal(f.node("#www").hidden, false);
+  if (code === 503) assert.match(f.node("[role=status]").textContent, /Home cannot read the www policy/);
+  else assert.equal(f.node("textarea").value, "open.example");
+});
+
+test("a Web access reply respects later changes, edits and navigation", async () => {
+  const { f, change } = await openWebAccess();
+  const first = change();
+  const last = change();
+  last("last.example");
+  await f.runTimers();
+  assert.equal(f.node("textarea").value, "last.example");
+  first("first.example");
+  await f.runTimers();
+  assert.equal(f.node("textarea").value, "last.example");
+  const hidden = change();
+  f.node("#www").hidden = true;
+  hidden("hidden.example");
+  await f.runTimers();
+  assert.equal(f.node("#www").hidden, true);
+  await f.node("#www-open").handlers.click();
+  const edited = change();
+  f.node("textarea").value = "draft.example";
+  f.node("#www").oninput();
+  edited("edited.example");
+  await f.runTimers();
+  assert.equal(f.node("textarea").value, "draft.example");
+});
+
+for (const when of ["during", "after"]) test(`a Web access refresh arriving ${when} Save leaves the form alone`, async () => {
+  const { f, change } = await openWebAccess();
+  const refresh = change();
+  const release = f.hold();
+  const save = f.node("button").onclick();
+  if (when === "after") {
+    release();
+    await save;
+  }
+  refresh("late.example");
+  await f.runTimers();
+  assert.equal(f.node("textarea").value, "first.example");
+  if (when === "during") {
+    assert.equal(f.node("button").disabled, true);
+    assert.equal(f.node("[role=status]").textContent, "Confirm the change with your passkey.");
+    release();
+    await save;
+  }
+  assert.equal(f.node("[role=status]").textContent, "Web access saved.");
+});
+
+for (const change of ["save", "event"]) test(`Web access ${change} refreshes open model cards`, async () => {
+  const venice = { ...veniceCard(), ...APPROVED };
+  const f = fixture([venice]);
+  const status = () => f.node("#ai-provider-instances").children[0].children[0].children[0]?.textContent;
+  await new Promise(setImmediate);
+  assert.equal(status(), undefined);
+  venice.egress_state = "web_access_required";
+  if (change === "save") {
+    await f.node("#www-open").handlers.click();
+    f.node("#www-enabled").checked = false;
+    await f.node("button").onclick();
+    assert.equal(f.node("[role=status]").textContent, "Web access saved.");
+  } else {
+    f.message({ source: f.top, origin: HOME_ORIGIN,
+      data: homeEvents({ scope: "web-access", kind: "web-access.changed" }) });
+  }
+  await f.runTimers();
+  assert.equal(status(), "Needs web access");
+});
 
 test("an Inbox decision reaches open System through Home's inbox event or System being shown again", async () => {
   const venice = veniceCard();
@@ -884,7 +1107,7 @@ test("a live refresh that changes the cards clears an earlier success line; a ne
 });
 
 test("hosted handoff replaces the previous selection with the exact requested offer", () => {
-  const entry = readFileSync(new URL("../capsules/assistant/browser/home-agent.js", import.meta.url), "utf8");
+  const entry = spoken(readFileSync(new URL("../scripts/fixtures/former-pages/assistant/browser/home-agent.js", import.meta.url), "utf8"));
   const apply = entry.slice(entry.indexOf("function applyLaunchQuery("), entry.indexOf("function raiseRoom("));
   let selected = "model:previous";
   let saves = 0;
@@ -915,7 +1138,7 @@ function updateFixture(overrides = {}) {
     runtimeUpdateNode: panel, runtimeUpdateButton: button, runtimeUpdateStatusNode: status, runtimeUpdateProgressNode: null,
     runtimeUpdate: undefined, runtimeUpdatePending: null, runtimeUpdateBusy: false, sourceChannelBusy: false, sourceChannelChoice: null,
     runtimeUpdateActive: true, runtimeUpdateTimer: 0, runtimeUpdateReconnects: 0,
-    runtimeUpdateRequests: new Set(), runtimeUpdateInProgressSeen: false, runtimeUpdateReleasedRequestIds: [], runtimeUpdateFeedback: "",
+    runtimeUpdateRequests: new Set(), runtimeUpdateInProgressSeen: false, runtimeUpdateReleasedRequestIds: [], runtimeUpdateFeedback: "", runtimeUpdateSilent: "", offerRetry() {},
     RUNTIME_UPDATE_RESTART_TEXT: source.match(/RUNTIME_UPDATE_RESTART_TEXT = "([^"]+)"/)?.[1],
     RUNTIME_UPDATE_RESTART_POLLS: Number(source.match(/RUNTIME_UPDATE_RESTART_POLLS = (\d+)/)?.[1]),
     systemSummaryInFlight: null, choices: 0, currentAppearance: null, homeParentOrigin: "https://home.example",
@@ -926,6 +1149,7 @@ function updateFixture(overrides = {}) {
       setTimeout: (handler, delay) => { timers.set(++timerId, { handler, delay, due: now + delay }); return timerId; },
       clearTimeout: id => timers.delete(id),
       location: { reloads: 0, reload() { this.reloads += 1; } },
+      performance: overrides.performance,
     },
     readText: value => typeof value === "string" ? value.trim() : "",
     setTextFields: (field, value) => fields.set(field, value),
@@ -1254,7 +1478,7 @@ test("Home update releases an ambiguous submission after bounded progress recove
   assert.equal(gaveUp.context.runtimeUpdatePending, null, "GaveUp no longer blocks a new update");
   assert.equal(gaveUp.button.disabled, false);
   assert.match(gaveUp.status.textContent, /has not completed/);
-  assert.match(gaveUp.status.textContent, /Open System from Home again/);
+  assert.match(gaveUp.status.textContent, /Open This Home from Search again/);
   for (const phase of ["updated", "restored"]) {
     const stale = updateFixture();
     await stale.context.onRuntimeUpdateApply();
@@ -1588,7 +1812,7 @@ test("System startup and recovery stay ready while the background Carrier check 
     const context = vm.createContext({
       hasShellAccess: () => true,
       requestedSettingsTab: "account", readQueryParam: () => "", initialRecoveryState: null,
-      window: { parent: top, top }, homeClipboard: { start: () => false },
+      signal: undefined, window: { parent: top, top, addEventListener() {} }, homeClipboard: { start: () => false },
       refreshSystemSummary: async () => {
         calls.push(checking ? "summary-checking" : "summary-offline");
       },
@@ -1598,10 +1822,10 @@ test("System startup and recovery stay ready while the background Carrier check 
       showChainNetworks: async () => calls.push("chains"),
     });
     for (const name of ["configureSettingsTabs", "configureSettingsSearch", "activateSettingsTab",
-      "configureAppearanceEditor", "configureAppearancePreferences", "configureGuestAccess", "configureCommunityMembership", "configureCommunityPresence",
+      "configureAppearanceEditor", "configureLanguageChoice", "configureGuestAccess", "configureCommunityMembership", "configureCommunityPresence",
       "configureAiProvider", "configurePasskeyAccess", "configureRecoveryAccess", "configurePassphrase", "configureChainAccess",
       "configureActiveShell", "configureTechnicalDetails", "configureDeviceDidCopy",
-      "configureRuntimeUpdate", "configureHomeRecoverySave"]) context[name] = () => {};
+      "configureRuntimeUpdate", "configureHomeRecoverySave", "settingsAnswered"]) context[name] = () => {};
     let agentsBound = 0;
     context.document = {
       querySelector(selector) {
@@ -1613,7 +1837,7 @@ test("System startup and recovery stay ready while the background Carrier check 
       agentsBound += 1;
       assert.equal(doc, context.document);
       assert.equal(typeof request, "function");
-      return { load() { calls.push("agents"); } };
+      return { load: async () => { calls.push("agents"); } };
     };
     context.fetchJson = () => { throw new Error("boot reached fetchJson"); };
     context.shellHeaders = () => { throw new Error("boot reached shellHeaders"); };
@@ -1696,6 +1920,29 @@ test("System explains an unreachable source or another tab's update before queue
     assert.equal(f.context.runtimeUpdatePending, null);
     assert.equal(f.button.disabled, false);
     assert.equal(f.approvals.length, 1);
+  }
+});
+
+test("version checks keep the restart wait intact and a timeout allows another try", async () => {
+  const words = JSON.parse(readFileSync(new URL("../words/en/cli.json", import.meta.url), "utf8"));
+  const f = updateFixture();
+  await f.context.onRuntimeUpdateApply();
+  const id = f.context.runtimeUpdatePending.intent.request_id;
+  const checking = { id, phase: "verifying", message: words["cli.version_check_in_progress"] };
+  const update = { ...f.offer, controller: checking };
+  f.context.refreshSystemSummary = async () => f.context.renderRuntimeUpdate(update);
+  for (let poll = 0; poll < 151; poll += 1) await f.context.pollRuntimeUpdate();
+  assert.equal(f.context.runtimeUpdatePending.polls, 0);
+  assert.equal(f.status.textContent, checking.message);
+  assert.equal(f.button.disabled, true);
+  const reopened = updateFixture();
+  reopened.context.renderRuntimeUpdate(update);
+  assert.equal(reopened.status.textContent, checking.message);
+  const failed = { id, phase: "failed", message: words["cli.version_check_timed_out"] };
+  for (const view of [f, reopened]) {
+    view.context.renderRuntimeUpdate({ ...view.offer, controller: failed });
+    assert.equal(view.status.textContent, failed.message);
+    assert.equal(view.button.disabled, false);
   }
 });
 
@@ -1870,4 +2117,23 @@ test("System refreshes an active update each second and slows down when hidden",
   f.context.document.hidden = true;
   f.context.scheduleRuntimeUpdateRefresh();
   assert.equal(f.timers.get(f.context.runtimeUpdateTimer).delay, 30000);
+});
+
+test("an update that Home did not answer for long can be asked about again", () => {
+  const part = (name) => { const from = source.search(new RegExp(`(?:async )?function ${name}\\(`)); return source.slice(from, source.indexOf("\n}\n", from) + 3); };
+  const status = { textContent: "", parts: [], append(...parts) { this.parts.push(...parts); } };
+  let asked = 0;
+  const context = vm.createContext({
+    runtimeUpdateStatusNode: status, runtimeUpdate: null, backgroundSaveError: "", say: Object.assign((key) => key, { again: (words) => words }),
+    document: { createElement: () => ({}) }, pollRuntimeUpdate: async () => { asked += 1; },
+    runtimeUpdateFeedback: "nobody answers", runtimeUpdateSilent: "nobody answers", runtimeUpdateReconnects: 90,
+  });
+  vm.runInContext(`${part("offerRetry")}${part("showRuntimeUpdateStatus")}`, context);
+  context.showRuntimeUpdateStatus("something else");
+  assert.deepEqual(status.parts, [], "other words need no button");
+  context.showRuntimeUpdateStatus("nobody answers");
+  assert.equal(status.parts[1].textContent, "Retry");
+  status.parts[1].onclick();
+  assert.deepEqual([asked, context.runtimeUpdateFeedback, context.runtimeUpdateReconnects], [1, "", 0]);
+  assert.equal(status.textContent, "Waiting for Home to report update progress. Reconnecting\u2026");
 });

@@ -5,6 +5,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'node:test';
 import {fileURLToPath} from 'node:url';
+import {moment} from '../capsules/home/browser/gui/screen/words.js';
 import {assertCommunityMessage, assertReceivedDirect, assertSenderDelivery, assertMessageOrigins, registrationRefusal, browserOptions, pagesAtFailure} from './ci-installed-two-home-journey.mjs';
 
 test('Each namespace browser keeps Playwright control on its pipe and reaches its own loopback', () => {
@@ -64,19 +65,38 @@ test('A page that never answers is recorded in time, and its late refusal ends n
 
 const journeyFile = fileURLToPath(new URL('./ci-installed-two-home-journey.mjs', import.meta.url));
 
-for (const [fails, failedStep] of [['launch', 'open chat-room at a'], ['Community', 'open Community at a']])
+for (const [fails, failedStep] of [['launch', 'open chat-room at a'], ['Community', 'open Community at a'],
+  ['component Community at B', 'open Community at b']])
 test(`A journey that fails at ${fails} names that step and keeps its record when a browser does not close`, () => {
   const root = mkdtempSync(join(tmpdir(), 'two-home-record-'));
   try {
     for (const name of ['evidence', 'control']) mkdirSync(join(root, name));
     // Both Homes sign in. Then A's Home does not open Chat, or Chat opens and its Community does not.
     writeFileSync(join(root, 'playwright.cjs'), `
-      const locator = name => ({fill:async() => {}, waitFor:async() => {}, click:async() => {
+      const component = ${fails === 'component Community at B'};
+      const route = component ? '/home/' : '/apps/chat-room/';
+      let opened = 0;
+      // What home-place.mjs looks at to find Chat in Home's own page.
+      const holds = {isVisible:async() => false, elementHandle:async() => ({contentFrame:async() => null, evaluate:async() => ['screen', '1']})};
+      const launched = {attach_kind:'screen', app:'chat-room', run:'r1', app_token:'chat'};
+      const locator = name => ({...holds, fill:async() => {}, count:async() => component && name === '#home-desktop' ? 1 : 0,
+        first:() => ({...holds, waitFor:async() => {}}), last:() => ({...holds, waitFor:async() => {}, page:() => page()}),
+        locator, waitFor:async() => {
+        if (name.startsWith('body[') || name.startsWith('[data-id="wish.')) return;
+        if (component && !name.includes('textarea:enabled')) throw new Error('wrong composer');
+      }, click:async() => {
+        if (component && name !== '#home-unlock-primary') {
+          if (!name.includes('data-key="community"') || ++opened === 2) throw new Error('Community does not open');
+        }
         if (${fails === 'Community'} && name.includes('data-conversation-choice')) throw new Error('Community does not open');}});
-      const page = () => ({on() {}, goto:async() => {}, locator, waitForFunction:async() => {},
-        waitForResponse:async() => ({status:() => 200, ok:() => true}), evaluate:async() => {
-          if (${fails === 'launch'}) throw new Error('Chat does not open'); return {route:'/apps/chat-room/'};},
-        url:() => 'http://localhost/home/', frames:() => [], screenshot:async() => Buffer.from('')});
+      const page = () => ({on() {}, goto:async() => ({ok:() => true}), locator, waitForFunction:async() => {},
+        mainFrame() { return this; }, parentFrame:() => null, isClosed:() => false,
+        waitForResponse:async() => ({status:() => 200, ok:() => true, json:async() => launched}), evaluate:async(run) => {
+          if (String(run).includes('window.origin')) return 'null';
+
+          if (${fails === 'launch'}) throw new Error('Chat does not open'); return {route};},
+        url:() => 'http://localhost'+route, frames:() => [], screenshot:async() => Buffer.from(''), page() { return this; },
+        evaluateHandle:async() => ({asElement:() => ({contentFrame:async() => page()})})});
       const context = () => {const pages = []; return {route:async() => {}, pages:() => pages,
         newPage:async() => {const next = page(); pages.push(next); return next;}, newCDPSession:async() => ({send:async() => {}})};};
       exports.chromium = {launch:async() => ({newContext:async() => context(), close:async() => {throw new Error('browser does not close');}})};
@@ -87,8 +107,76 @@ test(`A journey that fails at ${fails} names that step and keeps its record when
     assert.match(ran.stderr, /browser does not close/);
     assert.notEqual(ran.status, 0);
     const record = JSON.parse(readFileSync(join(root, 'evidence/two-home-ui.json'), 'utf8'));
-    assert.deepEqual([record.status, record.failed_step, record.pages_at_failure.length], ['failed', failedStep, fails === 'launch' ? 2 : 4]);
+    assert.deepEqual([record.status, record.failed_step, record.pages_at_failure.length], ['failed', failedStep, {launch:2, Community:4}[fails] ?? 5]); // one more page asks for a Chat that Home draws
   } finally {rmSync(root, {recursive:true});}
+});
+
+test('Component Chat shows automatic delivery during a block and the original time after recovery', async () => {
+  const source = readFileSync(journeyFile, 'utf8');
+  const part = (start, end) => {
+    const from = source.indexOf(start), to = source.indexOf(end, from);
+    assert(from >= 0 && to > from);
+    return source.slice(from, to);
+  };
+  const AsyncFunction = (async () => {}).constructor;
+  const run = new AsyncFunction('assert', 'join', 'assertReceivedDirect', 'assertSenderDelivery', 'direct',
+    'runtime', 'api', 'senderMessage', 'until', 'elastosWords', `
+    ${part('function componentChat(', 'export function assertMessageOrigins')}
+    const result={results:{}}, conversation={conversation_id:'ben'}, ac='a', bc='b', path='/messages', evidence='.';
+    const process={env:{ELASTOS_TWO_HOME_FAILURE_CHECK:'1'}};
+    const text='first', settled=await senderMessage(text), received={delivery_state:'received'};
+    ${part('const component=componentChat(direct)', '// One round after a transition')}
+    return result;`);
+  const exercise = async (extra = '', badge = 'Sending') => {
+    let text='first', blocked=false, request;
+    const actions = [];
+    const locators = {
+      '.s-messages-row.s-own': {filter:({has}) => {
+        assert.equal(has, text);
+        return {locator, waitFor:async()=>{}, innerText:async()=>text+extra};
+      }},
+      '.s-said-text': {filter:({hasText})=>hasText, innerText:async()=>text},
+      '.s-badge:not(.s-tone-accent)': {waitFor:async()=>{}, evaluate:fn=>fn({firstChild:{textContent:blocked?badge:'Arrived'}})},
+      '.s-at time': {waitFor:async()=>{}, evaluate:fn=>fn({dateTime:'2020-01-02T03:04:00Z',
+        innerText:moment({at_ms:1577934240000,look:'day_and_clock'},Date.now(),'en-GB')})},
+      '.s-row-button[title="More"]': {click:()=>actions.push('More'), boundingBox:()=>({x:330,width:40})},
+      'dialog[data-id="message-state"]': {
+        innerText:()=> 'Not there yet\nYour Home keeps it and delivers it as soon as it reaches Two Home B’s Home. You need not do anything.',
+        getByRole:roleButton,
+      },
+    };
+    function roleButton(role, {name, exact}) {
+      assert.equal(exact,true);
+      return {click:()=>actions.push(role+' '+name)};
+    }
+    const locator = name => locators[name];
+    const direct = {drawn:true, locator,
+      getByRole:roleButton, screenshot:async()=>{}, setViewportSize:async()=>{}, evaluate:async()=>true};
+    const runtime = action => {
+      actions.push(action);
+      if (action==='observe_blocked') return {observation:{b_alive:true,b_health:200,dropped_packets:1}};
+      blocked = action==='block_paths';
+    };
+    const api = (home, path, body) => {
+      if (home==='b') return {messages:[{message_id:'m',text,direction:'incoming',delivery_state:'received'}]};
+      if (request) assert.deepEqual(body,request);
+      request=body;
+      text=body.text;
+      return {status:'pending'};
+    };
+    const sender = () => ({message_id:'m',direction:'outgoing',created_at:1577934240,
+      delivery_state:blocked?'pending':'receipt_settled',delivery_issue:blocked?'peer_unreachable':null});
+    const once = async (label, read) => {const value=await read(); assert(value,label); return value;};
+    const result = await run(assert,join,assertReceivedDirect,assertSenderDelivery,direct,runtime,api,sender,once,{locale:()=> 'en-GB'});
+    assert.deepEqual(actions,['block_paths','More','menuitem When it arrived','button OK','observe_blocked','unblock_paths']);
+    assert.equal(result.visible_failure.component,true);
+    assert.equal(result.visible_failure.ui_detail,'Sending');
+    assert.equal(result.results.visible_failure,'passed');
+    assert.equal(result.results.network_recovery,'passed');
+  };
+  await exercise();
+  await assert.rejects(exercise('Retry'), /nothing asks the person/);
+  await assert.rejects(exercise('', 'Unconfirmed'), /bounded visible delivery failure/);
 });
 
 test('A restarted Home that does not open is named by what it shows: a passphrase question, or a page that loads', async () => {
@@ -121,10 +209,22 @@ test('Direct receive proof requires the exact incoming message and received stat
   }
 });
 
+test('Chat with ticks shows the receipt minute when delivery crosses a minute boundary', () => {
+  const message = {message_id:'m', direction:'outgoing', delivery_state:'receipt_settled', created_at:59};
+  const receipt = {message_id:'m', state:'arrived', arrived_at:60};
+  const details = {messages:[{...receipt, message_id:'other', arrived_at:59}, receipt]};
+  assertSenderDelivery(message, '00:01', details);
+  assert.throws(() => assertSenderDelivery(message, '00:00', details), assert.AssertionError);
+  for (const messages of [[details.messages[0]], [{...receipt, arrived_at:null}], [{...receipt, state:'waiting'}]]) {
+    assert.throws(() => assertSenderDelivery(message, '00:00', {messages}), assert.AssertionError);
+    assert.throws(() => assertSenderDelivery(message, '00:01', {messages}), assert.AssertionError);
+  }
+});
+
 test('Sender delivered requires both the settled API state and the exact message time', () => {
   const message = {direction:'outgoing', delivery_state:'receipt_settled', created_at:42};
   assertSenderDelivery(message, '00:00');
-  for (const detail of ['Sending', 'Expired', '', 'Delivered', '01:00']) {
+  for (const detail of ['Sending', 'On your Home, not there yet', 'Expired', '', 'Delivered', '01:00']) {
     assert.throws(() => assertSenderDelivery(message, detail), assert.AssertionError);
   }
   for (const state of ['pending','expired','received']) {

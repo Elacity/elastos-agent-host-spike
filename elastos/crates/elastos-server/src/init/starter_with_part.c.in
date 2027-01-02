@@ -1,0 +1,29 @@
+/* Your app. It sends what you write to its part, parts/words, and shows the
+ * answer. A part is a small program of its own. It gets bytes and gives bytes
+ * back, and it has no files, no clock and no way to call Home. */
+#include <elastos.h>
+#include <string.h>
+
+int main(void)
+{
+    static char text[1001], answer[1001];
+    elastos_event event;
+
+    for (;;) {
+        ui_heading(1, "Starter");
+        ui_textf("%s %s", answer, text);
+        ui_text_field("ask", "Send words to the part");
+        elastos_show();
+
+        if (!elastos_next(&event))
+            return 0; /* the person closed the app */
+        if (elastos_is(&event, ELASTOS_TEXT, "ask")) {
+            strncpy(text, event.text, sizeof text - 1);
+            /* The loader checks the parts of the app before the first run. */
+            long size = elastos_run_part("words", text, strlen(text), answer, sizeof answer - 1);
+            if (size < 0)
+                return 1; /* the app ends, and Home shows the reason */
+            answer[size] = 0;
+        }
+    }
+}

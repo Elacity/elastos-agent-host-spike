@@ -3,9 +3,13 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
 import { topQuestion } from "../capsules/home/browser/home-top-question.js";
+import { asWindow } from "../capsules/home/browser/home-screen-frames.js";
+import { refusalOf } from "../capsules/home/browser/gui/desk/contents.js";
+import { signInRefused } from "../capsules/home/browser/gui/shell-system.js";
+import { spoken } from "./words.mjs";
 
-const hostSource = readFileSync(new URL("../capsules/home/browser/home-shell-host.js", import.meta.url), "utf8");
-const guiShell = readFileSync(new URL("../capsules/home-gui/browser/home-gui-shell.js", import.meta.url), "utf8");
+const hostSource = spoken(readFileSync(new URL("../capsules/home/browser/home-shell-host.js", import.meta.url), "utf8"));
+const desk = spoken(readFileSync(new URL("../capsules/home/browser/gui/desk/mount.js", import.meta.url), "utf8"));
 
 function sourceFunction(name) {
   const start = hostSource.indexOf(`function ${name}(`);
@@ -62,7 +66,7 @@ function host(frame = control("section")) {
     topQuestion,
     postToActiveShell: ({ command, covered }) => told.push([command, covered]),
     homeV2Frame: frame,
-    homeV2FrameStatus: { textContent: "" },
+    homeV2FrameStatus: { textContent: "" }, homeGuiActive: () => true,
     window: {
       addEventListener(type, fn) {
         if (!windowListeners.has(type)) windowListeners.set(type, []);
@@ -70,12 +74,12 @@ function host(frame = control("section")) {
       },
     },
   });
-  vm.runInContext('let shownV2App = ""; let refreshV2Frame = null;', context);
-  const count = hostSource.match(/^(?:let v2(?:Openings|Newest|Closings|LaunchTurn)|const V2_LAUNCH_DEADLINE_MS) = .*;$/gm);
-  assert.equal(count.length, 5);
+  vm.runInContext('let shownV2App = ""; let shownV2Query = {}; let refreshV2Frame = null;', context);
+  const count = hostSource.match(/^(?:let v2(?:Openings|Newest|Closings|StepsBack|LaunchTurn)|const V2_LAUNCH_DEADLINE_MS) = .*;$/gm);
+  assert.equal(count.length, 6);
   vm.runInContext(count.join("\n"), context);
   vm.runInContext(
-    ["showV2App", "revokeHomeV2FrameUrls", "clearHomeV2FrameDocument", "homeV2CloseButton", "dismissHomeV2Frame", "acceptDesktopEscape", "onHomeV2FrameEscape", "bindHomeV2FrameDismiss"]
+    ["showV2App", "v2FrameInFront", "tellDesktopOfPanel", "stepHomeV2FrameBack", "bringHomeV2FrameBack", "revokeHomeV2FrameUrls", "clearHomeV2FrameDocument", "homeV2CloseButton", "dismissHomeV2Frame", "acceptDesktopEscape", "onHomeV2FrameEscape", "bindHomeV2FrameDismiss"]
       .map(sourceFunction)
       .join("\n"),
     context,
@@ -121,40 +125,21 @@ test("Escape from Desktop dismisses the frame and leaves the resident running", 
     { kind: "shell-frame", targetId: "home-gui" },
     { type: "home:dismiss-v2-frame", homeToken: "token", extra: true },
   ), false);
-  const shell = readFileSync(new URL("../capsules/home-gui/browser/home-gui-shell.js", import.meta.url), "utf8");
-  assert.match(shell, /postToHome\(\{ type: "home:dismiss-v2-frame" \}\)/);
-  assert.match(shell, /tag === "input" \|\| tag === "textarea"/);
+  assert.match(desk, /toHome\(\{ type: "home:dismiss-v2-frame" \}\)/);
   assert.match(hostSource, /function dismissHomeV2Frame\(\) \{\n  showV2App\(""\);\n\}/);
 });
 
-test("a Documents launch refusal names Library and a refused URI stays on screen", () => {
-  const windows = readFileSync(new URL("../capsules/home-gui/browser/shell-windows.js", import.meta.url), "utf8");
-  const start = windows.indexOf("function launchFailureError(");
-  assert.ok(start >= 0);
-  const refusalStart = windows.indexOf("function refusalText(");
-  assert.ok(refusalStart > start);
-  const body = windows.slice(start, windows.indexOf("\nfunction launchDidFail(", refusalStart));
-  const context = vm.createContext({});
-  vm.runInContext(body, context);
-  const missing = context.launchFailureError({
-    target: "documents",
-    launch_status: "failed",
-    launch_detail: "runtime launch failed (400 Bad Request): documents launch requires a selected document",
-  });
-  assert.equal(missing.userMessage, "Open a file from Library.");
-  const other = context.launchFailureError({
-    target: "library",
-    launch_status: "failed",
-    launch_detail: "library did not start",
-  });
-  assert.equal(other.userMessage, undefined);
-  const http = new Error('request failed: 400 Bad Request {"error":"document_launch_uri_unauthorized"}');
-  http.status = 400;
-  assert.equal(context.refusalText(http), "document_launch_uri_unauthorized");
-  assert.equal(context.refusalText(new Error("request failed: 500 Internal Server Error")), "");
-  assert.equal(missing.userMessage, "Open a file from Library.");
-  assert.match(windows, /status === 401 \|\| status === 403/);
-  assert.doesNotMatch(windows, /status === 400/);
+test("a Documents launch refusal names Library, and only an ended sign-in asks for a new one", () => {
+  const without = "runtime launch failed (400 Bad Request): documents launch requires a selected document";
+  assert.equal(refusalOf({ launchStatus: "failed", launchDetail: without }).words, "Open a file from Library.");
+  assert.equal(refusalOf({ launchStatus: "failed", launchDetail: "library did not start" }).words, "The app did not start. Try again.");
+  const refused = (status, answer) => Object.assign(new Error(`request failed: ${status} ${answer}`), { status });
+  const denied = refused(400, 'Bad Request {"error":"document_launch_uri_unauthorized"}');
+  assert.equal(refusalOf(denied).words, "document_launch_uri_unauthorized");
+  assert.equal(signInRefused(denied), false);
+  assert.equal(signInRefused(refused(401, "")), true);
+  assert.equal(signInRefused(refused(403, '{"error":"home_page_only"}')), true);
+  assert.equal(signInRefused(refused(403, '{"code":"no_screen","error":"This app has no screen."}')), false);
 });
 
 test("Escape on the Documents frame calls showV2App(\"\")", () => {
@@ -170,6 +155,14 @@ test("Escape on the Documents frame calls showV2App(\"\")", () => {
   assert.equal(opened.frame.hidden, true);
   assert.equal(opened.frame.dataset.app, undefined);
 });
+
+// What Home's page gives its panel to read with.
+function panelRead(context) {
+  const read = /startHomeFrame\(homeV2Frame, (\(signal, after\) => \{[^]*?\n  \}), 2000/.exec(hostSource);
+  assert.ok(read, "the panel's read");
+  context.watchAppQuestions = () => {};
+  return vm.runInContext(`(${read[1]})`, context);
+}
 
 // The real launch, the real frame request and the real renderer, against a Home
 // that starts a new app for every document and answers only by that app's id.
@@ -205,10 +198,12 @@ async function openings() {
     launchedAppContexts: new Map(),
     HOME_GUI_SHELL_ID: "home-gui",
     HOME_CLI_SHELL_ID: "home-cli",
+    HOME_DESK_SHELL_ID: "home-desk",
+    homeDesk: { hide() {} },
     SYSTEM_APP_ID: "system",
     clearPendingBrowserAuthorityRenewals() {},
-    homeExternalLinkPrompt: { clear() {} },
-    retireReview() {},
+    homeExternalLinkPrompt: { clear() {} }, homeOutsideCopy: { close() {} }, homeShareSheet: { close() {} }, homeSettings: null,
+    retireReview() {}, endWalletQuestions() {},
     createHomeBackgroundImageReader: () => null,
     AbortSignal: { timeout(ms) {
       const deadline = { ms, throwIfAborted() { if (deadline.over) throw new Error("too late"); } };
@@ -225,7 +220,7 @@ async function openings() {
     // Documents may not be in the list yet; Library opens a window.
     shellState: { currentSummary: { targets: page.targets } },
     targetById: (summary, id) => summary.targets.find((entry) => entry.target === id) || null,
-    createHomeAuthorityCheck: () => {
+    asWindow, createHomeAuthorityCheck: () => {
       const person = page.person;
       return () => page.person === person;
     },
@@ -235,16 +230,16 @@ async function openings() {
         if (url === "/api/apps/home/launch") {
           page.launches.push({ body: JSON.parse(init.body), signal: init.signal, resolve, reject });
         } else {
-          const id = new URL(url, "http://home").searchParams.get("app");
+          const asks = new URL(url, "http://home").searchParams;
           assert.ok(url.startsWith("/api/apps/home/frame?"), url);
-          page.asked.push({ id, resolve });
+          page.asked.push({ id: asks.get("app"), url, inFront: asks.get("in_front") === "true", resolve });
         }
       });
     },
   });
   context.window.location = { origin: "http://home" };
-  const windows = ["WALLET_CONNECTOR_TARGET_TITLES", "WALLET_CONNECTOR_TARGETS", "UNLISTED_WINDOW_TARGETS"];
-  vm.runInContext(`${windows.map(sourceConst).join("")}async ${sourceFunction("launchHomeTarget")}\n${sourceFunction("shownHomeV2App")}\n${sourceFunction("readHomeV2Frame")}\n${sourceFunction("peopleOpens")}\nasync ${sourceFunction("openForHomeV2Frame")}\nasync ${sourceFunction("pressHomeV2Frame")}\n${sourceFunction("clearLaunchedAppContexts")}`, context);
+  const windows = ["WALLET_CONNECTOR", "WALLET_CONNECTIONS", "UNLISTED_WINDOW_TARGETS"];
+  vm.runInContext(`${windows.map(sourceConst).join("")}async ${sourceFunction("launchHomeTarget")}\n${sourceFunction("shownHomeV2App")}\n${sourceFunction("readHomeFrame")}\n${sourceFunction("peopleOpens")}\nasync ${sourceFunction("openForHomeV2Frame")}\nasync ${sourceFunction("pressHomeV2Frame")}\nasync ${sourceFunction("openHomeV2FrameAgain")}\n${sourceFunction("clearLaunchedAppContexts")}`, context);
 
   // The browser's own tab events, as startHomeFrame listens to them.
   const tab = { hidden: false, listeners: [] };
@@ -257,8 +252,16 @@ async function openings() {
     if (before) Object.defineProperty(globalThis, "document", before);
     else delete globalThis.document;
   };
-  startHomeFrame(panel, context.readHomeV2Frame, 2000, {
-    press: context.pressHomeV2Frame,
+  // The desktop hears which app to open, and asks for it as after a press on its icon.
+  page.opened = [];
+  context.openTargetFromHomeGui = async (target, { query }) => {
+    if (page.desktopGone) return false;
+    page.opened.push({ target, query: { ...query }, covered: !panel.hidden });
+    return true;
+  };
+  startHomeFrame(panel, panelRead(context), 2000, {
+    openAgain: () => context.openHomeV2FrameAgain(),
+    press: (sent) => context.pressHomeV2Frame({ ...sent, app: context.shownHomeV2App() || sent.app }),
     status: page.status,
     checkAuthority: context.createHomeAuthorityCheck,
     setInterval: (tick) => { page.poll = tick; return 0; },
@@ -299,6 +302,7 @@ async function openings() {
     await page.request(`localhost://Users/self/${id}.md`);
     await page.started(page.launches.length - 1, id);
   };
+  page.stepBack = () => context.stepHomeV2FrameBack();
   page.shut = async () => { context.showV2App(""); await settle(); };
   page.tick = async () => { page.poll(); await settle(); };
   page.escape = () => context.onHomeV2FrameEscape({ key: "Escape", preventDefault() {} });
@@ -321,6 +325,121 @@ function opening(name, proof) {
   });
 }
 
+async function returnToPeople(page) {
+  page.context.showV2App("people", "people-1", "People");
+  await page.answer(1, "People");
+  page.context.stepHomeV2FrameBack();
+  const returning = page.context.launchHomeTarget("people");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(page.panel.dataset.behind, "true", "the old panel waits for its worker");
+  assert.equal(page.asked[2].url, "/api/apps/home/frame?app=people-1&watch_run=true");
+  return { returning, check: page.asked[2] };
+}
+
+opening("selecting People after its worker ended starts a new run before showing it", async (page) => {
+  const { returning, check } = await returnToPeople(page);
+  check.resolve({ revision: 0, nodes: [], ended: "The app ended." });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(page.launches[1].body.target, "people");
+  assert.equal(page.panel.dataset.behind, "true");
+  page.launches[1].resolve({ target: "people", capsule_id: "people", opening: "people-2",
+    title: "People", attach_kind: "component", launch_status: "launched" });
+  assert.equal((await returning).opening, "people-2");
+  assert.equal(page.panel.dataset.behind, undefined);
+  assert.equal(page.asked.at(-1).id, "people-2");
+  await page.answer(3, "People again");
+  assert.match(page.shows(), /People again/);
+});
+
+opening("selecting People with a live worker keeps the same panel", async (page) => {
+  const { returning } = await returnToPeople(page);
+  const epoch = page.panel.dataset.frameEpoch;
+  await page.answer(2, "People");
+  assert.equal((await returning).opening, "people-1");
+  assert.equal(page.launches.length, 1, "only the initial document was launched");
+  assert.equal(page.panel.dataset.frameEpoch, epoch);
+  assert.equal(page.panel.dataset.behind, undefined);
+  assert.match(page.shows(), /People/);
+});
+
+opening("closing while checking People cancels the replacement launch", async (page) => {
+  const { returning, check } = await returnToPeople(page);
+  await page.shut();
+  check.resolve({ revision: 0, nodes: [], ended: "The app ended." });
+  await assert.rejects(returning, /closed/i);
+  assert.equal(page.launches.length, 1);
+  assert.equal(page.panel.hidden, true);
+});
+
+// Home forgets an ended app after a minute. A browser that was hidden for longer has not heard the reason.
+const forgotten = (check) => (check.url.endsWith("&watch_run=true")
+  ? { revision: 0, nodes: [], ended: "The app ended." } : { revision: 0, nodes: [] });
+
+async function awayWhileItEnded(page) {
+  await page.background(true);
+  await page.background(false);
+  const check = page.asked.at(-1);
+  assert.equal(check.id, "one");
+  check.resolve(forgotten(check));
+  await new Promise((resolve) => setTimeout(resolve, 5));
+}
+
+function buttonIn(item, text) {
+  if (item.tag === "button" && item.dataset.action !== undefined
+      && item.children.some((part) => part.textContent === text)) return item;
+  return (item.children || []).map((child) => buttonIn(child, text)).find(Boolean);
+}
+
+opening("an app that ended while the browser was hidden for long says so, and opens again with its file", async (page) => {
+  await awayWhileItEnded(page);
+  assert.equal(page.panel.hidden, false, "the panel does not vanish without a word");
+  assert.match(page.shows(), /The app ended\./);
+  assert.doesNotMatch(page.shows(), /first document/);
+  buttonIn(page.panel, "Open again").click();
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.deepEqual(page.opened, [{ target: "documents", query: { uri: "localhost://Users/self/one.md" }, covered: true }]);
+  // The desktop shows how it opens, and says why when it does not.
+  assert.equal(page.panel.hidden, true, "the ended app stands over the desktop that opens the new one");
+  assert.deepEqual(page.pressed, [], "the ended app was asked to press its own button");
+  await page.open("two");
+  await page.answer(page.asked.length - 1, "first document again");
+  assert.match(page.shows(), /first document again/);
+});
+
+opening("Open again keeps the ended app and says it when no desktop is there to open it", async (page) => {
+  await awayWhileItEnded(page);
+  page.desktopGone = true;
+  buttonIn(page.panel, "Open again").click();
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(page.panel.hidden, false);
+  assert.match(page.shows(), /The app ended\./);
+  assert.match(page.status.textContent, /Try again/);
+  assert.equal(buttonIn(page.panel, "Open again").disabled, false);
+});
+
+opening("Open again closes nothing that was opened in the meantime", async (page) => {
+  await awayWhileItEnded(page);
+  let listed;
+  page.context.openTargetFromHomeGui = () => new Promise((resolve) => { listed = resolve; });
+  buttonIn(page.panel, "Open again").click();
+  await page.open("two");
+  await page.answer(page.asked.length - 1, "second document");
+  listed(true);
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(page.panel.dataset.opening, "two");
+  assert.match(page.shows(), /second document/);
+});
+
+opening("an app whose run Home did not name is not called ended while it starts", async (page) => {
+  page.context.showV2App("documents");
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  const check = page.asked.at(-1);
+  assert.equal(check.id, "documents");
+  check.resolve(forgotten(check));
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.doesNotMatch(page.shows(), /ended/);
+});
+
 opening("a closed document is gone at once and never greets the next opening", async (page) => {
   await page.shut();
   assert.doesNotMatch(page.shows(), /first document/);
@@ -329,6 +448,18 @@ opening("a closed document is gone at once and never greets the next opening", a
   assert.equal(page.asked[1].id, "two");
   await page.answer(1, "second document");
   assert.match(page.shows(), /second document/);
+});
+
+// A sender hears "shown" only of what the person had in front of them.
+opening("the panel says that it is in front, and no longer when it goes on behind", async (page) => {
+  // The first question comes before anything stands there.
+  assert.equal(page.asked[0].inFront, false);
+  await page.tick();
+  assert.equal(page.asked[1].inFront, true);
+  await page.answer(1, "first document");
+  page.stepBack();
+  await page.tick();
+  assert.deepEqual([page.asked[2].id, page.asked[2].inFront], ["one", false]);
 });
 
 opening("no answer asked for by an earlier opening is painted, however it is late", async (page) => {
@@ -417,7 +548,7 @@ opening("an opening without an answer holds up the next only until its deadline"
   await page.request("localhost://Users/self/two.md");
   await page.request("localhost://Users/self/three.md");
   // A slow computer's first open is not given up before the desktop gives it up.
-  const desktop = guiShell.match(/const timeoutMs = opening \? ([\d_]+)/)[1];
+  const desktop = desk.match(/^const LAUNCH_MS = ([\d_]+);$/m)[1];
   assert.equal(page.launches[1].signal.ms, Number(desktop.replaceAll("_", "")));
   assert.ok(page.launches[1].signal.ms > 300_000, "Home's own time for a launch");
   page.launches[1].reject(new Error("signal timed out"));
@@ -522,25 +653,26 @@ opening("an app that Home still listed as a window opens no closed or older pane
 
 opening("an app that Home never lists is a window: it takes no turn and ends no document", async (page) => {
   // The same names as Home's own list of what it leaves out, but for the apps that Home draws in the panel.
-  const server = (path) => readFileSync(new URL(`../elastos/crates/elastos-server/src/api/${path}`, import.meta.url), "utf8");
+  const server = (path) => spoken(readFileSync(new URL(`../elastos/crates/elastos-server/src/api/${path}`, import.meta.url), "utf8"));
   const rule = server("gateway_home_runtime.rs").match(/fn is_home_visible_target\(name: &str\) -> bool \{([^}]*)\}/)[1];
   const names = rule.match(/[A-Z_]+_CAPSULE_ID|"[a-z-]+"/g).map((name) => name.startsWith('"')
     ? JSON.parse(name)
     : server("gateway.rs").match(new RegExp(`const ${name}: &str = "([a-z-]+)"`))[1])
-    .filter((name) => name !== "archive-manager");
-  assert.equal(names.length, 4);
+    // Archive opens in the panel, and a viewer with a browser tab of its own is no window.
+    .filter((name) => !["archive-manager", "elacity-player", "elacity-reader"].includes(name));
+  assert.equal(names.length, 2);
   assert.deepEqual([...vm.runInContext("UNLISTED_WINDOW_TARGETS", page.context)].sort(), names.sort());
 
   await page.request("localhost://Users/self/two.md");
   for (const name of names) await page.request("", name);
-  assert.equal(page.launches.length, 6, "none waits for the document");
+  assert.equal(page.launches.length, 4, "none waits for the document");
   await page.started(1, "two");
   assert.equal(page.panel.dataset.opening, "two");
 
   // Closing the panel ends no window that is still on its way.
   await page.request("", "home-agent");
   page.close.click();
-  assert.equal(page.launches.length, 7);
+  assert.equal(page.launches.length, 5);
   assert.equal(page.refused, undefined);
 });
 

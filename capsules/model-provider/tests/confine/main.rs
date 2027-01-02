@@ -3353,6 +3353,9 @@ fn byte_different_file_at_bound_path_starts() {
         "the copy's digest must differ from the real provider binary"
     );
 
+    // It is ended after 2 seconds and removed, so macOS checks it first.
+    #[cfg(target_os = "macos")]
+    elastos_common::first_check::let_macos_check([copy.clone()]);
     let storage = Storage::prepare("byte-different-launch");
     let mut provider = Provider::start(Launch::Program {
         storage: &storage,
@@ -3506,6 +3509,9 @@ fn generated_profile_starts_a_byte_different_file() {
         "the stand-in file's allow lines must equal the oracle's"
     );
 
+    // It is ended after 2 seconds and removed, so macOS checks it first.
+    #[cfg(target_os = "macos")]
+    elastos_common::first_check::let_macos_check([copy.clone()]);
     let mut provider = Provider::start(Launch::Program {
         storage: &storage,
         executable: &copy,

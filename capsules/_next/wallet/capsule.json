@@ -1,0 +1,67 @@
+{
+  "schema": "elastos.capsule/v1",
+  "name": "wallet",
+  "version": "0.3.0",
+  "description": "View Wallet addresses, balances, approvals, and approval methods",
+  "author": "elastos",
+  "role": "app",
+  "window_policy": "single",
+  "type": "wasm",
+  "runtime_abi": "elastos.component/v1",
+  "execution": "component",
+  "entrypoint": "wallet.component.wasm",
+  "icon": "icons",
+  "wit_interfaces": {
+    "elastos:core@0.1": "0debcb613a5885b67cdd6cfc38dc176b7322cad5d199e2d044089d5fb5bfe8b5",
+    "elastos:ui@0.3": "29779ab894ee0abd256fa24571644732544955b918634d14a849470e37c0468c"
+  },
+  "asks": [
+    {
+      "resource": "elastos://home/wallet",
+      "actions": [
+        "read",
+        "write"
+      ]
+    }
+  ],
+  "interfaces": [
+    {
+      "id": "elastos.wallet.accounts",
+      "version": "0.5.0",
+      "description": "Manage Wallet accounts, balances, and approvals",
+      "methods": [
+        {
+          "id": "accounts.view",
+          "description": "View wallet accounts and balances",
+          "risk": "read",
+          "approval": "runtime_policy",
+          "audit": "summary",
+          "resource": "localhost://wallet/accounts",
+          "operation": "view"
+        },
+        {
+          "id": "approval.review",
+          "description": "Review a request before signing",
+          "risk": "payment",
+          "approval": "user",
+          "audit": "full",
+          "resource": "localhost://wallet/approval",
+          "operation": "review"
+        },
+        {
+          "id": "approval.sign",
+          "description": "Sign only after approval and passkey confirmation when required",
+          "risk": "payment",
+          "approval": "user",
+          "audit": "full",
+          "resource": "localhost://wallet/sign",
+          "operation": "sign"
+        }
+      ]
+    }
+  ],
+  "resources": {
+    "memory_mb": 64,
+    "gpu": false
+  }
+}

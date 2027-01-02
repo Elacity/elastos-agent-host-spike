@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Notebook</title>
+<link rel="stylesheet" href="/household.css">
+<script type="module" src="/notebook.js"></script>
+</head>
+<body>
+<main>
+  <h1>My notebook</h1>
+  <p class="soft">This small notebook stands in the place of your Home, to try a household.</p>
+  <p id="said" role="alert" tabindex="-1"></p>
+  <section id="closed" hidden>
+    <form id="open-form">
+      <label>Your passphrase <input name="passphrase" type="password" autocomplete="current-password" required></label>
+      <button class="main">Open</button>
+    </form>
+  </section>
+  <section id="open" hidden>
+    <form id="save-form">
+      <label>What only you can read <textarea name="text" id="text"></textarea></label>
+      <div class="row">
+        <button class="main">Save</button>
+        <button type="button" id="close">Close the notebook</button>
+      </div>
+    </form>
+  </section>
+</main>
+</body>
+</html>

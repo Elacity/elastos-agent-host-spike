@@ -102,7 +102,7 @@ impl std::fmt::Display for RuntimeCustodyPoolSessionRenewalRequired {
 impl std::error::Error for RuntimeCustodyPoolSessionRenewalRequired {}
 
 pub(crate) const RUNTIME_CUSTODY_POOL_SESSION_RENEWAL_REQUIRED_MESSAGE: &str =
-    "The viewing session reached its end. Open the item again to continue.";
+    say!("server.the_viewing_session_reached_its_end_open_the");
 
 /// J3-F10 (D6): a pool read that got no part before the session's end (a
 /// dropped or bounded server read). Transient: the session is kept, and the
@@ -251,16 +251,21 @@ pub(crate) fn latest_custody_resume_offset_secs() -> u64 {
 pub(crate) const RUNTIME_CUSTODY_APPROVAL_CLOSED_SCHEMA_V1: &str =
     "elastos.protected-content.approval-closed/v1";
 pub(crate) const RUNTIME_CUSTODY_APPROVAL_HANDOFF_EXPIRED_MESSAGE: &str =
-    "This request expired. Your wallet may still have sent the transaction. Check your wallet before starting a new request.";
+    say!("server.this_request_expired_your_wallet_may_still");
 /// A purchase or publication that Home once saw sent and no longer has on its
 /// list. Its attempt stays, so nothing asks for it as new.
 pub(crate) const RUNTIME_CUSTODY_MAYBE_SENT_MESSAGE: &str =
-    "This transaction may already have been sent, so Home does not send it again. Check your wallet.";
+    say!("server.this_transaction_may_already_have_been_sent");
+/// Only its owner says that a purchase or publication was not sent. That ends it,
+/// so they can start another one.
+pub(crate) const RUNTIME_CUSTODY_SAID_NOT_SENT_MESSAGE: &str =
+    say!("server.this_request_may_be_sent_already_look_in");
 
 /// What every page says of a request that the person declined, whatever it was for.
-pub(crate) const RUNTIME_CUSTODY_DECLINED_MESSAGE: &str = "You declined this in your wallet.";
+pub(crate) const RUNTIME_CUSTODY_DECLINED_MESSAGE: &str =
+    say!("server.you_declined_this_in_your_wallet");
 const RUNTIME_CUSTODY_APPROVAL_EXPIRED_MESSAGE: &str =
-    "This request expired before you answered it in your wallet. Try again.";
+    say!("server.this_request_expired_before_you_answered_it");
 
 /// Why an outstanding wallet approval will never complete.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -269,8 +274,14 @@ pub(crate) enum RuntimeCustodyApprovalClosedReason {
     Rejected,
     /// It lapsed before anyone answered it.
     Expired,
-    /// It left Home's list of payments, and it may have been sent.
+    /// It may have been sent, and Home does not ask for it again.
     MaybeSent,
+    /// It may have been sent, only its owner says that it was not. It is over,
+    /// and they can start another one.
+    SaidNotSent,
+    /// Its time is over and Wallet holds nothing of it any more. It may have been
+    /// sent. It is over, and they can start another one.
+    Forgotten,
 }
 
 impl RuntimeCustodyApprovalClosedReason {
@@ -278,7 +289,7 @@ impl RuntimeCustodyApprovalClosedReason {
         match self {
             Self::Rejected => "approval_rejected",
             Self::Expired => "approval_expired",
-            Self::MaybeSent => "maybe_sent",
+            Self::MaybeSent | Self::SaidNotSent | Self::Forgotten => "maybe_sent",
         }
     }
 }
@@ -318,12 +329,19 @@ impl std::fmt::Display for RuntimeCustodyApprovalClosed {
             RuntimeCustodyApprovalClosedReason::Rejected => RUNTIME_CUSTODY_DECLINED_MESSAGE,
             RuntimeCustodyApprovalClosedReason::Expired => RUNTIME_CUSTODY_APPROVAL_EXPIRED_MESSAGE,
             RuntimeCustodyApprovalClosedReason::MaybeSent => RUNTIME_CUSTODY_MAYBE_SENT_MESSAGE,
+            RuntimeCustodyApprovalClosedReason::SaidNotSent => {
+                RUNTIME_CUSTODY_SAID_NOT_SENT_MESSAGE
+            }
+            RuntimeCustodyApprovalClosedReason::Forgotten => {
+                RUNTIME_CUSTODY_APPROVAL_HANDOFF_EXPIRED_MESSAGE
+            }
         })
     }
 }
 
 impl std::error::Error for RuntimeCustodyApprovalClosed {}
 
+mod local_pool;
 mod open_stage;
 pub(crate) use open_stage::RuntimeCustodyOpenProgress;
 #[cfg(test)]
@@ -426,12 +444,11 @@ pub(crate) fn assemble_protected_content_runtime_release_operation(
     let signed = SignedRuntimeReleaseOperationV1::new(
         statement.clone(),
         device_key
-            .sign(
+            .sign_statement(
                 &statement
                     .canonical_bytes()
                     .map_err(|_| anyhow::anyhow!("Runtime release operation is not canonical"))?,
-            )
-            .to_bytes()
+            )?
             .to_vec(),
     )
     .map_err(|_| anyhow::anyhow!("Runtime release operation signature is invalid"))?;
@@ -461,6 +478,7 @@ fn decrypt_provider_op(request: &DecryptProviderRequestV1) -> &'static str {
         DecryptProviderRequestOpV1::ReadViewerObjectChunk => "read_viewer_object_chunk",
         DecryptProviderRequestOpV1::PrepareRecipientV2 => "prepare_recipient_v2",
         DecryptProviderRequestOpV1::OpenViewerSessionV2 => "open_viewer_session_v2",
+        DecryptProviderRequestOpV1::OpenLocalPoolViewerSession => "open_local_pool_viewer_session",
         DecryptProviderRequestOpV1::ReadViewerMediaPartSealed => "read_viewer_media_part_sealed",
         DecryptProviderRequestOpV1::ReadViewerObjectChunkSealed => {
             "read_viewer_object_chunk_sealed"
@@ -980,8 +998,7 @@ impl RuntimeCustodyViewerRecord {
 
     /// The record of a viewer opened through the item's pool (Plan B T4.4).
     /// Its handle keys the delivery entry; it expires at the session's end,
-    /// the signed rights expiry capped by the attestations (user
-    /// 2026-11-13 04:45).
+    /// the signed rights expiry capped by the attestations.
     pub(super) fn from_pool_opened(
         pending: &Self,
         opened: &crate::protected_content_pool_open::PoolOpened,
@@ -1602,8 +1619,7 @@ pub(crate) async fn open_runtime_custody_viewer(
     let RuntimeCustodyViewerAccess::Purchase(purchase) =
         resolve_runtime_custody_viewer_access(data_dir, &input.principal_id, mint_id)?;
     let profile_did = load_runtime_custody_profile_did(data_dir, &input.principal_id)?;
-    let listing =
-        load_runtime_custody_listing(data_dir, mint_id)?.ok_or_else(runtime_custody_open_denied)?;
+    let listing = local_pool::listing_of_held_item(data_dir, mint_id, &purchase)?;
     let asset = validate_runtime_custody_viewer_asset(
         &listing,
         &input.principal_id,
@@ -1762,12 +1778,16 @@ pub(crate) async fn open_runtime_custody_viewer(
     }
     // J3-F5: a failed fresh check is an unavailable (resumable) answer, so a
     // Player polling a pending approval keeps polling.
-    let (draft, fresh_availability) = verify_fresh_runtime_custody_availability_at(
-        data_dir,
-        &registry,
-        &listing,
-        mint_id,
-        PortableVerifyClock::new(now, viewer_decision_now),
+    let viewer_open = crate::custody_pool_resolver::ViewerOpen::default();
+    let (draft, fresh_availability) = crate::custody_pool_resolver::for_viewer_open(
+        &viewer_open,
+        verify_fresh_runtime_custody_availability_at(
+            data_dir,
+            &registry,
+            &listing,
+            mint_id,
+            PortableVerifyClock::new(now, viewer_decision_now),
+        ),
     )
     .await
     .map_err(|error| {
@@ -1809,7 +1829,8 @@ pub(crate) async fn open_runtime_custody_viewer(
             &anyhow::anyhow!("fresh availability CID differs from the purchased CID"),
         ));
     }
-    let buy = reconstructed_buy_receipt(&draft, &fresh_availability, &purchase, &profile_did)?;
+    let profile = load_runtime_custody_profile(data_dir, &input.principal_id)?;
+    let buy = reconstructed_buy_receipt(&draft, &fresh_availability, &purchase, &profile)?;
     let sealed_policy = listing.package.sealed_policy()?;
     let buy = match &sealed_policy {
         Some(policy) => buy.with_sealed_policy(policy)?,
@@ -1861,7 +1882,7 @@ pub(crate) async fn open_runtime_custody_viewer(
     // the choice falls back to the local branch.
     let resumed_is_pool = resumed_pending_release
         .as_ref()
-        .is_some_and(RuntimeCustodyViewerRecord::is_pool);
+        .is_some_and(|record| local_pool::resumes_through_pool(record, &listing));
     if resumed_pending_release.is_none() || resumed_is_pool {
         // OPEN-LOOP F4: unreadable roots exclude nothing; a server that is
         // this Home's own then refuses `not_eligible_server`, and the open
@@ -1870,9 +1891,16 @@ pub(crate) async fn open_runtime_custody_viewer(
             tracing::warn!(error = %format!("{error:#}"), "this Home's custody roots cannot be listed");
             Vec::new()
         });
-        let resolved = crate::custody_pool_resolver::home_pool_resolver(data_dir, registry.clone())
-            .resolve_for_release(draft.key_envelope(), &own_node_keys, crate::auth::now_ts())
-            .await;
+        let resolver = crate::custody_pool_resolver::home_pool_resolver(data_dir, registry.clone());
+        let resolved = crate::custody_pool_resolver::for_viewer_open(
+            &viewer_open,
+            resolver.resolve_for_release(
+                draft.key_envelope(),
+                local_pool::excluded_servers(&listing, &own_node_keys),
+                crate::auth::now_ts(),
+            ),
+        )
+        .await;
         let local_holder = match &resolved {
             Ok(_) => false,
             Err(_) if resumed_is_pool => false,
@@ -2419,75 +2447,15 @@ pub(crate) async fn open_runtime_custody_viewer(
     // The availability receipt is still verified before the prompt is raised,
     // so a person is not asked to approve content this Runtime cannot reach.
     // What moved is the expensive full fetch, not the availability decision.
-    let open_content = match draft.content_identity() {
-        RuntimeContentIdentityV1::MediaDash(expected_head) => {
-            let (protected_init_segments, leaves) = fetch_runtime_custody_open_media_dash(
-                registry.as_ref(),
-                &purchase.cid,
-                expected_head,
-            )
-            .await?;
-            // Staged once so every segment read takes its proof from verified
-            // leaves instead of fetching the manifest again. A staging failure
-            // is not fatal: the read falls back to the manifest.
-            if let Err(error) = stage_runtime_custody_media_dash_leaves(
-                data_dir,
-                &input.principal_id,
-                mint_id,
-                expected_head,
-                &leaves,
-            ) {
-                tracing::warn!(
-                    ?error,
-                    "runtime custody open: staging the segment leaves failed; reads will fetch the manifest"
-                );
-            }
-            RuntimeCustodyOpenContent::MediaDash {
-                media_identity_v2: expected_head.clone(),
-                protected_init_segments,
-            }
-        }
-        RuntimeContentIdentityV1::Media(expected_media_identity) => {
-            let (media_identity, protected_init) = fetch_runtime_custody_open_media(
-                registry.as_ref(),
-                &purchase.cid,
-                expected_media_identity,
-            )
-            .await?;
-            RuntimeCustodyOpenContent::Media {
-                media_identity,
-                protected_init,
-            }
-        }
-        RuntimeContentIdentityV1::Object(expected_object_identity) => {
-            let framed = fetch_runtime_custody_open_object(
-                registry.as_ref(),
-                &purchase.cid,
-                expected_object_identity,
-            )
-            .await?;
-            let framed_header =
-                runtime_custody_object_framed_header(&framed, expected_object_identity)?;
-            // Staged once, here, so every chunk read seeks into verified bytes
-            // instead of fetching and re-hashing the whole object again. A
-            // staging failure is not fatal: the read path falls back to
-            // fetching, which is what it always did.
-            if let Err(error) =
-                stage_runtime_custody_object(data_dir, &input.principal_id, mint_id, &framed)
-            {
-                tracing::warn!(
-                    ?error,
-                    "runtime custody open: staging the object failed; reads will fetch"
-                );
-            }
-            // The verified buffer is not held while the viewer session opens.
-            drop(framed);
-            RuntimeCustodyOpenContent::Object {
-                object_identity: expected_object_identity.clone(),
-                framed_header,
-            }
-        }
-    };
+    let open_content = local_pool::fetch_open_content(
+        data_dir,
+        registry.as_ref(),
+        &input.principal_id,
+        mint_id,
+        &purchase.cid,
+        draft.content_identity(),
+    )
+    .await?;
     // The session-open request carries the provider-stamped contributions and
     // the terminal receipt, so this decision verifies them against its own
     // reading, never earlier than the open's.
@@ -2717,13 +2685,16 @@ struct RuntimeCustodyPoolOpenInput<'a> {
 async fn open_runtime_custody_pool_viewer(
     input: RuntimeCustodyPoolOpenInput<'_>,
 ) -> anyhow::Result<Value> {
+    if local_pool::plays_locally(input.listing) {
+        return Box::pin(local_pool::open_local_pool_viewer(input)).await;
+    }
     // S4-R4-F3: the public issuer only; each signature loads the device key
     // for its call and drops it.
     let (runtime_issuer, runtime_did) = {
         let device_key = load_runtime_pool_device_signing_key(input.data_dir)?;
         (
             crate::protected_content_pool_open::device_issuer_of(&device_key)?,
-            elastos_identity::encode_signing_key_did(&device_key),
+            device_key.did().to_string(),
         )
     };
     let now = crate::auth::now_ts();
@@ -2894,7 +2865,7 @@ async fn open_runtime_custody_pool_viewer(
 /// through the identity load the V1 open uses; the caller drops it.
 fn load_runtime_pool_device_signing_key(
     data_dir: &Path,
-) -> anyhow::Result<ed25519_dalek::SigningKey> {
+) -> anyhow::Result<elastos_identity::DidSigner> {
     let (device_key, _) =
         crate::collaboration_profile_authority::load_existing_device_signing_key(data_dir)?
             .ok_or_else(|| anyhow::anyhow!("local Runtime device signing key is missing"))?;
@@ -3559,7 +3530,7 @@ struct RuntimeCustodyPoolReadInput<'a> {
 /// answers. The part index is checked against the record as the local read
 /// does; the server fetches the ciphertext, so nothing is fetched here.
 ///
-/// C3 (user 2026-11-13 04:45): at or after the session's end the record
+/// C3: at or after the session's end the record
 /// settles and the read answers `pool_session_renewal_required`; the viewer
 /// runs the open once. Before it, a server that gives no part is an
 /// unavailable read that keeps the session, so nothing resets a budget,
@@ -4188,7 +4159,7 @@ pub(super) fn persist_runtime_play_receipt_at(
     };
     let unavailable = || anyhow::anyhow!("play_receipt_unavailable");
     let conflict = || anyhow::anyhow!("play_receipt_conflict");
-    let (_, issuer) = elastos_identity::load_existing_did(data_dir)?;
+    let issuer = elastos_identity::existing_runtime_did(data_dir)?;
     let expected_issuer = record
         .play_binding
         .play_receipt_issuer
@@ -4463,14 +4434,14 @@ pub(super) fn reconstructed_buy_receipt(
     draft: &RuntimeMintDraft,
     availability: &elastos_protected_content_runtime::RuntimeAvailabilityEvidenceV1,
     purchase: &RuntimeCustodyPurchaseRecord,
-    current_profile_did: &str,
+    profile: &crate::collaboration_profile_authority::VerifiedCollaborationProfileDocument,
 ) -> anyhow::Result<elastos_protected_content_runtime::RuntimeBuyReceipt> {
-    if purchase.profile_did != current_profile_did {
+    if purchase.profile_did != profile.document().profile_did {
         return Err(runtime_open_error(
             elastos_protected_content_runtime::RuntimeOpenError::ChainEvidence,
         ));
     }
-    let profile_identity = profile_identity_from_did(current_profile_did)?;
+    let profile_identity = profile_identity_from_did(profile.signed_envelope().signer_did())?;
     let terminal = match &purchase.progress {
         RuntimeCustodyPurchaseProgress::Complete { terminal } => terminal,
         // A granted copy has no transaction to present; its receipt binds the
@@ -4543,7 +4514,7 @@ use wallet::{
 /// `pub(super)` so the release-clock rows in `tests/viewer.rs` reach it, as
 /// they did when it lived in the module root.
 pub(super) fn sign_runtime_terminal_receipt(
-    device_key: &ed25519_dalek::SigningKey,
+    device_key: &impl crate::crypto::DomainSigner,
     operation: &SignedRuntimeReleaseOperationV1,
     contributions: &[elastos_protected_content_contracts::SignedNodeContributionV1],
     epoch: &SignedCustodyEpochV1,
@@ -4597,7 +4568,7 @@ pub(super) fn sign_runtime_terminal_receipt(
     let statement = TerminalReceiptStatementV1::new(
         authenticated.release_request_hash(),
         authenticated.binding().clone(),
-        TerminalReceiptIssuerKey::new(device_key.verifying_key().to_bytes())
+        TerminalReceiptIssuerKey::new(device_key.public_key())
             .map_err(|_| anyhow::anyhow!("local Runtime device signing key is invalid"))?,
         KeyReleaseOutcomeV1::Released,
         refs,
@@ -4608,12 +4579,12 @@ pub(super) fn sign_runtime_terminal_receipt(
     SignedTerminalReceiptV1::new(
         statement.clone(),
         device_key
-            .sign(
+            .sign_statement(
                 &statement
                     .canonical_bytes()
                     .map_err(release_unavailable!())?,
             )
-            .to_bytes()
+            .map_err(release_unavailable!())?
             .to_vec(),
     )
     .map_err(release_unavailable!())
@@ -5319,4 +5290,17 @@ async fn acquire_runtime_custody_viewer_lifecycle_guard_by_key(
         lock,
         _guard: guard,
     }
+}
+
+#[cfg(test)]
+#[test]
+fn method_examples_viewer_parts() {
+    use crate::api::method_examples::check_output;
+    let mint = Digest32::new([1; 32]);
+    let handle = hex::encode([2; MAX_PROVIDER_OPAQUE_HANDLE_BYTES_V1]);
+    let media = runtime_custody_viewer_media_part_response(mint, &handle, b"A");
+    let file = runtime_custody_viewer_object_part_response(mint, &handle, 0, b"A");
+    check_output("elacity-player/viewer.read", std::slice::from_ref(&media));
+    check_output("elacity-reader/viewer.read", std::slice::from_ref(&file));
+    check_output("object-provider/read_viewer", &[media, file]);
 }

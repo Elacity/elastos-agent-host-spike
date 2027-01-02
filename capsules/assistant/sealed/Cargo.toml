@@ -1,0 +1,29 @@
+[package]
+name = "assistant"
+version = "0.2.0"
+edition = "2021"
+license = "MIT"
+description = "Assistant as a sealed app: conversations with a person's models, on a screen that Home draws."
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+elastos-capsule-os = { path = "../../../elastos/crates/elastos-capsule-os" }
+elastos-frame-rules = { path = "../../../elastos/crates/elastos-frame-rules" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["raw_value"] }
+wit-bindgen = { version = "=0.60.0", default-features = false, features = ["macros", "async", "realloc", "bitflags"] }
+
+[dev-dependencies]
+elastos-frame-rules = { path = "../../../elastos/crates/elastos-frame-rules", features = ["serde"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

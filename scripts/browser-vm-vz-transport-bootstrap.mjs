@@ -207,6 +207,9 @@ function validateAuthority(authority) {
   return authority;
 }
 
+// The key of the person's sealed profile disk, when their Home has a lock.
+const PROFILE_DISK_KEY = /^[0-9a-f]{128}$/;
+
 function validateSecret(authority, secret) {
   if (
     !exactObjectKeys(secret, [
@@ -214,7 +217,9 @@ function validateSecret(authority, secret) {
       "binding_hash",
       "credential",
       "auth_secret",
+      ...(secret && Object.hasOwn(secret, "profile_disk_key") ? ["profile_disk_key"] : []),
     ]) ||
+    ("profile_disk_key" in secret && !PROFILE_DISK_KEY.test(secret.profile_disk_key)) ||
     secret.schema !== SECRET_SCHEMA ||
     secret.binding_hash !== authority.binding_hash ||
     typeof secret.credential !== "string" ||
@@ -252,6 +257,7 @@ function readConfig() {
       "relay_socket_path",
       "authority_path",
       "ice_servers_path",
+      "profile_key_path",
     ]) ||
     config.schema !==
       "elastos.browser.vz-transport-bootstrap.config/v1"
@@ -262,6 +268,7 @@ function readConfig() {
     "relay_socket_path",
     "authority_path",
     "ice_servers_path",
+    "profile_key_path",
   ]) {
     if (
       typeof config[field] !== "string" ||
@@ -275,7 +282,10 @@ function readConfig() {
 }
 
 function writeOwnerOnlyAtomic(filePath, value) {
-  const bytes = Buffer.from(`${JSON.stringify(value)}\n`);
+  writeOwnerOnlyBytes(filePath, Buffer.from(`${JSON.stringify(value)}\n`));
+}
+
+function writeOwnerOnlyBytes(filePath, bytes) {
   const temporaryPath = `${filePath}.tmp.${process.pid}.${crypto
     .randomBytes(8)
     .toString("hex")}`;
@@ -470,6 +480,11 @@ async function main() {
     },
   ]);
   markStage("ice_written");
+  // /run is memory. The start of Browser reads it once and removes it.
+  if (secret.profile_disk_key) {
+    writeOwnerOnlyBytes(config.profile_key_path, Buffer.from(secret.profile_disk_key));
+    markStage("profile_key_written");
+  }
   const receipt = {
     schema: RECEIPT_SCHEMA,
     binding_hash: authority.binding_hash,
@@ -504,6 +519,7 @@ export {
   validateSecret,
   validateTurn,
   writeOwnerOnlyAtomic,
+  writeOwnerOnlyBytes,
 };
 
 if (

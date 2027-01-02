@@ -1,6 +1,6 @@
 //! Offline operator provisioning for the canonical collaboration startup config.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -36,12 +36,12 @@ const MAX_BOOTSTRAP_RECEIPT_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Subcommand)]
 pub enum CollaborationConfigCommand {
-    /// Create a new dedicated 32-byte collaboration configuration authority key.
+    #[command(about = say!("server.create_a_new_dedicated_32_byte_collaboration"))]
     CreateAuthorityKey {
         #[arg(long)]
         key: PathBuf,
     },
-    /// Generate a revision-1 startup configuration without network access.
+    #[command(about = say!("server.generate_a_revision_1_startup_configuration"))]
     GenerateInitial {
         #[arg(long)]
         authority_key: PathBuf,
@@ -54,9 +54,7 @@ pub enum CollaborationConfigCommand {
         #[arg(long)]
         output: PathBuf,
     },
-    /// Generate the next signed revision of an existing startup configuration
-    /// with a new bootstrap peer, for example after the bootstrap Runtime's
-    /// address changed. Network, signer set and grant stay the same.
+    #[command(about = say!("server.generate_the_next_signed_revision_of_an"))]
     GenerateRevision {
         #[arg(long)]
         authority_key: PathBuf,
@@ -67,12 +65,12 @@ pub enum CollaborationConfigCommand {
         #[arg(long)]
         output: PathBuf,
     },
-    /// Purely verify one candidate startup configuration.
+    #[command(about = say!("server.purely_verify_one_candidate_startup"))]
     Verify {
         #[arg(long)]
         input: PathBuf,
     },
-    /// Export this Runtime's canonical Carrier bootstrap peer receipt.
+    #[command(about = say!("server.export_this_runtimes_canonical_carrier"))]
     ExportLocalBootstrapReceipt {
         #[arg(long)]
         data_root: PathBuf,
@@ -411,33 +409,21 @@ pub(crate) fn read_owner_only_file(
 }
 
 pub(crate) fn create_owner_only_file(path: &Path, bytes: &[u8], label: &str) -> anyhow::Result<()> {
-    let parent = validate_owner_only_parent(path)?;
+    validate_owner_only_parent(path)?;
     if fs::symlink_metadata(path).is_ok() {
         anyhow::bail!("{label} output already exists");
     }
-    let temp_path = parent.join(format!(".collaboration-config.{}.tmp", random_hex_128()?));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        elastos_common::durable_file::create_new(path, bytes)
+            .with_context(|| format!("failed to create {label}"))?;
+        validate_owner_only_regular_file(path, &fs::symlink_metadata(path)?, label)
     }
-    let result = (|| -> anyhow::Result<()> {
-        let mut file = options.open(&temp_path)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        validate_owner_only_regular_file(&temp_path, &file.metadata()?, label)?;
-        fs::hard_link(&temp_path, path).with_context(|| format!("failed to create {label}"))?;
-        validate_owner_only_regular_file(path, &fs::symlink_metadata(path)?, label)?;
-        fs::remove_file(&temp_path)?;
-        File::open(&parent)?.sync_all()?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp_path);
+    #[cfg(not(unix))]
+    {
+        let _ = bytes;
+        anyhow::bail!("{label} needs owner-only files")
     }
-    result
 }
 
 #[cfg(unix)]
@@ -519,13 +505,6 @@ fn validate_owner_only_regular_file(
         "collaboration owner-only file admission is unsupported on Windows",
     )
     .into())
-}
-
-fn random_hex_128() -> anyhow::Result<String> {
-    let mut bytes = [0u8; 16];
-    getrandom::getrandom(&mut bytes)
-        .context("OS randomness unavailable for collaboration operator file")?;
-    Ok(hex::encode(bytes))
 }
 
 fn sha256_label(bytes: &[u8]) -> String {
@@ -638,6 +617,30 @@ mod tests {
         )
         .unwrap();
         (key, peer, bytes)
+    }
+
+    /// A stop at any step leaves no file or a whole one with one name, and the next
+    /// try can write it.
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_leaves_an_owner_only_file_whole_and_with_one_name() {
+        use elastos_common::durable_file::stop_after;
+        use std::os::unix::fs::MetadataExt;
+        for steps in 0.. {
+            let folder = tempfile::tempdir().unwrap();
+            let path = folder.path().join("pool.json");
+            let done = stop_after(steps, || create_owner_only_file(&path, b"pool", "pool"));
+            if let Ok(found) = fs::metadata(&path) {
+                assert_eq!((found.nlink(), found.len()), (1, 4), "step {steps}");
+            }
+            if let Some(done) = done {
+                done.unwrap();
+                assert!(steps > 0, "no step of the write was seen");
+                break;
+            }
+            let again = create_owner_only_file(&path, b"pool", "pool");
+            assert!(again.is_ok() || path.exists(), "step {steps}");
+        }
     }
 
     #[test]

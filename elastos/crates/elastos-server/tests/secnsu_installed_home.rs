@@ -8,10 +8,12 @@
 
 use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use elastos_server::key_keeper::KEEPER;
 use elastos_server::runtime_control::{attach_to_runtime, home_runtime_coord_path};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::{btree_map::Entry, BTreeMap},
     fs,
     io::{BufRead, BufReader, Read},
     os::unix::{fs::PermissionsExt, process::CommandExt},
@@ -24,10 +26,15 @@ use std::{
 #[path = "fixtures/app_worker.rs"]
 mod app_worker;
 use app_worker::WORKER;
+#[path = "secnsu_installed_home/as_a_person.rs"]
+mod as_a_person;
 #[path = "fixtures/copied_program.rs"]
 mod copied_program;
 #[path = "fixtures/held_port.rs"]
 mod held_port;
+#[cfg(target_os = "linux")]
+#[path = "fixtures/stand_in_key_store.rs"]
+mod stand_in_key_store;
 
 const PHRASE: &str = "  installed Home phrase  ";
 
@@ -81,17 +88,22 @@ fn copy_tree(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-/// People as a release carries it: its manifest, its icons and its program,
-/// which is built once for all Homes of this test.
-fn lay_out_people(dir: &Path) -> Result<()> {
-    static BUILT: std::sync::Mutex<Option<Vec<u8>>> = std::sync::Mutex::new(None);
-    const PROGRAM: &str = "people.component.wasm";
-    let (source, place) = (repo().join("capsules/people"), dir.join("capsules/people"));
+/// Each Home gets the release manifest, icons and program. Build each app once.
+fn lay_out_sealed(dir: &Path, name: &'static str) -> Result<()> {
+    static BUILT: Mutex<BTreeMap<&str, Vec<u8>>> = Mutex::new(BTreeMap::new());
+    // As scripts/publish-release.sh finds it: beside these two lies the page of an earlier version.
+    let source = match name {
+        "browser" => repo().join("capsules/browser/sealed"),
+        "wallet" => repo().join("capsules/_next/wallet"),
+        _ => elastos_server::api::capsule_source(repo().join("capsules").join(name)),
+    };
+    let place = dir.join("capsules").join(name);
+    let program = format!("{name}.component.wasm");
     fs::create_dir_all(&place)?;
     copy_tree(&source.join("icons"), &place.join("icons"))?;
     fs::copy(source.join("capsule.json"), place.join("capsule.json"))?;
     let mut built = BUILT.lock().unwrap_or_else(|error| error.into_inner());
-    if built.is_none() {
+    if let Entry::Vacant(slot) = built.entry(name) {
         let work = tempfile::tempdir()?;
         let output = std::process::Command::new("bash")
             .arg(repo().join("scripts/build-component-capsule.sh"))
@@ -105,12 +117,12 @@ fn lay_out_people(dir: &Path) -> Result<()> {
             .output()?;
         ensure!(
             output.status.success(),
-            "People does not build: {}",
+            "{name} does not build: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        *built = Some(fs::read(work.path().join(PROGRAM))?);
+        slot.insert(fs::read(work.path().join(&program))?);
     }
-    fs::write(place.join(PROGRAM), built.as_ref().expect("a program"))?;
+    fs::write(place.join(program), &built[name])?;
     Ok(())
 }
 
@@ -247,7 +259,8 @@ fn install(dir: &Path) -> Result<()> {
                 "install_path": format!("bin/{name}")
             }}
         });
-        if name != WORKER {
+        // The shell and the app worker are programs, not providers.
+        if !provides.is_empty() {
             row["provider_runtime"] = json!({
                 "role": "provider", "substrate": "native",
                 "runtime_abi": "elastos.provider-stdio/v1",
@@ -265,21 +278,20 @@ fn install(dir: &Path) -> Result<()> {
         dir.join("config.toml"),
         "dev_mode = true\ncarrier_bind_addr = \"127.0.0.1:0\"\n",
     )?;
-    for name in ["library", "browser", "wallet"] {
-        copy_tree(
-            &repo().join("capsules").join(name),
-            &dir.join("capsules").join(name),
-        )?;
+    // Only Home's own page is a page in a release.
+    let place = dir.join("capsules/home");
+    let source = repo().join("capsules/home");
+    copy_tree(&source.join("browser"), &place.join("browser"))?;
+    fs::copy(source.join("capsule.json"), place.join("capsule.json"))?;
+    for name in ["people", "library", "browser", "wallet"] {
+        lay_out_sealed(dir, name)?;
     }
-    lay_out_people(dir)?;
     // This release signs its providers as programs, not as app folders. It has no
     // Browser Engine: the Browser app only asks the wallet for a signature here.
-    for name in ["library", "browser"] {
-        let path = dir.join("capsules").join(name).join("capsule.json");
-        let mut manifest: Value = serde_json::from_slice(&fs::read(&path)?)?;
-        manifest.as_object_mut().unwrap().remove("requires");
-        fs::write(&path, manifest.to_string())?;
-    }
+    let path = dir.join("capsules/browser/capsule.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    manifest.as_object_mut().unwrap().remove("requires");
+    fs::write(&path, manifest.to_string())?;
     let app = dir.join("capsules/notes-app");
     fs::create_dir_all(&app)?;
     fs::write(
@@ -293,15 +305,21 @@ fn install(dir: &Path) -> Result<()> {
         json!({
             "schema": "elastos.capsule/v1", "version": "0.1.0", "name": "notes-app",
             "role": "app", "type": "wasm", "runtime_abi": "elastos.component/v1",
-            "bus_contract": elastos_common::ELASTOS_BUS_V2_CONTRACT,
-            "wit_world_sha256": elastos_common::elastos_bus_v2_wit_sha256(),
+            "wit_interfaces": elastos_common::app_interfaces(),
             "execution": "component", "projections": ["cli"],
             "entrypoint": "app.component.wasm"
         })
         .to_string(),
     )?;
     let mut installed = serde_json::Map::new();
-    for name in ["library", "people", "browser", "wallet", "notes-app"] {
+    for name in [
+        "home",
+        "library",
+        "people",
+        "browser",
+        "wallet",
+        "notes-app",
+    ] {
         let folder = dir.join("capsules").join(name);
         let mut packed = tar::Builder::new(flate2::write::GzEncoder::new(
             Vec::new(),
@@ -411,6 +429,18 @@ impl Gateway {
     }
 
     fn run(home: &Path, dir: &Path, command: &str, ready: &str) -> Result<Self> {
+        // No test Home knows the key store of the person who runs the test.
+        let store = [("ELASTOS_HOME_KEY_STORE", "off".as_ref())];
+        Self::run_with(home, dir, command, ready, &store)
+    }
+
+    fn run_with(
+        home: &Path,
+        dir: &Path,
+        command: &str,
+        ready: &str,
+        env: &[(&str, &std::ffi::OsStr)],
+    ) -> Result<Self> {
         let port = held_port::HeldPort::new();
         let addr = port.addr();
         let mut child = Command::new(dir.join("bin/elastos"))
@@ -421,6 +451,7 @@ impl Gateway {
             .env("ELASTOS_CARRIER_MDNS", "0")
             .env("ELASTOS_QUIET_RUNTIME_NOTICES", "1")
             .env("NO_PROXY", "*")
+            .envs(env.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -486,17 +517,28 @@ impl Gateway {
 struct Page {
     client: reqwest::Client,
     origin: String,
+    /// Another number is another passkey, and so another person.
+    passkey: u8,
 }
 
 impl Page {
     fn new(gateway: &Gateway) -> Result<Self> {
+        Self::at(gateway.origin.clone())
+    }
+
+    fn at(origin: String) -> Result<Self> {
         Ok(Self {
             client: elastos_server::tls_provider::reqwest_client_builder()
                 .no_proxy()
                 .timeout(Duration::from_secs(90))
                 .build()?,
-            origin: gateway.origin.clone(),
+            origin,
+            passkey: 7,
         })
+    }
+
+    fn credential(&self) -> Vec<u8> {
+        format!("installed-home-owner-{}", self.passkey).into_bytes()
     }
 
     async fn send(
@@ -572,7 +614,7 @@ impl Page {
     }
 
     async fn register_owner(&self) -> Result<Owner> {
-        let key = p256::ecdsa::SigningKey::from_slice(&[7; 32])?;
+        let key = p256::ecdsa::SigningKey::from_slice(&[self.passkey; 32])?;
         let intent = json!({"purpose": "create", "public_name": "Home owner"});
         let (status, cookie, begin) = self
             .send(
@@ -585,8 +627,8 @@ impl Page {
             .await?;
         ensure!(status == 200, "register begin {status} {begin}");
         let options = &begin["options"]["publicKey"];
-        let credential = b"installed-home-owner";
-        let id = URL_SAFE_NO_PAD.encode(credential);
+        let credential = self.credential();
+        let id = URL_SAFE_NO_PAD.encode(&credential);
         let client = json!({
             "type": "webauthn.create", "challenge": options["challenge"],
             "origin": self.origin, "crossOrigin": false
@@ -599,7 +641,7 @@ impl Page {
                 "response": {
                     "clientDataJson": URL_SAFE_NO_PAD.encode(client.to_string()),
                     "attestationObject":
-                        URL_SAFE_NO_PAD.encode(attestation(&key, credential)?)
+                        URL_SAFE_NO_PAD.encode(attestation(&key, &credential)?)
                 }
             }
         });
@@ -688,7 +730,7 @@ impl Page {
         use p256::ecdsa::signature::Signer;
         static USES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
         let count = USES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let key = p256::ecdsa::SigningKey::from_slice(&[7; 32])?;
+        let key = p256::ecdsa::SigningKey::from_slice(&[self.passkey; 32])?;
         let client = json!({
             "type": "webauthn.get", "challenge": begin["options"]["publicKey"]["challenge"],
             "origin": self.origin, "crossOrigin": false
@@ -700,7 +742,7 @@ impl Page {
         let mut signed = data.clone();
         signed.extend_from_slice(&Sha256::digest(client.as_bytes()));
         let signature: p256::ecdsa::Signature = key.sign(&signed);
-        let id = URL_SAFE_NO_PAD.encode(b"installed-home-owner");
+        let id = URL_SAFE_NO_PAD.encode(self.credential());
         Ok(json!({
             "id": id, "rawId": id, "type": "public-key",
             "response": {
@@ -749,6 +791,7 @@ impl Page {
 struct Owner {
     home: String,
     system: String,
+    person: String,
 }
 
 impl Owner {
@@ -762,6 +805,7 @@ impl Owner {
         Ok(Self {
             home: field("home_token")?,
             system: field("system_token")?,
+            person: field("principal_id")?,
         })
     }
 }
@@ -967,6 +1011,10 @@ struct Notes {
 async fn app_token(page: &Page, owner: &Owner, target: &str) -> Result<String> {
     let (status, body) = page.launch(owner, target).await?;
     ensure!(status == 200, "{target} launch {status} {body}");
+    // An app that Home draws has its right beside it and no address.
+    if let Some(token) = body["app_token"].as_str() {
+        return Ok(token.to_owned());
+    }
     let route = body["route"].as_str().context("app route")?;
     Ok(route
         .split(['#', '&', '?'])
@@ -1184,35 +1232,13 @@ async fn assert_signs(page: &Page, owner: &Owner, account: &str, text: &str) -> 
                 .contains("unknown wallet connector capsule"),
         "System approves {status} {body}"
     );
-    let (status, begin) = page
-        .post(
-            "/api/auth/passkey-step-up/begin",
-            &owner.home,
-            json!({
-                "schema": "elastos.auth.passkey-step-up.begin.request/v1",
-                "app_token": wallet, "operation": "wallet.approve",
-                "request": {"request_id": request, "reason": reason, "review_hash": review_hash}
-            }),
-        )
-        .await?;
-    ensure!(status == 200, "approval begin {status} {begin}");
-    let (status, done) = page
-        .post(
-            "/api/auth/passkey-step-up/complete",
-            &owner.home,
-            json!({
-                "schema": "elastos.auth.passkey-step-up.complete.request/v1",
-                "ceremony_id": begin["ceremony_id"],
-                "response": page.passkey_answer(&begin)?
-            }),
-        )
-        .await?;
-    ensure!(status == 200, "approval complete {status} {done}");
+    let request_body = json!({"request_id": request, "reason": reason, "review_hash": review_hash});
+    let yes = passkey_yes(page, owner, &wallet, "wallet.approve", request_body).await?;
     let (status, body) = page
         .app_post(
             &format!("/api/apps/wallet/wallet/managed-approvals/{request}/approve"),
             &wallet,
-            json!({"reason": reason, "step_up_token": done["step_up_token"], "review_hash": review_hash}),
+            json!({"reason": reason, "step_up_token": yes, "review_hash": review_hash}),
         )
         .await?;
     ensure!(status == 200, "approve {status} {body}");
@@ -1230,6 +1256,40 @@ async fn assert_signs(page: &Page, owner: &Owner, account: &str, text: &str) -> 
         "{signer} signed for {account}"
     );
     Ok(())
+}
+
+/// The passkey's yes to one thing, asked for by the app that holds `app_token`.
+async fn passkey_yes(
+    page: &Page,
+    owner: &Owner,
+    app_token: &str,
+    operation: &str,
+    request: Value,
+) -> Result<Value> {
+    let (status, begin) = page
+        .post(
+            "/api/auth/passkey-step-up/begin",
+            &owner.home,
+            json!({
+                "schema": "elastos.auth.passkey-step-up.begin.request/v1",
+                "app_token": app_token, "operation": operation, "request": request
+            }),
+        )
+        .await?;
+    ensure!(status == 200, "{operation} begin {status} {begin}");
+    let (status, mut done) = page
+        .post(
+            "/api/auth/passkey-step-up/complete",
+            &owner.home,
+            json!({
+                "schema": "elastos.auth.passkey-step-up.complete.request/v1",
+                "ceremony_id": begin["ceremony_id"],
+                "response": page.passkey_answer(&begin)?
+            }),
+        )
+        .await?;
+    ensure!(status == 200, "{operation} complete {status} {done}");
+    Ok(done["step_up_token"].take())
 }
 
 /// The account address recovered from a personal signature over `text`.
@@ -1276,18 +1336,31 @@ const HOME_READS: &[&str] = &[
     "/api/apps/home/events/stream",
     "/api/apps/home/appearance/background-image",
     "/api/apps/home/frame",
+    "/api/apps/home/desk",
+    "/api/apps/home/frame/picture?uri=Pictures/a.png",
+    "/api/apps/home/frame/question",
 ];
 const HOME_WRITES: &[&str] = &[
     "/api/apps/home/state",
+    "/api/apps/home/search",
     "/api/apps/home/active-shell",
     "/api/apps/home/appearance/preferences",
     "/api/apps/home/press",
+    "/api/apps/home/frame/answer",
     "/api/apps/home/frame/change",
     "/api/apps/home/frame/press",
     "/api/apps/home/frame/submit",
+    "/api/apps/home/desk",
     "/api/apps/home/external-link",
+    "/api/apps/home/film",
+    "/api/apps/home/screen-news",
+    "/api/apps/home/window-closed",
     "/api/apps/home/shared-content/check",
     "/api/apps/home/shared-content/get",
+    "/api/apps/home/share-file/look",
+    "/api/apps/home/share-file/send",
+    "/api/apps/home/share-file/stop",
+    "/api/apps/home/share-file/list",
     "/api/apps/home/runtime/ensure",
     "/api/apps/home/launch/open",
     "/api/apps/home/launch/resident",
@@ -1358,8 +1431,60 @@ fn wallet_signature_is_not_proven_on_this_platform() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn installed_home_destroys_the_setup_key_and_keeps_its_keys_locked() -> Result<()> {
+    the_life_of_a_home(false).await
+}
+
+/// The Home of one person of a household, started as its keeper starts it. It has
+/// the same life, and beside it the process with its keys and the one that talks to
+/// the browser. Falsifier: leave `FOR_ONE_PERSON` out of `as_that_person`, or start
+/// no key keeper for it in `gateway_entry`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_home_in_a_household_has_its_keys_in_a_process_of_their_own() -> Result<()> {
+    the_life_of_a_home(true).await
+}
+
+/// The programs that Home started from its own file, by their first word.
+fn beside(home: &Gateway) -> Result<Vec<String>> {
+    let listed = Command::new("ps")
+        .args(["-axww", "-o", "ppid=,command="])
+        .output()?;
+    let own = home.child.id().to_string();
+    let mut found: Vec<String> = String::from_utf8(listed.stdout)?
+        .lines()
+        .filter_map(|line| line.trim_start().split_once(' '))
+        .filter(|(parent, _)| *parent == own)
+        .filter_map(|(_, command)| {
+            command
+                .split_whitespace()
+                .find(|word| word.starts_with("__"))
+        })
+        .map(str::to_owned)
+        .collect();
+    found.sort();
+    Ok(found)
+}
+
+async fn the_life_of_a_home(in_a_household: bool) -> Result<()> {
     let (_folder, home, dir) = installed_home()?;
-    let gateway = Gateway::start(&home, &dir)?;
+    let start = || {
+        let mut env = vec![("ELASTOS_HOME_KEY_STORE", "off".as_ref())];
+        let mut expected = Vec::new();
+        if in_a_household {
+            env.push(("ELASTOS_HOME_OF_ONE_PERSON", "1".as_ref()));
+            expected = vec![elastos_server::api::browser_front::FRONT, KEEPER];
+        }
+        let home = Gateway::run_with(&home, &dir, "gateway", "Bind:", &env)?;
+        // Home has its port already while the one that talks to the browser starts.
+        let begun = Instant::now();
+        while beside(&home)? != expected {
+            let found = beside(&home)?;
+            let late = begun.elapsed() > Duration::from_secs(60);
+            ensure!(!late, "{found:?}\n{}", home.log());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Ok(home)
+    };
+    let gateway = start()?;
     let journey = async {
         let page = Page::new(&gateway)?;
         let owner = page.register_owner().await?;
@@ -1466,7 +1591,7 @@ async fn installed_home_destroys_the_setup_key_and_keeps_its_keys_locked() -> Re
     gateway.stop()?;
     assert_keys_wrapped(&dir)?;
 
-    let gateway = Gateway::start(&home, &dir)?;
+    let gateway = start()?;
     let journey = async {
         let page = Page::new(&gateway)?;
         ensure!(
@@ -1509,6 +1634,129 @@ async fn installed_home_destroys_the_setup_key_and_keeps_its_keys_locked() -> Re
         bail!("{error:#}\n{}", gateway.log());
     }
     gateway.stop()
+}
+
+/// The real program with a desktop's key store beside it. The store opens Home
+/// after a sign-in, keeps it closed when it is locked, and never keeps the owner
+/// out. The wallet, the files and the apps' own process take the key that comes
+/// from it, and a new passphrase reaches all of them.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_key_store_of_a_desktop_opens_an_installed_home() -> Result<()> {
+    const NEXT: &str = "another phrase for this Home";
+    const STORE: &str = "/api/auth/home/key-store";
+    let (_folder, home, dir) = installed_home()?;
+    let sockets = tempfile::tempdir()?;
+    let bus = sockets.path().join("bus");
+    let desktop = stand_in_key_store::Desktop::listen(&bus);
+    let mut place = std::ffi::OsString::from("unix:path=");
+    place.push(&bus);
+    let start = || {
+        let env = [("DBUS_SESSION_BUS_ADDRESS", place.as_os_str())];
+        Gateway::run_with(&home, &dir, "gateway", "Bind:", &env)
+    };
+    async fn ask(page: &Page, owner: &Owner, door: &str, body: Value) -> Result<Value> {
+        let (status, body) = page.post(door, &owner.home, body).await?;
+        ensure!(status == 200, "{door} {status} {body}");
+        Ok(body)
+    }
+    let phrase = |text: &str| json!({ "passphrase": text });
+    let gateway = start()?;
+    let journey = async {
+        let page = Page::new(&gateway)?;
+        let owner = page.register_owner().await?;
+        change(&page, &owner, "wrap-keys").await?;
+        change(&page, &owner, "unlock").await?;
+        let state = ask(&page, &owner, STORE, json!({})).await?;
+        ensure!(state["on"] == false && state["offered"] == true, "{state}");
+        let state = ask(&page, &owner, &format!("{STORE}/turn-on"), phrase(PHRASE)).await?;
+        ensure!(state["on"] == true, "{state}");
+        ensure!(desktop.keys().len() == 1);
+        let (status, body) = managed_wallet(&page, &owner).await?;
+        ensure!(status == 200, "wallet {status} {body}");
+        let account = address(&body)?;
+        let note = library(&page, &owner).await?;
+        write_note(&page, &note).await?;
+        // The page that locked Home does not open it again without a sign-in.
+        change(&page, &owner, "lock").await?;
+        let (status, body) = page
+            .post(&format!("{STORE}/unlock"), &owner.home, json!({}))
+            .await?;
+        ensure!(status == 428, "{status} {body}");
+        assert_locked(&page, &owner, &note).await?;
+        Ok::<_, anyhow::Error>(account)
+    }
+    .await;
+    let account = match journey {
+        Ok(account) => account,
+        Err(error) => bail!("{error:#}\n{}", gateway.log()),
+    };
+    gateway.stop()?;
+    assert_keys_wrapped(&dir)?;
+    for key in desktop.keys() {
+        let found = files_holding(&dir, &[&key])?;
+        ensure!(
+            found.is_empty(),
+            "the store's key is on the disk: {found:?}"
+        );
+    }
+
+    let gateway = start()?;
+    let journey = async {
+        let page = Page::new(&gateway)?;
+        ensure!(page.lock_status().await?["locked"] == true);
+        let owner = page.sign_in().await?;
+        // Signing in alone opens nothing by itself.
+        ensure!(page.lock_status().await?["locked"] == true);
+        desktop.lock(true);
+        let (status, body) = page
+            .post(&format!("{STORE}/unlock"), &owner.home, json!({}))
+            .await?;
+        ensure!(status == 409, "a locked store opened Home: {status} {body}");
+        desktop.lock(false);
+        ask(&page, &owner, &format!("{STORE}/unlock"), json!({})).await?;
+        page.start_runtime(&owner).await?;
+        let note = library(&page, &owner).await?;
+        let same = |body: &Value| address(body).is_ok_and(|same| same == account);
+        let (status, body) = managed_wallet(&page, &owner).await?;
+        ensure!(status == 200 && same(&body), "{status} {body}");
+        ensure!(read_note(&page, &note).await?.as_deref() == Some(SECRET));
+        ensure!(audit_has(&dir, "auth.home.key_store_on")?);
+
+        // A new passphrase, while the apps' own process has the key from before.
+        // It needs a yes with the passkey for exactly this.
+        let what = "home.passphrase.change";
+        let yes = passkey_yes(&page, &owner, &owner.home, what, json!({})).await?;
+        let body = json!({ "passphrase": PHRASE, "new_passphrase": NEXT, "step_up_token": yes });
+        ask(&page, &owner, "/api/auth/home/change-passphrase", body).await?;
+        ensure!(read_note(&page, &note).await?.as_deref() == Some(SECRET));
+        let (status, body) = page.launch(&owner, "notes-app").await?;
+        ensure!(status == 200, "app start {status} {body}");
+        change(&page, &owner, "lock").await?;
+        let (status, _) = page
+            .post("/api/auth/home/unlock", &owner.home, phrase(PHRASE))
+            .await?;
+        ensure!(status == 401, "the old passphrase: {status}");
+        let owner = page.sign_in().await?;
+        ask(&page, &owner, &format!("{STORE}/unlock"), json!({})).await?;
+        let (status, body) = managed_wallet(&page, &owner).await?;
+        ensure!(status == 200 && same(&body), "{status} {body}");
+        ensure!(read_note(&page, &note).await?.as_deref() == Some(SECRET));
+
+        // Off again: the store has nothing, and the passphrase opens Home.
+        ask(&page, &owner, &format!("{STORE}/turn-off"), phrase(NEXT)).await?;
+        ensure!(desktop.keys().is_empty());
+        change(&page, &owner, "lock").await?;
+        ask(&page, &owner, "/api/auth/home/unlock", phrase(NEXT)).await?;
+        ensure!(read_note(&page, &note).await?.as_deref() == Some(SECRET));
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    if let Err(error) = journey {
+        bail!("{error:#}\n{}", gateway.log());
+    }
+    gateway.stop()?;
+    assert_keys_wrapped(&dir)
 }
 
 fn security(home: &Path, action: &str, phrase: Option<&str>) -> Result<std::process::Output> {

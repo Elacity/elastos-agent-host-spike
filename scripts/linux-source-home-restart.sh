@@ -291,9 +291,10 @@ def validate_installation_receipt(receipt_path, data_dir, gateway, source_root):
 
 def validate_asset_parity(source_root, data_dir):
     result = {}
-    for name in ("home", "system"):
-        source = source_root / "capsules" / name / "browser" / "index.html"
-        installed = data_dir / "capsules" / name / "browser" / "index.html"
+    # The page at the address of System is part of Home's package too.
+    for name, page in (("home", "browser/index.html"), ("system", "browser/settings/index.html")):
+        source = source_root / "capsules" / "home" / page
+        installed = data_dir / "capsules" / "home" / page
         source_hash = sha256_file(source, MAX_PAGE)
         installed_hash = sha256_file(installed, MAX_PAGE)
         if source_hash != installed_hash:

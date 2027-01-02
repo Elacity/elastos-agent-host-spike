@@ -1,0 +1,15 @@
+[package]
+name = "elastos-number"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Elastos Numbers: a short number for a person, the book that keeps them and its signed papers"
+
+[dependencies]
+ed25519-dalek = "3.0.0"
+elastos-identity = { path = "../elastos-identity" }
+hex = "0.4"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"

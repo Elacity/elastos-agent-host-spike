@@ -1,17 +1,17 @@
 {
   "every-block": {
-    "bundle_cid": "bafybeievmlslzgbu2sqevcivddpfbeuayx6ddpw5wxshypmc3zd56kn6fy",
-    "component_sha256": "535c24e9ca498a10f993247b6ab83c6f7e33f2be2b236989a10327d7eed52955",
-    "source_sha256": "1cc4fab0dd5e67c7428d7a41fc7d2511a607838228901afefe21b77064f9ea4c"
+    "bundle_cid": "bafybeif6j4esepaxj6rwqvgxlv65zfprnwgorbbqninwadgbgy6l7ufpae",
+    "component_sha256": "8b0f7e65763bb42e5adecd4069214d72e0de2fba73389eda1ff379d077ed8b40",
+    "source_sha256": "41936c66679a144dc5c24c8402e65e00a2c10107b739850b464e5bb5810aaa17"
   },
   "files-demo": {
-    "bundle_cid": "bafybeieq3enhqpzmllaboee56f3mdipsvakh2mito6i4adpcbivbtua464",
-    "component_sha256": "b9ba1036139b6534b63a5cd874f2de74737880a90133bf5a0127d871fde7312a",
-    "source_sha256": "f6be5e5bac35e4d535a2d3086fe963ae703aaff24d925df3cc8471c6aa7dcc5c"
+    "bundle_cid": "bafybeiaqygi3oles4r6zz7vxc6qqvh6tjrwmh7l7rovbmdlppoovpkmlz4",
+    "component_sha256": "a1b1cd62150459ba1ce8a6734675a8e0931597c96d323987dc61a1ed22a02be8",
+    "source_sha256": "b5653668a70766ce44c593d2641079d61b35e4b95b01d62645b22ef7963f0614"
   },
   "with-part": {
-    "bundle_cid": "bafybeiatflm7mkct6gscjoxyqpmghkrh6lliin22n7k335xuib23cziq4m",
-    "component_sha256": "492dc3575ffd0f66d3b02afd1b905fdb6c62a71443ec26a43c21e4ac026b4475",
-    "source_sha256": "7e90877ed0aa3a85e0dce6f622a250af358231066971b027274dcc35976faf1b"
+    "bundle_cid": "bafybeiefikbdtl6rvhfzn7nghnqkcbr5duvhxamvxbsuir3le5xr5j5ofa",
+    "component_sha256": "ddadd98f00d2966ae8e10012a25f3bb5d40f843e7d4c3791d8e62b75a8c6177d",
+    "source_sha256": "f9fbdef3ef34d29521e5a6ca8774489896437ec5ed2df443cb075176c1329ccc"
   }
 }

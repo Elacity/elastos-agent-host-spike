@@ -45,7 +45,7 @@ fn activate_test_capsule(data_dir: &std::path::Path, name: &str) {
     std::fs::write(path, serde_json::to_vec_pretty(&components).unwrap()).unwrap();
 }
 
-fn write_test_capsule_manifest(data_dir: &std::path::Path, name: &str) {
+pub(in crate::api) fn write_test_capsule_manifest(data_dir: &std::path::Path, name: &str) {
     let role = if name == GBA_EMULATOR_CAPSULE_ID {
         "viewer"
     } else {
@@ -55,7 +55,11 @@ fn write_test_capsule_manifest(data_dir: &std::path::Path, name: &str) {
 }
 
 /// A Home view that is a sealed app, as `home-cli` is.
-fn write_test_view_capsule(data_dir: &std::path::Path, name: &str, description: &str) {
+pub(in crate::api) fn write_test_view_capsule(
+    data_dir: &std::path::Path,
+    name: &str,
+    description: &str,
+) {
     activate_test_capsule(data_dir, name);
     let dir = data_dir.join("capsules").join(name);
     std::fs::create_dir_all(&dir).unwrap();
@@ -63,8 +67,7 @@ fn write_test_view_capsule(data_dir: &std::path::Path, name: &str, description: 
         "schema": "elastos.capsule/v1", "name": name, "version": "0.1.0",
         "description": description, "author": "elastos", "role": "shell", "type": "wasm",
         "runtime_abi": "elastos.component/v1", "execution": "component",
-        "bus_contract": elastos_common::ELASTOS_BUS_V2_CONTRACT,
-        "wit_world_sha256": elastos_common::elastos_bus_v2_wit_sha256(),
+        "wit_interfaces": elastos_common::app_interfaces(),
         "entrypoint": "view.component.wasm"
     });
     std::fs::write(dir.join("capsule.json"), manifest.to_string()).unwrap();
@@ -92,7 +95,7 @@ fn write_test_old_view_page(data_dir: &std::path::Path) {
     std::fs::write(dir.join("capsule.json"), manifest.to_string()).unwrap();
 }
 
-fn write_test_browser_capsule(
+pub(in crate::api) fn write_test_browser_capsule(
     data_dir: &std::path::Path,
     name: &str,
     role: &str,
@@ -113,22 +116,49 @@ fn write_test_browser_capsule(
     } else {
         json!({})
     };
+    let mut manifest = json!({
+        "schema": "elastos.capsule/v1",
+        "name": name,
+        "version": "0.1.0",
+        "description": description,
+        "author": "elastos",
+        "role": role,
+        "type": "wasm",
+        "entrypoint": format!("{name}.wasm"),
+        "permissions": permissions
+    });
+    // Home draws the screen of every app but these, which are pages in the product too.
+    const PAGES: &[&str] = &[
+        HOME_CAPSULE_ID,
+        "wallet-walletconnect",
+        "creator",
+        "custody",
+        "elacity-player",
+        "elacity-reader",
+        "file-viewer",
+    ];
+    // A viewer stands for one of an earlier kind, whose doors are still there.
+    let sealed = role == "app" && !PAGES.contains(&name);
+    if sealed {
+        manifest["runtime_abi"] = json!("elastos.component/v1");
+        manifest["execution"] = json!("component");
+        manifest["wit_interfaces"] = ["elastos:core@0.1", "elastos:ui@0.3"]
+            .into_iter()
+            .map(|id| {
+                let pin = elastos_common::wit_interface_sha256(id).unwrap();
+                (id.to_string(), json!(pin))
+            })
+            .collect::<serde_json::Map<_, _>>()
+            .into();
+    }
     std::fs::write(
         capsule_dir.join("capsule.json"),
-        serde_json::to_vec_pretty(&json!({
-            "schema": "elastos.capsule/v1",
-            "name": name,
-            "version": "0.1.0",
-            "description": description,
-            "author": "elastos",
-            "role": role,
-            "type": "wasm",
-            "entrypoint": format!("{name}.wasm"),
-            "permissions": permissions
-        }))
-        .unwrap(),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
     )
     .unwrap();
+    if sealed {
+        write_test_wasm_entrypoint(data_dir, name);
+    }
     std::fs::write(
         browser_dir.join("index.html"),
         index_html.unwrap_or("<!doctype html><title>Test Capsule</title>"),
@@ -280,11 +310,8 @@ fn seed_test_browser_capsules(data_dir: &std::path::Path) {
         ("elacity-reader", "app", "Test Reader capsule"),
         ("home-gui", "shell", "Test Home GUI capsule"),
         ("home-cli", "shell", "Test Home CLI capsule"),
-        ("assistant", "app", "Test Assistant capsule"),
         ("wallet", "app", "Test Wallet capsule"),
         ("browser", "app", "Test Browser capsule"),
-        ("wallet-metamask", "app", "Test MetaMask connector"),
-        ("wallet-unisat", "app", "Test UniSat connector"),
         (
             "wallet-walletconnect",
             "app",
@@ -314,21 +341,18 @@ fn seed_test_browser_capsules(data_dir: &std::path::Path) {
         SERVICES_CAPSULE_ID,
         include_str!("../../../../../../capsules/services/capsule.json"),
     );
-    write_test_browser_capsule(
+    write_test_sealed_capsule(
         data_dir,
         PEOPLE_CAPSULE_ID,
-        "app",
-        "Test People capsule",
-        Some("<!doctype html><title>People</title>"),
+        include_str!("../../../../../../capsules/_next/people/capsule.json"),
     );
-    write_test_wasm_entrypoint(data_dir, PEOPLE_CAPSULE_ID);
     write_test_sealed_capsule(
         data_dir,
         DOCUMENTS_CAPSULE_ID,
         include_str!("../../../../../../capsules/documents/capsule.json"),
     );
-    // Generic web-viewer launch tests use Archive after Documents moved to a
-    // component. Keep that viewer installed in the shared Home fixture.
+    // An earlier Home can still have this page. Use seed_test_archive for
+    // the component that Library opens today.
     write_test_browser_capsule(
         data_dir,
         "archive-manager",
@@ -337,37 +361,26 @@ fn seed_test_browser_capsules(data_dir: &std::path::Path) {
         Some("<!doctype html><title>Archive</title>"),
     );
     write_test_wasm_entrypoint(data_dir, "archive-manager");
-    write_test_static_capsule(
+    write_test_sealed_capsule(
         data_dir,
         LIBRARY_CAPSULE_ID,
-        "app",
-        "Test Library capsule",
-        "<!doctype html><title>Library</title>",
+        include_str!("../../../../../../capsules/library/sealed/capsule.json"),
     );
-    write_test_static_capsule(
+    write_test_sealed_capsule(
+        data_dir,
+        "assistant",
+        include_str!("../../../../../../capsules/assistant/sealed/capsule.json"),
+    );
+    write_test_sealed_capsule(
         data_dir,
         INBOX_CAPSULE_ID,
-        "app",
-        "Test Inbox capsule",
-        "<!doctype html><title>Inbox</title>",
+        include_str!("../../../../../../capsules/inbox/sealed/capsule.json"),
     );
-    write_test_browser_capsule(
+    write_test_sealed_capsule(
         data_dir,
         CHAT_ROOM_CAPSULE_ID,
-        "app",
-        "Test Chat capsule",
-        Some("<!doctype html><title>Chat</title>Chat"),
+        include_str!("../../../../../../capsules/chat-room/app/capsule.json"),
     );
-    write_test_wasm_entrypoint(data_dir, CHAT_ROOM_CAPSULE_ID);
-    std::fs::write(
-        data_dir
-            .join("capsules")
-            .join(CHAT_ROOM_CAPSULE_ID)
-            .join("browser")
-            .join("chat_room_ui_bg.wasm"),
-        b"\0asm",
-    )
-    .unwrap();
 
     write_test_browser_capsule(
         data_dir,
@@ -983,6 +996,11 @@ async fn start_fake_runtime_configured(
     let app = Router::new()
         .route("/api/auth/attach", post(fake_runtime_attach))
         .route("/api/health", get(fake_runtime_health))
+        // No open app asks for anything.
+        .route(
+            "/api/capability/pending",
+            get(|| async { AxumJson(json!({"requests": []})) }),
+        )
         .route(
             "/api/capability/request",
             post(fake_runtime_capability_request),

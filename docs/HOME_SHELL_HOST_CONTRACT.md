@@ -4,17 +4,19 @@ Status: unmarked sections describe **today**. The N1 and N2 sections mark
 **today** separately from **after this work**. Their future requirements are
 contracts for the build, not claims of installed support.
 
-Home has one small trusted browser host and two selectable shells:
+Home has one small trusted browser host and two views to choose from, the
+Desktop (`home-desk`) and Terminal (`home-cli`):
 
 | Identity | Purpose | Browser origin |
 | --- | --- | --- |
 | `home` | Front door, sign-in, shell lifecycle, and recovery | Home origin |
-| `home-gui` | Desktop and window projection | Opaque sandboxed frame |
-| `home-cli` | Terminal and TUI projection | Opaque sandboxed frame |
+| `home-desk` | The Desktop: a sealed view that decides | None; Home's page draws it |
+| `home-cli` | Terminal | None in the browser; Home's page draws its screen |
 
 `home` is not a selectable shell. It does not render the desktop or terminal.
-Runtime state selects either `home-gui` or `home-cli`, and the host mounts that
-shell as the single root view.
+Runtime state selects the view, and the host mounts it as the single root view.
+The older names `home` and `home-gui` stand for the Desktop. No package has the
+name `home-gui` any more.
 
 The host lifecycle is:
 
@@ -22,7 +24,7 @@ The host lifecycle is:
 
 ## Equal Shells
 
-`home-gui` and `home-cli` are sibling shell capsules. They have the same:
+`home-desk` and `home-cli` are sibling shell capsules. They have the same:
 
 - signed-in principal and Runtime-derived facts;
 - launch-token validation;
@@ -32,28 +34,33 @@ The host lifecycle is:
 - prohibition on direct provider, network, wallet, storage, or Carrier
   authority.
 
-They are not identical renderers. `home-gui` owns desktop windows and web
-projections. `home-cli` is Terminal: in the browser a sealed app, and in a
-terminal window on this computer the program of `elastos home`.
+They are not identical renderers. `home-cli` is Terminal: in the browser a sealed app, and in a
+terminal window on this computer the program of `elastos home`. `home-desk`
+decides what is on the desktop, and a part of Home's page draws it with its files
+in `capsules/home/browser/gui`.
 
 ## Sealed Views
 
 A sealed view holds no right. It runs in its own worker, like every Bus v2 app,
-and declares no asks. Home's page draws its typed screen over the whole page.
+and declares no asks. There are two. Terminal has a typed screen like an app, and
+Home's page draws it over the whole page; the list below is about it. The
+Desktop has an interface of its own for windows and the Dock, which
+[The Desktop](HOME_DESK.md) describes.
 
 - **What it shows** comes from Home. The gateway takes the version, the person's
   name, the apps, the news and the names of contacts from the same summary that
   Home's page reads, cuts them to fixed lengths, and sends them as the message of
   the start (`home_view`). No page and no query can supply these words. When they
   change, Home starts the view again; the one that runs gets the new words.
-- **What it can ask for** is the name of a button. After the Runtime accepted the
-  press, Home's page acts on three names and no others: `home.open.<app>` opens a
-  visible app on the Desktop, `home.view.home-gui` changes to the Desktop, and
+- **What it can ask for** is the name of a button. After the Runtime accepts the
+  press, Home's page acts on three requests. `home.open.<app>` opens a visible
+  app on the desktop. `home.view.home-desk` returns to the desktop the person
+  used last. Home also accepts `home.view.home-gui` from older views.
   `home.sign-out` signs out. Any other name is the view's own.
 - **A command never acts by itself.** It finds an app or a page of the view. The
   person presses the button.
 - A view that ends is started once more; then Home says so and offers the Desktop.
-- Only `home-gui` and `home-cli` can be views. An installed app that calls itself
+- Only `home-desk` and `home-cli` can be views. An installed app that calls itself
   a shell is not offered, and neither is an old page of a sealed view.
 
 Both shell manifests expose the common `capsule.open` and `shell.switch`
@@ -79,7 +86,7 @@ denied.
 Home keeps one bounded `browser:<32 lowercase hexadecimal digits>` correlation
 identifier in its trusted top-level browser profile. It uses browser
 `crypto.getRandomValues`; there is no weak or opaque-frame fallback. After the
-active `home-gui` frame sends `home:shell-ready`, Home checks the exact source
+active desktop sends `home:shell-ready`, Home checks the exact source
 WindowProxy, opaque origin, active target, and launch token before handing that
 identifier to the frame. The identifier only correlates a principal-scoped GUI
 session with the same browser profile. It is not a
@@ -153,8 +160,18 @@ only when that memory record is approved and the request, the
 secret, the owner, the session, the proof, the grant, and the operation match.
 It marks the record delivered in that same memory before returning the grant.
 The grant lasts 5 minutes from the signature. A stolen grant still reaches only
-`POST /api/apps/home/launch` and `POST /api/home/launch/content`, and only until
-that grant expires or the admin session is revoked. A file in the data
+`POST /api/apps/home/launch`, its `/open` and `/resident`, and
+`POST /api/home/launch/content`, and only until that grant expires or the admin
+session is revoked. It opens no route about Home's keys. For those,
+`elastos security` asks for one named command, and Home writes the sentence that
+the owner reads, such as "Set a new Home passphrase without the present one."
+Its grant opens the route of that command alone. One for a passphrase also names
+the passphrase that Home has when the owner says yes, so it sets another one
+once. A page hears of such a request only when it says that it shows this sentence
+(`shows_changes`), and it sends the sentence back when the owner answers
+(`shown`). A page that shows something else, such as one that was open before an
+update, cannot answer.
+A file in the data
 directory is not an approval and cannot deliver a grant. A restart drops a
 request that is still waiting. `Origin: null` cannot register a request or
 claim a grant, including when the caller presents a launch token. The command
@@ -172,15 +189,18 @@ binding, the session, and the person, and that grant names `home`. With no
 proof binding, that route mints nothing and the command uses the device mint,
 which accepts only `home` and `home-cli`. A proofless device token for another
 app is refused. Content open signs its `home-shell` projection only for a
-context that has a proof binding. This closed
-result for a standalone write on behalf of another app is the boundary
-recorded in #1817.
+context that has a proof binding. So a standalone write on behalf of another app
+stays refused.
 
 The Home session cookie is `HttpOnly`, `SameSite=Strict`, and `Secure` on HTTPS.
 Capsule responses use CSP, referrer, content-type, and resource-policy headers
 appropriate to their document or asset role.
 
-Home reads its own facts from `GET /api/apps/home/summary`. Chat summary at
+Home reads its own facts from `GET /api/apps/home/summary`. Its page
+and the terminal name the desktop that they know in `X-ElastOS-Home-Desktop`. A
+page without that header is one of an earlier version that stayed open during an
+update: Home goes on calling the Desktop `home-gui` for it, and says that it can
+be opened, so its windows stay until the person reloads. Chat summary at
 `GET /api/apps/chat-room/summary` requires a signed Chat launch token; a Home
 session cookie does not give access to that route. Marketplace reads the shared
 `/api/capsules/catalog` and `/api/capsules/interfaces` routes with its scoped
@@ -196,7 +216,7 @@ The Home host may:
 - validate child source, origin, target, and launch token before accepting a
   message;
 - retain and hand the non-authoritative browser-profile correlation only to an
-  accepted active `home-gui` ready message;
+  accepted active desktop's ready message;
 - mint target-scoped routes through Runtime using host-held authority;
 - route Runtime events and approved payloads to their registered child frame;
 - show a minimal reload, Desktop, or sign-out recovery surface;
@@ -229,7 +249,7 @@ Common shell messages are:
 
 | Message | Result |
 | --- | --- |
-| `home:shell-ready` | For accepted `home-gui`, Home first sends the profile correlation, then the current Runtime summary. Other shells receive only the summary. |
+| `home:shell-ready` | For the accepted desktop, Home first sends the profile correlation, then the current Runtime summary. Other shells receive only the summary. |
 | `home:shell-context` | Home sends the bounded non-authoritative profile correlation to the accepted active GUI frame. |
 | `home:refresh-summary` | Home refreshes Runtime facts. |
 | `home:launch-target` | Runtime returns a target-scoped launch route. |
@@ -238,12 +258,12 @@ Common shell messages are:
 | `home:close-self` | Home closes the active root shell through Runtime state. |
 
 `home:switch-shell-and-open-target` is the explicit CLI-to-GUI transition for a
-GUI-only target. Home validates the target, persists `home-gui` through the
+GUI-only target. Home validates the target, persists `home-desk` through the
 Runtime shell route, launches the GUI shell, and then asks that shell to open
 the target. A plain `home:open-target` from `home-cli` cannot trigger this
 transition.
 
-New active-shell writes accept only Runtime-approved `home-gui` and `home-cli`
+New active-shell writes accept only Runtime-approved `home-desk` and `home-cli`
 candidates. A manifest declaring `role: shell` does not grant shell authority.
 
 ## App Messages
@@ -258,28 +278,55 @@ viewer, closing the current app, and requesting a fresh passkey proof for an
 approved high-risk operation. Home rejects unknown sources, origins, targets,
 tokens, payload shapes, and operations.
 
-`home:wallet-connector-stop`, with exactly `type`, `requestId`, `connectorId`
-and `connectorToken`, ends the MetaMask or UniSat window's own attempt to
-connect. Home answers the attempt with "Connection cancelled.", unless it is
-saving the address already; then the attempt's own result follows.
 `home:focus-app`, with exactly `type`, `homeToken` and `target`, is accepted
 from Wallet only. It brings the open window of the app that asked back to the
-front and never opens one. The MetaMask window may open
-`wallet-walletconnect`, without a query.
+front and never opens one.
 
-Wallet opens a connection window with `home:open-target`. With the query
+A wallet of this browser (MetaMask and others like it, UniSat) has no window.
+Wallet asks Home for a question, and Home's own page speaks with the wallet
+after the person said yes (`home-wallet-question.js`). When Marketplace leads to
+such a connection, Wallet starts with it: `{ "connect": "wallet-metamask" }`.
+
+The connection for wallets on a phone has a window. Wallet opens it with
+`home:open-target`, and Inbox leads back to it. With the query
 `{ "start": "1" }`, and no other one, the press was "Connect" or "Add address"
 in Wallet. Home then tells the window so once, with
 `home:wallet-connector-event`, exactly `type`, `connectorId`,
 `event: "start"` and `value: null`, and the window begins what its own button
-would begin. The MetaMask window's "Use a wallet on your phone" counts as the
-same press. A window that opens in any other way waits, and one with a waiting
+would begin. A window that opens in any other way waits, and one with a waiting
 request stays with it.
 
 The GUI shell receives only presentation commands such as opening or closing a
 window. It does not receive another capsule's authority token. App-to-app work
 remains a Runtime-gated intent and, for off-box effects, follows the provider and
 Carrier path described in [Capsule Interface Contract](CAPSULE_INTERFACE_CONTRACT.md).
+
+### Apps in a browser tab of their own
+
+Creator, Custody, Player, Reader and Viewer open in a tab of the browser. No
+window of Home holds them, and their pages refuse to stand in a frame
+(`frame-ancestors 'none'`). The list is `APPS` in `gateway_home_tab.rs`; the
+desktop (`shell-system.js`) and Home's page have the same five names.
+
+- `POST /api/apps/home/launch` answers with `destination: "tab"`, no route, and
+  `opening`: a name that nobody can guess. The address of the tab is
+  `/apps/<app>/#opening=<name>` and holds nothing else. Player and Reader open
+  only with a purchase and Viewer only with a file; without one the launch is
+  refused, and the person is told to open it from Library.
+- Runtime keeps in memory what each opening is for: the app, its one item, the
+  person and the session. The tab uses the name where another page has its launch
+  token. It ends with the tab, with the sign-out, and with a restart of Home.
+- The desktop sends `home:open-tab` (`type`, `homeToken`, `target`, `query`) for a
+  press on such an app or on a file for Viewer. Apps ask with what they ask for
+  other apps. Shortly after a press the browser takes the link at once.
+  Otherwise Home shows a sheet with the link, and the person presses it.
+- Home says that the app is open only when the tab has said so. Until then the
+  sheet offers to open it again or to cancel. Trying again retires the first
+  link.
+- A tab asks Home for a passkey step, for the Recovery settings, for a copy, for
+  a web address, for its file in another program, or to show a result
+  (`home-tabs.js`). Home asks the person on its own page, one question at a time,
+  and answers once. A question whose tab has ended is taken away.
 
 ### Questions in the app's own window
 
@@ -326,10 +373,9 @@ panels lies over the desktop. Chat and Inbox call a message read by this.
 
 First-party capsule Clipboard access terminates in the trusted top-level Home
 document. This is one closed browser edge adapter shared by Browser, Wallet,
-MetaMask, UniSat, WalletConnect, Library, and Documents. It is not an ESP
+WalletConnect, Library, and Documents. It is not an ESP
 capability, generic app message, provider RPC, shell method, audit event, or new
-source of Home authority. `home-gui` only projects opaque capsule iframes and
-does not receive `clipboard-read` or `clipboard-write` permission. No opaque
+source of Home authority. The desktop does not receive `clipboard-read` or `clipboard-write` permission. No opaque
 first-party capsule calls `navigator.clipboard` or keeps a direct or fallback
 Clipboard path.
 
@@ -347,7 +393,7 @@ that as `unknown_purpose`, so the app can ask for a Home reload.
 
 The purpose policy is closed. Browser may read or write bounded `text/plain`
 for `browser.text`. Wallet may write addresses and Wallet Recovery Keys.
-MetaMask, UniSat, and WalletConnect may write linked Wallet addresses.
+WalletConnect may write linked Wallet addresses.
 WalletConnect may also write a pairing link, bounded to 2048 UTF-8 bytes, for
 opening a wallet on the same computer. Library
 may write resource URIs and bounded technical identifiers under separate
@@ -425,35 +471,31 @@ is under way. Without an answer they ask again.
 
 ### Injected wallet connector effects (N2)
 
+MetaMask and UniSat are ways to connect inside Wallet and have no package of
+their own. Home's own question speaks with them. `wallet-metamask` and
+`wallet-unisat` stay the names of these connections.
+
 Home owns EIP-6963 discovery for the MetaMask option. On each Connect or Send,
 Home requests fresh announcements, removes conflicting objects, UUIDs and rdns
 values, and bounds the list to 32 distinct entries. Connect uses `io.metamask`
 when present, then the only wallet, then the person's choice from a name-sorted
-list. The list carries Home-issued one-use handles bound to that frame and its
-launch lifetime. The window sends the selected handle with the link action.
+list. The list carries Home-issued one-use handles. Home's question sends the
+selected handle with the link action.
 
-For Send, the window includes the linked address with the approval request ID.
-Before taking the Runtime handoff, Home asks at most eight discovered wallets
+For Send, Home's wallet service includes the linked address with the approval
+request ID. Before taking the Runtime handoff, Home asks at most eight discovered wallets
 for `eth_accounts`, in parallel with a one-second timeout. Home uses a wallet
 that reports the linked address first, preferring MetaMask among matches. If none
-reports it, the request stays pending and the window offers Check again and
-Close window. Home retains the signer check after the handoff. Each selected
+reports it, the request stays pending and Home's question ends. Home retains the
+signer check after the handoff. Each selected
 wallet is checked again before dispatch. UniSat uses its own provider contract.
-Check again for a pending approval sends `check-access` with the linked address.
-Home repeats discovery and the silent probe, then returns `available` without a
-Runtime handoff or wallet display identity. The person selects Send to approve.
 
-The window retains wallet identity only for its current action. A successful
-link or approval returns the selected wallet's name, rdns, address and optional
-data-image icon. The account card shows that name and icon only for the address
-used by that successful action in this window;
-a saved link starts as Your wallet with its address and network and an empty
-mark slot. Announced identity stays inside window content. Home's header, tab
-title and hidden page title remain MetaMask. Each window has a hidden page
-title and its content starts with the status line. Home owns wallet objects;
+A successful link or approval returns the selected wallet's name, rdns, address
+and optional data-image icon. Home owns wallet objects;
 Runtime owns account links and one-use approval authority.
 
-The following v2 rules remain build requirements for their separate protocol.
+The following v2 rules are the earlier draft of a separate protocol for
+connector windows. The windows of MetaMask and UniSat that they name are gone.
 
 #### N2 readiness and authority renewal
 
@@ -608,7 +650,7 @@ uses its own actual operation state as well as Home's fact. No new trusted
 WalletConnect status producer or message is added here. Null preserves Close/
 check/Wallet recovery, but withholds reload advice and the alternative connector;
 it must not say a payment exists or refer to "another payment". This conservative
-unknown policy is for Anders and Irzhy to confirm, not an assertion of activity.
+unknown policy still needs a yes from the maintainer and the security reviewer. It is not an assertion of activity.
 The fact carries no request ID, account, hash or extension identity. Failure
 placeholders are ignored; missing/stale/untrusted safety also means unknown.
 A fresh registration whose selected provider is
@@ -983,8 +1025,7 @@ the person to complete a signature Home would discard. A silent check stays
 silent; repeated checks while busy spend no ID and make no new call. Close/
 check/Wallet controls keep only the authority defined by their own rows.
 Missing or unknown safety permits no reload/alternative, but must not be
-rendered as a known payment. These are behavior constraints, not a second copy
-of design round 10's sentences.
+rendered as a known payment. These constraints apply to each view.
 
 ### Wallet window navigation (N1)
 
@@ -1019,7 +1060,7 @@ after closing an active connector; it does not select Accounts or focus its
 heading. The shell-message table above describes the root-shell use only.
 
 **After this work — N1 review gate.** Runtime/navigation owns Home's
-home-shell-host.js close routing, all home-gui close paths and Wallet's focus
+home-shell-host.js close routing, all close paths of the desktop and Wallet's focus
 receiver. Connector-window lanes own their Close window button. The button
 uses the existing exact own-close form {type:"home:close-self",homeToken};
 it supplies no target, query, request selector or focus selector. Home binds
@@ -1104,8 +1145,7 @@ does not change these navigation rows or their Runtime-derived destinations.
 #### N1 existing-window delivery and refusals
 
 **After this work.** The navigation lane owns `home-shell-host.js`, all
-`capsules/home-gui/browser/**` including `shell-windows.js` and
-`shell-wallet-rail.js`, Wallet and Inbox. It extends the existing Inbox/Wallet
+`capsules/home/browser/gui/**`, Wallet and Inbox. It extends the existing Inbox/Wallet
 selection protocol, rather than inventing a connector-only delivery path.
 Each connector implements these exact target-substituted v1 messages:
 
@@ -1197,8 +1237,8 @@ supply a test bridge.
 | After this work | readHomeWalletConnectorAuthority(frameHandle, loadEpoch) | Returns null for a removed/retired/expired frame or a different load epoch. Otherwise returns exactly connectorId, connectorToken, parentOrigin, expiresAt, authorityKey. Every live-frame Runtime call reads this afresh; a transaction continuation after frame retirement follows N2's retained binding instead. authorityKey is an opaque page-local identity retained only by same-authority renewal; it is not frame-provided proof or wire data. |
 | After this work | postHomeWalletConnectorMessage(frameHandle, loadEpoch, message) | Returns Boolean delivered. Sends only N2 ready/result/state to the bound current WindowProxy using the opaque target origin, after rechecking epoch, source, current authority and retirement. The extension validates current nonce/generation and the closed message before calling it. Failed delivery has no fallback recipient. |
 
-**After this work.** This bridge covers only wallet-metamask, wallet-unisat and
-wallet-walletconnect; the reader returns null for every other target.
+**After this work.** This bridge covers only the connector IDs wallet-metamask,
+wallet-unisat and wallet-walletconnect; the reader returns null for every other target.
 expiresAt is epoch milliseconds. authorityKey is an opaque object compared by
 reference, kept inside Home. frameHandle is one opaque Home-owned object per
 launched connector frame, stable across token renewal, separate from its
@@ -1235,7 +1275,7 @@ a transaction receipt across frame-only retirement.
 showStatus updates text without bringing it into view. A scrolled request can
 complete while the person sees no result.
 
-**After this work.** In all three connector windows, after Review/Send,
+**After this work.** In the WalletConnect window, after Review/Send,
 Stop/Cancel where offered, and every resulting success/decline/failure/unavailable
 state, the current wait with its available way out and then the outcome are
 in view without the person scrolling. This holds after list refresh/reflow and
@@ -1252,7 +1292,7 @@ visible bounding boxes and operable controls after the action and after each
 asynchronous transition, not merely text present somewhere in the DOM.
 walletconnect_request_feedback_in_view is owned by the WalletConnect-window
 lane; extension_request_feedback_in_view is owned by shared view and runs
-both MetaMask/UniSat consumers. Installed evidence uses the exact built assets.
+the MetaMask/UniSat states of that view. Installed evidence uses the exact built assets.
 This rule adds no control or layout design.
 
 #### N1/N2 tests, ownership and review defaults
@@ -1275,7 +1315,7 @@ The first commit of the scripted-extension enabling lane creates this fixture
 file, before the four build lanes start. That lane also owns the recorded
 provider replay used by n2_stale_provider_check_and_reload_guidance; the shared
 view does not own a second packet file. Home extension, Runtime/navigation,
-MetaMask/UniSat windows, WalletConnect window and shared-view tests all import
+WalletConnect window and shared-view tests all import
 this same file (Rust uses include_str plus serde_json). The integrator reviews
 later fixture changes. This first file deliberately encodes draft N1/N2
 messages before the human review; it is not approval to implement them.
@@ -1294,7 +1334,7 @@ guards and use real modules, not extracted source.
 | After this work | Shared-view enabling lane (single accountable owner; all three window lanes contribute real-module cases) | `wallet_windows_state_producers_and_controls`; one joined three-window matrix using the common packets and actual producers |
 
 **After this work.** n2_stale_provider_check_and_reload_guidance uses the
-round-two retained/re-announced disabled MetaMask provider and its unanswered
+retained and re-announced disabled MetaMask provider and its unanswered
 RPC as its dead-provider replay. The scripted extension stalls the silent read
 with a controlled pending promise, not an invented reply or lock diagnosis.
 It proves the two-second failed/unknown/busy result, an independent UniSat
@@ -1325,8 +1365,8 @@ lease and release CI. Pending real-recording cases are listed in
 [Wallet Provider](WALLET_PROVIDER.md#wallet-connection-integration-proof).
 Out of scope: generic RPC, cross-connector discovery, full account disclosure,
 connector reload authority, extension disconnect, new guest authority and
-additional signing methods. Irzhy reviews the existing dual authority boundary,
-the narrowed check and source-app row before code unless Anders waives. A wrapper
+additional signing methods. The security reviewer checks the existing dual authority boundary,
+the narrowed check and source-app row before code unless the maintainer waives. A wrapper
 signal and wider check disclosure remain human review questions; defaults are
 no unavailable producer and first-account/membership only.
 
@@ -1348,14 +1388,14 @@ cancel after the claim has committed does not take a delivered grant back. The
 admin signs out to revoke a grant the terminal already received.
 
 Both shells can sign out. Browser `home-cli` sign-out is a launch-token-bound
-terminal host intent; `home-gui` uses the same host message contract. Neither
+terminal host intent; the Desktop uses the same host message contract. Neither
 shell owns or clears authentication state itself.
 
 ## First-run recovery and Profile sequence
 
 For a new principal, Home presents Recovery Kit first and Profile second.
 Runtime-owned `recovery_readiness` and `profile_readiness` facts decide the
-state. System owns Recovery Kit creation and export; People owns the signed
+state. This Home provides Recovery Kit creation and export. People owns the signed
 Profile. Home only coordinates the visible sequence.
 
 The first Profile must fail closed until Runtime reports that the principal root
@@ -1371,9 +1411,9 @@ authority.
 
 A kit is `ready` only while it covers the current Profile and left this Home
 after every Wallet key in use was made or imported here. Otherwise readiness is
-`setup_required` with the reason `recovery_kit_outdated`, and System names what
+`setup_required` with the reason `recovery_kit_outdated`, and This Home names what
 is missing. Wallet asks for a new kit after each new or imported address. When
-Home cannot read its Wallet keys, readiness is `unavailable` and System says so.
+Home cannot read its Wallet keys, readiness is `unavailable` and This Home says so.
 
 A complete import makes its kit the current one when that kit holds the Profile and
 every Wallet key of this Home. Until every Wallet account of an imported kit is
@@ -1390,12 +1430,12 @@ shell. Home's browser-local active-shell hint may suppress a flash during boot,
 but Runtime state remains authoritative.
 
 If the selected shell fails to launch, Home shows the host-owned recovery
-surface. Recovery can retry, return to `home-gui` through the Runtime shell
+surface. Recovery can retry, return to the Desktop through the Runtime shell
 route, or sign out. It does not mount a hidden desktop as a fallback.
 
 A saved shell that is no longer launchable (for example an old Terminal page
 that an update left behind) is not a launch failure: Runtime drops it from the
-shell candidates and resets the saved choice, and Home switches to `home-gui`
+shell candidates and resets the saved choice, and Home switches to the Desktop
 through the same Runtime shell route, so every later load opens the Desktop.
 
 ## Verification
@@ -1404,8 +1444,7 @@ The minimum machine proof is:
 
 ```bash
 node scripts/home-shell-bridge-smoke.mjs
-node scripts/home-browser-context-smoke.mjs
-scripts/home-browser-context-opaque-frame-smoke.sh
+node scripts/run-node-tests.mjs scripts/home-desk-page.test.mjs
 node scripts/home-clipboard-headless-smoke.mjs
 node scripts/home-clipboard-source-gate.mjs
 node scripts/home-shell-system-switch-smoke.mjs
@@ -1416,28 +1455,9 @@ node --test capsules/home/browser/home-view-frame.test.mjs
 scripts/v3-installed-binary-acceptance.sh --path 19  # an installed Home
 node scripts/wallet-connector-transaction-smoke.mjs
 node scripts/check-product-data.mjs
-node scripts/home-shell-objective-audit.mjs
 (cd elastos && cargo test -p elastos-server test_home_launch -- --nocapture)
 ```
 
 The contract audit `first_party_capsules_have_complete_projection_contract`
-keeps shell-facing catalog facts aligned. Product acceptance additionally uses
-`scripts/home-shell-objective-audit.mjs --require-complete` with hash-bound
-operator evidence.
-
-For a behavior-changing shell review, create a screen-capture-free artifact
-path and validate it before the objective audit:
-
-```bash
-node scripts/home-shell-manual-ux-report.mjs --template
-node scripts/home-shell-manual-ux-report.mjs --notes-template --out /tmp/home-shell-manual-notes.md
-node scripts/home-shell-manual-ux-report.mjs --artifact-entry /tmp/home-shell-manual-notes.md
-node scripts/home-shell-manual-ux-report.mjs --report-from-notes /tmp/home-shell-manual-notes.md --out /tmp/home-shell-manual-ux.json
-node scripts/home-shell-manual-ux-report.mjs --input /tmp/home-shell-manual-ux.json
-node scripts/home-shell-objective-audit.mjs --manual-ux /tmp/home-shell-manual-ux.json --require-complete
-```
-
-The notes-to-report command converts the reviewed notes, requires
-`source.commit` to match the candidate, and records the absence of desktop
-first-paint before Home CLI. Set `redacted=true` only after reviewing the notes
-for secrets.
+keeps shell-facing catalog facts aligned. Product acceptance
+additionally uses the installed walks in `scripts/v3-acceptance`.

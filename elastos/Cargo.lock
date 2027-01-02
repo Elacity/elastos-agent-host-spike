@@ -1512,6 +1512,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e5e8f6c15a24b9a3ee5efec809ccd006d3b30e8b3bb63c39af737c7f87daa1d"
 
 [[package]]
+name = "elastos-abilities"
+version = "3.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "elastos-abilities",
+ "elastos-common",
+ "getrandom 0.2.17",
+ "hex",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "wasmtime",
+ "wat",
+ "wit-component 0.247.0",
+]
+
+[[package]]
 name = "elastos-auth"
 version = "3.0.0"
 dependencies = [
@@ -1533,7 +1552,7 @@ dependencies = [
  "elastos-bundle-identity-windows-handle",
  "elastos-common",
  "rustix",
- "sha2 0.10.9",
+ "sha2 0.11.0",
  "windows-sys 0.61.2",
 ]
 
@@ -1548,7 +1567,28 @@ dependencies = [
 name = "elastos-capsule-os"
 version = "3.0.0"
 dependencies = [
+ "ed25519-dalek",
+ "elastos-common",
  "elastos-frame-rules",
+ "elastos-module-record",
+ "hex",
+ "sha2 0.11.0",
+]
+
+[[package]]
+name = "elastos-commands"
+version = "3.0.0"
+dependencies = [
+ "elastos-common",
+ "hex",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -1572,17 +1612,20 @@ dependencies = [
 name = "elastos-component-worker"
 version = "3.0.0"
 dependencies = [
+ "elastos-abilities",
  "elastos-common",
  "elastos-compute",
  "elastos-runtime",
  "hex",
  "libc",
+ "rayon",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.0",
  "tempfile",
  "tokio",
  "wasmtime",
  "wat",
+ "wit-component 0.247.0",
 ]
 
 [[package]]
@@ -1591,9 +1634,11 @@ version = "3.0.0"
 dependencies = [
  "async-trait",
  "ed25519-dalek",
+ "elastos-capsule-os",
  "elastos-common",
  "elastos-frame-rules",
  "elastos-guest",
+ "elastos-home-desk",
  "elastos-module-record",
  "serde_json",
  "tempfile",
@@ -1624,8 +1669,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "elastos-fixed-host"
+version = "3.0.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "elastos-frame-rules"
 version = "3.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "elastos-direct-line"
+version = "3.0.0"
+dependencies = [
+ "aes-gcm",
+ "base64 0.22.1",
+ "getrandom 0.2.17",
+ "hmac",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
 
 [[package]]
 name = "elastos-guest"
@@ -1635,6 +1705,70 @@ dependencies = [
  "serde",
  "serde_json",
  "wit-bindgen",
+]
+
+[[package]]
+name = "elastos-home-desk"
+version = "3.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "elastos-home-icon"
+version = "3.0.0"
+dependencies = [
+ "ed25519-dalek",
+ "elastos-common",
+ "libc",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "ureq",
+]
+
+[[package]]
+name = "elastos-home-proof"
+version = "3.0.0"
+dependencies = [
+ "bs58",
+ "ed25519-dalek",
+ "getrandom 0.2.17",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
+name = "elastos-household"
+version = "3.0.0"
+dependencies = [
+ "aes-gcm",
+ "anyhow",
+ "argon2",
+ "axum 0.7.9",
+ "ed25519-dalek",
+ "elastos-common",
+ "futures-util",
+ "hex",
+ "hkdf",
+ "libc",
+ "nix 0.31.3",
+ "rand 0.8.7",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "tar",
+ "tempfile",
+ "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -1662,6 +1796,24 @@ dependencies = [
  "tracing",
  "uuid",
  "zeroize",
+]
+
+[[package]]
+name = "elastos-lasting"
+version = "3.0.0"
+dependencies = [
+ "ed25519-dalek",
+ "elastos-bundle-identity",
+ "elastos-common",
+ "elastos-compute",
+ "elastos-frame-rules",
+ "elastos-module-record",
+ "hex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "wasmparser 0.254.2",
+ "wit-parser 0.247.0",
 ]
 
 [[package]]
@@ -1709,6 +1861,69 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "elastos-number"
+version = "3.0.0"
+dependencies = [
+ "ed25519-dalek",
+ "elastos-identity",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
+name = "elastos-pass"
+version = "3.0.0"
+dependencies = [
+ "ed25519-dalek",
+ "elastos-capsule-os",
+ "elastos-common",
+ "serde_json",
+]
+
+[[package]]
+name = "elastos-person-parcel"
+version = "3.0.0"
+dependencies = [
+ "aes-gcm",
+ "anyhow",
+ "base64 0.22.1",
+ "elastos-common",
+ "hex",
+ "hkdf",
+ "libc",
+ "rand 0.8.7",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "zeroize",
+]
+
+[[package]]
+name = "elastos-phone-wallet"
+version = "3.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "bs58",
+ "hex",
+ "ring",
+ "serde",
+ "serde_json",
+ "tungstenite",
+ "x25519-dalek",
+ "zeroize",
+]
+
+[[package]]
+name = "elastos-photo"
+version = "3.0.0"
+dependencies = [
+ "flate2",
 ]
 
 [[package]]
@@ -1848,7 +2063,7 @@ dependencies = [
  "regex-automata",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.0",
  "tar",
  "tempfile",
  "tokio",
@@ -1866,6 +2081,7 @@ dependencies = [
  "anyhow",
  "argon2",
  "async-trait",
+ "aws-lc-rs",
  "axum 0.7.9",
  "axum-server",
  "base64 0.22.1",
@@ -1880,15 +2096,25 @@ dependencies = [
  "dispatch2",
  "dlopen2",
  "ed25519-dalek",
+ "elastos-abilities",
  "elastos-auth",
  "elastos-bundle-identity",
+ "elastos-commands",
  "elastos-common",
  "elastos-compute",
  "elastos-crosvm",
+ "elastos-fixed-host",
+ "elastos-home-desk",
+ "elastos-home-proof",
+ "elastos-household",
  "elastos-identity",
  "elastos-model-contract",
  "elastos-module-record",
  "elastos-namespace",
+ "elastos-number",
+ "elastos-person-parcel",
+ "elastos-phone-wallet",
+ "elastos-photo",
  "elastos-protected-content-contracts",
  "elastos-protected-content-custody",
  "elastos-protected-content-provider-contracts",
@@ -1899,6 +2125,7 @@ dependencies = [
  "elastos-storage",
  "elastos-tls",
  "elastos-wallet-contract",
+ "elastos-webspace",
  "exit-provider",
  "flate2",
  "futures-lite",
@@ -1954,6 +2181,7 @@ dependencies = [
  "wat",
  "webpki-roots 1.0.10",
  "wit-component 0.247.0",
+ "wit-parser 0.247.0",
  "x-wing",
  "x25519-dalek",
  "x509-parser 0.18.1",
@@ -2037,6 +2265,14 @@ dependencies = [
  "serde_json",
  "sha2 0.11.0",
  "zeroize",
+]
+
+[[package]]
+name = "elastos-webspace"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -3002,8 +3238,6 @@ dependencies = [
 [[package]]
 name = "iroh-base"
 version = "1.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "43b72366b16001af3a51574233df88ca6d62da0215807549a769e7de887da803"
 dependencies = [
  "curve25519-dalek",
  "data-encoding",
@@ -4039,6 +4273,7 @@ checksum = "d49e936b501e5c5bf01fda3a9452ff86dc3ea98ad5f283e1455153142d97518c"
 dependencies = [
  "bitflags",
  "objc2",
+ "objc2-core-foundation",
  "objc2-foundation",
 ]
 
@@ -4741,6 +4976,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "rayon"
+version = "1.5.3"
+
+[[package]]
 name = "rcgen"
 version = "0.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5438,16 +5677,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f40ca3c46823713e0d4209592e8d6e826aa57e928f09752619fc696c499637f6"
 dependencies = [
  "lazy_static",
-]
-
-[[package]]
-name = "shell"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "serde",
- "serde_json",
- "ureq",
 ]
 
 [[package]]
@@ -6318,13 +6547,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "02d1a66277ed75f640d608235660df48c8e3c19f3b4edb6a263315626cc3c01d"
 dependencies = [
  "base64 0.22.1",
- "flate2",
  "log",
  "once_cell",
  "rustls",
  "rustls-pki-types",
- "serde",
- "serde_json",
  "url",
  "webpki-roots 0.26.11",
 ]
@@ -6620,6 +6846,7 @@ dependencies = [
  "once_cell",
  "postcard",
  "pulley-interpreter",
+ "rayon",
  "rustix",
  "semver",
  "serde",

@@ -22,19 +22,29 @@ pub struct DevOptions {
 pub fn run_sign(folder: PathBuf, out: Option<PathBuf>, json: bool) -> anyhow::Result<()> {
     require_built(&folder)?;
     let data_dir = publisher_key::publisher_key_data_dir()?;
+    crate::security_cmd::ask_for_signing_keys_here();
     let signed = publisher_key::sign_bundle(&data_dir, &folder, out.as_deref())?;
     if signed.record_inside {
-        eprintln!("{}", publisher_key::RECORD_INSIDE_LINE);
+        eprintln!(
+            "{}",
+            elastos_server::words::again(publisher_key::RECORD_INSIDE_LINE)
+        );
     }
     if json {
         println!("{}", publisher_key::sign_bundle_json(&signed)?);
         return Ok(());
     }
-    println!("Signed your app with your own key.");
-    println!("  bundle_cid:     {}", signed.cid);
-    println!("  signer_did:     {}", signed.signer_did);
-    println!("  fingerprint:    {}", signed.fingerprint);
-    println!("  signature_file: {}", signed.signature_file.display());
+    tell!("cli.signed_your_app_with_your_own_key");
+    tell!("cli.bundle_cid_cid", cid = signed.cid);
+    tell!("cli.signer_did_signer_did", signer_did = signed.signer_did);
+    tell!(
+        "cli.fingerprint_fingerprint",
+        fingerprint = signed.fingerprint
+    );
+    tell!(
+        "cli.signature_file_signature_file",
+        signature_file = signed.signature_file.display()
+    );
     Ok(())
 }
 
@@ -63,7 +73,7 @@ pub async fn run_dev(options: DevOptions) -> anyhow::Result<()> {
     let ended = host.shutdown().await;
     shown?;
     ended?;
-    eprintln!("Preview stopped.");
+    tell_error!("cli.preview_stopped");
     Ok(())
 }
 
@@ -93,28 +103,31 @@ async fn show(
         }
         println!("{line}");
     } else {
-        println!(
-            "'{}' is running in a preview, on this computer only.",
-            text("app_name")
+        tell!(
+            "cli.text_is_running_in_a_preview_on_this_computer",
+            text = text("app_name")
         );
         println!();
-        println!("  Open:        {}", host.url);
-        println!("  App:         {}", text("bundle_cid"));
-        println!("  Signed by:   {}", text("signer_did"));
-        println!("  Page loader: {} (verified)", text("loader_sha256"));
+        tell!("cli.open_url", url = host.url);
+        tell!("cli.app_text", text = text("bundle_cid"));
+        tell!("cli.signed_by_text", text = text("signer_did"));
+        tell!(
+            "cli.page_loader_text_verified",
+            text = text("loader_sha256")
+        );
         println!();
-        println!("Press Ctrl-C to stop.");
+        tell!("cli.press_ctrl_c_to_stop");
     }
     std::io::stdout().flush()?;
     if !ready {
-        eprintln!("The app has not shown a screen yet. The preview keeps waiting for it.");
+        tell_error!("cli.the_app_has_not_shown_a_screen_yet_the");
     }
     if !no_open {
         crate::open_browser(&host.url);
     }
     tokio::select! {
         () = &mut stop => return Ok(()),
-        why = host.ended() => eprintln!("{why}\nThe page shows this too. Press Ctrl-C to stop."),
+        why = host.ended() => tell_error!("cli.why_the_page_shows_this_too_press_ctrl_c_to", why = why),
     }
     stop.await;
     Ok(())
@@ -123,8 +136,8 @@ async fn show(
 fn require_built(folder: &Path) -> anyhow::Result<()> {
     anyhow::ensure!(
         folder.is_dir(),
-        "There is no built app at '{}'. Go to your app's folder and run `elastos capsule build` first.",
-        folder.display()
+        say!("cli.there_is_no_built_app_at_folder_go_to_your"),
+        folder = folder.display()
     );
     Ok(())
 }
@@ -138,17 +151,17 @@ fn with_next_step(error: anyhow::Error) -> anyhow::Error {
             if matches!(field.as_str(), "capabilities" | "permissions") =>
         {
             return anyhow::anyhow!(
-                "{error}\nA signed app cannot have `{field}`. In capsule.json, name what your app may \
-                 ask for in `asks`, for example:\n  \
+                "{error}\n{}\n  \
                  \"asks\": [{{\"resource\": \"localhost://Users/self/.AppData/<name>/*\", \"actions\": [\"read\", \"write\"]}}]\n\
-                 docs/CAPSULE_AUTHORING.md says more. Then, in your app's folder, run:\n  \
-                 elastos capsule build --replace\n  elastos capsule sign\n  elastos capsule dev"
+                 {}\n  elastos capsule build --replace\n  elastos capsule sign\n  elastos capsule dev",
+                format_args!(say!("cli.a_signed_app_cannot_have_field_in_capsule"), field = field),
+                say!("cli.more_is_in_docs_capsule_authoring_md_then_in"),
             );
         }
         Some(_) => {}
     }
     anyhow::anyhow!(
-        "{error}\nThe preview shows only an app that you built and signed. In your app's folder, run:\n  \
-         elastos capsule build --replace\n  elastos capsule sign\n  elastos capsule dev"
+        say!("cli.error_the_preview_shows_only_an_app_that_you"),
+        error = error
     )
 }

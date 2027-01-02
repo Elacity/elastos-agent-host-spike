@@ -5,10 +5,15 @@
 //! sign-in back, by removing the session or its passkey, says that it should
 //! not have been there. What it opened ends then, unless another window of the
 //! person opened the same app too.
+//!
+//! Closing the browser says nothing to Home, so the apps go on. They wait for
+//! the person, whose phone may only sleep. But a Home runs a limited number of
+//! apps, and when one more is opened the one that nobody has looked at for the
+//! longest makes room, see `Runtime::make_room`.
 
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::auth::reads::{sign_ins, SignIn};
 
@@ -19,7 +24,7 @@ pub(crate) const TAKEN_BACK: &str = "the sign-in that opened it was removed";
 /// error, or that it was opened again, as from another window.
 pub(crate) fn why_it_ended(info: &crate::runtime::RunningCapsuleInfo) -> Option<String> {
     let replaced = info.ended_at.is_some() && info.cause.as_deref() == Some("stopped: replaced");
-    let again = || "Home runs this app once. It was opened again, so it ended here.".into();
+    let again = || say!("server.home_runs_this_app_once_it_was_opened_again").into();
     info.error_for_its_person().or_else(|| replaced.then(again))
 }
 
@@ -27,7 +32,17 @@ pub(crate) struct Openers {
     auth: PathBuf,
     person: String,
     windows: Mutex<Vec<Window>>,
+    /// When a page last asked for what the app shows. None: no page ever did.
+    looked: Mutex<Option<Instant>>,
 }
+
+/// How long nobody has looked at an app that makes room for another one of the
+/// same person. A page asks at least every 25 seconds, and once a minute when
+/// the browser holds it back.
+const LEFT_ALONE: Duration = Duration::from_secs(2 * 60);
+/// The same, when somebody else opens the other app.
+const LEFT_BY_ANOTHER: Duration = Duration::from_secs(60 * 60);
+pub(crate) const MADE_ROOM: &str = "nobody looked at it, and another app needed its place";
 
 struct Window {
     /// The session and the grant.
@@ -39,15 +54,33 @@ struct Window {
 }
 
 impl Openers {
+    /// A test app opened without a sign-in only needs a last look.
+    #[cfg(all(test, unix, not(elastos_unsupported_os_check)))]
+    pub(crate) fn for_test(person: String) -> Self {
+        Self {
+            auth: PathBuf::new(),
+            person,
+            windows: Mutex::default(),
+            looked: Mutex::default(),
+        }
+    }
+
     pub(crate) fn new(auth: PathBuf, person: String, sign_in: (String, String)) -> Self {
+        let openers = Self::of(auth, person, sign_in);
+        #[cfg(test)]
+        openers.know_the_sign_in();
+        openers
+    }
+
+    /// Without a look at the sign-in: for a test that is about who looks.
+    pub(crate) fn of(auth: PathBuf, person: String, sign_in: (String, String)) -> Self {
         let openers = Self {
             auth,
             person,
             windows: Mutex::default(),
+            looked: Mutex::default(),
         };
         openers.join(sign_in);
-        #[cfg(test)]
-        openers.know_the_sign_in();
         openers
     }
 
@@ -77,6 +110,33 @@ impl Openers {
                 left: false,
             });
         }
+    }
+
+    /// A page of the person asks for what the app shows.
+    pub(crate) fn look_now(&self) {
+        self.looked_at(Instant::now());
+    }
+
+    pub(crate) fn looked_at(&self, at: Instant) {
+        *self
+            .looked
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(at);
+    }
+
+    /// Since when nobody looks, if that is long enough for the app to make room
+    /// for one that `person` opens. An app that no page ever showed may work
+    /// for somebody all the same.
+    pub(crate) fn makes_room(&self, person: &str, now: Instant) -> Option<Instant> {
+        let looked = (*self
+            .looked
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()))?;
+        let fair = match self.person == person {
+            true => LEFT_ALONE,
+            false => LEFT_BY_ANOTHER,
+        };
+        (now.saturating_duration_since(looked) >= fair).then_some(looked)
     }
 
     fn windows(&self) -> std::sync::MutexGuard<'_, Vec<Window>> {

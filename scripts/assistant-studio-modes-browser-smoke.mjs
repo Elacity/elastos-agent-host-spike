@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { pageFolder } from "./lib/app-page-folder.mjs";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { once } from "node:events";
@@ -7,6 +8,7 @@ import { extname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "./system-uiux-fixture.mjs";
 import { productSmokeLaunchOptions } from "./product-smoke-browser.mjs";
+import { savedDocument } from "./lib/assistant-workspace-save.mjs";
 
 // Studio is a mode control only while the Runtime advertises an image or video
 // offer. The real Assistant capsule runs against fixture Runtime responses to
@@ -41,7 +43,11 @@ const unsettledStudioRun = () => ({
 // through release()); `runs` maps a run id to open (no events yet) or complete.
 const fixture = { stored: null, offers: "text", held: [], runs: {}, calls: [] };
 const errors = [], pageErrors = [];
-function reset({ document, offers, runs = {} }) {
+let page = null;
+/** The page of the step before goes first: its next look would ask for a run that this step does not have. */
+async function reset({ document, offers, runs = {} }) {
+  await page?.close();
+  page = null;
   fixture.stored = { schema, revision: 1, document: structuredClone(document) };
   fixture.offers = offers; fixture.held = []; fixture.runs = runs; fixture.calls = [];
 }
@@ -83,7 +89,7 @@ const server = createServer(async (req, res) => {
         if (req.method === "GET") { json(fixture.stored); return; }
         assert.equal(req.method, "PUT");
         if (input.if_revision !== fixture.stored.revision) { json({ error: "workspace revision conflict" }, 409); return; }
-        fixture.stored = { schema, revision: fixture.stored.revision + 1, document: structuredClone(input.document) };
+        fixture.stored = { schema, revision: fixture.stored.revision + 1, document: structuredClone(savedDocument(input, fixture.stored.document)) };
         json(fixture.stored); return;
       }
       if (url.pathname === "/api/provider/model/offers_list") {
@@ -109,7 +115,7 @@ const server = createServer(async (req, res) => {
     if (url.pathname === "/favicon.ico") { res.writeHead(204); res.end(); return; }
     const match = url.pathname.match(/^\/apps\/(assistant|home)\/(.*)$/);
     assert.ok(match, `Unexpected asset: ${url.pathname}`);
-    const base = resolve(root, "capsules", match[1], "browser");
+    const base = resolve(root, pageFolder(match[1]));
     const path = resolve(base, match[2] || "index.html");
     assert.ok(path.startsWith(`${base}/`));
     const bytes = await readFile(path);
@@ -130,12 +136,12 @@ async function until(predicate, label) {
 const settle = () => new Promise(resolve => setTimeout(resolve, 600));
 const called = path => fixture.calls.some(call => call.path.endsWith(path));
 
-let browser, page, stage = "launch";
+let browser, stage = "launch";
 try {
   server.listen(0, "127.0.0.1"); await once(server, "listening");
   browser = await chromium.launch({ ...productSmokeLaunchOptions(), headless: true });
   const open = async () => {
-    if (page) await page.close();
+    await page?.close();
     page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
     page.on("pageerror", error => pageErrors.push(`${stage}: ${error}`));
     await page.goto(`http://127.0.0.1:${server.address().port}/`);
@@ -161,7 +167,7 @@ try {
   };
 
   stage = "saved Studio reopens once its offer arrives";
-  reset({ document: workspace([studioRoom(), plainChat()], "studio-room", "studio"), offers: "hold" });
+  await reset({ document: workspace([studioRoom(), plainChat()], "studio-room", "studio"), offers: "hold" });
   let ui = await open();
   await until(() => fixture.held.length > 0, "boot offers read held");
   assert.equal(await ui.mode(), "chat", "no offer confirmed yet: chat opens");
@@ -178,7 +184,7 @@ try {
   assert.equal(await ui.studioRow.isVisible(), true, "Studio stays offered after leaving it");
 
   stage = "chat selected before the offers response keeps that chat";
-  reset({ document: workspace([studioRoom(), plainChat()], "studio-room", "studio"), offers: "hold" });
+  await reset({ document: workspace([studioRoom(), plainChat()], "studio-room", "studio"), offers: "hold" });
   ui = await open();
   await until(() => fixture.held.length > 0, "boot offers read held");
   await ui.chooseSession("Plain chat");
@@ -188,7 +194,7 @@ try {
   await expectChatKept(ui, "plain-chat");
 
   stage = "typing before the offers response keeps the composer";
-  reset({ document: workspace([studioRoom(), plainChat()], "studio-room", "studio"), offers: "hold" });
+  await reset({ document: workspace([studioRoom(), plainChat()], "studio-room", "studio"), offers: "hold" });
   ui = await open();
   await until(() => fixture.held.length > 0, "boot offers read held");
   await ui.composer.fill("Started writing in chat");
@@ -201,7 +207,7 @@ try {
   const streaming = studioRoom();
   streaming.messages = [{ id: "message-0", role: "user", text: "Keep going" }];
   streaming.lastTurn = { turnId: "turn-open", providerRunId: "run-open", createRequestId: "request-open", state: "streaming", startedAt: Date.now() - 1000 };
-  reset({ document: workspace([streaming, plainChat()], "studio-room", "studio"), offers: "hold", runs: { "run-open": "open" } });
+  await reset({ document: workspace([streaming, plainChat()], "studio-room", "studio"), offers: "hold", runs: { "run-open": "open" } });
   ui = await open();
   await until(() => fixture.held.length > 0 && called("/runs_get") && called("/runs_events"), "turn resumed and offers read held");
   release("image");
@@ -213,7 +219,7 @@ try {
   assert.equal(pageErrors.length, 0, pageErrors.join("\n"));
 
   stage = "a failed offers read recovers through Refresh models";
-  reset({ document: workspace([plainChat()], "plain-chat", "chat"), offers: "fail" });
+  await reset({ document: workspace([plainChat()], "plain-chat", "chat"), offers: "fail" });
   ui = await open();
   await until(() => called("/offers_list"), "boot offers read failed");
   await settle();
@@ -230,7 +236,7 @@ try {
   stage = "a restored active Studio run keeps its way back to Chat";
   const running = studioRoom();
   running.studio.activeRun = unsettledStudioRun();
-  reset({ document: workspace([running, plainChat()], "studio-room", "studio"), offers: "text", runs: { "studio-run-open": "open" } });
+  await reset({ document: workspace([running, plainChat()], "studio-room", "studio"), offers: "text", runs: { "studio-run-open": "open" } });
   ui = await open();
   await until(() => ui.mode().then(mode => mode === "studio"), "restored Studio run reopens Studio");
   await until(() => called("/offers_list") && called("/runs_events"), "offers read and run poll");

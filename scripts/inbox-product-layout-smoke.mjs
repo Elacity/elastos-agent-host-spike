@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { PHONE_VIEWPORT, setPhoneFormFactor } from "./lib/phone-drawer-assert.mjs";
 
 const repoRoot = resolve(fileURLToPath(new URL("../", import.meta.url)));
-const browserRoot = join(repoRoot, "capsules/inbox/browser");
+const browserRoot = join(repoRoot, "scripts/fixtures/former-pages/inbox/browser");
 const { chromium } = requireProductSmokePlaywright();
 
 function assert(condition, message, details = undefined) {

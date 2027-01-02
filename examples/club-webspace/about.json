@@ -1,0 +1,41 @@
+{
+  "schema": "elastos.webspace/v1",
+  "name": "readers.club",
+  "title": "Readers' Club",
+  "about": "A shelf to share, a talk about books, and a list of who has which book.",
+  "places": [
+    {
+      "name": "shelf",
+      "kind": "folder",
+      "title": "Shared shelf",
+      "rules": "Texts, pictures and PDF files of up to 2 MB. Each member may have 20 things here."
+    },
+    {
+      "name": "talk",
+      "kind": "channel",
+      "title": "Talk",
+      "rules": "About books. A message has up to 2000 letters."
+    },
+    {
+      "name": "lent",
+      "kind": "table",
+      "title": "Lent books",
+      "rules": "Each member may have three books at a time. Take your line out when the book is back.",
+      "columns": [
+        { "name": "book", "kind": "text" },
+        { "name": "from", "kind": "text" },
+        { "name": "days", "kind": "number", "optional": true }
+      ]
+    },
+    {
+      "name": "circle",
+      "kind": "group",
+      "title": "Reading circle",
+      "rules": "Only for those who read along this month.",
+      "places": [
+        { "name": "notes", "kind": "folder", "title": "Notes" },
+        { "name": "talk", "kind": "channel", "title": "Circle talk" }
+      ]
+    }
+  ]
+}

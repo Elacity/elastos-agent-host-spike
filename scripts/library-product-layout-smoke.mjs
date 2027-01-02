@@ -13,7 +13,7 @@ const SEARCH_SETTLE_MS = 250;
 
 const { chromium } = requireProductSmokePlaywright();
 
-const capsuleRoot = path.resolve("capsules/library/browser");
+const capsuleRoot = path.resolve("scripts/fixtures/former-pages/library/browser");
 const homeClipboardClientPath = path.resolve("capsules/home/browser/home-clipboard-client.js");
 const homeNavigationClientPath = path.resolve("capsules/home/browser/home-navigation-client.js");
 const homeClipboardProtocolPath = path.resolve("capsules/home/browser/home-clipboard-protocol.js");
@@ -196,6 +196,11 @@ function createAppServer() {
       return;
     }
 
+    if (url.pathname === "/apps/home/words-client.js") {
+      res.writeHead(200, { "content-type": "text/javascript; charset=utf-8" });
+      createReadStream("capsules/home/browser/words-client.js").pipe(res);
+      return;
+    }
     if (url.pathname === "/apps/home/home-navigation-client.js") {
       res.writeHead(200, { "content-type": "text/javascript; charset=utf-8" });
       createReadStream(homeNavigationClientPath).pipe(res);

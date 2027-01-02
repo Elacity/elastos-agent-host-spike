@@ -48,6 +48,18 @@ use crate::collaboration_protocol::validate_id;
 use crate::crypto::decode_did_key;
 use crate::host_lock::FileLock;
 
+mod blocked;
+pub(crate) use blocked::{
+    export_blocked_people_for_recovery, recovered_blocked_people_bytes,
+    restore_blocked_people_for_recovery, BlockRefusal,
+};
+mod identity_keys;
+mod loaded;
+mod saving;
+pub(crate) use identity_keys::*;
+use loaded::*;
+pub(crate) use loaded::{profile_order, CollaborationContactReadSnapshot};
+
 const CONTACT_STORE_SCHEMA: &str = "elastos.people.contact-store/v1";
 /// Removed relationships stay visible and keep their retained head, so they
 /// share the head budget: accepted plus removed together stay within
@@ -90,7 +102,8 @@ const MAX_WAITING_INCOMING_PROFILE_REQUESTS: usize = 32;
 /// After this Profile declines someone, their new requests are dropped for
 /// this long, counted from the signed decision.
 pub(crate) const PROFILE_CONTACT_DECLINE_COOL_DOWN_SECS: u64 = 7 * 24 * 60 * 60;
-pub(crate) const PROFILE_CONTACT_MAILBOX_FULL: &str = "Contact request mailbox is full";
+pub(crate) const PROFILE_CONTACT_MAILBOX_FULL: &str =
+    say!("server.contact_request_mailbox_is_full");
 
 pub(crate) struct CollaborationContactStore {
     data_root: PathBuf,
@@ -123,7 +136,11 @@ impl CollaborationAcceptedContact {
     ) -> &'a [crate::collaboration_profile_authority::SignedCollaborationProfileDocument] {
         let order = |position: usize| {
             let document = chain[position].payload();
-            (document.updated_at, document.revision)
+            (
+                document.identity_renewals.len() + 1,
+                document.updated_at,
+                document.revision,
+            )
         };
         // Home keeps only the latest revisions. When it no longer keeps the
         // accepted one, all that came after it is still for this contact.
@@ -186,7 +203,11 @@ impl CollaborationContactStore {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CollaborationContactStoreSnapshot {
     contacts: Vec<CollaborationAcceptedContact>,
+    on_hold: Vec<CollaborationAcceptedContact>,
     removed: Vec<CollaborationRemovedContact>,
+    /// The contacts behind a block. They stand in `removed` too, for whoever asks
+    /// who is a contact now.
+    withheld: Vec<CollaborationAcceptedContact>,
 }
 
 /// An ended relationship, kept visible on both sides. The retained Profile
@@ -313,6 +334,10 @@ pub(crate) enum CollaborationContactRelationship {
     Contact {
         conversation_id: String,
     },
+    /// A contact whose new key waits for a proof.
+    OnHold {
+        conversation_id: String,
+    },
     /// They asked; the decision belongs in Inbox under this hash.
     PendingFromThem {
         request_hash: String,
@@ -325,6 +350,8 @@ pub(crate) enum CollaborationContactRelationship {
     },
     /// The latest decision between the pair was Declined.
     Declined,
+    /// This Profile blocked them, whatever else there is between the two.
+    Blocked,
 }
 
 impl CollaborationContactRelationship {
@@ -334,11 +361,13 @@ impl CollaborationContactRelationship {
             Self::None => "none",
             Self::OwnProfile => "you",
             Self::Contact { .. } => "contact",
+            Self::OnHold { .. } => "on_hold",
             Self::PendingFromThem { .. } => "pending",
             Self::Requested => "requested",
             Self::Removed { by_local: true } => "removed",
             Self::Removed { by_local: false } => "removed_you",
             Self::Declined => "declined",
+            Self::Blocked => "blocked",
         }
     }
 }
@@ -348,8 +377,18 @@ impl CollaborationContactStoreSnapshot {
         &self.contacts
     }
 
+    /// Contacts whose new key waits for a proof (see `identity_keys`). They are
+    /// not among `contacts`, so nothing is sent to them or taken from them.
+    pub(crate) fn on_hold(&self) -> &[CollaborationAcceptedContact] {
+        &self.on_hold
+    }
+
     pub(crate) fn removed(&self) -> &[CollaborationRemovedContact] {
         &self.removed
+    }
+
+    pub(crate) fn withheld(&self) -> &[CollaborationAcceptedContact] {
+        &self.withheld
     }
 }
 
@@ -403,6 +442,8 @@ impl PendingIncomingContactRequest {
 pub(crate) enum ContactStoreWrite {
     Recorded,
     Replayed,
+    /// A contact showed a new key without a proof and waits now.
+    OnHold,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -486,101 +527,6 @@ struct StoredProfileDecision {
     recipient_profile: String,
 }
 
-struct LoadedState {
-    /// The v1 file, verified by exactly the v1 rules.
-    state: ContactStoreState,
-    /// The sibling file for chains addressed by Profile DID.
-    profile_state: ProfileContactStoreState,
-    advertisements: HashMap<String, VerifiedCollaborationDiscoveryAdvertisement>,
-    requests: HashMap<String, VerifiedCollaborationContactRequest>,
-    decisions: HashMap<String, VerifiedCollaborationContactDecisionReceipt>,
-    profile_requests: HashMap<String, VerifiedCollaborationProfileContactRequest>,
-    /// Receipt and deciding Profile per request hash addressed by DID.
-    profile_decisions: HashMap<
-        String,
-        (
-            VerifiedCollaborationContactDecisionReceipt,
-            VerifiedCollaborationProfileDocument,
-        ),
-    >,
-    revoked_request_hashes: HashSet<String>,
-    /// Verified head per accepted Profile DID, with the device that delivered
-    /// it and is therefore the contact's current delivery endpoint. Both
-    /// files together.
-    accepted_profile_heads: HashMap<String, (VerifiedCollaborationProfileDocument, String)>,
-    /// Verified removed relationship per remote Profile DID, both files.
-    removed_contacts: HashMap<String, LoadedRemovedContact>,
-}
-
-#[derive(Clone)]
-struct LoadedRemovedContact {
-    revocation: VerifiedCollaborationContactRevocation,
-    removed_by_local: bool,
-    revocation_settled: bool,
-}
-
-/// The files a load changed to record each person once, not yet written.
-#[derive(Clone, Copy, Default)]
-struct SettledFiles {
-    v1: bool,
-    sibling: bool,
-}
-
-impl SettledFiles {
-    fn any(self) -> bool {
-        self.v1 || self.sibling
-    }
-}
-
-/// One accepted request and its receipt, from either file. The recipient
-/// Profile is the advertisement's for a Discovery chain and the Profile
-/// delivered with the decision for a chain addressed by DID.
-#[derive(Clone)]
-struct AcceptedChain {
-    request_hash: String,
-    network_id: String,
-    requester: VerifiedCollaborationProfileDocument,
-    recipient: VerifiedCollaborationProfileDocument,
-    decided_at: u64,
-    /// The chain is in the v1 file.
-    v1: bool,
-}
-
-#[derive(Clone)]
-struct RemotePresentation {
-    remote_profile_did: String,
-    remote_presence_device_did: String,
-    display_name: String,
-    handle: Option<String>,
-    profile_order: ProfileOrder,
-    decided_at: u64,
-    request_hash: String,
-}
-
-impl RemotePresentation {
-    /// Which of one person's accepted Profiles stands: the newest, then the
-    /// one accepted last.
-    fn order(&self) -> (ProfileOrder, u64, &str) {
-        (self.profile_order, self.decided_at, &self.request_hash)
-    }
-}
-
-/// What makes one signed Profile newer than another of the same person: the
-/// later signed update, then the revision. The revision alone does not tell,
-/// because a Recovery Kit goes on from the revision it was saved with.
-type ProfileOrder = (u64, u64);
-
-fn profile_order(profile: &VerifiedCollaborationProfileDocument) -> ProfileOrder {
-    let document = profile.document();
-    (document.updated_at, document.revision)
-}
-
-/// One freshly verified protected read for a single presentation response.
-/// It borrows its exact scoped store and supplies no mutation or send authority.
-pub(crate) struct CollaborationContactReadSnapshot<'a> {
-    store: &'a CollaborationContactStore,
-    loaded: Option<LoadedState>,
-}
 impl CollaborationContactReadSnapshot<'_> {
     pub(crate) fn store(&self) -> &CollaborationContactStore {
         self.store
@@ -589,12 +535,25 @@ impl CollaborationContactReadSnapshot<'_> {
         let Some(loaded) = self.loaded.as_ref() else {
             return Ok(CollaborationContactStoreSnapshot {
                 contacts: Vec::new(),
+                on_hold: Vec::new(),
                 removed: Vec::new(),
+                withheld: Vec::new(),
             });
         };
+        let accepted = derive_accepted(loaded, &self.store.local_profile_did)?;
+        let mut removed = derive_removed_contacts(loaded, &self.store.local_profile_did)?;
+        // Blocked outweighs on hold: nobody is asked to confirm a key of somebody blocked.
+        let (accepted, withheld) = self.withhold_blocked(accepted, &mut removed);
+        let (on_hold, contacts) = accepted.into_iter().partition(|contact| {
+            loaded
+                .identity_keys
+                .is_on_hold(contact.remote_profile_did())
+        });
         Ok(CollaborationContactStoreSnapshot {
-            contacts: derive_contacts(loaded, &self.store.local_profile_did)?,
-            removed: derive_removed_contacts(loaded, &self.store.local_profile_did)?,
+            contacts,
+            on_hold,
+            removed,
+            withheld,
         })
     }
 
@@ -712,6 +671,7 @@ impl CollaborationContactReadSnapshot<'_> {
         if let Some(contact) = snapshot
             .contacts()
             .iter()
+            .chain(snapshot.on_hold())
             .find(|contact| contact.remote_profile_did() == remote_profile_did)
         {
             return Ok(Some(contact.remote_display_name().to_string()));
@@ -815,7 +775,8 @@ impl CollaborationContactReadSnapshot<'_> {
     }
 
     /// Every Profile DID this Home has a relationship with, keyed by DID,
-    /// with the precedence documented on `CollaborationContactRelationship`.
+    /// with the precedence documented on `CollaborationContactRelationship`,
+    /// and `Blocked` before all of them.
     pub(crate) fn relationships(
         &self,
         now: u64,
@@ -857,6 +818,20 @@ impl CollaborationContactReadSnapshot<'_> {
                 CollaborationContactRelationship::Contact {
                     conversation_id: contact.conversation_id().to_string(),
                 },
+            );
+        }
+        for contact in snapshot.on_hold() {
+            relationships.insert(
+                contact.remote_profile_did().to_string(),
+                CollaborationContactRelationship::OnHold {
+                    conversation_id: contact.conversation_id().to_string(),
+                },
+            );
+        }
+        for person in self.blocked_people() {
+            relationships.insert(
+                person.profile_did.clone(),
+                CollaborationContactRelationship::Blocked,
             );
         }
         Ok(relationships)
@@ -957,7 +932,10 @@ impl CollaborationContactReadSnapshot<'_> {
         let Some(loaded) = self.loaded.as_ref() else {
             return Ok(Vec::new());
         };
-        derive_pending_incoming_requests(loaded, &self.store.local_profile_did, now)
+        let mut pending =
+            derive_pending_incoming_requests(loaded, &self.store.local_profile_did, now)?;
+        pending.retain(|request| !self.is_blocked(&request.requester_profile_did));
+        Ok(pending)
     }
 }
 impl CollaborationContactStore {
@@ -967,6 +945,7 @@ impl CollaborationContactStore {
         Ok(CollaborationContactReadSnapshot {
             store: self,
             loaded: self.load_state()?,
+            blocked: self.blocked()?,
         })
     }
     pub(crate) fn new(
@@ -1003,6 +982,18 @@ impl CollaborationContactStore {
         self.read_only_snapshot()?.snapshot()
     }
 
+    #[cfg(unix)]
+    pub(crate) fn contact_removed_at(
+        &self,
+        remote_profile_did: &str,
+    ) -> anyhow::Result<Option<u64>> {
+        Ok(self
+            .load_state()?
+            .as_ref()
+            .and_then(|loaded| loaded.removed_contacts.get(remote_profile_did))
+            .map(|entry| entry.revocation.removed_at()))
+    }
+
     pub(crate) fn accepted_profile(
         &self,
         profile_did: &str,
@@ -1013,6 +1004,7 @@ impl CollaborationContactStore {
         if !derive_contacts(&loaded, &self.local_profile_did)?
             .iter()
             .any(|contact| contact.remote_profile_did() == profile_did)
+            || self.is_blocked(profile_did)?
         {
             return Ok(None);
         }
@@ -1199,7 +1191,9 @@ impl CollaborationContactStore {
             .advertisements
             .get(request.advertisement_envelope_sha256())
             .ok_or_else(|| anyhow::anyhow!("bound discovery advertisement is missing"))?;
-        if advertisement.profile_did() != self.local_profile_did {
+        if advertisement.profile_did() != self.local_profile_did
+            || self.is_blocked(request.requester_profile_did())?
+        {
             return Ok(None);
         }
         if message.created_at
@@ -1297,6 +1291,7 @@ impl CollaborationContactStore {
         let Some(loaded) = self.load_state()? else {
             return Ok(Vec::new());
         };
+        let blocked = self.blocked()?;
         let mut resendable = loaded
             .requests
             .values()
@@ -1320,6 +1315,7 @@ impl CollaborationContactStore {
                         .get(request.advertisement_envelope_sha256())
                         .is_some_and(|advertisement| {
                             advertisement.message().envelope().payload.expires_at > now
+                                && !blocked.contains_key(advertisement.profile_did())
                         })
             })
             .collect::<Vec<_>>();
@@ -1353,12 +1349,16 @@ impl CollaborationContactStore {
         let Some(loaded) = self.load_state()? else {
             return Ok(Vec::new());
         };
+        let blocked = self.blocked()?;
         let mut resendable = loaded
             .decisions
             .iter()
             .filter_map(|(request_hash, decision)| {
                 let request = loaded.requests.get(request_hash)?;
                 let request_payload = &request.message().envelope().payload;
+                if blocked.contains_key(&request_payload.sender_profile_did) {
+                    return None;
+                }
                 let decision_payload = &decision.envelope().payload;
                 if loaded.revoked_request_hashes.contains(request_hash) {
                     return None;
@@ -1470,6 +1470,7 @@ impl CollaborationContactStore {
             anyhow::bail!("outgoing contact request sender profile does not match this profile");
         }
         self.with_mutation(now, |loaded| {
+            require_identity_key(&self.data_root, loaded, advertisement.profile())?;
             let _inserted_advertisement = persist_advertisement_if_missing(
                 loaded,
                 remote_advertisement_bytes,
@@ -1482,6 +1483,9 @@ impl CollaborationContactStore {
                 return Ok((ContactStoreWrite::Replayed, false));
             }
             let inserted_request = persist_request_if_missing(loaded, request_bytes, &request)?;
+            if inserted_request && request_is_over(loaded, &request.message().envelope().payload) {
+                anyhow::bail!("outgoing contact request predates the removal");
+            }
             Ok((
                 if inserted_request {
                     ContactStoreWrite::Recorded
@@ -1520,16 +1524,15 @@ impl CollaborationContactStore {
             if loaded
                 .revoked_request_hashes
                 .contains(request.message().envelope_sha256())
-                || ended_by_removal(
-                    &loaded.removed_contacts,
-                    &request.message().envelope().payload,
-                )
+                || request_is_over(loaded, &request.message().envelope().payload)
+                || self.is_blocked(request.requester_profile_did())?
             {
                 return Ok((ContactStoreWrite::Replayed, false));
             }
             if request.message().envelope().payload.recipient.id != self.local_profile_did {
                 anyhow::bail!("incoming contact request recipient does not match this Profile");
             }
+            require_identity_key(&self.data_root, loaded, request.profile())?;
             let inserted = persist_request_if_missing(loaded, request_bytes, &request)?;
             Ok((
                 if inserted {
@@ -1589,17 +1592,28 @@ impl CollaborationContactStore {
                 } else {
                     verified.envelope().payload.requester_profile_did.clone()
                 };
+            let remote_profile = if counterpart == request.requester_profile_did() {
+                request.profile().clone()
+            } else {
+                advertisement.profile().clone()
+            };
+            if accepted {
+                require_identity_key(&self.data_root, loaded, &remote_profile)?;
+            }
             let inserted = persist_receipt_if_missing(
                 loaded,
                 receipt_bytes,
                 request.message().envelope_sha256(),
                 verified,
             )?;
+            if inserted && accepted {
+                accept_identity_key(loaded, &remote_profile)?;
+            }
             // A fresh acceptance reopens a removed relationship: the removed
             // record retires and the pair is a contact again. Re-adding needs
             // no special verb — a new request through Inbox is the path, and
             // this is where its acceptance lands. A request the remover sent
-            // before the removal is not held any more (`ended_by_removal`).
+            // before the removal is not held any more (`request_is_over`).
             let mut reopened = false;
             if inserted && accepted && loaded.removed_contacts.remove(&counterpart).is_some() {
                 let profile = self.profile.clone();
@@ -1689,6 +1703,9 @@ impl CollaborationContactStore {
             if loaded.removed_contacts.contains_key(&profile_did) {
                 anyhow::bail!("profile chain belongs to a removed contact");
             }
+            if self.is_blocked(&profile_did)? {
+                anyhow::bail!("profile chain belongs to somebody who is blocked here");
+            }
             let (known_revision, known_canonical) =
                 current_profile_presentation(loaded, &self.local_profile_did)?
                     .remove(&profile_did)
@@ -1697,6 +1714,17 @@ impl CollaborationContactStore {
                     })?;
 
             let head = steps.last().expect("verified chain is not empty");
+            // A new key starts anew: what the old one signed last does not
+            // matter, however high its revision is.
+            let verdict = judge_identity_key(loaded, &head.2)?;
+            if verdict != KeyVerdict::Known {
+                return self.apply_new_identity_key(
+                    loaded,
+                    &head.2,
+                    delivered_by_endpoint_did,
+                    verdict,
+                );
+            }
             match head.0.cmp(&known_revision) {
                 std::cmp::Ordering::Less => {
                     anyhow::bail!("accepted profile chain rolls the revision back")
@@ -1723,6 +1751,10 @@ impl CollaborationContactStore {
                 anyhow::bail!("accepted profile chain breaks the chain hash");
             }
 
+            if head.2.identity_step() > 0 {
+                self.record_renewed_head(loaded, &head.2, delivered_by_endpoint_did)?;
+                return Ok((ContactStoreWrite::Recorded, true));
+            }
             // The one copy of the head goes where the pair's records belong
             // (see `pair_has_v1_chain`).
             retain_heads_without(loaded, &profile_did)?;
@@ -1745,7 +1777,7 @@ impl CollaborationContactStore {
     /// retries until the peer's device acknowledges it. The signed request and
     /// decision chains stay — removal ends the relationship without deleting
     /// its history, and the retained head keeps naming it. Requests this
-    /// Profile sent them before and that still wait end (`ended_by_removal`).
+    /// Profile sent them before and that still wait end (`request_is_over`).
     pub(crate) fn record_local_contact_revocation(
         &self,
         envelope_bytes: &[u8],
@@ -1778,7 +1810,7 @@ impl CollaborationContactStore {
             if loaded.removed_contacts.contains_key(&remote_profile_did) {
                 return Ok((ContactStoreWrite::Replayed, false));
             }
-            let is_live_contact = derive_contacts(loaded, &self.local_profile_did)?
+            let is_live_contact = derive_accepted(loaded, &self.local_profile_did)?
                 .iter()
                 .any(|contact| contact.remote_profile_did() == remote_profile_did);
             if !is_live_contact {
@@ -1810,8 +1842,8 @@ impl CollaborationContactStore {
 
     /// Applies a peer's signed revocation. Verified against the pair's current
     /// delivery endpoint — the same authority a direct message needs — and
-    /// idempotent: an already-removed pair settles the peer's retry without a
-    /// second state change.
+    /// idempotent: a retry leaves both an existing removal and a newer
+    /// acceptance intact.
     pub(crate) fn apply_remote_contact_revocation(
         &self,
         envelope_bytes: &[u8],
@@ -1866,6 +1898,7 @@ impl CollaborationContactStore {
             if loaded.removed_contacts.contains_key(&remote_profile_did) {
                 return Ok((ContactStoreWrite::Replayed, false));
             }
+            // While on hold, the sender may be the thief.
             let contacts = derive_contacts(loaded, &self.local_profile_did)?;
             let contact = contacts
                 .iter()
@@ -1879,6 +1912,9 @@ impl CollaborationContactStore {
                 anyhow::bail!("contact revocation sender is not the accepted Profile");
             }
             require_pair_conversation(&revocation, &self.local_profile_did, &remote_profile_did)?;
+            if revocation.removed_at() < contact.added_at() {
+                return Ok((ContactStoreWrite::Replayed, false));
+            }
             if loaded.removed_contacts.len() >= MAX_REMOVED_CONTACTS {
                 anyhow::bail!("removed contact records exceed their limit");
             }
@@ -2010,43 +2046,6 @@ impl CollaborationContactStore {
         })
     }
 
-    fn with_mutation<T>(
-        &self,
-        now: u64,
-        mutate: impl FnOnce(&mut LoadedState) -> anyhow::Result<(T, bool)>,
-    ) -> anyhow::Result<T> {
-        let _locks = self.lock_store()?;
-        let v1_file_exists = self.state_path()?.exists();
-        let existing = self.load_state_locked()?;
-        let mut loaded = match existing {
-            Some(loaded) => loaded,
-            None => {
-                self.loaded_state_from_states(self.empty_v1_state(), self.empty_profile_state())?
-            }
-        };
-        let original_v1 = loaded.state.clone();
-        let original_profile = loaded.profile_state.clone();
-        let pruned_before = self.prune_unaccepted_expired(&mut loaded, now)?;
-        let (value, changed) = mutate(&mut loaded)?;
-        let pruned_after = if changed {
-            self.prune_unaccepted_expired(&mut loaded, now)?
-        } else {
-            false
-        };
-        if pruned_before || changed || pruned_after {
-            (loaded, _) = self.verify_state(loaded.state.clone(), loaded.profile_state.clone())?;
-            // Each file is written only when its own content changed, so a
-            // store that never used a request by DID keeps its v1 bytes.
-            if loaded.state != original_v1 || !v1_file_exists {
-                self.write_state(&loaded.state)?;
-            }
-            if loaded.profile_state != original_profile {
-                self.write_profile_state(&loaded.profile_state)?;
-            }
-        }
-        Ok(value)
-    }
-
     fn empty_v1_state(&self) -> ContactStoreState {
         ContactStoreState {
             schema: CONTACT_STORE_SCHEMA.to_string(),
@@ -2120,8 +2119,8 @@ impl CollaborationContactStore {
     /// earlier build, or by alpha.25 after an Undo), the settled files are
     /// written back under the store locks before anyone acts on them, so no
     /// later writer meets the pair. A caller already holding the locks loads
-    /// through `load_state_locked`. No reader sees a request that a removal
-    /// ended, also when an earlier build left it in the files; the next write
+    /// through `load_state_locked`. No reader sees a settled request,
+    /// also when an earlier build left it in the files; the next write
     /// takes it out of them. At time 0 nothing else is pruned.
     fn load_state(&self) -> anyhow::Result<Option<LoadedState>> {
         let mut loaded = match self.read_state()? {
@@ -2158,7 +2157,11 @@ impl CollaborationContactStore {
     fn read_state(&self) -> anyhow::Result<Option<(LoadedState, SettledFiles)>> {
         let v1_bytes = self.read_state_object(&self.state_object_uri())?;
         let profile_bytes = self.read_state_object(&self.profile_state_object_uri())?;
-        if v1_bytes.is_none() && profile_bytes.is_none() {
+        let identity_keys = self.read_identity_keys()?;
+        if v1_bytes.is_none()
+            && profile_bytes.is_none()
+            && identity_keys == self.empty_identity_keys()
+        {
             return Ok(None);
         }
         let state = match v1_bytes {
@@ -2183,7 +2186,11 @@ impl CollaborationContactStore {
             }
             None => self.empty_profile_state(),
         };
-        Ok(Some(self.verify_state(state, profile_state)?))
+        Ok(Some(self.verify_state(
+            state,
+            profile_state,
+            identity_keys,
+        )?))
     }
 
     fn has_principal_root_protection(&self) -> anyhow::Result<bool> {
@@ -2199,7 +2206,7 @@ impl CollaborationContactStore {
         if !self.has_principal_root_protection()? {
             anyhow::bail!("contact store state requires principal-root protection");
         }
-        ensure_owner_only_directory(&self.data_root)?;
+        crate::auth_state_files::ensure_own_data_root(&self.data_root)?;
         let localhost_root = self.state_path_for_uri(&self.localhost_root)?;
         let relative_root = localhost_root
             .strip_prefix(&self.data_root)
@@ -2227,10 +2234,12 @@ impl CollaborationContactStore {
         &self,
         state: ContactStoreState,
         profile_state: ProfileContactStoreState,
+        identity_keys: IdentityKeyStoreState,
     ) -> anyhow::Result<(LoadedState, SettledFiles)> {
         let mut loaded = self.verify_v1_state(state)?;
         let settled = self.load_profile_partition(&mut loaded, profile_state)?;
         self.verify_profile_partition(&loaded)?;
+        self.load_identity_keys(&mut loaded, identity_keys)?;
         Ok((loaded, settled))
     }
 
@@ -2238,9 +2247,11 @@ impl CollaborationContactStore {
         &self,
         state: ContactStoreState,
         profile_state: ProfileContactStoreState,
+        identity_keys: IdentityKeyStoreState,
     ) -> anyhow::Result<LoadedState> {
         let mut loaded = self.loaded_state_from_state(state)?;
         self.load_profile_partition(&mut loaded, profile_state)?;
+        self.load_identity_keys(&mut loaded, identity_keys)?;
         Ok(loaded)
     }
 
@@ -2609,45 +2620,12 @@ impl CollaborationContactStore {
         profile_contact_store_state_object_uri(&self.localhost_root)
     }
 
-    fn write_profile_state(&self, state: &ProfileContactStoreState) -> anyhow::Result<()> {
-        let bytes = canonical_profile_state_bytes(state)?;
-        if bytes.len() > MAX_CONTACT_STORE_STATE_BYTES {
-            anyhow::bail!("Profile contact store exceeds its byte limit");
-        }
-        let uri = self.profile_state_object_uri();
-        let path = self.state_path_for_uri(&uri)?;
-        write_protected_principal_root_object(
-            &self.data_root,
-            &self.principal_id,
-            &self.localhost_root,
-            &uri,
-            &path,
-            &bytes,
-        )
-    }
-
     fn lock_path(&self) -> anyhow::Result<PathBuf> {
         let state_path = self.state_path()?;
         let parent = state_path
             .parent()
             .ok_or_else(|| anyhow::anyhow!("contact store state parent is missing"))?;
         Ok(parent.join(CONTACT_STORE_LOCK_FILE))
-    }
-
-    fn write_state(&self, state: &ContactStoreState) -> anyhow::Result<()> {
-        let bytes = canonical_state_bytes(state)?;
-        if bytes.len() > MAX_CONTACT_STORE_STATE_BYTES {
-            anyhow::bail!("contact store exceeds its byte limit");
-        }
-        let path = self.state_path()?;
-        write_protected_principal_root_object(
-            &self.data_root,
-            &self.principal_id,
-            &self.localhost_root,
-            &self.state_object_uri(),
-            &path,
-            &bytes,
-        )
     }
 
     fn loaded_state_from_state(&self, state: ContactStoreState) -> anyhow::Result<LoadedState> {
@@ -2723,6 +2701,7 @@ impl CollaborationContactStore {
         let removed_contacts = self.parse_removed_contacts(&state.removed_contacts)?;
         Ok(LoadedState {
             profile_state: self.empty_profile_state(),
+            identity_keys: self.empty_identity_keys(),
             state,
             advertisements,
             requests,
@@ -2816,7 +2795,8 @@ impl CollaborationContactStore {
                     .unwrap_or(true)
             });
         }
-        loaded.state.requests.retain(|entry| {
+        let mut requests = std::mem::take(&mut loaded.state.requests);
+        requests.retain(|entry| {
             let hash = collaboration_message_envelope_sha256(entry.envelope.as_bytes());
             terminal_request_hashes.contains(&hash)
                 || loaded
@@ -2824,11 +2804,11 @@ impl CollaborationContactStore {
                     .get(&hash)
                     .map(|request| {
                         let payload = &request.message().envelope().payload;
-                        payload.expires_at > now
-                            && !ended_by_removal(&loaded.removed_contacts, payload)
+                        payload.expires_at > now && !request_is_over(loaded, payload)
                     })
                     .unwrap_or(true)
         });
+        loaded.state.requests = requests;
 
         let referenced_ad_hashes: HashSet<_> = loaded
             .state
@@ -2869,8 +2849,11 @@ impl CollaborationContactStore {
         if loaded.state == original && loaded.profile_state == original_profile {
             return Ok(false);
         }
-        *loaded =
-            self.loaded_state_from_states(loaded.state.clone(), loaded.profile_state.clone())?;
+        *loaded = self.loaded_state_from_states(
+            loaded.state.clone(),
+            loaded.profile_state.clone(),
+            loaded.identity_keys.clone(),
+        )?;
         Ok(true)
     }
 
@@ -2891,7 +2874,7 @@ impl CollaborationContactStore {
             }) {
                 let payload = &request.message().envelope().payload;
                 if payload.expires_at <= now {
-                    if !ended_by_removal(&loaded.removed_contacts, payload) {
+                    if !request_is_over(loaded, payload) {
                         expired.push((payload.created_at, hash, size));
                     }
                     continue;
@@ -2917,7 +2900,7 @@ impl CollaborationContactStore {
     }
 
     /// Requests by DID leave the sibling file when they expire undecided
-    /// (but see `expired_questions_to_keep`) or a removal ends them.
+    /// (but see `expired_questions_to_keep`) or their sender settles them.
     /// Accepted chains stay forever (a removal must trace to one). A declined
     /// chain stays while its cool-down runs, and the newest per person stays
     /// so People can still say "Declined"; older ones go. When every place is
@@ -2956,7 +2939,7 @@ impl CollaborationContactStore {
                     None => {
                         let payload = &request.message().envelope().payload;
                         (payload.expires_at <= now && !kept_questions.contains(*request_hash))
-                            || ended_by_removal(&loaded.removed_contacts, payload)
+                            || request_is_over(loaded, payload)
                     }
                     Some((receipt, _)) => {
                         decline_is_over(receipt, now)
@@ -3006,10 +2989,23 @@ pub(crate) struct ProfileContactAcceptance {
 const MAX_SIGNED_PROFILE_BYTES: usize = 64 * 1024;
 
 impl CollaborationContactStore {
-    /// Records a request this Runtime signed, addressed to a Profile DID.
+    #[cfg(unix)]
+    #[cfg(test)]
     pub(crate) fn record_outgoing_profile_contact_request(
         &self,
         request_bytes: &[u8],
+        now: u64,
+    ) -> anyhow::Result<ContactStoreWrite> {
+        self.record_outgoing_profile_contact_request_to_key(request_bytes, None, now)
+    }
+
+    /// Records a request this Runtime signed, addressed to a Profile DID, and
+    /// the key that the ID named, if any. A request that is refused leaves
+    /// nothing about that key behind.
+    pub(crate) fn record_outgoing_profile_contact_request_to_key(
+        &self,
+        request_bytes: &[u8],
+        key_did: Option<&str>,
         now: u64,
     ) -> anyhow::Result<ContactStoreWrite> {
         let request =
@@ -3027,6 +3023,9 @@ impl CollaborationContactStore {
             {
                 return Ok((ContactStoreWrite::Replayed, false));
             }
+            if request_is_over(loaded, &request.message().envelope().payload) {
+                anyhow::bail!("outgoing contact request predates the removal");
+            }
             if waiting_outgoing_profile_request(
                 loaded,
                 request.recipient_profile_did(),
@@ -3036,6 +3035,10 @@ impl CollaborationContactStore {
             .is_some()
             {
                 anyhow::bail!("a contact request to this Profile is already waiting");
+            }
+            if let Some(key_did) = key_did {
+                let recipient = request.recipient_profile_did();
+                go_by_handed_over_key(loaded, &self.local_profile_did, recipient, key_did)?;
             }
             persist_profile_request(loaded, request_bytes, request.clone())?;
             check_profile_request_caps(loaded, &self.local_profile_did)?;
@@ -3058,21 +3061,19 @@ impl CollaborationContactStore {
             anyhow::bail!("incoming contact request recipient does not match this Profile");
         }
         self.with_mutation(now, |loaded| {
-            if loaded
-                .profile_requests
-                .contains_key(request.message().envelope_sha256())
-            {
-                return Ok((ContactStoreWrite::Replayed, false));
-            }
+            let hash = request.message().envelope_sha256();
             let requester = request.requester_profile_did();
-            if declined_within_cool_down(loaded, requester, &self.local_profile_did, now)
-                || ended_by_removal(
-                    &loaded.removed_contacts,
-                    &request.message().envelope().payload,
-                )
+            if loaded.profile_requests.contains_key(hash)
+                || declined_within_cool_down(loaded, requester, &self.local_profile_did, now)
+                || request_is_over(loaded, &request.message().envelope().payload)
             {
                 return Ok((ContactStoreWrite::Replayed, false));
             }
+            if self.is_blocked(requester)? {
+                tracing::debug!("discarded a blocked contact request");
+                return Ok((ContactStoreWrite::Replayed, false));
+            }
+            require_identity_key(&self.data_root, loaded, request.profile())?;
             let already_waiting = loaded
                 .profile_requests
                 .iter()
@@ -3102,12 +3103,8 @@ impl CollaborationContactStore {
         if receipt_bytes.len() > MAX_COLLABORATION_CONTACT_DECISION_RECEIPT_BYTES {
             anyhow::bail!("contact decision receipt exceeds the protocol byte limit");
         }
-        if recipient_profile_bytes.len() > MAX_SIGNED_PROFILE_BYTES {
-            anyhow::bail!("contact decision Profile exceeds its byte limit");
-        }
-        let recipient_profile_json = std::str::from_utf8(recipient_profile_bytes)
-            .context("contact decision Profile is not UTF-8 JSON")?;
-        let recipient_profile = verify_canonical_signed_profile(recipient_profile_json)?;
+        let (recipient_profile_json, recipient_profile) =
+            verify_contact_decision_profile(recipient_profile_bytes)?;
         let receipt_json = std::str::from_utf8(receipt_bytes)
             .context("contact decision receipt is not UTF-8 JSON")?;
         self.with_mutation(now, |loaded| {
@@ -3141,6 +3138,15 @@ impl CollaborationContactStore {
             } else {
                 request.requester_profile_did().to_string()
             };
+            let remote_profile = if counterpart == request.requester_profile_did() {
+                request.profile()
+            } else {
+                &recipient_profile
+            };
+            if accepted {
+                require_identity_key(&self.data_root, loaded, remote_profile)?;
+                accept_identity_key(loaded, remote_profile)?;
+            }
             loaded.profile_state.decisions.push(StoredProfileDecision {
                 receipt: receipt_json.to_string(),
                 recipient_profile: recipient_profile_json.to_string(),
@@ -3179,6 +3185,7 @@ impl CollaborationContactStore {
                     elastos_common::collaboration_protocol::MAX_COLLABORATION_CLOCK_SKEW_SECS,
                 )
             || message.expires_at <= now
+            || self.is_blocked(request.requester_profile_did())?
         {
             return Ok(None);
         }
@@ -3231,6 +3238,7 @@ impl CollaborationContactStore {
         let Some(loaded) = self.load_state()? else {
             return Ok(Vec::new());
         };
+        let blocked = self.blocked()?;
         let mut resendable = loaded
             .profile_requests
             .iter()
@@ -3243,6 +3251,7 @@ impl CollaborationContactStore {
                         )
                     && payload.expires_at > now
                     && !loaded.profile_decisions.contains_key(*request_hash)
+                    && !blocked.contains_key(request.recipient_profile_did())
             })
             .map(|(request_hash, request)| {
                 (request.message().envelope().payload.created_at, request_hash, request)
@@ -3268,6 +3277,7 @@ impl CollaborationContactStore {
         let Some(loaded) = self.load_state()? else {
             return Ok(Vec::new());
         };
+        let blocked = self.blocked()?;
         let mut resendable = Vec::new();
         for entry in &loaded.profile_state.decisions {
             let raw: SignedCollaborationContactDecisionReceipt =
@@ -3280,6 +3290,7 @@ impl CollaborationContactStore {
             };
             if request.recipient_profile_did() != self.local_profile_did
                 || request.message().envelope().payload.expires_at <= now
+                || blocked.contains_key(request.requester_profile_did())
             {
                 continue;
             }
@@ -3313,7 +3324,9 @@ impl CollaborationContactStore {
         let Some(loaded) = self.load_state()? else {
             return Ok(Vec::new());
         };
-        let contacts = derive_contacts(&loaded, &self.local_profile_did)?;
+        let blocked = self.blocked()?;
+        let mut contacts = derive_contacts(&loaded, &self.local_profile_did)?;
+        contacts.retain(|contact| !blocked.contains_key(contact.remote_profile_did()));
         let mut newest: HashMap<&str, (u64, ProfileContactAcceptance)> = HashMap::new();
         for entry in &loaded.profile_state.decisions {
             let receipt =
@@ -3609,241 +3622,6 @@ fn require_pair_conversation(
     Ok(())
 }
 
-fn accepted_chains(loaded: &LoadedState) -> anyhow::Result<Vec<AcceptedChain>> {
-    let mut chains = Vec::new();
-    for (request_hash, decision) in &loaded.decisions {
-        if decision.envelope().payload.decision != CollaborationContactDecision::Accepted {
-            continue;
-        }
-        let request = loaded
-            .requests
-            .get(request_hash)
-            .ok_or_else(|| anyhow::anyhow!("accepted discovery request is missing"))?;
-        let advertisement = loaded
-            .advertisements
-            .get(request.advertisement_envelope_sha256())
-            .ok_or_else(|| anyhow::anyhow!("accepted discovery advertisement is missing"))?;
-        let request_payload = &request.message().envelope().payload;
-        chains.push(AcceptedChain {
-            request_hash: request_hash.clone(),
-            network_id: request_payload.network_id.clone(),
-            requester: request.profile().clone(),
-            recipient: advertisement.profile().clone(),
-            decided_at: decision.envelope().payload.decided_at,
-            v1: true,
-        });
-    }
-    for (request_hash, (decision, recipient)) in &loaded.profile_decisions {
-        if decision.envelope().payload.decision != CollaborationContactDecision::Accepted {
-            continue;
-        }
-        let request = loaded
-            .profile_requests
-            .get(request_hash)
-            .ok_or_else(|| anyhow::anyhow!("accepted Profile contact request is missing"))?;
-        let request_payload = &request.message().envelope().payload;
-        chains.push(AcceptedChain {
-            request_hash: request_hash.clone(),
-            network_id: request_payload.network_id.clone(),
-            requester: request.profile().clone(),
-            recipient: recipient.clone(),
-            decided_at: decision.envelope().payload.decided_at,
-            v1: false,
-        });
-    }
-    Ok(chains)
-}
-
-impl AcceptedChain {
-    /// The other side's signed Profile as this chain carries it.
-    fn remote_profile(
-        &self,
-        local_profile_did: &str,
-    ) -> anyhow::Result<&VerifiedCollaborationProfileDocument> {
-        if self.recipient.document().profile_did == local_profile_did {
-            Ok(&self.requester)
-        } else if self.requester.document().profile_did == local_profile_did {
-            Ok(&self.recipient)
-        } else {
-            anyhow::bail!("accepted discovery chain does not involve the local profile")
-        }
-    }
-}
-
-/// Revision and canonical signed bytes currently known for each accepted
-/// contact, taking the retained head when it is newer than the accepted chain.
-fn current_profile_presentation(
-    loaded: &LoadedState,
-    local_profile_did: &str,
-) -> anyhow::Result<HashMap<String, (u64, String)>> {
-    let chains = accepted_chains(loaded)?;
-    let mut newest: HashMap<String, (RemotePresentation, &VerifiedCollaborationProfileDocument)> =
-        HashMap::new();
-    for chain in &chains {
-        let remote = remote_presentation(chain, local_profile_did)?;
-        if newest
-            .get(&remote.remote_profile_did)
-            .is_none_or(|(known, _)| remote.order() > known.order())
-        {
-            let profile = chain.remote_profile(local_profile_did)?;
-            newest.insert(remote.remote_profile_did.clone(), (remote, profile));
-        }
-    }
-    newest
-        .into_iter()
-        .map(|(profile_did, (remote, accepted))| {
-            let profile = match loaded.accepted_profile_heads.get(&profile_did) {
-                Some((head, _)) if profile_order(head) > remote.profile_order => head,
-                _ => accepted,
-            };
-            let signed = serde_json::to_string(profile.signed_envelope())?;
-            Ok((profile_did, (profile.document().revision, signed)))
-        })
-        .collect()
-}
-
-/// The removed set: every ended pair, named from the same signed presentation
-/// path the live contacts use — the retained head first, else the newest
-/// chain presentation. Removal must not orphan the name.
-fn derive_removed_contacts(
-    loaded: &LoadedState,
-    local_profile_did: &str,
-) -> anyhow::Result<Vec<CollaborationRemovedContact>> {
-    let mut grouped: HashMap<String, Vec<RemotePresentation>> = HashMap::new();
-    for chain in accepted_chains(loaded)? {
-        let remote = remote_presentation(&chain, local_profile_did)?;
-        if loaded
-            .removed_contacts
-            .contains_key(&remote.remote_profile_did)
-        {
-            grouped
-                .entry(remote.remote_profile_did.clone())
-                .or_default()
-                .push(remote);
-        }
-    }
-    let mut removed = Vec::new();
-    for (remote_profile_did, entry) in &loaded.removed_contacts {
-        let Some(candidates) = grouped.remove(remote_profile_did) else {
-            anyhow::bail!("removed relationship has no signed acceptance chain");
-        };
-        let winner = choose_remote_presentation(candidates)?;
-        let (display_name, handle, endpoint) =
-            match loaded.accepted_profile_heads.get(remote_profile_did) {
-                Some((verified, device_did)) if profile_order(verified) > winner.profile_order => (
-                    verified.document().display_name.clone(),
-                    verified.document().handle.clone(),
-                    device_did.clone(),
-                ),
-                _ => (
-                    winner.display_name.clone(),
-                    winner.handle.clone(),
-                    winner.remote_presence_device_did.clone(),
-                ),
-            };
-        removed.push(CollaborationRemovedContact {
-            remote_profile_did: remote_profile_did.clone(),
-            remote_presence_device_did: endpoint,
-            display_name,
-            handle,
-            conversation_id: stable_direct_conversation_id(
-                &entry.revocation.message().envelope().payload.network_id,
-                local_profile_did,
-                remote_profile_did,
-            )?,
-            removed_at: entry.revocation.removed_at(),
-            removed_by_local: entry.removed_by_local,
-        });
-    }
-    removed.sort_by(|left, right| left.remote_profile_did.cmp(&right.remote_profile_did));
-    Ok(removed)
-}
-
-fn derive_contacts(
-    loaded: &LoadedState,
-    local_profile_did: &str,
-) -> anyhow::Result<Vec<CollaborationAcceptedContact>> {
-    let mut grouped: HashMap<String, Vec<RemotePresentation>> = HashMap::new();
-    let mut accepted_local: HashMap<String, ProfileOrder> = HashMap::new();
-    for chain in accepted_chains(loaded)? {
-        let remote = remote_presentation(&chain, local_profile_did)?;
-        // A removed pair keeps its signed chain as history but is no longer a
-        // contact: it surfaces through the removed set instead, and every
-        // messaging path keyed on contacts() goes dark with it.
-        if loaded
-            .removed_contacts
-            .contains_key(&remote.remote_profile_did)
-        {
-            continue;
-        }
-        // The other side of the contact is this Home. The contact's own store
-        // goes by the newest of these too (`RemotePresentation::order`).
-        let local = profile_order(chain.remote_profile(&remote.remote_profile_did)?);
-        let accepted = accepted_local
-            .entry(remote.remote_profile_did.clone())
-            .or_insert(local);
-        *accepted = local.max(*accepted);
-        grouped
-            .entry(stable_direct_conversation_id(
-                &chain.network_id,
-                &chain.requester.document().profile_did,
-                &chain.recipient.document().profile_did,
-            )?)
-            .or_default()
-            .push(remote);
-    }
-
-    let mut contacts = Vec::new();
-    for (conversation_id, candidates) in grouped {
-        let added_at = candidates
-            .iter()
-            .map(|candidate| candidate.decided_at)
-            .max()
-            .expect("contact candidates exist");
-        let winner = choose_remote_presentation(candidates)?;
-        // A retained head that is newer than the accepted chain supersedes the
-        // name, handle, and delivery endpoint without changing the contact
-        // identity or the stable conversation ID.
-        let (display_name, handle, endpoint) = match loaded
-            .accepted_profile_heads
-            .get(&winner.remote_profile_did)
-        {
-            Some((verified, device_did)) if profile_order(verified) > winner.profile_order => (
-                verified.document().display_name.clone(),
-                verified.document().handle.clone(),
-                device_did.clone(),
-            ),
-            _ => (
-                winner.display_name,
-                winner.handle,
-                winner.remote_presence_device_did,
-            ),
-        };
-        contacts.push(CollaborationAcceptedContact {
-            accepted_local_profile: accepted_local[&winner.remote_profile_did],
-            remote_profile_did: winner.remote_profile_did,
-            remote_presence_device_did: endpoint,
-            remote_display_name: display_name,
-            remote_handle: handle,
-            added_at,
-            conversation_id,
-        });
-    }
-    contacts.sort_by(|left, right| left.remote_profile_did.cmp(&right.remote_profile_did));
-    Ok(contacts)
-}
-
-/// A person accepted more than once is one contact, by the Profile that
-/// stands (`RemotePresentation::order`).
-fn choose_remote_presentation(
-    candidates: Vec<RemotePresentation>,
-) -> anyhow::Result<RemotePresentation> {
-    candidates
-        .into_iter()
-        .max_by(|left, right| left.order().cmp(&right.order()))
-        .ok_or_else(|| anyhow::anyhow!("contact candidates are missing"))
-}
-
 fn contact_store_state_object_uri(localhost_root: &str) -> String {
     format!("{localhost_root}/{PEOPLE_CONTACT_STATE_OBJECT_PATH}")
 }
@@ -3863,7 +3641,7 @@ pub(crate) fn export_profile_contact_store_state_for_recovery(
     let Some(path) = rooted_localhost_fs_path(data_dir, &uri) else {
         anyhow::bail!("invalid Profile contact store state root");
     };
-    if !path.exists() {
+    if !path.try_exists()? {
         return Ok(None);
     }
     let bytes = crate::auth::read_principal_root_object(
@@ -3935,7 +3713,7 @@ pub(crate) fn export_contact_store_state_for_recovery(
     let Some(path) = rooted_localhost_fs_path(data_dir, &uri) else {
         anyhow::bail!("invalid contact store state root");
     };
-    if !path.exists() {
+    if !path.try_exists()? {
         return Ok(None);
     }
     let bytes = crate::auth::read_principal_root_object(
@@ -4048,22 +3826,6 @@ fn derive_pending_incoming_requests(
     Ok(pending)
 }
 
-fn remote_presentation(
-    chain: &AcceptedChain,
-    local_profile_did: &str,
-) -> anyhow::Result<RemotePresentation> {
-    let remote = chain.remote_profile(local_profile_did)?;
-    Ok(RemotePresentation {
-        remote_profile_did: remote.document().profile_did.clone(),
-        remote_presence_device_did: remote.sole_endpoint_did()?.to_string(),
-        display_name: remote.document().display_name.clone(),
-        handle: remote.document().handle.clone(),
-        profile_order: profile_order(remote),
-        decided_at: chain.decided_at,
-        request_hash: chain.request_hash.clone(),
-    })
-}
-
 pub(crate) fn stable_direct_conversation_id(
     network_id: &str,
     left: &str,
@@ -4127,6 +3889,17 @@ fn canonical_state_bytes(state: &ContactStoreState) -> anyhow::Result<Vec<u8>> {
 
 fn canonical_profile_state_bytes(state: &ProfileContactStoreState) -> anyhow::Result<Vec<u8>> {
     Ok(serde_json::to_vec(&serde_json::to_value(state)?)?)
+}
+
+/// Verifies the signed Profile that comes with a decision, and gives its text.
+pub(crate) fn verify_contact_decision_profile(
+    bytes: &[u8],
+) -> anyhow::Result<(&str, VerifiedCollaborationProfileDocument)> {
+    if bytes.len() > MAX_SIGNED_PROFILE_BYTES {
+        anyhow::bail!("contact decision Profile exceeds its byte limit");
+    }
+    let json = std::str::from_utf8(bytes).context("contact decision Profile is not UTF-8 JSON")?;
+    Ok((json, verify_canonical_signed_profile(json)?))
 }
 
 /// Verifies a stored signed Profile document that must be in canonical form.
@@ -4287,6 +4060,7 @@ fn known_profile(
 ) -> Option<VerifiedCollaborationProfileDocument> {
     held_profiles(loaded)
         .filter(|profile| profile.document().profile_did == profile_did)
+        .filter(|profile| !loaded.identity_keys.conflicts_with(profile))
         .max_by_key(|profile| profile_order(profile))
         .cloned()
 }
@@ -4382,22 +4156,6 @@ fn retain_heads_without(loaded: &mut LoadedState, profile_did: &str) -> anyhow::
         }
     }
     Ok(())
-}
-
-/// A removal ends the requests its signer sent before it: they wait for no
-/// answer, on either side. The other person's own requests stay, because
-/// accepting one is a new choice. Both times come from the signer's clock.
-fn ended_by_removal(
-    removed_contacts: &HashMap<String, LoadedRemovedContact>,
-    request: &CollaborationMessage,
-) -> bool {
-    [&request.sender_profile_did, &request.recipient.id]
-        .into_iter()
-        .filter_map(|profile_did| removed_contacts.get(profile_did))
-        .any(|entry| {
-            entry.revocation.revoking_profile_did() == request.sender_profile_did
-                && entry.revocation.removed_at() > request.created_at
-        })
 }
 
 /// The other side of a removal's signed pair.
@@ -4632,6 +4390,8 @@ mod tests {
         COLLABORATION_NETWORK_PROFILE_SCHEMA, COLLABORATION_NETWORK_PROFILE_SIGNATURE_DOMAIN,
     };
     use crate::collaboration_profile_authority::signed_profile_document_for_test;
+
+    mod identity_keys;
 
     const NETWORK: &str = "collaboration-store-test";
     const NOW: u64 = 1_800_000_000;
@@ -7885,10 +7645,14 @@ mod tests {
                 .map(|signed| signed.payload().revision)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(needed((NOW + 30, 3), &chain), [3, 4, 5, 6]);
-        assert_eq!(needed((NOW + 30, 6), &chain), [6]);
-        assert_eq!(needed((NOW + 20, 2), &chain[2..]), [3, 4, 5, 6]);
-        assert_eq!(needed((NOW + 900, 9), &chain), [6], "the head always goes");
+        assert_eq!(needed((1, NOW + 30, 3), &chain), [3, 4, 5, 6]);
+        assert_eq!(needed((1, NOW + 30, 6), &chain), [6]);
+        assert_eq!(needed((1, NOW + 20, 2), &chain[2..]), [3, 4, 5, 6]);
+        assert_eq!(
+            needed((1, NOW + 900, 9), &chain),
+            [6],
+            "the head always goes"
+        );
     }
 
     /// A friend saves their Recovery Kit at revision 1, renames, and is
@@ -8026,6 +7790,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn contact_order_an_acceptance_also_settles_a_listing_request_of_the_same_second() {
+        let fixture = Fixture::new();
+        let remote = RemoteIdentity::new("Remote");
+        let request = pending_discovery_request(&fixture, &remote.device_key, &remote.profile, NOW);
+        let hash = collaboration_message_envelope_sha256(&request);
+        // An earlier Home put both the request and its acceptance at NOW + 1.
+        add_outgoing_profile_contact(&fixture, &remote, NOW);
+        let store = reopened(&fixture);
+        assert!(store.pending_incoming_requests(NOW + 1).unwrap().is_empty());
+        assert!(store
+            .pending_incoming_request(&hash, NOW + 1)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            store
+                .record_incoming_contact_request(&request, NOW + 2)
+                .unwrap(),
+            ContactStoreWrite::Replayed
+        );
+        assert_eq!(store.snapshot().unwrap().contacts().len(), 1);
+    }
+
     /// This Home asked by DID and through Public, then accepted the other
     /// side's own request and removed them. Their late answers to the older
     /// requests change nothing; a request sent after the removal does.
@@ -8087,6 +7874,16 @@ mod tests {
             .resendable_outgoing_contact_requests(removed_at + 1, 8)
             .unwrap()
             .is_empty());
+
+        // Neither path may report a new write for a request the removal ends.
+        assert!(fixture
+            .store
+            .record_outgoing_profile_contact_request(&by_did, removed_at + 1)
+            .is_err());
+        assert!(fixture
+            .store
+            .record_outgoing_contact_request(&through_public, &listing, removed_at + 1)
+            .is_err());
 
         // Their Inbox still showed both requests, and they accept them.
         let answered_at = removed_at + 10;
@@ -8191,6 +7988,8 @@ mod tests {
             .unwrap()
             .is_empty());
         assert_eq!(deliver(&old, removed_at + 1), 0);
+        let tied = profile_scope_request(&alice.device_key, &alice.profile, &local_did, removed_at);
+        assert_eq!(deliver(&tied, removed_at + 1), 0);
         assert!(fixture.store.snapshot().unwrap().contacts().is_empty());
 
         // They accept the request this Home sent before they removed it.
@@ -8208,6 +8007,77 @@ mod tests {
             )
             .unwrap();
         assert_eq!(sole_contact(&fixture).remote_profile_did(), alice.did());
+    }
+
+    /// The data folder of an earlier installer lets others read it, and on
+    /// Ubuntu its group change it. People there still add their contacts.
+    #[test]
+    fn a_home_of_an_earlier_installer_keeps_new_contacts() {
+        for loose in [0o755, 0o775] {
+            let fixture = Fixture::new();
+            let set = |mode| {
+                let mode = fs::Permissions::from_mode(mode);
+                fs::set_permissions(&fixture.data_root, mode).unwrap()
+            };
+            set(loose);
+            let bob = RemoteIdentity::new("Bob");
+            add_outgoing_profile_contact(&fixture, &bob, NOW);
+            assert_eq!(sole_contact(&fixture).remote_profile_did(), bob.did());
+
+            // Not where everybody can change the folder.
+            set(0o777);
+            let eve = RemoteIdentity::new("Eve");
+            let request = profile_scope_request(
+                &fixture.local_key,
+                &fixture.local_profile,
+                eve.did(),
+                NOW + 5,
+            );
+            let refused = fixture
+                .store
+                .record_outgoing_profile_contact_request(&request, NOW + 5);
+            assert!(refused.is_err());
+            set(loose);
+            assert_eq!(sole_contact(&fixture).remote_profile_did(), bob.did());
+        }
+    }
+
+    #[test]
+    fn a_retried_removal_preserves_a_newer_acceptance() {
+        for by_did in [true, false] {
+            let fixture = Fixture::new();
+            let bob = RemoteIdentity::new("Bob");
+            let local = &fixture.local_profile.document().profile_did;
+            let device = device_did(&bob.device_key);
+            let remove = |bytes: &[u8], now| {
+                fixture
+                    .store
+                    .apply_remote_contact_revocation(bytes, &device, now)
+                    .unwrap()
+            };
+            add_outgoing_profile_contact(&fixture, &bob, NOW);
+            let old = revocation_bytes(&bob.device_key, bob.did(), local, NOW + 10);
+            assert_eq!(remove(&old, NOW + 10), ContactStoreWrite::Recorded);
+            assert!(fixture.store.snapshot().unwrap().contacts().is_empty());
+
+            if by_did {
+                add_outgoing_profile_contact(&fixture, &bob, NOW + 20);
+            } else {
+                let request =
+                    pending_discovery_request(&fixture, &bob.device_key, &bob.profile, NOW + 19);
+                accept_discovery_request(&fixture, &request, NOW + 21);
+            }
+            let contact = sole_contact(&fixture);
+            assert_eq!(contact.added_at(), NOW + 21);
+            assert_eq!(remove(&old, NOW + 30), ContactStoreWrite::Replayed);
+            assert_eq!(file_records(&fixture, "removed_contacts"), (0, 0));
+            assert_eq!(sole_contact(&fixture), contact);
+
+            // As when the two files are reconciled, removal wins a tie.
+            let tied = revocation_bytes(&bob.device_key, bob.did(), local, contact.added_at());
+            assert_eq!(remove(&tied, NOW + 31), ContactStoreWrite::Recorded);
+            assert!(fixture.store.snapshot().unwrap().contacts().is_empty());
+        }
     }
 
     /// A request the other side sent before this Home removed them stays in
@@ -8334,6 +8204,59 @@ mod tests {
             .is_empty());
     }
 
+    /// A Recovery Kit does not leave out contacts that Home could not look at.
+    #[cfg(unix)]
+    #[test]
+    fn contacts_that_home_cannot_look_at_are_not_missing_from_a_kit() {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = Fixture::new();
+        add_outgoing_profile_contact(&fixture, &RemoteIdentity::new("Alice"), NOW);
+        let store = &fixture.store;
+        let (home, person) = (&store.data_root, &store.principal_id);
+        let root = &store.localhost_root;
+        let export = || {
+            [
+                export_contact_store_state_for_recovery(home, person, root),
+                export_profile_contact_store_state_for_recovery(home, person, root),
+            ]
+        };
+        let folder = store.state_path().unwrap().parent().unwrap().to_owned();
+        let mode = |mode| std::fs::set_permissions(&folder, PermissionsExt::from_mode(mode));
+        mode(0o000).unwrap();
+        let unseen = export();
+        mode(0o700).unwrap();
+        assert!(unseen.iter().all(Result::is_err), "{unseen:?}");
+        assert!(export().iter().all(|kept| kept.as_ref().unwrap().is_some()));
+    }
+
+    /// Alice's Home asks again until this Home says that the removal is kept.
+    /// It does not say so while the removal may not last on the disk, also
+    /// when an earlier program stored it and nobody remembers how that ended.
+    #[cfg(unix)]
+    #[test]
+    fn a_removal_that_may_not_last_is_not_confirmed() {
+        use elastos_common::durable_file::stop_after;
+        let fixture = Fixture::new();
+        let alice = RemoteIdentity::new("Alice");
+        let local_did = fixture.local_profile.document().profile_did.clone();
+        add_outgoing_profile_contact(&fixture, &alice, NOW);
+        let removal = revocation_bytes(&alice.device_key, alice.did(), &local_did, NOW + 10);
+        let device = device_did(&alice.device_key);
+        let removed = || {
+            let store = &fixture.store;
+            store.apply_remote_contact_revocation(&removal, &device, NOW + 10)
+        };
+        // The file has its new name, and the folder is not on the disk yet.
+        let mut first = Ok(ContactStoreWrite::Recorded);
+        assert!(stop_after(3, || first = removed()).is_none());
+        assert!(first.is_err());
+        assert!(fixture.store.snapshot().unwrap().contacts().is_empty());
+        let mut again = Ok(ContactStoreWrite::Recorded);
+        let _ = stop_after(0, || again = removed());
+        assert!(again.is_err(), "confirmed although it may not last");
+        assert_eq!(removed().unwrap(), ContactStoreWrite::Replayed);
+    }
+
     /// The same on the other side: requests Alice sent before removing this
     /// person are not in Inbox and take no answer.
     #[test]
@@ -8414,5 +8337,362 @@ mod tests {
             });
         assert!(answer.is_err());
         assert!(fixture.store.snapshot().unwrap().contacts().is_empty());
+    }
+
+    fn relationship(fixture: &Fixture, did: &str, now: u64) -> CollaborationContactRelationship {
+        let read = fixture.store.read_only_snapshot().unwrap();
+        read.relationship_with(did, now).unwrap()
+    }
+
+    fn block(fixture: &Fixture, remote: &RemoteIdentity, at: u64) -> ContactStoreWrite {
+        let name = &remote.profile.document().display_name;
+        fixture
+            .store
+            .block_person(remote.did(), name, None, at)
+            .unwrap()
+    }
+
+    /// Whoever is blocked learns nothing of this Home, no late yes either, and
+    /// changes nothing here, not even the name in the list.
+    #[test]
+    fn a_blocked_person_hears_no_yes_and_changes_no_name() {
+        let fixture = Fixture::new();
+        let (profile_key, _) = generate_keypair();
+        let friend = RemoteIdentity::new_with_profile_key(&profile_key, "Friend");
+        decide_incoming_profile_request(
+            &fixture,
+            &friend,
+            CollaborationContactDecision::Accepted,
+            NOW,
+        );
+        let yes = |fixture: &Fixture| {
+            let store = &fixture.store;
+            let late = store.profile_contact_acceptances().unwrap().len();
+            let again = store.resendable_profile_contact_decisions(NOW + 3);
+            (late, again.unwrap().len())
+        };
+        assert_eq!(yes(&fixture), (1, 1));
+        let renamed = signed_profile_for_device(
+            &profile_key,
+            &friend.device_key,
+            "Another Name",
+            None,
+            2,
+            Some(&profile_hash(&friend.profile)),
+            NOW + 4,
+        );
+        let renames = || {
+            let (chain, device) = ([signed_bytes(&renamed)], device_did(&friend.device_key));
+            (fixture.store).apply_accepted_profile_chain(&chain, &device, NOW + 4)
+        };
+        block(&fixture, &friend, NOW + 3);
+        assert_eq!(yes(&fixture), (0, 0));
+        assert!(renames().is_err());
+        fixture.store.unblock_person(friend.did()).unwrap();
+        assert_eq!(yes(&fixture), (1, 1));
+        renames().unwrap();
+        assert_eq!(sole_contact(&fixture).remote_display_name(), "Another Name");
+    }
+
+    /// A block takes a contact out of every path that asks for contacts, and
+    /// gives the same contact back when it ends. No signed file changes.
+    #[test]
+    fn a_blocked_contact_is_none_here_and_comes_back_whole() {
+        let fixture = Fixture::new();
+        let friend = RemoteIdentity::new("Friend");
+        let other = RemoteIdentity::new("Other");
+        add_outgoing_profile_contact(&fixture, &friend, NOW);
+        add_outgoing_profile_contact(&fixture, &other, NOW + 10);
+        let before = fixture.store.snapshot().unwrap();
+        let signed = |fixture: &Fixture| {
+            [
+                protected_plaintext(fixture, &fixture.store.state_object_uri()),
+                protected_plaintext(fixture, &fixture.store.profile_state_object_uri()),
+            ]
+        };
+        let files = signed(&fixture);
+
+        assert_eq!(
+            block(&fixture, &friend, NOW + 20),
+            ContactStoreWrite::Recorded
+        );
+        assert_eq!(
+            block(&fixture, &friend, NOW + 30),
+            ContactStoreWrite::Replayed
+        );
+        let now = fixture.store.snapshot().unwrap();
+        assert_eq!(now.contacts().len(), 1);
+        assert_eq!(now.contacts()[0].remote_profile_did(), other.did());
+        // What was written with them stays readable, as after a removal.
+        assert_eq!(now.removed().len(), 1);
+        let held = &now.removed()[0];
+        assert_eq!(held.remote_profile_did(), friend.did());
+        assert_eq!(held.removed_at(), NOW + 20);
+        assert!(held.removed_by_local());
+        assert!(before
+            .contacts()
+            .iter()
+            .any(|contact| contact.conversation_id() == held.conversation_id()));
+        assert!(fixture
+            .store
+            .accepted_profile(friend.did())
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            relationship(&fixture, friend.did(), NOW + 21),
+            CollaborationContactRelationship::Blocked
+        );
+        // Nobody is told, so nothing waits to be sent.
+        assert!(fixture
+            .store
+            .resendable_contact_revocations(8)
+            .unwrap()
+            .is_empty());
+        assert_eq!(signed(&fixture), files);
+
+        assert_eq!(
+            fixture.store.unblock_person(friend.did()).unwrap(),
+            ContactStoreWrite::Recorded
+        );
+        assert_eq!(
+            fixture.store.unblock_person(friend.did()).unwrap(),
+            ContactStoreWrite::Replayed
+        );
+        assert_eq!(fixture.store.snapshot().unwrap(), before);
+        assert!(fixture
+            .store
+            .accepted_profile(friend.did())
+            .unwrap()
+            .is_some());
+        assert_eq!(signed(&fixture), files);
+    }
+
+    #[test]
+    fn a_blocked_person_cannot_ask_and_is_not_asked() {
+        let fixture = Fixture::new();
+        let local = fixture.local_profile.document().profile_did.clone();
+        let asks = |remote: &RemoteIdentity, at: u64| {
+            let request = profile_scope_request(&remote.device_key, &remote.profile, &local, at);
+            let written = fixture
+                .store
+                .record_incoming_profile_contact_request(&request, at);
+            (
+                written.unwrap(),
+                collaboration_message_envelope_sha256(&request),
+            )
+        };
+        let pending = || {
+            fixture
+                .store
+                .pending_incoming_requests(NOW + 6)
+                .unwrap()
+                .len()
+        };
+
+        // One that waits is put away, cannot be answered, and is there again.
+        let waiting = RemoteIdentity::new("Waiting");
+        let (written, hash) = asks(&waiting, NOW);
+        assert_eq!((written, pending()), (ContactStoreWrite::Recorded, 1));
+        block(&fixture, &waiting, NOW + 1);
+        assert_eq!(pending(), 0);
+        let answerable = |now| {
+            let request = fixture.store.pending_incoming_profile_request(&hash, now);
+            request.unwrap().is_some()
+        };
+        assert!(!answerable(NOW + 2));
+        fixture.store.unblock_person(waiting.did()).unwrap();
+        assert!(answerable(NOW + 2));
+        assert_eq!(pending(), 1);
+
+        // A new one is taken without a word and not kept.
+        let stranger = RemoteIdentity::new("Stranger");
+        block(&fixture, &stranger, NOW + 3);
+        assert_eq!(asks(&stranger, NOW + 4).0, ContactStoreWrite::Replayed);
+        fixture.store.unblock_person(stranger.did()).unwrap();
+        assert_eq!(pending(), 1);
+        assert_eq!(asks(&stranger, NOW + 5).0, ContactStoreWrite::Recorded);
+
+        // This Profile's own open request to them is not sent while it stands.
+        let asked = RemoteIdentity::new("Asked");
+        let request = profile_scope_request(
+            &fixture.local_key,
+            &fixture.local_profile,
+            asked.did(),
+            NOW + 6,
+        );
+        fixture
+            .store
+            .record_outgoing_profile_contact_request(&request, NOW + 6)
+            .unwrap();
+        let resends = || {
+            let sent = fixture
+                .store
+                .resendable_outgoing_profile_contact_requests(NOW + 7);
+            sent.unwrap().len()
+        };
+        assert_eq!(resends(), 1);
+        block(&fixture, &asked, NOW + 7);
+        assert_eq!(resends(), 0);
+        // Their yes is kept, and they are a contact only once the block ends.
+        let receipt = profile_scope_receipt(
+            &asked.device_key,
+            &request,
+            CollaborationContactDecision::Accepted,
+            NOW + 8,
+        );
+        fixture
+            .store
+            .record_profile_contact_decision(&receipt, &signed_bytes(&asked.profile), NOW + 8)
+            .unwrap();
+        assert!(fixture.store.snapshot().unwrap().contacts().is_empty());
+        fixture.store.unblock_person(asked.did()).unwrap();
+        assert_eq!(fixture.store.snapshot().unwrap().contacts().len(), 1);
+    }
+
+    #[test]
+    fn a_request_from_public_of_a_blocked_person_is_put_away_too() {
+        let fixture = Fixture::new();
+        let remote = RemoteIdentity::new("Seen in Public");
+        let request = pending_discovery_request(&fixture, &remote.device_key, &remote.profile, NOW);
+        let hash = collaboration_message_envelope_sha256(&request);
+        let answerable = || {
+            let request = fixture.store.pending_incoming_request(&hash, NOW + 1);
+            request.unwrap().is_some()
+        };
+        assert!(answerable());
+        block(&fixture, &remote, NOW + 1);
+        assert!(!answerable());
+        assert!(fixture
+            .store
+            .pending_incoming_requests(NOW + 1)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            fixture
+                .store
+                .record_incoming_contact_request(&request, NOW + 2)
+                .unwrap(),
+            ContactStoreWrite::Replayed
+        );
+        fixture.store.unblock_person(remote.did()).unwrap();
+        assert!(answerable());
+    }
+
+    #[test]
+    fn only_another_person_can_be_blocked_and_the_list_has_an_end() {
+        let fixture = Fixture::new();
+        let refusal = |did: &str| {
+            let refused = fixture.store.block_person(did, "Name", None, NOW);
+            *refused.unwrap_err().downcast_ref::<BlockRefusal>().unwrap()
+        };
+        assert_eq!(
+            refusal(&fixture.local_profile.document().profile_did),
+            BlockRefusal::OwnProfile
+        );
+        assert_eq!(refusal(&fixture.local_did), BlockRefusal::OwnProfile);
+        for wrong in ["", "did:key:z6Mk", "did:web:example.org", "somebody"] {
+            assert_eq!(refusal(wrong), BlockRefusal::NotAnId, "{wrong}");
+        }
+        let blocked_uri = format!(
+            "{}/.AppData/ElastOS/People/blocked-people.json",
+            fixture.localhost_root
+        );
+        assert!(protected_plaintext(&fixture, &blocked_uri).is_none());
+
+        // A full list, written once, in the order of its IDs.
+        let mut dids: Vec<String> = (0..blocked::MAX_BLOCKED_PEOPLE)
+            .map(|_| device_did(&generate_keypair().0))
+            .collect();
+        dids.sort();
+        let long = "ä".repeat(400);
+        let people: Vec<_> = dids
+            .iter()
+            .map(|did| {
+                serde_json::json!({ "profile_did": did, "display_name": &long[..256],
+                    "handle": &long[..256], "blocked_at": NOW })
+            })
+            .collect();
+        let list = serde_json::json!({
+            "schema": "elastos.people.blocked/v1",
+            "binding": { "local_profile_did": fixture.local_profile.document().profile_did },
+            "people": people,
+        });
+        let restore = |list: &serde_json::Value, did: &str| {
+            restore_blocked_people_for_recovery(
+                &fixture.data_root,
+                &fixture.principal_id,
+                &fixture.localhost_root,
+                list,
+                did,
+            )
+        };
+        let did = fixture.local_profile.document().profile_did.clone();
+        fixture.store.set_discovery_enabled(false, NOW).unwrap();
+        restore(&list, &did).unwrap();
+        let read = fixture.store.read_only_snapshot().unwrap();
+        assert_eq!(read.blocked_people().count(), blocked::MAX_BLOCKED_PEOPLE);
+        assert_eq!(
+            refusal(&device_did(&generate_keypair().0)),
+            BlockRefusal::TooMany
+        );
+        // Somebody in it can be let go, and then there is room again.
+        fixture.store.unblock_person(&dids[7]).unwrap();
+        assert_eq!(
+            fixture
+                .store
+                .block_person(&dids[7], &long, Some("h"), NOW)
+                .unwrap(),
+            ContactStoreWrite::Recorded
+        );
+        let exported = export_blocked_people_for_recovery(
+            &fixture.data_root,
+            &fixture.principal_id,
+            &fixture.localhost_root,
+        );
+        let exported = exported.unwrap().unwrap();
+        assert_eq!(exported["people"].as_array().unwrap().len(), dids.len());
+
+        // A list of somebody else, or one that was changed by hand, is refused.
+        assert!(restore(&exported, dids[0].as_str()).is_err());
+        for (field, value) in [
+            ("schema", serde_json::json!("elastos.people.blocked/v2")),
+            ("more", serde_json::json!(true)),
+        ] {
+            let mut changed = exported.clone();
+            changed[field] = value;
+            assert!(restore(&changed, &did).is_err(), "{field}");
+        }
+        let mut twice = exported.clone();
+        twice["people"][1] = twice["people"][0].clone();
+        assert!(restore(&twice, &did).is_err());
+    }
+
+    /// A list that cannot be read lets nobody through, and says so.
+    #[test]
+    fn a_damaged_list_of_blocked_people_is_not_an_empty_one() {
+        let fixture = Fixture::new();
+        let friend = RemoteIdentity::new("Friend");
+        add_outgoing_profile_contact(&fixture, &friend, NOW);
+        block(&fixture, &friend, NOW + 2);
+        let uri = format!(
+            "{}/.AppData/ElastOS/People/blocked-people.json",
+            fixture.localhost_root
+        );
+        let path = rooted_localhost_fs_path(&fixture.data_root, &uri).unwrap();
+        write_protected_principal_root_object(
+            &fixture.data_root,
+            &fixture.principal_id,
+            &fixture.localhost_root,
+            &uri,
+            &path,
+            b"{}",
+        )
+        .unwrap();
+        assert!(fixture.store.snapshot().is_err());
+        assert!(fixture
+            .store
+            .block_person(friend.did(), "", None, NOW + 3)
+            .is_err());
+        assert!(fixture.store.unblock_person(friend.did()).is_err());
     }
 }

@@ -158,7 +158,7 @@ mod egress {
         sync::{Arc, OnceLock},
     };
     use tokio::{
-        io::AsyncWriteExt,
+        io::{AsyncReadExt as _, AsyncWriteExt},
         sync::{watch, Mutex, Semaphore},
     };
 
@@ -240,8 +240,8 @@ mod egress {
         data_dir: &Path,
         peer: iroh::PublicKey,
         request: &Value,
-        send: &mut iroh::endpoint::SendStream,
-        (recv, buffered): (iroh::endpoint::RecvStream, Vec<u8>),
+        send: &mut super::super::PeerSend,
+        (recv, buffered): (super::super::PeerRecv, Vec<u8>),
         place: Option<super::super::peer_receive::SenderPlace>,
     ) -> Result<()> {
         let admitted = async {
@@ -299,13 +299,13 @@ mod egress {
                     async {
                         tokio::io::copy(&mut input, &mut *send).await?;
                         // Exit EOF must reach the Engine while its request half stays open.
-                        send.finish().ok();
+                        send.finish().await.ok();
                         Ok::<_, std::io::Error>(())
                     },
                 )
             }) => {result?;}
         }
-        send.finish().ok();
+        send.finish_relay().await;
         Ok(())
     }
 
@@ -321,7 +321,7 @@ mod egress {
                 5,
             )
             .await?;
-            let (mut send, mut recv) = client.conn.open_bi().await?;
+            let (mut send, mut recv) = super::super::sealed_stream::open(&client).await?;
             super::super::write_json_line(
                 &mut send,
                 &json!({"op":"browser_engine_egress",
@@ -735,7 +735,7 @@ mod tests {
                     let mut stream = connect_egress(&engine.endpoint, &owner, "stream:eof").await?;
                     stream.send.write_all(b"test").await?;
                     if !exit_first {
-                        stream.send.finish()?;
+                        stream.send.finish().await?;
                     }
                     let mut reply = [0; 4];
                     stream
@@ -755,7 +755,7 @@ mod tests {
                             "Exit EOF released a still-active reverse stream"
                         );
                         stream.send.write_all(b"tail").await?;
-                        stream.send.finish()?;
+                        stream.send.finish().await?;
                     }
                     // Retain the connection while the Exit drains the reverse bytes.
                     Ok::<_, anyhow::Error>(stream)

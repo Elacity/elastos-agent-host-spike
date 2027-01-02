@@ -158,7 +158,7 @@ def assert_external_metadata(components: dict) -> None:
     for name, provides in (
         ("custody-provider", "custody"),
         ("media-provider", "media"),
-        ("model-provider", "elastos://model/*"),
+        ("model-provider", "localhost://model/*"),
         ("protected-content-protect-provider", "protect"),
         ("protected-content-decrypt-provider", "protected-content-decrypt"),
     ):
@@ -184,10 +184,7 @@ def run_integrity_smoke(components: dict) -> None:
         bin_dir = data_dir / "bin"
         bin_dir.mkdir(parents=True)
 
-        host_names = [
-            "shell",
-            *REQUIRED_PROVIDER_RUNTIMES,
-        ]
+        host_names = list(REQUIRED_PROVIDER_RUNTIMES)
         manifest = {
             "schema": components["schema"],
             "capsules": {},
@@ -241,7 +238,7 @@ def run_retained_provider_stamp_smoke(setup_text: str, components: dict) -> None
         bin_dir.mkdir(parents=True)
         source = root / "source-components.json"
         installed = data_dir / "components.json"
-        names = ("shell", "model-provider", "kubo", *RETAINED_RELEASE_PROVIDERS)
+        names = ("model-provider", "kubo", *RETAINED_RELEASE_PROVIDERS)
         manifest = {
             "schema": components["schema"],
             "capsules": {},

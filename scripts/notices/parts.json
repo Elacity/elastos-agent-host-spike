@@ -1,0 +1,232 @@
+{
+  "inter": {
+    "name": "Inter · Latin",
+    "version": "4.001 · 66647c0bb",
+    "source": "https://github.com/rsms/inter/tree/66647c0bb",
+    "licence": "OFL-1.1",
+    "record": "capsules/_shared/fonts/Inter-SOURCE.txt",
+    "texts": [
+      "capsules/_shared/fonts/OFL.txt"
+    ],
+    "subset": "https://github.com/elastos/elastos-runtime/blob/b3aa676704/capsules/_shared/fonts/Inter-latin-var.woff2"
+  },
+  "mgba": {
+    "name": "mGBA · @thenick775/mgba-wasm",
+    "version": "1.1.1",
+    "source": "https://github.com/thenick775/mgba/tree/67036729f29589a428c7568ce68c5ee88ac89d46",
+    "licence": "MPL-2.0",
+    "record": "capsules/gba-emulator/engine/UPSTREAM.md",
+    "texts": [
+      "capsules/gba-emulator/engine/MPL-2.0.txt"
+    ]
+  },
+  "nonogram": {
+    "name": "Nonogram Advance",
+    "version": "0.9.5",
+    "source": "https://github.com/emmabritton/gba_nonogram_advance/releases/tag/v0.9.5",
+    "licence": "MIT · agb MPL-2.0",
+    "record": "capsules/gba-nonogram/ATTRIBUTION.md",
+    "texts": [
+      "capsules/gba-nonogram/LICENSE",
+      "capsules/gba-nonogram/ATTRIBUTION.md",
+      "capsules/gba-emulator/engine/MPL-2.0.txt"
+    ]
+  },
+  "pdfjs": {
+    "name": "pdfjs-dist",
+    "version": "4.10.38",
+    "source": "https://registry.npmjs.org/pdfjs-dist/-/pdfjs-dist-4.10.38.tgz",
+    "licence": "Apache-2.0",
+    "record": "capsules/elacity-reader/browser/vendor/pdfjs/README.md",
+    "texts": [
+      "capsules/elacity-reader/browser/vendor/pdfjs/LICENSE"
+    ]
+  },
+  "three": {
+    "name": "three",
+    "version": "0.160.0",
+    "source": "https://registry.npmjs.org/three/-/three-0.160.0.tgz",
+    "licence": "MIT",
+    "record": "capsules/elacity-reader/browser/vendor/three/README.md",
+    "texts": [
+      "capsules/elacity-reader/browser/vendor/three/LICENSE"
+    ]
+  },
+  "iroh-base": {
+    "name": "iroh-base",
+    "version": "1.4.1",
+    "source": "https://crates.io/crates/iroh-base/1.4.1",
+    "licence": "MIT OR Apache-2.0",
+    "record": "elastos/vendor/iroh-base/ELASTOS-PATCH.md",
+    "texts": [
+      "elastos/vendor/iroh-base/LICENSE-APACHE",
+      "elastos/vendor/iroh-base/LICENSE-MIT"
+    ]
+  },
+  "iroh-gossip": {
+    "name": "iroh-gossip",
+    "version": "0.102.0",
+    "source": "https://crates.io/crates/iroh-gossip/0.102.0",
+    "licence": "MIT OR Apache-2.0",
+    "record": "elastos/vendor/iroh-gossip/ELASTOS-PATCH.md",
+    "texts": [
+      "elastos/vendor/iroh-gossip/LICENSE-APACHE",
+      "elastos/vendor/iroh-gossip/LICENSE-MIT"
+    ]
+  },
+  "iroh-relay": {
+    "name": "iroh-relay",
+    "version": "1.4.1",
+    "source": "https://crates.io/crates/iroh-relay/1.4.1",
+    "licence": "MIT OR Apache-2.0 · BSD-3-Clause",
+    "record": "elastos/vendor/iroh-relay/ELASTOS-PATCH.md",
+    "texts": [
+      "elastos/vendor/iroh-base/LICENSE-APACHE",
+      "elastos/vendor/iroh-base/LICENSE-MIT",
+      "elastos/vendor/iroh-relay/LICENSE-BSD3"
+    ]
+  },
+  "selkies": {
+    "name": "Selkies",
+    "version": "1.6.1",
+    "source": "https://github.com/selkies-project/selkies/tree/b5e0a5ecd732e0b5a1a1a6998c84feffb5cb1a96",
+    "licence": "MPL-2.0",
+    "record": "third-party/selkies/provenance.json",
+    "texts": [
+      "third-party/selkies/upstream/LICENSE",
+      "third-party/selkies/licenses/CSS-loader-MIT.txt",
+      "third-party/selkies/licenses/Guacamole-LICENSE.txt",
+      "third-party/selkies/licenses/Guacamole-NOTICE.txt",
+      "third-party/selkies/licenses/Material-Icons-Apache-2.0.txt",
+      "third-party/selkies/licenses/SDP-MIT.txt",
+      "third-party/selkies/licenses/Style-loader-MIT.txt",
+      "third-party/selkies/licenses/Vue-MIT.txt",
+      "third-party/selkies/licenses/Vue-spinner-MIT.txt",
+      "third-party/selkies/licenses/Vuetify-MIT.txt",
+      "third-party/selkies/licenses/WebRTC-adapter-BSD-3-Clause.txt",
+      "third-party/selkies/licenses/Webpack-MIT.txt"
+    ]
+  },
+  "katex": {
+    "name": "KaTeX",
+    "version": "0.18.3",
+    "source": "https://registry.npmjs.org/katex/-/katex-0.18.3.tgz",
+    "licence": "MIT",
+    "record": "scripts/fixtures/former-pages/assistant/browser/vendor/katex/katex.mjs",
+    "texts": [
+      "scripts/fixtures/former-pages/assistant/browser/vendor/katex/LICENSE"
+    ]
+  },
+  "qr": {
+    "name": "qrcode",
+    "version": "1.5.4",
+    "source": "https://registry.npmjs.org/qrcode/-/qrcode-1.5.4.tgz",
+    "licence": "MIT",
+    "record": "capsules/wallet-walletconnect/browser/qrcode.mjs",
+    "texts": [
+      "capsules/wallet-walletconnect/browser/qrcode.LICENSE"
+    ]
+  },
+  "walletconnect": {
+    "name": "@walletconnect/ethereum-provider",
+    "version": "2.23.9",
+    "source": "https://registry.npmjs.org/@walletconnect/ethereum-provider/-/ethereum-provider-2.23.9.tgz",
+    "licence": "LICENSES.txt",
+    "record": "capsules/wallet-walletconnect/vendor/adapter.json",
+    "texts": [
+      "capsules/wallet-walletconnect/vendor/LICENSES.txt"
+    ]
+  },
+  "crosvm": {
+    "name": "crosvm · fixture",
+    "version": "2ac141082d17",
+    "source": "https://github.com/google/crosvm/tree/2ac141082d171e76a39cdabf98f6e48a377a126b",
+    "licence": "BSD-3-Clause AND LicenseRef-Crosvm-Vendored-Closure",
+    "record": "scripts/release-upstream-recipes.json",
+    "open": "OPEN · https://raw.githubusercontent.com/google/crosvm/2ac141082d171e76a39cdabf98f6e48a377a126b/LICENSE"
+  },
+  "viewer": {
+    "name": "Viewer · icon.svg",
+    "version": "3.0.0",
+    "source": "https://github.com/elastos/elastos-runtime/tree/main/capsules/file-viewer/browser/icons",
+    "licence": "MIT",
+    "record": "capsules/file-viewer/browser/icons/SOURCE.md",
+    "texts": [
+      "capsules/file-viewer/browser/icons/LICENSE"
+    ]
+  },
+  "library": {
+    "name": "Library · photo-broken.svg · photo-chosen.svg · sidebar-photos.svg",
+    "version": "3.0.0",
+    "source": "https://github.com/elastos/elastos-runtime/tree/main/scripts/fixtures/former-pages/library/browser/icons",
+    "licence": "MIT",
+    "record": "scripts/fixtures/former-pages/library/browser/icons/SOURCE.md",
+    "texts": [
+      "scripts/fixtures/former-pages/library/browser/icons/LICENSE"
+    ]
+  },
+  "pictures": {
+    "name": "Home · file pictures · window signs",
+    "version": "3.0.0",
+    "source": "https://github.com/elastos/elastos-runtime/tree/main/capsules/home/browser/gui/assets/files",
+    "licence": "MIT",
+    "record": "capsules/home/browser/gui/assets/files/SOURCE.md",
+    "texts": [
+      "LICENSE"
+    ]
+  },
+  "files": {
+    "name": "Former Library page · fixture",
+    "version": "3262966fff",
+    "source": "https://github.com/elastos/elastos-runtime/tree/3262966fff/capsules/library/browser/icons",
+    "licence": "OPEN",
+    "record": "scripts/fixtures/former-pages/library/browser/icons/SOURCE.md"
+  },
+  "marks": {
+    "name": "MetaMask · UniSat · WalletConnect",
+    "version": "6e704b443d",
+    "source": "https://github.com/elastos/elastos-runtime/tree/6e704b443d/capsules/wallet/browser/icons",
+    "licence": "Trade marks of their owners",
+    "record": "capsules/_shared/connection-SOURCE.md",
+    "texts": [
+      "capsules/_shared/connection-SOURCE.md"
+    ]
+  },
+  "landscape": {
+    "name": "Home · wallpaper.webp · Anders Alm",
+    "version": "ea514e0013",
+    "source": "https://github.com/elastos/elastos-runtime/blob/ea514e0013/capsules/home/browser/wallpaper.webp",
+    "licence": "MIT",
+    "record": "capsules/home/browser/gui/SOURCE.md",
+    "texts": [
+      "LICENSE"
+    ]
+  },
+  "rgb": {
+    "name": "photo.rgb",
+    "version": "3.0.0",
+    "source": "https://github.com/elastos/elastos-runtime/tree/main/elastos/crates/elastos-photo/tests/files",
+    "licence": "MIT",
+    "record": "elastos/crates/elastos-photo/tests/files/SOURCE.md",
+    "texts": [
+      "LICENSE"
+    ]
+  },
+  "two": {
+    "name": "Viewer · two.heic · two.jp2 · fixture",
+    "version": "3.0.0",
+    "source": "https://github.com/elastos/elastos-runtime/tree/main/scripts/fixtures/file-viewer",
+    "licence": "OPEN",
+    "record": "scripts/fixtures/file-viewer/SOURCE.md"
+  },
+  "project": {
+    "name": "ElastOS",
+    "version": "3.0.0",
+    "source": "https://github.com/elastos/elastos-runtime/tree/main",
+    "licence": "MIT",
+    "record": "LICENSE",
+    "texts": [
+      "LICENSE"
+    ]
+  }
+}

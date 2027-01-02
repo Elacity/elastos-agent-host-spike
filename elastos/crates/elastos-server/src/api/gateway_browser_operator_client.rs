@@ -14,9 +14,9 @@ pub(super) fn grant_inspection(
     service: &BrowserOperatorService,
     record: &Admission,
     id: &str,
-) -> Option<CapabilityToken> {
-    record.request.inspect.then(|| {
-        service.capabilities.grant(
+) -> std::io::Result<Option<CapabilityToken>> {
+    let issue = || {
+        service.capabilities.issue(
             record.session.id.as_str(),
             inspection_resource(&record.page_id, id),
             Action::Read,
@@ -25,7 +25,8 @@ pub(super) fn grant_inspection(
                 u64::from(record.request.duration_ms).div_ceil(1000),
             )),
         )
-    })
+    };
+    record.request.inspect.then(issue).transpose()
 }
 
 fn owner_headers(token: &str, host: &str) -> Result<HeaderMap, Box<Response>> {

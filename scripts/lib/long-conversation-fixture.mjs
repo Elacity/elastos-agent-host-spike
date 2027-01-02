@@ -1,9 +1,11 @@
 // Assistant's own page with a long conversation, against a stand-in for Home.
+import { pageFolder } from "./app-page-folder.mjs";
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { productSmokeLaunchOptions, requireProductSmokePlaywright } from "../product-smoke-browser.mjs";
+import { savedDocument } from "./assistant-workspace-save.mjs";
 
 const repo = fileURLToPath(new URL("../..", import.meta.url));
 const TYPES = { ".html": "text/html", ".css": "text/css", ".js": "text/javascript", ".mjs": "text/javascript", ".svg": "image/svg+xml" };
@@ -51,16 +53,16 @@ export async function openLongConversation({ messages, slower = 1 }) {
       for await (const part of request) parts.push(part);
       const body = Buffer.concat(parts);
       const put = JSON.parse(body);
-      stored = { schema: SCHEMA, revision: stored.revision + 1, document: put.document };
+      stored = { schema: SCHEMA, revision: stored.revision + 1, document: savedDocument(put, stored.document) };
       // As Home answers one that asks for the short answer.
       const short = url.searchParams.get("answer") === "revision";
-      saves.push({ sent: body.length, document: put.document, answered: json(short ? { schema: SCHEMA, revision: stored.revision, document: {} } : stored) });
+      saves.push({ sent: body.length, document: stored.document, answered: json(short ? { schema: SCHEMA, revision: stored.revision, document: {} } : stored) });
       return;
     }
     if (url.pathname === "/api/capsules/catalog") { json({ schema: "elastos.capsules.catalog/v1", capsules: [] }); return; }
     if (url.pathname.startsWith("/api/")) { json({ offers: [] }); return; }
     const app = url.pathname.match(/^\/apps\/(assistant|home)\/(.*)$/);
-    const folder = app && path.join(repo, "capsules", app[1], "browser");
+    const folder = app && path.join(repo, pageFolder(app[1]));
     const file = app && path.join(folder, app[2] || "index.html");
     try {
       if (!file?.startsWith(folder)) throw new Error("outside");

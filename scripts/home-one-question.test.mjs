@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { RESTARTED, openDoor } from "./lib/home-door-fixture.mjs";
+import { HERE, VIEW } from "./lib/home-desk-server.mjs";
 import { requireProductSmokePlaywright, productSmokeLaunchOptions } from "./product-smoke-browser.mjs";
 
 const ORIGIN = "https://home-question.test";
@@ -21,7 +22,7 @@ async function openHome(t, home = {}) {
   const browser = await requireProductSmokePlaywright().chromium.launch({ headless: true, ...productSmokeLaunchOptions() });
   t.after(() => browser.close());
   const page = await browser.newPage();
-  const errors = [], sent = [];
+  const errors = [], sent = [], looked = [];
   let launches = 0;
   Object.assign(home, { person: "alice", kek: "passphrase-argon2id", terminals: [], publishers: [], ...home });
   page.on("pageerror", error => errors.push(error.message));
@@ -31,7 +32,7 @@ async function openHome(t, home = {}) {
     "/api/auth/sessions/refresh": () => ({ schema: "elastos.auth.session.refresh/v1", ...session(), home_token: `home.${home.person}`,
       system_token: "system", expires_at: Math.floor(Date.now() / 1000) + 3600 }),
     "/api/apps/home/summary": () => ({ authority: { signed_in: true, ...session() }, targets: [target("documents", "component")],
-      active_shell: { active: "home-gui", candidates: [{ name: "home-gui", title: "Desktop", launchable: true }] } }),
+      active_shell: { active: "home-desk", candidates: [{ name: "home-desk", title: "Desktop", launchable: true }] } }),
     "/api/auth/passkeys": () => ({ passkeys: [{ current: true, role: "admin" }] }),
     "/api/auth/home/lock-status": () => ({ locked: false, kek_backend: home.kek, later: true }),
     "/api/home/cli-mint/waiting": () => ({ schema: "elastos.home.cli-mint.waiting.result/v1",
@@ -39,24 +40,34 @@ async function openHome(t, home = {}) {
     "/api/home/publisher-trust/waiting": () => ({ requests: home.publishers, trusted_publishers: [] }),
     "/api/apps/home/frame": () => ({ revision: 1, nodes: [{ kind: "heading", level: 1, spans: [{ style: "plain", text: "My letter" }] },
       ...(home.confirm ? [home.confirm] : [])] }),
-    "/api/apps/home/launch": ({ target: name }) => name === "home-gui"
-      ? { target: name, attach_kind: "iframe", launch_status: "launched", route: `/apps/home-gui/?home_origin=${encodeURIComponent(ORIGIN)}#home_token=desktop-${++launches}` }
+    "/api/apps/home/launch": ({ target: name }) => name === "home-desk" ? (launches += 1, VIEW)
       : { target: name, title: "Documents", attach_kind: "component", capsule_id: "documents-app", launch_status: "launched", opening: "one", route: "" },
     "/api/home/cli-mint/cancel": () => { home.terminals = []; return {}; },
     "/api/home/publisher-trust/cancel": () => { home.publishers = []; return {}; },
   };
   await page.route("**/*", async route => {
     const request = route.request(), { pathname } = new URL(request.url());
+    if (pathname === "/api/apps/home/desk") {
+      // The view shows nothing here, and is asked again a moment later.
+      await new Promise(resolve => setTimeout(resolve, 900));
+      return route.fulfill({ status: 204 }).catch(() => {});
+    }
     if (pathname.startsWith("/api/")) {
       const input = request.method() === "POST" ? JSON.parse(request.postData() || "{}") : {};
-      if (request.method() === "POST" && !/waiting|refresh|launch|ensure|state/.test(pathname)) {
-        sent.push([pathname, request.headers()["x-elastos-home-token"] || ""]);
+      const token = request.headers()["x-elastos-home-token"] || "";
+      // Home keys looks whether this computer has a key store. That answers nothing.
+      if (pathname === "/api/auth/home/key-store") looked.push(token);
+      // Home notes that an app has its first picture. That is no answer either.
+      else if (pathname === "/api/apps/home/frame/shown") {}
+      else if (request.method() === "POST" && !/waiting|refresh|launch|ensure|state/.test(pathname)) {
+        sent.push([pathname, token]);
       }
       const held = home.answer?.(pathname, input);
       if (held) return route.fulfill(await held);
       return route.fulfill({ json: answers[pathname]?.(input) ?? {} });
     }
-    if (pathname === "/apps/home-gui/") return route.fulfill({ contentType: "text/html", body: DESKTOP });
+    if (pathname === "/apps/home/gui/desk/here.js") return route.fulfill({ contentType: "text/javascript", body: HERE });
+    if (pathname === "/apps/home/gui/") return route.fulfill({ contentType: "text/html", body: DESKTOP });
     if (!pathname.startsWith("/apps/home/")) return route.fulfill({ contentType: "text/html", body: "<!doctype html>" });
     const path = pathname.slice("/apps/home/".length);
     assert.ok(!path.includes(".."));
@@ -65,10 +76,10 @@ async function openHome(t, home = {}) {
       body: readFileSync(new URL(`../capsules/home/browser/${path}`, import.meta.url)) });
   });
   await page.goto(`${ORIGIN}/apps/home/index.html`);
-  await page.waitForFunction(() => document.body?.dataset.homeStatus === "ready" && document.querySelector("#active-shell-frame").hidden === false);
+  await page.waitForFunction(() => document.body?.dataset.homeStatus === "ready" && document.querySelector("#active-shell-frame") && !document.querySelector("#home-desktop").hidden);
   const desktop = async message => {
     const frame = await (await page.$("#active-shell-frame")).contentFrame();
-    await frame.waitForFunction(token => location.hash.endsWith(token) && typeof tell === "function", `desktop-${launches}`);
+    await frame.waitForFunction(() => typeof tell === "function");
     await frame.evaluate(sending => tell(sending), message);
   };
   const letter = page.locator("#home-v2-frame"), terminal = page.locator("#home-cli-mint-prompt"),
@@ -80,7 +91,7 @@ async function openHome(t, home = {}) {
     await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
     await button.click(limit);
   };
-  return { page, home, sent, errors, desktop, press, letter, terminal, publisher, lock, keys,
+  return { page, home, sent, looked, errors, desktop, press, letter, terminal, publisher, lock, keys,
     // The app that Home draws itself, with something a person writes in it.
     openLetter: async () => {
       await desktop({ type: "home:launch-target", requestId: "open", target: "documents", query: {} });
@@ -88,9 +99,12 @@ async function openHome(t, home = {}) {
     },
     // Another tab signs somebody else in, and this tab looks again.
     enter: async person => {
+      // Read first: Home can look by itself at any moment, and then the desktop is that person's already.
+      const [before, address] = [launches, await page.locator("#active-shell-frame").getAttribute("src")];
       home.person = person;
       await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
-      await page.waitForFunction(name => document.querySelector("#active-shell-frame").src.endsWith(name), `desktop-${launches + 1}`);
+      await page.waitForFunction(old => ![null, undefined, old].includes(document.querySelector("#active-shell-frame")?.getAttribute("src")), address);
+      assert.equal(launches, before + 1);
     },
     letterOpen: () => letter.getAttribute("data-app"),
     paths: () => sent.map(([path]) => path),
@@ -276,6 +290,7 @@ test("Home keys close with what the person typed when another person signs in", 
   assert.equal(await field.inputValue(), "");
   assert.equal(await view.keys.locator("p[role=status]").textContent(), "");
   assert.deepEqual(view.sent, [], "Home gets no answer in the next person's name");
+  assert.deepEqual(view.looked, ["home.alice"]);
   assert.deepEqual(view.errors, []);
 });
 
@@ -302,6 +317,7 @@ test("a late answer about Home keys writes nothing on the next person's sheet", 
   assert.equal(await view.keys.innerText(), says);
   assert.equal(await view.keys.getByLabel("Home passphrase", { exact: true }).isVisible(), true);
   assert.deepEqual(view.sent, [["/api/auth/home/wrap-keys", "home.alice"]]);
+  assert.deepEqual(view.looked, ["home.alice", "home.bob"]);
   assert.deepEqual(view.errors, []);
 });
 
@@ -311,7 +327,7 @@ test("a late yes to the person before does not load the next person's Home again
     view.home.answer = path => path === "/api/auth/home/lock" ? new Promise(got) : null;
   });
   await view.desktop({ type: "home:request-unlock", requestId: "keys", vault: true });
-  await view.press(view.keys.getByRole("button", { name: "Lock Home" }));
+  await view.press(view.keys.getByRole("button", { name: "Lock Home", exact: true }));
   const late = await asked; // Home has the question before the next person comes
   await view.enter("bob");
   await view.keys.waitFor({ state: "hidden", timeout: 5_000 });
@@ -323,6 +339,7 @@ test("a late yes to the person before does not load the next person's Home again
   await view.page.waitForLoadState();
   assert.equal(await view.page.evaluate(() => globalThis.unsaved), "Bob's work", "Home loaded its page again");
   assert.deepEqual(view.sent, [["/api/auth/home/lock", "home.alice"]]);
+  assert.deepEqual(view.looked, ["home.alice"]);
   assert.deepEqual(view.errors, []);
 });
 

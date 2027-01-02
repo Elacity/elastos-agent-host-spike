@@ -206,7 +206,7 @@ pub async fn launch_capsule(
             let stop = SupervisorRequest::StopCapsule { handle };
             state.supervisor.handle_request(stop).await;
         }
-        return Err((StatusCode::LOCKED, "Unlock Home first.".into()));
+        return Err((StatusCode::LOCKED, say!("server.unlock_home_first").into()));
     }
     Ok(Json(resp.into()))
 }
@@ -244,7 +244,7 @@ fn supervisor_launch_principal_from_input(
         ));
     }
 
-    const GUEST_VM: &str = "Guests cannot start virtual machines.";
+    const GUEST_VM: &str = say!("server.guests_cannot_start_virtual_machines");
     let Some(grant) = input
         .launch_grant
         .as_deref()

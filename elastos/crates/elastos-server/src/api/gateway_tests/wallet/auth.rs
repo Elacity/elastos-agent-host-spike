@@ -238,7 +238,8 @@ async fn test_evm_wallet_link_requires_passkey_authority_and_reuses_session() {
         .await
         .unwrap();
     let launch_json: serde_json::Value = serde_json::from_slice(&launch_body).unwrap();
-    let system_token = test_launch_token_from_route(launch_json["route"].as_str().unwrap());
+    let system_token =
+        home_system::launched_or_issued(&launch_json, dir.path(), "system", &authority);
     let system_wallet_authority =
         runtime_wallet_authority_for_app_token(dir.path(), SYSTEM_CAPSULE_ID, &system_token);
     let system_summary = app

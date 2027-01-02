@@ -212,7 +212,20 @@ async fn a_kit_of_a_later_version_gives_the_rest_and_names_what_stays() {
 /// reason. The password was right, so nothing is said about it.
 #[tokio::test]
 async fn a_kit_that_cannot_be_checked_names_the_later_version_and_changes_nothing() {
+    kits_that_cannot_be_checked(HomeWithKit::new(true).await).await;
+}
+
+/// The same when the keys of this Home are in a process of their own, which opens
+/// the kit.
+#[cfg(all(unix, feature = "passphrase-unlock"))]
+#[tokio::test]
+async fn the_key_keeper_names_a_kit_of_a_later_version_too() {
     let home = HomeWithKit::new(true).await;
+    let _kept = crate::key_keeper::tests::keep(home.dir.path());
+    kits_that_cannot_be_checked(home).await;
+}
+
+async fn kits_that_cannot_be_checked(home: HomeWithKit) {
     std::fs::remove_file(home.profile_path()).unwrap();
     let changed = |part: &str, name: &str, value: Value| {
         let mut kit = home.kit.clone();
@@ -250,9 +263,27 @@ async fn a_kit_that_cannot_be_checked_names_the_later_version_and_changes_nothin
         put(&mut file, part, name, json!(value));
         files.push(file);
     }
+    // A later kit can say in another place whose it is.
+    let mut nameless = [
+        plain(&changed(
+            "",
+            "schema",
+            json!("elastos.full-recovery-bundle/v2"),
+        )),
+        locked(&home.kit),
+    ];
+    nameless[1]["package"]["protection"]["kdf"] = json!("argon3");
+    for (mut file, part) in nameless.into_iter().zip(["bundle", "package"]) {
+        file[part].as_object_mut().unwrap().remove("principal_id");
+        files.push(file);
+    }
     // The sign-in page takes only a kit with a Profile, and this Profile is a later one.
     let person = "/people_identity/profile_authority_bundle";
-    let mut profile = plain(&changed(person, "schema", json!("elastos.profile/v2")));
+    let mut profile = plain(&changed(
+        person,
+        "schema",
+        json!("elastos.profile-authority-bundle/v3"),
+    ));
     profile["require_profile"] = json!(true);
     files.push(profile);
     // A later version may take more time over the same password.
@@ -291,6 +322,76 @@ async fn a_kit_that_cannot_be_checked_names_the_later_version_and_changes_nothin
         );
         assert!(!home.profile_path().exists());
     }
+}
+
+/// Everything that goes between Home and its Wallet, as Home reads it.
+#[cfg(all(unix, feature = "passphrase-unlock"))]
+struct WalletAsSeen {
+    wallet: Arc<elastos_runtime::provider::ProviderBridge>,
+    seen: std::sync::Mutex<String>,
+}
+
+#[cfg(all(unix, feature = "passphrase-unlock"))]
+#[async_trait::async_trait]
+impl Provider for WalletAsSeen {
+    async fn handle(&self, _: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
+        Err(ProviderError::Provider("raw only".into()))
+    }
+
+    fn schemes(&self) -> Vec<&'static str> {
+        vec!["wallet"]
+    }
+
+    fn name(&self) -> &'static str {
+        "wallet-as-seen"
+    }
+
+    async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
+        let answer = self.wallet.send_raw(request).await;
+        let answer = answer.map_err(|error| ProviderError::Provider(error.to_string()))?;
+        *self.seen.lock().unwrap() += &format!("{request}\n{answer}\n");
+        Ok(answer)
+    }
+}
+
+/// The keys of the Wallet are in the kit that a person saves, and Wallet has them again
+/// after an import. The process of the pages only passes on words for them.
+#[cfg(all(unix, feature = "passphrase-unlock"))]
+#[tokio::test]
+async fn home_does_not_read_the_wallet_keys_of_a_kit_behind_the_key_keeper() {
+    use crate::key_keeper::{helper_of, tests as keeper, Helper};
+    let mut home = HomeWithKit::new(false).await;
+    let dir = home.dir.path();
+    let _kept = keeper::keep(dir);
+    let wallet = Arc::new(WalletAsSeen {
+        wallet: helper_of(dir, Helper::Wallet).unwrap().unwrap(),
+        seen: Default::default(),
+    });
+    crate::deliver_unlocked_home_key(dir, &wallet.wallet)
+        .await
+        .unwrap();
+    home.app = gateway_router(wallet_test_state_with_shared_provider(dir, wallet.clone()).await);
+    let passkey = &home.authority.proof_binding_id;
+    let person = crate::auth::load_principal_for_proof_binding(dir, passkey).unwrap();
+    let saved = save_full_recovery_bundle_response(&home.app, dir, &home.authority, &person).await;
+    let (status, kit) = json_of(saved).await;
+    assert_eq!(status, StatusCode::OK, "{kit}");
+    let key = &kit["wallet_recovery_keys"][0];
+    assert_eq!(key["account_id"], keeper::ACCOUNT);
+    assert!(key["private_key_hex"] == keeper::COIN, "the kit has no key");
+    for file in [plain(&kit), locked(&kit)] {
+        let (status, body) = import(&home, file).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["wallet_restore"]["status"], "complete", "{body}");
+    }
+    let seen = wallet.seen.lock().unwrap();
+    for asked in ["export", "import"] {
+        assert!(seen.contains(&format!("\"{asked}_managed_recovery_set\"")));
+    }
+    assert!(
+        !seen.contains(keeper::COIN),
+        "Home read a key of the Wallet"
+    );
 }
 
 /// An unknown part opens no way around a check.
@@ -356,7 +457,8 @@ async fn a_kit_saved_without_a_part_of_tomorrow_is_not_called_complete() {
     assert_eq!(readiness["reason"], "recovery_kit_outdated", "{readiness}");
     assert_eq!(actions, [whole_kit, with_profile]);
 
-    // Home could not write down what the kit lacks. It still asks for a new one.
+    // Home could not write down what the kit lacks, and cannot read what it noted before.
+    // It still asks for a new one, and for a whole one.
     let signed_in = home.dir.path().join("ElastOS/System/Auth");
     let is_note = |name: &str| name.starts_with("recovery-kit-note-");
     let mut files = std::fs::read_dir(signed_in).unwrap().map(Result::unwrap);
@@ -368,7 +470,7 @@ async fn a_kit_saved_without_a_part_of_tomorrow_is_not_called_complete() {
     assert_eq!(status, StatusCode::OK, "{body}");
     let (readiness, actions) = kit_answers(&home.app, &home.authority).await;
     assert_eq!(readiness["reason"], "recovery_kit_outdated", "{readiness}");
-    assert_eq!(actions, [with_profile]);
+    assert_eq!(actions, [whole_kit, with_profile]);
 }
 
 /// The owner lost every passkey, and their kit is of a later version. Their Profile is
@@ -385,7 +487,12 @@ async fn an_owner_comes_in_again_with_a_kit_whose_profile_is_a_later_one() {
     let profile = home.profile();
     let person = "/people_identity/profile_authority_bundle";
     let mut kit = home.kit.clone();
-    put(&mut kit, person, "schema", json!("elastos.profile/v2"));
+    put(
+        &mut kit,
+        person,
+        "schema",
+        json!("elastos.profile-authority-bundle/v3"),
+    );
     // A Profile that is only damaged is no later one, and changes nothing.
     let mut damaged = home.kit.clone();
     let signed = format!("{person}/signed_profile");

@@ -13,6 +13,8 @@ use elastos_common::collaboration_protocol::{
     MAX_COLLABORATION_ACCEPTANCE_RECEIPT_BYTES, MAX_COLLABORATION_CLOCK_SKEW_SECS,
     MAX_COLLABORATION_ENVELOPE_BYTES, MAX_COLLABORATION_MESSAGE_LIFETIME_SECS,
 };
+use elastos_identity::DidSigner;
+#[cfg(test)]
 use elastos_runtime::signature::SigningKey;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -40,6 +42,8 @@ use crate::host_lock::FileLock;
 
 mod signed_bytes_cache;
 use signed_bytes_cache::SignedBytesCache;
+mod owner_only;
+pub(crate) use owner_only::*;
 
 const CORE_STATE_SCHEMA: &str = "elastos.collaboration.default-conversation-state/v1";
 const CORE_STATE_DIR: &str = "collaboration/default-conversation";
@@ -248,9 +252,15 @@ pub(crate) struct CollaborationTransportIncomingAcceptance {
     product_handoff_pending: bool,
     message_hash: String,
     message_expires_at: u64,
+    presence: bool,
 }
 
 impl CollaborationTransportIncomingAcceptance {
+    /// Whether the accepted message says that a person is here.
+    pub(crate) fn is_presence(&self) -> bool {
+        self.presence
+    }
+
     pub(crate) fn acceptance_receipt_bytes(&self) -> &[u8] {
         &self.acceptance_receipt_bytes
     }
@@ -439,7 +449,7 @@ pub(crate) enum WriteFault {
 impl CollaborationCore {
     pub(crate) fn new(
         data_root: &Path,
-        signing_key: SigningKey,
+        signing_key: impl Into<DidSigner>,
         profile: VerifiedCollaborationNetworkProfile,
         grant: VerifiedDefaultConversationGrant,
         operation_capsule: &str,
@@ -1100,6 +1110,36 @@ impl CollaborationCore {
         Ok(true)
     }
 
+    /// The message that the receipt in this frame names; `None` for any other
+    /// frame and for a receipt that is not well signed.
+    pub(crate) fn receipted_message(&self, frame: &[u8]) -> Option<String> {
+        let frame = verify_collaboration_transport_frame(frame).ok()?;
+        let receipt = self.verify_receipt_envelope(frame.envelope_bytes()).ok()?;
+        Some(receipt.envelope().payload.message_envelope_sha256.clone())
+    }
+
+    /// Whether the sender of `original_frame` takes this receipt now, by the
+    /// checks of `ingest_transport_acceptance_receipt`.
+    pub(crate) fn receipt_confirms(
+        &self,
+        receipt_frame: &[u8],
+        original_frame: &[u8],
+        now: u64,
+    ) -> bool {
+        let Ok(original) = verify_collaboration_transport_frame(original_frame) else {
+            return false;
+        };
+        let Ok(message) = self.authorize_stored_product_message(original.envelope_bytes()) else {
+            return false;
+        };
+        verify_collaboration_transport_frame(receipt_frame).is_ok_and(|frame| {
+            verify_collaboration_acceptance_receipt(frame.envelope_bytes(), message.message(), now)
+                .is_ok_and(|receipt| {
+                    receipt.accepting_endpoint_did() == frame.source_endpoint_did()
+                })
+        })
+    }
+
     pub(crate) fn accept_home_chat(
         &self,
         frame: &[u8],
@@ -1274,6 +1314,15 @@ impl CollaborationCore {
         if verified.envelope().signer_did == self.authority.local_device_did() {
             return Ok(CollaborationTransportIngestion::Rejected(
                 CollaborationTransportRejection::MessageSelfEcho,
+            ));
+        }
+        // Whoever stole a key that its person has exchanged since says nothing
+        // here in their name.
+        if !crate::known_identity_keys::admit(&self.data_root, authorized.sender_profile())
+            .map_err(|_| CollaborationTransportRetryableError)?
+        {
+            return Ok(CollaborationTransportIngestion::Rejected(
+                CollaborationTransportRejection::InvalidMessage,
             ));
         }
         if verified.envelope().payload.payload_type == COMMUNITY_RATE_LIMITED_PAYLOAD_TYPE
@@ -3285,6 +3334,13 @@ fn transport_incoming_acceptance(
     CollaborationTransportIncomingAcceptance {
         message_hash: accepted.authorized.message().envelope_sha256().to_string(),
         message_expires_at: accepted.authorized.message().envelope().payload.expires_at,
+        presence: accepted
+            .authorized
+            .message()
+            .envelope()
+            .payload
+            .payload_type
+            == crate::collaboration_presence::PRESENCE_PAYLOAD_TYPE,
         acceptance_receipt_bytes: accepted.acceptance_receipt_bytes,
         product_handoff_pending: accepted.product_handoff_pending,
     }
@@ -3614,111 +3670,6 @@ pub(crate) fn random_hex_128() -> anyhow::Result<String> {
     getrandom::getrandom(&mut bytes)
         .context("OS randomness unavailable for collaboration state")?;
     Ok(hex::encode(bytes))
-}
-
-/// Windows cannot fsync a directory through `File::open`, and this state
-/// is only durable when that fsync completes. Refuse the write and the sync
-/// before either one creates or renames a file.
-fn refuse_non_unix_collaboration_state_custody() -> anyhow::Result<()> {
-    #[cfg(not(unix))]
-    {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "collaboration state directory custody is unsupported on Windows",
-        )
-        .into())
-    }
-    #[cfg(unix)]
-    {
-        Ok(())
-    }
-}
-
-pub(crate) fn ensure_owner_only_directory(path: &Path) -> anyhow::Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => validate_owner_only_directory(path, &metadata),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            #[cfg(unix)]
-            let mut builder = fs::DirBuilder::new();
-            #[cfg(not(unix))]
-            let builder = fs::DirBuilder::new();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
-            }
-            match builder.create(path) {
-                Ok(()) => {}
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(err) => return Err(err.into()),
-            }
-            let metadata = fs::symlink_metadata(path)?;
-            validate_owner_only_directory(path, &metadata)
-        }
-        Err(err) => Err(err.into()),
-    }
-}
-
-pub(crate) fn validate_owner_only_directory(
-    path: &Path,
-    metadata: &fs::Metadata,
-) -> anyhow::Result<()> {
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        anyhow::bail!(
-            "collaboration state directory is not a real directory: {}",
-            path.display()
-        );
-    }
-    validate_owner_and_mode(path, metadata, 0o077)
-}
-
-pub(crate) fn validate_owner_only_regular_file(
-    path: &Path,
-    metadata: &fs::Metadata,
-) -> anyhow::Result<()> {
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        anyhow::bail!(
-            "collaboration state path is not a regular file: {}",
-            path.display()
-        );
-    }
-    validate_owner_and_mode(path, metadata, 0o077)
-}
-
-fn validate_owner_and_mode(
-    path: &Path,
-    metadata: &fs::Metadata,
-    forbidden_mode: u32,
-) -> anyhow::Result<()> {
-    #[cfg(not(unix))]
-    {
-        let _ = (path, metadata, forbidden_mode);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & forbidden_mode != 0 {
-            anyhow::bail!(
-                "collaboration state path is not owner-only: {}",
-                path.display()
-            );
-        }
-    }
-    Ok(())
-}
-
-/// Opens or creates an owner-only lock file and waits for its exclusive lock.
-pub(crate) fn lock_owner_only_file(path: &Path) -> anyhow::Result<FileLock> {
-    let mut options = OpenOptions::new();
-    options.create(true).read(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-    let file = options.open(path)?;
-    validate_owner_only_regular_file(path, &file.metadata()?)?;
-    Ok(FileLock::exclusive(file)?)
 }
 
 #[cfg(test)]
@@ -6163,6 +6114,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn retained_history_retires_invalid_consumers_but_keeps_signed_replay_bindings() {
+        // The repair on load cuts the history by the wall clock, so these
+        // messages are of today. With a written date they are too old a day after it.
+        let now = now_secs();
         let fixture = Fixture::new();
         let core = fixture.core();
         let key = generate_keypair().0;
@@ -6192,7 +6146,7 @@ mod tests {
             ),
         ] {
             let original = remote
-                .prepare_profile_outgoing(&profile, SERVICE, kind, product, NOW, TTL)
+                .prepare_profile_outgoing(&profile, SERVICE, kind, product, now, TTL)
                 .unwrap();
             history
                 .envelopes
@@ -6213,17 +6167,17 @@ mod tests {
                 .unwrap();
         let corrupt_bytes = canonical_history_bytes(&corrupt).unwrap();
         write_owner_only(&core.history_path(), &corrupt_bytes);
-        assert!(core.conversation_history(NOW).is_err());
+        assert!(core.conversation_history(now).is_err());
         assert_eq!(fs::read(core.history_path()).unwrap(), corrupt_bytes);
         write_owner_only(&core.history_path(), &original);
         let reopened = fixture.core();
         assert_eq!(
-            reopened.conversation_history(NOW).unwrap(),
+            reopened.conversation_history(now).unwrap(),
             vec![history.envelopes[4].as_bytes().to_vec()]
         );
         let retired = reopened.load_history().unwrap().unwrap();
         let mut canonical_originals = history.envelopes.clone();
-        // All five timestamps are NOW; the existing retention order breaks
+        // All five timestamps are the same; the existing retention order breaks
         // ties with the original hash, without changing or dropping bytes.
         canonical_originals
             .sort_by_key(|envelope| collaboration_message_envelope_sha256(envelope.as_bytes()));
@@ -6231,7 +6185,7 @@ mod tests {
         assert_eq!(retired.retired_envelope_hashes.len(), 4);
         let saved = fs::read(core.history_path()).unwrap();
         assert_eq!(
-            fixture.core().conversation_history(NOW).unwrap(),
+            fixture.core().conversation_history(now).unwrap(),
             vec![history.envelopes[4].as_bytes().to_vec()]
         );
         let mut corrected: SignedCollaborationMessage =
@@ -6240,10 +6194,10 @@ mod tests {
         corrected.payload.payload["product"] = serde_json::json!({"body":"corrected"});
         let corrected = resign_message(&key, corrected.payload);
         assert!(reopened
-            .history_projection_candidates(std::slice::from_ref(&corrected), NOW)
+            .history_projection_candidates(std::slice::from_ref(&corrected), now)
             .unwrap()
             .is_empty());
-        assert!(reopened.retain_history_message(&corrected, NOW).is_err());
+        assert!(reopened.retain_history_message(&corrected, now).is_err());
         assert_eq!(fs::read(core.history_path()).unwrap(), saved);
         for mutation in 0..3 {
             let mut invalid = retired.clone();
@@ -6266,7 +6220,7 @@ mod tests {
         }
         write_owner_only(&core.history_path(), &saved);
         let mut expired = fixture.core().load_history().unwrap().unwrap();
-        prune_history(&mut expired, NOW + CONVERSATION_HISTORY_RETENTION_SECS).unwrap();
+        prune_history(&mut expired, now + CONVERSATION_HISTORY_RETENTION_SECS).unwrap();
         assert!(expired.envelopes.is_empty());
         assert!(expired.retired_envelope_hashes.is_empty());
         core.validate_history(&expired).unwrap();

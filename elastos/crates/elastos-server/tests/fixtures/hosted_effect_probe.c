@@ -1,3 +1,6 @@
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -42,6 +45,24 @@ static int nibble(char value) {
     return -1;
 }
 
+/* What the box answers to a file, or to a connection to a port of this
+ * machine: 0 when it opens, else the error. */
+static int refused_by_the_box(const char *what) {
+    int fd, failed = 0;
+    if (!strncmp(what, "open:", 5)) {
+        fd = open(what + 5, O_RDONLY);
+        if (fd < 0) return errno;
+    } else {
+        struct sockaddr_in address = {.sin_family = AF_INET, .sin_port = htons(atoi(what + 5)),
+                                      .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+        fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) return errno;
+        if (connect(fd, (struct sockaddr *)&address, sizeof(address)) != 0) failed = errno;
+    }
+    close(fd);
+    return failed;
+}
+
 int main(void) {
 #ifdef __APPLE__
     /* Exercise the explicit loader read under the final provider allow-list. */
@@ -60,6 +81,14 @@ int main(void) {
             char *named = strstr(line, "\"runtime_connections\":");
             if (named) channel = atoi(named + strlen("\"runtime_connections\":"));
 #endif
+            if (strstr(line, "\"op\":\"init\"")) {
+                /* System refreshes the empty probe with one hosted offer on Save. */
+                printf("{\"status\":\"ok\",\"data\":{\"provider\":\"model-provider\","
+                       "\"protocol_version\":\"elastos.model-provider/v1\",\"offers_ready\":%d}}\n",
+                       strstr(line, "\"offers\":[{") != NULL);
+                fflush(stdout);
+                continue;
+            }
             puts("{\"status\":\"ok\"}"); fflush(stdout);
             if (strstr(line, "\"op\":\"shutdown\"")) return 0;
             continue;
@@ -68,6 +97,12 @@ int main(void) {
         if (!field) return 2;
         field += strlen("\"path\":\"");
         char *end = strchr(field, '"');
+        if (end && (!strncmp(field, "open:", 5) || !strncmp(field, "dial:", 5))) {
+            *end = 0;
+            printf("{\"status\":\"ok\",\"data\":{\"errno\":%d}}\n", refused_by_the_box(field));
+            fflush(stdout);
+            continue;
+        }
         if (!end) return 3;
         *end = 0;
         char *save = NULL;

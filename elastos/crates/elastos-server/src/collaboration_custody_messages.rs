@@ -18,11 +18,11 @@ use std::sync::{Arc, Mutex, RwLock};
 use anyhow::Context as _;
 use base64::Engine as _;
 use elastos_common::collaboration_protocol::SignedCollaborationMessage;
+use elastos_identity::DidSigner;
 use elastos_runtime::provider::{
     Provider, ProviderCarrierRoute, ProviderError, ProviderInvocation, ProviderInvocationTransport,
     ProviderRegistry, ProviderTransfer,
 };
-use elastos_runtime::signature::SigningKey;
 use serde::{Deserialize, Serialize};
 
 use crate::collaboration_contact_store::CollaborationContactStore;
@@ -166,6 +166,7 @@ pub(crate) struct CustodyInbound<'a> {
 /// method answers or refuses with a stable code. A sender retries a delivery
 /// it did not see settle, and this Home forgets receipts on restart, so every
 /// method must treat a repeat of the same message as a no-op that succeeds.
+#[async_trait::async_trait]
 pub(crate) trait CustodyMessageHandler: Send + Sync {
     /// A contact asks whether this Home offers custody; the transport signs
     /// the returned offer and answers with it.
@@ -174,7 +175,7 @@ pub(crate) trait CustodyMessageHandler: Send + Sync {
         inbound: &CustodyInbound<'_>,
     ) -> Result<CustodyOfferPayload, CustodyRefusal>;
 
-    fn on_request(
+    async fn on_request(
         &self,
         inbound: &CustodyInbound<'_>,
         request: &CustodyNodeRequestPayload,
@@ -212,6 +213,7 @@ pub(crate) trait CustodyMessageHandler: Send + Sync {
 /// and takes nothing.
 pub(crate) struct NotOfferingCustodyHandler;
 
+#[async_trait::async_trait]
 impl CustodyMessageHandler for NotOfferingCustodyHandler {
     fn on_offer_query(
         &self,
@@ -220,7 +222,7 @@ impl CustodyMessageHandler for NotOfferingCustodyHandler {
         Err(CustodyRefusal::NOT_OFFERING)
     }
 
-    fn on_request(
+    async fn on_request(
         &self,
         _inbound: &CustodyInbound<'_>,
         _request: &CustodyNodeRequestPayload,
@@ -367,7 +369,7 @@ impl WeakCustodyMessageService {
 }
 
 struct CustodyInner {
-    signing_key: SigningKey,
+    signing_key: DidSigner,
     /// This Runtime's DID: its Carrier endpoint, and the Profile endpoint
     /// every custody message it sends or answers is signed as.
     signer_did: String,
@@ -421,11 +423,12 @@ struct OutboundRoute {
 
 impl CollaborationCustodyMessageService {
     pub(crate) async fn new(
-        signing_key: SigningKey,
+        signing_key: impl Into<DidSigner>,
         network: VerifiedCollaborationNetworkProfile,
         registry: Arc<ProviderRegistry>,
     ) -> anyhow::Result<Self> {
-        let signer_did = crate::crypto::encode_signing_key_did(&signing_key);
+        let signing_key: DidSigner = signing_key.into();
+        let signer_did = signing_key.did().to_string();
         let inner = Arc::new(CustodyInner {
             signing_key,
             signer_did,
@@ -762,28 +765,25 @@ impl CollaborationCustodyMessageService {
         message: &[u8],
         recipient_endpoint_did: &str,
     ) -> anyhow::Result<Option<CustodyWireReply>> {
-        let response = match self
-            .inner
-            .registry
-            .invoke_provider(ProviderInvocation {
-                source: CUSTODY_MESSAGE_PROVIDER_SCHEME.to_string(),
-                target: CUSTODY_MESSAGE_PROVIDER_SCHEME.to_string(),
+        let call = self.inner.registry.invoke_provider(ProviderInvocation {
+            source: CUSTODY_MESSAGE_PROVIDER_SCHEME.to_string(),
+            target: CUSTODY_MESSAGE_PROVIDER_SCHEME.to_string(),
+            op: op.as_str().to_string(),
+            request: serde_json::to_value(CustodyProviderRequest {
                 op: op.as_str().to_string(),
-                request: serde_json::to_value(CustodyProviderRequest {
-                    op: op.as_str().to_string(),
-                    message: encode(message),
-                })?,
-                transfer: ProviderTransfer::Json,
-                range: None,
-                progress: None,
-                transport: ProviderInvocationTransport::Carrier(ProviderCarrierRoute::PeerDid {
-                    peer_did: recipient_endpoint_did.to_string(),
-                    timeout_ms: Some(CUSTODY_PROVIDER_TIMEOUT_MS),
-                    reply_wait_ms: None,
-                }),
-            })
-            .await
-        {
+                message: encode(message),
+            })?,
+            transfer: ProviderTransfer::Json,
+            range: None,
+            progress: None,
+            transport: ProviderInvocationTransport::Carrier(ProviderCarrierRoute::PeerDid {
+                peer_did: recipient_endpoint_did.to_string(),
+                timeout_ms: Some(CUSTODY_PROVIDER_TIMEOUT_MS),
+                reply_wait_ms: None,
+            }),
+        });
+        let person = crate::sealed::call::addressee(message)?;
+        let response = match crate::sealed::call::meant_for(&person, call).await {
             Ok(response) => response,
             Err(err) => {
                 tracing::debug!(
@@ -1085,7 +1085,7 @@ impl CollaborationCustodyMessageService {
         Ok(())
     }
 
-    fn receive(
+    async fn receive(
         &self,
         op: CustodyProviderOp,
         message: &[u8],
@@ -1197,7 +1197,7 @@ impl CollaborationCustodyMessageService {
                 })?;
                 return Ok(CustodyReply::Offer(envelope));
             }
-            CustodyPayload::NodeRequest(request) => handler.on_request(&inbound, request)?,
+            CustodyPayload::NodeRequest(request) => handler.on_request(&inbound, request).await?,
             CustodyPayload::NodeDecision(decision) => handler.on_decision(&inbound, decision)?,
             CustodyPayload::PoolActive(notice) => handler.on_pool_active(&inbound, notice)?,
             CustodyPayload::PoolDescriptor(descriptor) => {
@@ -1311,7 +1311,10 @@ impl Provider for CollaborationCustodyMessageProvider {
         let service = CollaborationCustodyMessageService {
             inner: self.inner.clone(),
         };
-        let response = match service.receive(op, &message, &source_endpoint_did, now_ts()) {
+        let response = match service
+            .receive(op, &message, &source_endpoint_did, now_ts())
+            .await
+        {
             Ok(reply) => {
                 let (offer, receipt) = match reply {
                     CustodyReply::Offer(bytes) => (Some(encode(&bytes)), None),

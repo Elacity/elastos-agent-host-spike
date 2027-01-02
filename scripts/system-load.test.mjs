@@ -3,14 +3,15 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import vm from "node:vm";
 import {
-  SYSTEM_CUTOVER_ATTEMPTS,
   SYSTEM_MODULE_SPECIFIERS,
   loadSystemModules,
   moduleAttemptSpecifier,
-} from "../capsules/system/browser/system-load.mjs";
+} from "../capsules/home/browser/settings/system-load.mjs";
+import { spoken } from "./words.mjs";
 
-const page = readFileSync(new URL("../capsules/system/browser/index.html", import.meta.url), "utf8");
-const tabs = readFileSync(new URL("../capsules/system/browser/system-tabs.js", import.meta.url), "utf8");
+const served = readFileSync(new URL("../capsules/home/browser/settings/index.html", import.meta.url), "utf8");
+const page = spoken(served);
+const tabs = spoken(readFileSync(new URL("../capsules/home/browser/settings/system-tabs.js", import.meta.url), "utf8"));
 
 test("a refused system module loads once the signed files are served", async () => {
   const seen = [];
@@ -56,7 +57,7 @@ test("a module that stays refused does not start System", async () => {
 
 /** The section that System opens: `active` stands open on the page, and Home asked for `asked`. */
 function openedSection(active, asked) {
-  const system = readFileSync(new URL("../capsules/system/browser/system.js", import.meta.url), "utf8");
+  const system = spoken(readFileSync(new URL("../capsules/home/browser/settings/system.js", import.meta.url), "utf8"));
   const piece = (start, end) => system.slice(system.indexOf(start), system.indexOf(end, system.indexOf(start)) + end.length);
   const boot = system.slice(system.indexOf("configureSettingsSearch();", system.indexOf("async function boot()")));
   const opens = boot.slice(0, boot.indexOf('readQueryParam("focus"));')) + 'readQueryParam("focus"));';
@@ -90,7 +91,7 @@ test("a section that the person chose before System had started stays", () => {
 });
 
 test("the system document retries its loader instead of a one-shot module tag", () => {
-  assert.equal(page.includes('src="./system.js?v=no-server-1"'), false);
+  assert.equal(page.includes('src="./system.js?v=home-20261227b"'), false);
   assert.equal(page.includes('src="./model-management.js?v=download-progress-20261112"'), false);
   assert.match(page, /data-system-cutover-retry/);
   assert.match(page, /system-load\.mjs\?v=update-hop-1/);
@@ -113,7 +114,7 @@ test("system-tabs.js loads through the cutover module list", () => {
 });
 
 test("a section that a person chose while System loads stays open", () => {
-  const system = readFileSync(new URL("../capsules/system/browser/system.js", import.meta.url), "utf8");
+  const system = spoken(readFileSync(new URL("../capsules/home/browser/settings/system.js", import.meta.url), "utf8"));
   // The page starts with Accounts, and Home can ask for another section.
   assert.equal(openedSection("account", ""), "account");
   assert.equal(openedSection("account", "security"), "security");
@@ -142,8 +143,6 @@ test("a refused system-tabs.js retries with a fresh module url", async () => {
 });
 
 test("cutover retries stay short enough to reload after a stuck child import", () => {
-  assert.equal(SYSTEM_CUTOVER_ATTEMPTS, 2);
-  assert.equal(SYSTEM_CUTOVER_ATTEMPTS * 4 < 12 * 4, true);
   assert.match(page, /cutoverAttempts = 2/);
   assert.match(page, /location\.reload\(\)/);
   assert.match(page, /window\.name/);
@@ -158,7 +157,8 @@ async function runPageRetry(answers, { token = "signed", files = false } = {}) {
     source.replace("await import(", "await importModule("),
   );
   const events = [];
-  const node = { hidden: true, textContent: "" };
+  // The page keeps this message hidden in its own text until it needs it.
+  const node = { hidden: true, textContent: /class="system-start-failed"[^>]*\shidden[^>]*>([^<]*)</.exec(page)[1] };
   let now = 0;
   await run(
     { name: "" },
@@ -211,7 +211,7 @@ test("a window without a usable token shows the message at once", async () => {
 });
 
 test("System opened during an update asks as long as an open window does, then stops", async () => {
-  const system = readFileSync(new URL("../capsules/system/browser/system.js", import.meta.url), "utf8");
+  const system = spoken(readFileSync(new URL("../capsules/home/browser/settings/system.js", import.meta.url), "utf8"));
   const wait = system.slice(system.indexOf("function homeEndsUpdate("), system.indexOf("function runtimeUpdatePollLimit("));
   const run = (answer) => {
     const held = Object.assign(new Error("held"), { status: 503, detail: "Home is finishing the update." });
@@ -240,7 +240,7 @@ test("System opened during an update asks as long as an open window does, then s
 });
 
 test("a page pressed while System loads stays open when it starts", () => {
-  const system = readFileSync(new URL("../capsules/system/browser/system.js", import.meta.url), "utf8");
+  const system = readFileSync(new URL("../capsules/home/browser/settings/system.js", import.meta.url), "utf8");
   const parts = ["readText", "normalizedRequestedSettingsTab", "settingsTabChosenWhileLoading"]
     .map((name) => system.match(new RegExp(`^function ${name}\\([\\s\\S]*?^}`, "m"))?.[0] ?? "");
   parts.push(system.match(/^const requestedSettingsTab = .*$/m)[0], "requestedSettingsTab");
@@ -254,4 +254,51 @@ test("a page pressed while System loads stays open when it starts", () => {
   assert.equal(first("account", "about"), "about");
   assert.equal(first(null, "about"), "about");
   assert.equal(first("account", ""), "");
+});
+
+test("a requested control gets focus when ready, while a later choice keeps it", async () => {
+  const source = readFileSync(new URL("../capsules/home/browser/settings/system.js", import.meta.url), "utf8");
+  const activate = source.match(/^function activateSettingsTab\([\s\S]*?^}/m)[0];
+  const focused = [];
+  const control = (name) => ({ focus() { focused.push(name); } });
+  const notices = { open: false, close() { this.open = false; } };
+  let finish;
+  const document = {
+    querySelectorAll: () => [],
+    querySelector: (key) => key === "#connection-choice" ? control("connection")
+      : key === "#notices" ? notices
+      : key === "#open-notices" ? { click() { notices.open = true; focused.push("licences"); } } : {},
+    activeElement: {},
+  };
+  const show = vm.runInNewContext(activate + "\nactivateSettingsTab", {
+    document, readText: (value) => value, languageChoice: control("language"),
+    models: { setVisible() {} }, loadSleep() {}, loadSpeed() {}, loadNumber() {},
+    agents: null, loadMove() {}, loadAppRights() {}, showLockFacts() {}, loadIdentityKey() {},
+    syncSearchHit() {}, showChainNetworks() {},
+    loadConnection: () => new Promise((resolve) => { finish = resolve; }),
+  });
+  show("personalization", "language");
+  show("about", "connection");
+  assert.deepEqual(focused, ["language"]);
+  finish();
+  await Promise.resolve();
+  assert.deepEqual(focused, ["language", "connection"]);
+  show("about", "connection");
+  document.activeElement = {};
+  finish();
+  await Promise.resolve();
+  assert.deepEqual(focused, ["language", "connection"]);
+  show("about", "licences");
+  assert.deepEqual(focused, ["language", "connection", "licences"]);
+  for (const tab of ["account", "security"]) {
+    assert.equal(notices.open, true);
+    show(tab);
+    assert.equal(notices.open, false, `Licences still blocks ${tab}`);
+    show("about", "licences");
+  }
+  show("about", "connection");
+  assert.equal(notices.open, false, "Licences still blocks Connection");
+  finish();
+  await Promise.resolve();
+  assert.equal(focused.at(-1), "connection");
 });

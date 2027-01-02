@@ -5,7 +5,7 @@ edition = "2021"
 license = "MIT"
 publish = false
 
-# The capsule kit's guest crate: what every Bus v1 component capsule here
+# The capsule kit's guest crate: what each viewer here
 # shares (kit item A1, and M1 to M3 of examples/archive-viewer/DESIGN.md).
 # Used by the photo and documents viewers as a path dependency.
 #
@@ -13,10 +13,10 @@ publish = false
 # - `bus` (default): the Bus calls, the refusals, the reads and the write;
 # - `fake`: the fake Runtime, for guests' tests; it carries `sha2`, the only
 #   user of which is the digest answer;
-# - `wit`: the `elastos:bus@v1` glue for wasm32 (`WitBus`, `lifecycle_run`,
-#   the export macro). Only a Bus v1 component turns it on;
+# - `wit`: the `elastos:core@0.1` glue for wasm32 (`WitBus`, `lifecycle_run`,
+#   the export macro). The viewer components turn it on;
 # - with no features: the strict input list, the text and image checks and the
-#   URI check, for a Bus v2 guest that must not carry any Bus v1 binding.
+#   URI check, for guests with their own bindings.
 
 [features]
 default = ["bus"]

@@ -2,6 +2,7 @@
 
 use std::future::Future;
 
+use crate::messages::{not_made_for_messages, Delivery, MessageError, MessageEvent, Person};
 use crate::ui::Document;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -27,6 +28,23 @@ pub struct IdentityContext {
     pub capsule: String,
     pub session: String,
     pub device: Option<String>,
+}
+
+/// Home's answer to a paid app that asked whether its person holds the item it
+/// sells. Home signed it over the app's own challenge; the app checks that
+/// before it believes any of it. `elastos-pass` in the project does.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PassProof {
+    pub item_id: String,
+    pub holder: String,
+    pub block: u64,
+    pub session: String,
+    pub nonce: Vec<u8>,
+    /// Both in Unix seconds.
+    pub expires_at: u64,
+    pub checked_at: u64,
+    pub signer_did: String,
+    pub signature: Vec<u8>,
 }
 
 /// Why Home did not do what the app asked. The text is for a person.
@@ -162,6 +180,24 @@ pub struct News {
     pub call: Call,
 }
 
+impl News {
+    /// Only let some time pass, at least a second. The [`Event::News`] after it
+    /// is empty.
+    ///
+    /// [`Event::News`]: crate::Event::News
+    pub fn pause(after_ms: u64) -> Self {
+        Self {
+            after_ms: after_ms.max(1000),
+            call: Call {
+                grant: String::new(),
+                resource: String::new(),
+                operation: String::new(),
+                params: Vec::new(),
+            },
+        }
+    }
+}
+
 /// The most bytes of an answer that [`Bus::call`] takes.
 pub const ANSWER_MAX: usize = 512 * 1024;
 
@@ -192,13 +228,92 @@ pub trait Bus {
         document: &'a Document,
     ) -> impl Future<Output = Result<(), HostError>> + 'a;
 
-    /// Run one of the app's own parts on `input`. Home checks the part's bytes
-    /// against the app's signed record before it runs them.
+    /// How many screens this app has shown. The loop sees by it that the app
+    /// showed one by itself, which is then not the one that the loop knows.
+    fn screens(&self) -> u64 {
+        0
+    }
+
+    /// What the person did on a screen that this app has replaced since, once.
+    /// The loop brings it to [`App::late`](crate::App::late).
+    fn late(&mut self) -> Vec<crate::Event> {
+        Vec::new()
+    }
+
+    /// Run one of the app's own parts on `input`. Before the first one the app
+    /// checks all of them itself, see [`parts`](crate::parts), and it asks Home to
+    /// run exactly the bytes that it checked. Home checks them too.
     fn run_part<'a>(
         &'a mut self,
         name: &'a str,
         input: &'a [u8],
     ) -> impl Future<Output = Result<Vec<u8>, HostError>> + 'a;
+
+    /// Home shows the person their contacts. They choose one, or nobody. The app
+    /// gets no right to write to them with that.
+    fn choose_person<'a>(
+        &'a mut self,
+        reason: &'a str,
+    ) -> impl Future<Output = Result<Person, MessageError>> + 'a {
+        let _ = reason;
+        async { not_made_for_messages() }
+    }
+
+    /// The person of a conversation that this app kept. `Rejected`: nobody that
+    /// this app knows, or no contact any more.
+    fn person_again<'a>(
+        &'a mut self,
+        conversation: &'a str,
+    ) -> impl Future<Output = Result<Person, MessageError>> + 'a {
+        let _ = conversation;
+        async { not_made_for_messages() }
+    }
+
+    /// Sends a message to the person of this conversation, with the right to
+    /// send. An ID says that Home has stored the message and takes care of it.
+    /// What becomes of it comes as [`MessageEvent::Changed`].
+    fn send_message<'a>(
+        &'a mut self,
+        conversation: &'a str,
+        grant: &'a str,
+        body: &'a str,
+        attachments: &'a [String],
+    ) -> impl Future<Output = Result<String, MessageError>> + 'a {
+        let _ = (conversation, grant, body, attachments);
+        async { not_made_for_messages() }
+    }
+
+    /// What became of a message of this app, also of one from an earlier start,
+    /// with the right to receive.
+    fn message_state<'a>(
+        &'a mut self,
+        grant: &'a str,
+        message: &'a str,
+    ) -> impl Future<Output = Result<Delivery, MessageError>> + 'a {
+        let _ = (grant, message);
+        async { not_made_for_messages() }
+    }
+
+    /// The person has this message in front of them now. Its sender hears so,
+    /// with the right to tell.
+    fn message_shown<'a>(
+        &'a mut self,
+        grant: &'a str,
+        message: &'a str,
+    ) -> impl Future<Output = Result<(), MessageError>> + 'a {
+        let _ = (grant, message);
+        async { not_made_for_messages() }
+    }
+
+    /// The next message, or news about one of the app's own. The loop asks for
+    /// it by itself, see [`App::messages`](crate::App::messages).
+    fn next_message(
+        &mut self,
+        grant: &str,
+    ) -> impl Future<Output = Result<MessageEvent, MessageError>> + 'static {
+        let _ = grant;
+        async { not_made_for_messages() }
+    }
 
     /// Let some time pass. Like a call, it can go on beside other work.
     fn sleep(&mut self, ms: u64) -> impl Future<Output = ()> + 'static;
@@ -209,4 +324,16 @@ pub trait Bus {
     fn random_fill(&mut self, len: u32) -> Vec<u8>;
     fn runtime_info(&self) -> RuntimeInfo;
     fn identity_context(&self) -> IdentityContext;
+
+    /// The person of this start, by a name that is good for this app and this
+    /// start alone. Empty in an app that sells nothing.
+    fn pass_holder(&self) -> String;
+
+    /// Ask Home whether the person holds the item that this app sells. `nonce`
+    /// is the app's own fresh challenge, 16 to 64 random bytes. The app names
+    /// `elastos:access@0.1` and the item in its `capsule.json`.
+    fn pass_proof<'a>(
+        &'a mut self,
+        nonce: &'a [u8],
+    ) -> impl Future<Output = Result<PassProof, HostError>> + 'a;
 }

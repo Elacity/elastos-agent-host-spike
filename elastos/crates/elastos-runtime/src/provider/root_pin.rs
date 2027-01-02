@@ -307,7 +307,7 @@ mod tests {
     /// The descriptor opened at the check stays that file after the path
     /// becomes a symlink. macOS sandbox-exec still rechecks directory paths
     /// by name while this descriptor is held, so a reused inode cannot pass
-    /// that compare. APFS did not recycle the inode in the Studio run.
+    /// that compare. APFS did not recycle the inode when this was tried on a Mac.
     #[test]
     fn a_held_file_stays_the_checked_file_when_its_path_becomes_a_symlink() {
         use std::os::fd::{AsRawFd, FromRawFd};

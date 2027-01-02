@@ -10,11 +10,12 @@ const root=resolve(import.meta.dirname,"..");
 // Read declarations as data; the browser test below executes the real client.
 // Resolve Runtime constants at their definitions so changes there also fail parity.
 test("Inbox client and Runtime use the same positive action prefixes and exact actions", async()=>{
- const [client,runtime,lens,gateway]=await Promise.all([
-  "capsules/inbox/browser/inbox.js",
+ const [client,runtime,lens,gateway,question]=await Promise.all([
+  "scripts/fixtures/former-pages/inbox/browser/inbox.js",
   "elastos/crates/elastos-server/src/api/gateway_inbox.rs",
   "elastos/crates/elastos-server/src/jev_approval_lens.rs",
   "elastos/crates/elastos-server/src/api/gateway.rs",
+  "elastos/crates/elastos-server/src/api/gateway_app_question.rs",
  ].map(path=>readFile(resolve(root,path),"utf8")));
  const constant=(source,name)=>{
   const match=source.match(new RegExp(`const ${name}: &str =\\s*"([^"\\n]+)";`));
@@ -26,9 +27,10 @@ test("Inbox client and Runtime use the same positive action prefixes and exact a
   WALLET_PRICE_HTTP_APPROVE_ACTION_ID:constant(gateway,"WALLET_PRICE_HTTP_APPROVE_ACTION_ID"),
   CREATOR_CHANNELS_HTTP_APPROVE_ACTION_ID:constant(gateway,"CREATOR_CHANNELS_HTTP_APPROVE_ACTION_ID"),
   MARKETPLACE_DIRECTORY_HTTP_APPROVE_ACTION_ID:constant(gateway,"MARKETPLACE_DIRECTORY_HTTP_APPROVE_ACTION_ID"),
+  "app_question::CHOOSE_ACTION":constant(question,"CHOOSE_ACTION"),
  };
  const declaration=source=>{
-  const match=source.match(/(?:const|let) positive = \[([\s\S]*?)\]\s*\.(?:some|iter)[\s\S]*?((?:\|\|\s*action(?:_id|Id) ===? [^|;]+?\s*)+);/);
+  const match=source.match(/(?:const positive = |fn needs_account_passkey\(action_id: &str\) -> bool \{\s*)\[([\s\S]*?)\]\s*\.(?:some|iter)[\s\S]*?((?:\|\|\s*action(?:_id|Id) ===? [^|;}]+?\s*)+)[;}]/);
   assert.ok(match,"positive action declaration has prefixes and exact actions");
   const value=token=>{
    token=token.trim();
@@ -55,8 +57,8 @@ test("Inbox wallet sessions approve each positive permission with its exact acti
   if(path==="/api/apps/inbox/summary"){json({wallet_session:wallet,notifications:{attention_count:1,unread_count:0,entries:[{id:"approval",kind:action.startsWith("community-")?"community_presence_request":"permission_request",source_app:"inbox",title:"Permission request",body:"Review this choice.",severity:"attention",read:true,created_at:1,action_ref:{action_id:action.replace("community-presence-open:","community-presence-always:").replace("community-presence-later:","community-presence-always:").replace("community-presence-never:","community-presence-always:").replace("contact-decline-request:","contact-accept-request:").replace("room-deny-request:","room-approve-request:").replace("capability-deny-request:","capability-approve-request:").replace("service-deny-request:","service-approve-request:").replace("model-egress-deny:","model-egress-approve:").replace("hosted-http-deny:","hosted-http-approve:").replace("wallet-price-http-deny:","wallet-price-http-approve:").replace("creator-channels-http-deny:","creator-channels-http-approve:").replace("marketplace-directory-http-deny:","marketplace-directory-http-approve:")}}]}});return;}
   if(path==="/api/apps/inbox/actions"){let raw="";for await(const chunk of req)raw+=chunk;writes.push(JSON.parse(raw));json({message:"Saved."});return;}
   if(path==="/favicon.ico"){res.writeHead(204).end();return;}
-  const relative=path.replace(/^\/apps\/inbox\//,"")||"index.html",file=resolve(root,"capsules/inbox/browser",relative);
-  if(!file.startsWith(resolve(root,"capsules/inbox/browser")+"/")){res.writeHead(404).end();return;}
+  const relative=path.replace(/^\/apps\/inbox\//,"")||"index.html",file=resolve(root,"scripts/fixtures/former-pages/inbox/browser",relative);
+  if(!file.startsWith(resolve(root,"scripts/fixtures/former-pages/inbox/browser")+"/")){res.writeHead(404).end();return;}
   const bytes=relative==="inbox.js"&&process.env.INBOX_WALLET_APPROVAL_BEFORE
    ? historicalTestSource('1fef8c0f9:capsules/inbox/browser/inbox.js') : await readFile(file);
   res.writeHead(200,{"content-type":({".html":"text/html",".js":"text/javascript",".css":"text/css",".svg":"image/svg+xml"})[extname(file)]||"application/octet-stream"}).end(bytes);

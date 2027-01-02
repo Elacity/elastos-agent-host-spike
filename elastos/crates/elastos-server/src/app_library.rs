@@ -10,18 +10,58 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{ensure, Context, Result};
-use elastos_common::{wit_interface_sha256, PINNED_WIT_PACKAGES};
+use elastos_common::{named_interfaces, wit_interface_sha256, PINNED_WIT_PACKAGES};
 use sha2::{Digest, Sha256};
 
 const ELASTOS_VERSION: &str = env!("ELASTOS_VERSION");
 const VERSION_FILE: &str = "lib/VERSION";
-/// The one interface file of a project from before the packages.
+/// The one interface file of a project that a test version of 3.0 made, before
+/// the packages. No other version had it.
 const WHOLE_WIT: &str = "wit/elastos-bus-v2.wit";
 const MANIFEST: &str = "capsule.json";
 const FOLDERS: [&str; 2] = ["lib/elastos-capsule-os", "lib/elastos-frame-rules"];
+/// What a paid app checks its pass with. A project from an earlier elastos has
+/// none of it, and an app that sells nothing leaves it alone.
+const PASS_FOLDERS: [&str; 2] = ["lib/elastos-common", "lib/elastos-pass"];
+
+/// The language of a project's app. Each has a library of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Language {
+    Rust,
+    C,
+}
+
+impl Language {
+    /// A project with the C library alone is one in C; every other is one in Rust.
+    /// An app in Rust can have a copy of the C library for a part, which is not
+    /// recorded in `lib/VERSION`.
+    fn of(dir: &Path) -> Self {
+        let there = |folder: &str| std::fs::symlink_metadata(dir.join(folder)).is_ok();
+        if there(crate::c_apps::LIBRARY) && !there(FOLDERS[0]) {
+            Self::C
+        } else {
+            Self::Rust
+        }
+    }
+
+    /// The folders of the library in a project.
+    fn folders(self) -> &'static [&'static str] {
+        match self {
+            Self::Rust => &FOLDERS,
+            Self::C => &[crate::c_apps::LIBRARY],
+        }
+    }
+
+    fn files(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Self::Rust => &FILES,
+            Self::C => &crate::c_apps::FILES,
+        }
+    }
+}
 
 /// Path in the project, and text.
-const FILES: [(&str, &str); 10] = [
+const FILES: [(&str, &str); 29] = [
     (
         "lib/elastos-capsule-os/Cargo.toml",
         "[package]\nname = \"elastos-capsule-os\"\nversion = \"0.1.0\"\nedition = \"2021\"\nlicense = \"MIT\"\n\n\
@@ -49,12 +89,64 @@ const FILES: [(&str, &str); 10] = [
         include_str!("../../elastos-capsule-os/src/lib.rs"),
     ),
     (
+        "lib/elastos-capsule-os/src/messages.rs",
+        include_str!("../../elastos-capsule-os/src/messages.rs"),
+    ),
+    (
+        "lib/elastos-capsule-os/src/parts.rs",
+        include_str!("../../elastos-capsule-os/src/parts.rs"),
+    ),
+    (
+        "lib/elastos-capsule-os/src/pass.rs",
+        include_str!("../../elastos-capsule-os/src/pass.rs"),
+    ),
+    (
+        "lib/elastos-capsule-os/src/seen.rs",
+        include_str!("../../elastos-capsule-os/src/seen.rs"),
+    ),
+    (
+        "lib/elastos-capsule-os/src/signed.rs",
+        include_str!("../../elastos-capsule-os/src/signed.rs"),
+    ),
+    (
         "lib/elastos-capsule-os/src/ui.rs",
         include_str!("../../elastos-capsule-os/src/ui.rs"),
     ),
     (
+        "lib/elastos-capsule-os/src/v3.rs",
+        include_str!("../../elastos-capsule-os/src/v3.rs"),
+    ),
+    (
+        "lib/elastos-capsule-os/src/v3/build.rs",
+        include_str!("../../elastos-capsule-os/src/v3/build.rs"),
+    ),
+    (
+        "lib/elastos-capsule-os/src/v3/export.rs",
+        include_str!("../../elastos-capsule-os/src/v3/export.rs"),
+    ),
+    (
+        "lib/elastos-capsule-os/src/v3/fake.rs",
+        include_str!("../../elastos-capsule-os/src/v3/fake.rs"),
+    ),
+    (
+        "lib/elastos-common/Cargo.toml",
+        "[package]\nname = \"elastos-common\"\nversion = \"0.1.0\"\nedition = \"2021\"\nlicense = \"MIT\"\n\n\
+         [dependencies]\nserde = { version = \"1.0\", features = [\"derive\"] }\nsha2 = \"0.10\"\nthiserror = \"1.0\"\n",
+    ),
+    (
+        "lib/elastos-common/src/access_proof.rs",
+        include_str!("../../elastos-common/src/access_proof.rs"),
+    ),
+    (
+        "lib/elastos-common/src/lib.rs",
+        "//! The one part of Home's own crate of this name that an app needs: how a\n\
+         //! proof of the pass is written, and how its signature is checked.\n\
+         pub mod access_proof;\n",
+    ),
+    (
         "lib/elastos-frame-rules/Cargo.toml",
-        "[package]\nname = \"elastos-frame-rules\"\nversion = \"0.1.0\"\nedition = \"2021\"\nlicense = \"MIT\"\n",
+        "[package]\nname = \"elastos-frame-rules\"\nversion = \"0.1.0\"\nedition = \"2021\"\nlicense = \"MIT\"\n\n\
+         [features]\n# Home's own use of these words. An app has none for it.\nserde = []\n",
     ),
     (
         "lib/elastos-frame-rules/src/lib.rs",
@@ -63,6 +155,36 @@ const FILES: [(&str, &str); 10] = [
     (
         "lib/elastos-frame-rules/src/picture.rs",
         include_str!("../../elastos-frame-rules/src/picture.rs"),
+    ),
+    (
+        "lib/elastos-frame-rules/src/v3.rs",
+        include_str!("../../elastos-frame-rules/src/v3.rs"),
+    ),
+    (
+        "lib/elastos-frame-rules/src/v3/check.rs",
+        include_str!("../../elastos-frame-rules/src/v3/check.rs"),
+    ),
+    (
+        "lib/elastos-frame-rules/src/v3/model.rs",
+        include_str!("../../elastos-frame-rules/src/v3/model.rs"),
+    ),
+    (
+        "lib/elastos-frame-rules/src/v3/seen.rs",
+        include_str!("../../elastos-frame-rules/src/v3/seen.rs"),
+    ),
+    (
+        "lib/elastos-frame-rules/src/v3/services.rs",
+        include_str!("../../elastos-frame-rules/src/v3/services.rs"),
+    ),
+    (
+        "lib/elastos-pass/Cargo.toml",
+        "[package]\nname = \"elastos-pass\"\nversion = \"0.1.0\"\nedition = \"2021\"\nlicense = \"MIT\"\n\n\
+         [dependencies]\nelastos-capsule-os = { path = \"../elastos-capsule-os\" }\n\
+         elastos-common = { path = \"../elastos-common\" }\nserde_json = \"1.0\"\n",
+    ),
+    (
+        "lib/elastos-pass/src/lib.rs",
+        include_str!("../../../app-library/elastos-pass/src/lib.rs"),
     ),
 ];
 
@@ -74,10 +196,7 @@ const PARTS: &str = "elastos:modules@0.1";
 /// it uses, by the package's own version and digest.
 pub(crate) fn interfaces(with_parts: bool) -> serde_json::Value {
     let names = STARTER.into_iter().chain(with_parts.then_some(PARTS));
-    names
-        .map(|id| (id.to_string(), wit_interface_sha256(id).into()))
-        .collect::<serde_json::Map<_, _>>()
-        .into()
+    serde_json::json!(named_interfaces(&names.collect::<Vec<_>>()))
 }
 
 /// Path, NUL, text digest, for each file in order.
@@ -92,8 +211,9 @@ fn digest<'a>(files: impl Iterator<Item = (&'a str, &'a [u8])>) -> String {
 }
 
 /// Everything `init` and `renew` write, in the order of the digest.
-fn own_files() -> Vec<(String, &'static [u8])> {
-    let library = FILES.map(|(path, text)| (path.to_string(), text.as_bytes()));
+fn own_files(language: Language) -> Vec<(String, &'static [u8])> {
+    let library = language.files().iter();
+    let library = library.map(|(path, text)| (path.to_string(), text.as_bytes()));
     let mut files: Vec<_> = PINNED_WIT_PACKAGES
         .iter()
         .map(|package| (package.project_path(), package.wit_bytes))
@@ -110,8 +230,8 @@ fn package_folders() -> impl Iterator<Item = String> {
 }
 
 /// This program's library, as an elastos of `version` would have recorded it.
-fn own_digest(version: &str) -> String {
-    let files = own_files();
+fn own_digest(version: &str, language: Language) -> String {
+    let files = own_files(language);
     let files = files.iter().map(|(path, bytes)| (path.as_str(), *bytes));
     digest(
         [(VERSION_FILE, version.as_bytes())]
@@ -131,12 +251,12 @@ fn version_text(version: &str, digest: &str) -> String {
 }
 
 /// Write the library and the interface packages into a new project.
-pub(crate) fn write(dir: &Path) -> Result<()> {
-    for (path, bytes) in own_files() {
+pub(crate) fn write(dir: &Path, language: Language) -> Result<()> {
+    for (path, bytes) in own_files(language) {
         write_new(&dir.join(path), bytes)?;
     }
     let version = format!("elastos {ELASTOS_VERSION}");
-    let text = version_text(&version, &own_digest(&version));
+    let text = version_text(&version, &own_digest(&version, language));
     write_new(&dir.join(VERSION_FILE), text.as_bytes())
 }
 
@@ -156,6 +276,7 @@ struct Recorded {
     text: Vec<u8>,
     version: String,
     digest: String,
+    language: Language,
 }
 
 /// None: the project has no copy.
@@ -174,6 +295,7 @@ fn recorded(dir: &Path) -> Result<Option<Recorded>> {
         text,
         version,
         digest,
+        language: Language::of(dir),
     }))
 }
 
@@ -188,14 +310,16 @@ impl Recorded {
     /// A newer elastos wrote this copy, and it is another library than ours.
     fn is_newer(&self) -> bool {
         let written_by = self.version.strip_prefix("elastos ").unwrap_or_default();
-        self.digest != own_digest(&self.version) && is_newer_release(ELASTOS_VERSION, written_by)
+        self.digest != own_digest(&self.version, self.language)
+            && is_newer_release(ELASTOS_VERSION, written_by)
     }
 
     fn newer_than_ours(&self) -> String {
         let version = &self.version;
         format!(
-            "This app uses the app library of {version}, which is newer than your \
-             elastos {ELASTOS_VERSION}. Update elastos first."
+            say!("server.this_app_uses_the_app_library_of_version_2"),
+            version = version,
+            ELASTOS_VERSION = ELASTOS_VERSION
         )
     }
 }
@@ -203,13 +327,13 @@ impl Recorded {
 /// One line for `capsule build` when this program has another library.
 pub fn renewal_hint(dir: &Path) -> Result<Option<String>> {
     Ok(recorded(dir)?
-        .filter(|copy| copy.digest != own_digest(&copy.version))
+        .filter(|copy| copy.digest != own_digest(&copy.version, copy.language))
         .map(|copy| match copy.is_newer() {
             true => copy.newer_than_ours(),
             false => format!(
-                "This app uses the app library of {}; yours is elastos {ELASTOS_VERSION}. \
-                 To renew the app's copy: elastos capsule renew",
-                copy.version
+                say!("server.this_app_uses_the_app_library_of_version"),
+                version = copy.version,
+                ELASTOS_VERSION = ELASTOS_VERSION
             ),
         }))
 }
@@ -218,7 +342,11 @@ pub fn renewal_hint(dir: &Path) -> Result<Option<String>> {
 /// of the library, and the one interface file or the packages that came with it.
 fn library_places(dir: &Path) -> Vec<String> {
     let there = |path: &String| std::fs::symlink_metadata(dir.join(path)).is_ok();
-    let mut places = FOLDERS.map(String::from).to_vec();
+    let folders = Language::of(dir).folders().iter();
+    let mut places: Vec<String> = folders.map(|folder| folder.to_string()).collect();
+    if Language::of(dir) == Language::Rust {
+        places.extend(PASS_FOLDERS.map(String::from).into_iter().filter(there));
+    }
     let whole = WHOLE_WIT.to_string();
     if there(&whole) {
         places.push(whole);
@@ -244,7 +372,12 @@ fn library_files(dir: &Path, places: &[String]) -> Result<Vec<(String, Vec<u8>)>
 
 /// The manifest with the interfaces of this program. A project from before the
 /// packages named one whole file; it names each package instead.
-fn renewed_manifest(dir: &Path, manifest: &[u8], old: &[(String, Vec<u8>)]) -> Result<Vec<u8>> {
+fn renewed_manifest(
+    dir: &Path,
+    manifest: &[u8],
+    old: &[(String, Vec<u8>)],
+    current: bool,
+) -> Result<Vec<u8>> {
     let mut json: serde_json::Value = serde_json::from_slice(manifest).context(MANIFEST)?;
     let keys = json.as_object_mut().context(MANIFEST)?;
     let digest_in = |path: &str| {
@@ -266,14 +399,27 @@ fn renewed_manifest(dir: &Path, manifest: &[u8], old: &[(String, Vec<u8>)]) -> R
         let parts = ["parts", "modules"].map(|folder| dir.join(folder).is_dir());
         keys.insert("wit_interfaces".into(), interfaces(parts.contains(&true)));
     } else {
+        let mut changed = false;
         let pins = keys.get_mut("wit_interfaces");
         let pins = pins.and_then(|pins| pins.as_object_mut());
         for (id, digest) in pins.with_context(|| format!("{MANIFEST} names no interface"))? {
             // A name this program does not know stays, and the build says so.
-            if let Some(package) = elastos_common::pinned_wit_package(id) {
-                named(Some(digest), &package.project_path())?;
-                *digest = wit_interface_sha256(id).into();
+            // One that is not in every project stays, too.
+            if let Some(package) = PINNED_WIT_PACKAGES.iter().find(|it| it.pin_id == id) {
+                // During an upgrade the pin must match the library we replace.
+                // A verified current library already supplies the correct bytes.
+                if !current {
+                    named(Some(digest), &package.project_path())?;
+                }
+                let wanted = wit_interface_sha256(id).context(MANIFEST)?;
+                if digest.as_str() != Some(wanted.as_str()) {
+                    *digest = wanted.into();
+                    changed = true;
+                }
             }
+        }
+        if !changed {
+            return Ok(manifest.to_vec());
         }
     }
     Ok((serde_json::to_string_pretty(&json)? + "\n").into_bytes())
@@ -330,7 +476,8 @@ fn changed_file(copy: &Recorded, files: &[(String, Vec<u8>)]) -> Option<String> 
             return Some(added.clone());
         }
     }
-    let own = (copy.digest == own_digest(&copy.version)).then(own_files)?;
+    let own = (copy.digest == own_digest(&copy.version, copy.language))
+        .then(|| own_files(copy.language))?;
     let same = |path: &str, bytes: &[u8]| own.iter().any(|it| it.0 == path && it.1 == bytes);
     let there = |path: &str| files.iter().any(|it| it.0 == path);
     let changed = files.iter().find(|(path, bytes)| !same(path, bytes));
@@ -362,8 +509,8 @@ fn renew_with(dir: &Path, before_the_swap: impl FnOnce()) -> Result<Option<Strin
         .context("this folder has no app library to renew; `elastos capsule init` writes one")?;
     ensure!(
         !copy.is_newer(),
-        "{} Nothing was changed.",
-        copy.newer_than_ours()
+        say!("server.newer_than_ours_nothing_was_changed"),
+        newer_than_ours = copy.newer_than_ours()
     );
     let places = library_places(&dir);
     let old = library_files(&dir, &places)?;
@@ -372,21 +519,20 @@ fn renew_with(dir: &Path, before_the_swap: impl FnOnce()) -> Result<Option<Strin
     {
         let file = changed_file(&copy, &old);
         let file = file.map_or(String::new(), |file| {
-            format!(" The first changed file is {file}.")
+            format!(say!("server.the_first_changed_file_is_file"), file = file)
         });
         anyhow::bail!(
             "lib/ or wit/ was changed by hand, and renewing would lose that.{file} \
              Move your change to src/, or keep this copy"
         );
     }
-    if copy.digest == own_digest(&copy.version) {
-        return Ok(None);
-    }
+    let language = copy.language;
+    let current = copy.digest == own_digest(&copy.version, language);
     if places.iter().any(|place| place == WHOLE_WIT) {
         if let Some(file) = own_bindings(&dir.join("src"))? {
             anyhow::bail!(
                 "{} uses {WHOLE_WIT} itself, and renewing would take that file away. \
-                 Nothing was changed. Keep this copy, or first write that source with the app library",
+                 Nothing was changed. First write that source with the app library",
                 file.display()
             );
         }
@@ -394,10 +540,16 @@ fn renew_with(dir: &Path, before_the_swap: impl FnOnce()) -> Result<Option<Strin
 
     // The manifest names the interfaces by their digest.
     let manifest = read_file(&dir, MANIFEST)?;
-    let renewed = renewed_manifest(&dir, &manifest, &old)?;
-    let own: Vec<String> = FOLDERS
-        .map(String::from)
-        .into_iter()
+    let renewed = renewed_manifest(&dir, &manifest, &old, current)?;
+    if current && renewed == manifest {
+        return Ok(None);
+    }
+    let pass: &[&str] = match language {
+        Language::Rust => &PASS_FOLDERS,
+        Language::C => &[],
+    };
+    let own: Vec<String> = (language.folders().iter().chain(pass))
+        .map(|folder| folder.to_string())
         .chain(package_folders())
         .collect();
     for place in own.iter().filter(|place| !places.contains(place)) {
@@ -412,18 +564,27 @@ fn renew_with(dir: &Path, before_the_swap: impl FnOnce()) -> Result<Option<Strin
         .prefix(".renew-")
         .tempdir_in(&dir)?;
     let [new, aside] = ["new", "old"].map(|name| work.path().join(name));
-    write(&new)?;
+    // A pin repair uses the same swap and concurrent edit check, but moves
+    // only capsule.json. Leave the verified library in place.
+    let mut shared = vec![MANIFEST.to_string()];
+    let (replaced, replacements) = if current {
+        std::fs::create_dir(&new)?;
+        (&[][..], &[][..])
+    } else {
+        write(&new, language)?;
+        shared.push(VERSION_FILE.to_string());
+        (places.as_slice(), own.as_slice())
+    };
     std::fs::write(new.join(MANIFEST), renewed)?;
     for folder in ["lib", "wit"] {
         std::fs::create_dir_all(aside.join(folder))?;
     }
     before_the_swap();
     let swap = || -> std::io::Result<()> {
-        let both = [MANIFEST.to_string(), VERSION_FILE.to_string()];
-        for path in places.iter().chain(&both) {
+        for path in replaced.iter().chain(&shared) {
             std::fs::rename(dir.join(path), aside.join(path))?;
         }
-        for path in own.iter().chain(&both) {
+        for path in replacements.iter().chain(&shared) {
             std::fs::rename(new.join(path), dir.join(path))?;
         }
         Ok(())
@@ -435,9 +596,10 @@ fn renew_with(dir: &Path, before_the_swap: impl FnOnce()) -> Result<Option<Strin
             kept.display()
         );
     }
-    let same = library_files(&aside, &places).is_ok_and(|now| now == old)
-        && read_file(&aside, MANIFEST).is_ok_and(|now| now == manifest)
-        && read_file(&aside, VERSION_FILE).is_ok_and(|now| now == copy.text);
+    let same = read_file(&aside, MANIFEST).is_ok_and(|now| now == manifest)
+        && (current
+            || (library_files(&aside, &places).is_ok_and(|now| now == old)
+                && read_file(&aside, VERSION_FILE).is_ok_and(|now| now == copy.text)));
     if !same {
         let kept = work.keep();
         anyhow::bail!(
@@ -509,19 +671,36 @@ mod tests {
     }
 
     /// A new app learns its names here, so no name in the library is one that Home only still
-    /// accepts. The library's own tests may use one, and the starter has no other source.
+    /// accepts. The library's own tests may use one, and the starters have no other source. The
+    /// comments of the interface packages, which come with the library, teach names too.
     #[test]
     fn the_app_library_uses_the_present_name_of_everything_local() {
-        let starter = include_str!("init/starter.rs.in");
-        for (path, text) in FILES.into_iter().chain([("src/lib.rs", starter)]) {
+        let starters = [
+            ("src/lib.rs", include_str!("init/starter.rs.in")),
+            (
+                "src/lib.rs, with a part",
+                include_str!("init/starter_with_part.rs.in"),
+            ),
+            ("the part", include_str!("init/part.rs.in")),
+        ];
+        let packages = PINNED_WIT_PACKAGES.iter().map(|package| {
+            let text = std::str::from_utf8(package.wit_bytes).unwrap();
+            (package.pin_id, text)
+        });
+        for (path, text) in FILES.into_iter().chain(starters).chain(packages) {
             let product = text.split("#[cfg(test)]").next().unwrap();
             for (at, _) in product.match_indices("elastos://") {
                 let name = product[at..]
                     .split(|end: char| end.is_whitespace() || "\"`".contains(end))
                     .next()
                     .unwrap();
+                // The pattern of the names of Home's own services, by one of them.
+                let name = &name.replace(
+                    "<service>",
+                    elastos_common::localhost::HOME_SERVICE_NAMES[0],
+                );
                 let present = elastos_common::localhost::canonicalize_resource_uri(name);
-                assert_eq!(present, name, "{path} teaches an old name");
+                assert_eq!(&present, name, "{path} teaches an old name");
             }
         }
     }
@@ -549,7 +728,7 @@ mod tests {
             fs::create_dir(dir.join("wit")).unwrap();
             fs::write(dir.join(WHOLE_WIT), "// earlier\n").unwrap();
             manifest.as_object_mut().unwrap().remove("wit_interfaces");
-            manifest["bus_contract"] = elastos_common::ELASTOS_BUS_V2_CONTRACT.into();
+            manifest["bus_contract"] = "elastos:bus@2.0.0".into();
             manifest["wit_world_sha256"] = old;
         } else {
             fs::write(dir.join(CORE_WIT), "// earlier\n").unwrap();
@@ -566,19 +745,47 @@ mod tests {
     #[test]
     fn embedded_files_are_in_order_and_cover_the_library() {
         assert!(FILES.windows(2).all(|pair| pair[0].0 < pair[1].0));
-        for (name, folder) in [
-            ("elastos-capsule-os", "lib/elastos-capsule-os/src/"),
-            ("elastos-frame-rules", "lib/elastos-frame-rules/src/"),
+        for (name, place, folder) in [
+            (
+                "elastos-capsule-os",
+                "crates",
+                "lib/elastos-capsule-os/src/",
+            ),
+            (
+                "elastos-frame-rules",
+                "crates",
+                "lib/elastos-frame-rules/src/",
+            ),
+            ("elastos-pass", "app-library", "lib/elastos-pass/src/"),
         ] {
-            let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(name);
-            for entry in fs::read_dir(source.join("src")).unwrap() {
-                let file = entry.unwrap().file_name().into_string().unwrap();
-                let path = format!("{folder}{file}");
-                assert!(FILES.iter().any(|(known, _)| *known == path), "{path}");
+            let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            let source = source.join(place).join(name);
+            let mut folders = vec![String::new()];
+            while let Some(inside) = folders.pop() {
+                for entry in fs::read_dir(source.join("src").join(&inside)).unwrap() {
+                    let entry = entry.unwrap();
+                    let file = format!("{inside}{}", entry.file_name().into_string().unwrap());
+                    if entry.file_type().unwrap().is_dir() {
+                        folders.push(format!("{file}/"));
+                    } else if !file.ends_with("/tests.rs") {
+                        // The library's own tests stay here; an app has its own.
+                        let path = format!("{folder}{file}");
+                        assert!(FILES.iter().any(|(known, _)| *known == path), "{path}");
+                    }
+                }
             }
-            // The copy's manifest must ask for what the crate itself asks for.
-            let own: toml::Value =
-                toml::from_str(&fs::read_to_string(source.join("Cargo.toml")).unwrap()).unwrap();
+            // The copy's manifest must ask for what the crate itself asks for, but
+            // for what only Home turns on: the lock file of an app does not name
+            // it, neither of a new app nor of one that renews its copy.
+            // In a project all of them lie side by side.
+            let own = fs::read_to_string(source.join("Cargo.toml")).unwrap();
+            let mut own: toml::Value =
+                toml::from_str(&own.replace("../../crates/", "../")).unwrap();
+            if name == "elastos-frame-rules" {
+                let serde = own["dependencies"].as_table_mut().unwrap().remove("serde");
+                assert_eq!(serde.unwrap()["optional"].as_bool(), Some(true));
+                own["features"]["serde"] = toml::Value::Array(Vec::new());
+            }
             let path = format!("lib/{name}/Cargo.toml");
             let copy = FILES.iter().find(|(known, _)| *known == path).unwrap().1;
             let copy: toml::Value = toml::from_str(copy).unwrap();
@@ -598,6 +805,35 @@ mod tests {
         }
     }
 
+    /// A project from before paid apps has no check of a pass, and gets it.
+    #[test]
+    fn renew_brings_the_check_of_a_pass_to_an_older_project() {
+        for whole in [false, true] {
+            let (_temp, dir) = earlier_project(whole);
+            for folder in PASS_FOLDERS {
+                fs::remove_dir_all(dir.join(folder)).unwrap();
+            }
+            if !whole {
+                fs::remove_dir_all(dir.join("wit/access-0.1")).unwrap();
+            }
+            let files = library_files(&dir, &library_places(&dir)).unwrap();
+            let text = version_text("elastos 1.0", &digest_of("elastos 1.0", &files));
+            fs::write(dir.join(VERSION_FILE), text).unwrap();
+            assert_eq!(renew(&dir).unwrap().as_deref(), Some("elastos 1.0"));
+            for (path, bytes) in own_files(Language::Rust) {
+                assert_eq!(fs::read(dir.join(&path)).unwrap(), bytes, "{path}");
+            }
+            // It sells nothing, so its manifest names nothing new.
+            assert_eq!(json(&dir)["wit_interfaces"], interfaces(false));
+            // A folder of the maker's with that name is not written over.
+            let (_temp, dir) = earlier_project(whole);
+            let mine = dir.join(PASS_FOLDERS[1]).join("mine.rs");
+            fs::write(&mine, "// mine").unwrap();
+            assert!(renew(&dir).is_err());
+            assert_eq!(fs::read_to_string(mine).unwrap(), "// mine");
+        }
+    }
+
     fn renews(whole: bool) {
         let (_temp, dir) = earlier_project(whole);
         let hint = renewal_hint(&dir).unwrap().unwrap();
@@ -607,7 +843,7 @@ mod tests {
         );
         fs::write(dir.join("src/lib.rs"), "// mine").unwrap();
         assert_eq!(renew(&dir).unwrap().as_deref(), Some("elastos 1.0"));
-        for (path, bytes) in own_files() {
+        for (path, bytes) in own_files(Language::Rust) {
             assert_eq!(fs::read(dir.join(&path)).unwrap(), bytes, "{path}");
         }
         assert!(!dir.join(WHOLE_WIT).exists());
@@ -714,7 +950,7 @@ mod tests {
             fs::write(dir.join(folder).join(".DS_Store"), "Bud1").unwrap();
         }
         assert_eq!(renew(&dir).unwrap().as_deref(), Some("elastos 1.0"));
-        for (path, bytes) in own_files() {
+        for (path, bytes) in own_files(Language::Rust) {
             assert_eq!(fs::read(dir.join(&path)).unwrap(), bytes, "{path}");
         }
         fs::write(dir.join(FOLDERS[1]).join(".DS_Store"), "Bud1").unwrap();
@@ -755,6 +991,57 @@ mod tests {
         fs::remove_file(dir.join(new)).unwrap();
         fs::write(dir.join(ui), "// mine").unwrap();
         assert_eq!(named(&dir), None);
+    }
+
+    /// The library of a project in C is another one, under the same rules.
+    #[test]
+    fn renew_replaces_the_library_of_a_project_in_c() {
+        let temp = tempfile::tempdir().unwrap();
+        crate::init::init_c_capsule_in(temp.path(), "hello", true).unwrap();
+        let dir = temp.path().join("hello");
+        assert_eq!(renewal_hint(&dir).unwrap(), None);
+        assert_eq!(renew(&dir).unwrap(), None);
+        let home = dir.join("lib/elastos-c/src/home.c");
+        fs::write(&home, "/* earlier */").unwrap();
+        fs::write(dir.join("lib/elastos-c/src/gone.c"), "/* earlier */").unwrap();
+        let said = renew(&dir).unwrap_err().to_string();
+        assert!(said.contains("changed by hand"), "{said}");
+        let files = library_files(&dir, &library_places(&dir)).unwrap();
+        let digest = digest_of("elastos 1.0", &files);
+        fs::write(dir.join(VERSION_FILE), version_text("elastos 1.0", &digest)).unwrap();
+        fs::write(dir.join("src/app.c"), "/* mine */").unwrap();
+        assert!(renewal_hint(&dir).unwrap().unwrap().contains("elastos 1.0"));
+        assert_eq!(renew(&dir).unwrap().as_deref(), Some("elastos 1.0"));
+        for (path, bytes) in own_files(Language::C) {
+            assert_eq!(fs::read(dir.join(&path)).unwrap(), bytes, "{path}");
+        }
+        assert!(!dir.join("lib/elastos-c/src/gone.c").exists());
+        assert!(!dir.join(FOLDERS[0]).exists());
+        assert_eq!(fs::read(dir.join("src/app.c")).unwrap(), b"/* mine */");
+        assert_eq!(json(&dir)["wit_interfaces"], interfaces(true));
+    }
+
+    /// An app in Rust with a part in C keeps the library that `lib/VERSION` is
+    /// about, and its maker's copy of the other one stays as it is.
+    #[test]
+    fn a_c_library_beside_the_one_in_rust_stays_when_the_app_is_renewed() {
+        let temp = tempfile::tempdir().unwrap();
+        crate::init::init_bus2_capsule_with_part_in(temp.path(), "hello").unwrap();
+        let dir = temp.path().join("hello");
+        let mine = dir.join("lib/elastos-c/src/libc.c");
+        fs::create_dir_all(mine.parent().unwrap()).unwrap();
+        fs::write(&mine, "/* mine */").unwrap();
+        assert_eq!(renewal_hint(&dir).unwrap(), None);
+        assert_eq!(renew(&dir).unwrap(), None);
+        fs::write(dir.join("lib/elastos-capsule-os/src/lib.rs"), "// earlier").unwrap();
+        let files = library_files(&dir, &library_places(&dir)).unwrap();
+        let digest = digest_of("elastos 1.0", &files);
+        fs::write(dir.join(VERSION_FILE), version_text("elastos 1.0", &digest)).unwrap();
+        assert_eq!(renew(&dir).unwrap().as_deref(), Some("elastos 1.0"));
+        for (path, bytes) in own_files(Language::Rust) {
+            assert_eq!(fs::read(dir.join(&path)).unwrap(), bytes, "{path}");
+        }
+        assert_eq!(fs::read(&mine).unwrap(), b"/* mine */");
     }
 
     #[test]
@@ -805,6 +1092,30 @@ mod tests {
     }
 
     #[test]
+    fn renew_repairs_only_the_wrong_pins_of_a_current_project() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        crate::init::init_bus2_capsule_with_part_in(dir, "mine").unwrap();
+        let dir = &dir.join("mine");
+        let original = json(dir);
+        let mut wrong = original.clone();
+        for id in ["elastos:core@0.1", PARTS] {
+            wrong["wit_interfaces"][id] = "0".repeat(64).into();
+        }
+        fs::write(dir.join(MANIFEST), wrong.to_string()).unwrap();
+        assert!(renew(dir).unwrap().is_some());
+        assert_eq!(json(dir), original);
+        let repaired: elastos_common::CapsuleManifest = serde_json::from_value(json(dir)).unwrap();
+        repaired.validate().unwrap();
+        let compact = original.to_string();
+        fs::write(dir.join(MANIFEST), &compact).unwrap();
+        assert_eq!(renew(dir).unwrap(), None);
+        assert_eq!(fs::read_to_string(dir.join(MANIFEST)).unwrap(), compact);
+        fs::write(dir.join(MANIFEST), "{").unwrap();
+        assert!(renew(dir).is_err());
+    }
+
+    #[test]
     fn renew_keeps_the_names_an_app_chose() {
         let (_temp, dir) = earlier_project(false);
         let mut manifest = json(&dir);
@@ -816,6 +1127,39 @@ mod tests {
         manifest["wit_interfaces"]["elastos:core@0.1"] =
             interfaces(false)["elastos:core@0.1"].clone();
         assert_eq!(json(&dir), manifest);
+    }
+
+    /// The command set is in no new project. An app that brings it along keeps
+    /// it, whether this program knows the package or not.
+    #[cfg(unix)]
+    #[test]
+    fn renew_leaves_the_command_set_as_the_app_has_it() {
+        use crate::collaboration_direct_messages::commands::tests::alone;
+        use elastos_common::command_set;
+        if !alone(
+            module_path!(),
+            "renew_leaves_the_command_set_as_the_app_has_it",
+        ) {
+            return;
+        }
+        for on in [false, true] {
+            if on {
+                command_set::turn_on();
+            }
+            let (_temp, dir) = earlier_project(false);
+            let mut manifest = json(&dir);
+            manifest["wit_interfaces"][command_set::PIN] = "its digest".into();
+            fs::write(dir.join(MANIFEST), manifest.to_string()).unwrap();
+            let own = dir.join("wit/commands-0.1/package.wit");
+            fs::create_dir(own.parent().unwrap()).unwrap();
+            fs::write(&own, "// the app's").unwrap();
+            assert!(renew(&dir).unwrap().is_some());
+            let pins = &json(&dir)["wit_interfaces"];
+            assert_eq!(pins[command_set::PIN], "its digest", "on: {on}");
+            let core = &interfaces(false)["elastos:core@0.1"];
+            assert_eq!(&pins["elastos:core@0.1"], core, "the others are renewed");
+            assert_eq!(fs::read_to_string(own).unwrap(), "// the app's");
+        }
     }
 
     #[test]
@@ -951,5 +1295,155 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("no app library"));
+    }
+
+    #[test]
+    fn packaged_library_instructions_refresh_cargo_lock_and_test_them() {
+        use elastos_common::test_process::TestCommand as _;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let packager = fs::read_to_string(root.join("scripts/app-library-package.py")).unwrap();
+        let test_script =
+            fs::read_to_string(root.join("scripts/app-library-package-test.py")).unwrap();
+        let sh_block = packager
+            .split("```sh\n")
+            .nth(1)
+            .and_then(|rest| rest.split("```").next())
+            .unwrap_or("");
+        assert!(
+            sh_block
+                .lines()
+                .any(|line| line.trim() == "cargo generate-lockfile"),
+            "scripts/app-library-package.py README must include `cargo generate-lockfile`"
+        );
+        assert!(
+            !test_script.contains("Cargo.lock\").unlink()"),
+            "scripts/app-library-package-test.py must follow the README without silently unlinking Cargo.lock"
+        );
+        assert!(
+            test_script.contains("```sh\\n"),
+            "scripts/app-library-package-test.py must run the shell block from the packaged README"
+        );
+
+        // Prove on a real project that replacing lib/ without refreshing Cargo.lock
+        // breaks a --locked invocation, and `cargo generate-lockfile` repairs it in place.
+        let temp = tempfile::tempdir().unwrap();
+        let app = temp.path().join("notes");
+        fs::create_dir_all(app.join("src")).unwrap();
+        write(&app, Language::Rust).unwrap();
+        fs::write(app.join("src/lib.rs"), "").unwrap();
+        fs::write(
+            app.join("Cargo.toml"),
+            "[package]\nname = \"notes\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+             [workspace]\n\n[dependencies]\n\
+             elastos-capsule-os = { path = \"lib/elastos-capsule-os\" }\n",
+        )
+        .unwrap();
+        let run_cargo = |args: &[&str]| {
+            std::process::Command::new("cargo")
+                .args(args)
+                .current_dir(&app)
+                .env("RUSTUP_AUTO_INSTALL", "0")
+                .test_output()
+                .unwrap()
+        };
+        let initial = run_cargo(&["generate-lockfile", "--offline"]);
+        assert!(
+            initial.status.success(),
+            "{}",
+            String::from_utf8_lossy(&initial.stderr)
+        );
+        let ok_before = run_cargo(&["metadata", "--locked", "--offline", "--format-version", "1"]);
+        assert!(
+            ok_before.status.success(),
+            "{}",
+            String::from_utf8_lossy(&ok_before.stderr)
+        );
+
+        let pkg = temp.path().join("pkg");
+        for name in ["elastos-capsule-os", "elastos-frame-rules"] {
+            let dst = pkg.join(name);
+            fs::create_dir_all(dst.join("src")).unwrap();
+            let src = app.join("lib").join(name);
+            let manifest = fs::read_to_string(src.join("Cargo.toml"))
+                .unwrap()
+                .replace("version = \"0.1.0\"", "version = \"3.0.0\"");
+            fs::write(dst.join("Cargo.toml"), manifest).unwrap();
+            for entry in fs::read_dir(src.join("src")).unwrap() {
+                let entry = entry.unwrap();
+                let from = entry.path();
+                let to = dst.join("src").join(entry.file_name());
+                if from.is_dir() {
+                    fs::create_dir_all(&to).unwrap();
+                    for nested in fs::read_dir(&from).unwrap() {
+                        let nested = nested.unwrap();
+                        fs::copy(nested.path(), to.join(nested.file_name())).unwrap();
+                    }
+                } else {
+                    fs::copy(&from, &to).unwrap();
+                }
+            }
+        }
+        fs::remove_dir_all(app.join("lib")).unwrap();
+        fs::write(
+            app.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"notes\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+                 [workspace]\n\n[dependencies]\n\
+                 elastos-capsule-os = {{ version = \"=3.0.0\", path = {:?} }}\n",
+                pkg.join("elastos-capsule-os")
+            ),
+        )
+        .unwrap();
+
+        let stale = run_cargo(&["metadata", "--locked", "--offline", "--format-version", "1"]);
+        assert!(
+            !stale.status.success(),
+            "stale Cargo.lock must fail --locked"
+        );
+        let stale_err = String::from_utf8_lossy(&stale.stderr);
+        assert!(stale_err.contains("--locked"), "{stale_err}");
+
+        let refreshed = run_cargo(&["generate-lockfile", "--offline"]);
+        assert!(
+            refreshed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&refreshed.stderr)
+        );
+        let ok_after = run_cargo(&["metadata", "--locked", "--offline", "--format-version", "1"]);
+        assert!(
+            ok_after.status.success(),
+            "{}",
+            String::from_utf8_lossy(&ok_after.stderr)
+        );
+        let lock = fs::read_to_string(app.join("Cargo.lock")).unwrap();
+        assert!(lock.contains("version = \"3.0.0\""), "{lock}");
+    }
+
+    #[test]
+    fn cc1_installed_home_check_uses_launcher_and_both_controls() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let path11 =
+            fs::read_to_string(root.join("scripts/v3-acceptance/path-11-developer-tools.py"))
+                .unwrap();
+        assert!(
+            !path11.contains("home.launch(cid)"),
+            "CC-1 must open the installed app from Home's launcher, not by direct CID launch"
+        );
+        assert!(
+            path11.contains("home.add_app(bundle, cid)"),
+            "CC-1 must install the staged app into Home"
+        );
+        assert!(
+            path11.contains("home.open_from_launcher("),
+            "CC-1 must open the app through Home's launcher"
+        );
+        assert!(
+            path11.contains("/api/apps/home/press"),
+            "CC-1 must exercise the button control in Home"
+        );
+        assert!(
+            path11.contains("/api/apps/home/frame/submit"),
+            "CC-1 must exercise the note composer control in Home"
+        );
     }
 }

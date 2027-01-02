@@ -1,0 +1,27 @@
+[package]
+name = "elastos-phone-wallet"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+description = "The talk with a phone wallet: square code, connection, questions and answers"
+
+[features]
+# A stand-in phone and a stand-in relay service for the tests of Home.
+test-fixtures = []
+
+[dependencies]
+base64 = "0.22"
+bs58 = "0.5"
+hex = "0.4"
+ring = "0.17"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+x25519-dalek = { version = "3.0.0", default-features = false, features = ["static_secrets", "zeroize"] }
+zeroize = "1"
+
+[target.'cfg(unix)'.dev-dependencies]
+# Only the test's own line: Home has its line to the relay service already.
+tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }

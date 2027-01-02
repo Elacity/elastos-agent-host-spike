@@ -429,9 +429,21 @@ fn audit_a2_f1_members_are_asked_again_after_the_mint() {
         include_str!("../../library.rs"),
         include_str!("../../library/quorum_listing.rs"),
     );
-    const CARRIER: &str = include_str!("../../carrier.rs");
-    const SERVER_INFRA: &str = include_str!("../../server_infra.rs");
-    const CUSTODY_CONSENT: &str = include_str!("../../custody_consent.rs");
+    const CARRIER: &str = concat!(
+        include_str!("../../carrier.rs"),
+        include_str!("../../carrier/receipt_summaries.rs"),
+        include_str!("../../carrier/holder_announcements.rs"),
+        include_str!("../../carrier/gossip_cursor.rs"),
+    );
+    const SERVER_INFRA: &str = concat!(
+        include_str!("../../server_infra.rs"),
+        include_str!("../../server_infra/from_environment.rs"),
+    );
+    const CUSTODY_CONSENT: &str = concat!(
+        include_str!("../../custody_consent.rs"),
+        include_str!("../../custody_consent/member_copy_staging.rs"),
+        include_str!("../../custody_consent/prelisting_gc.rs"),
+    );
     const RUNTIME: &str = concat!(
         include_str!("../../protected_content_runtime.rs"),
         include_str!("../../protected_content_runtime/custody.rs"),

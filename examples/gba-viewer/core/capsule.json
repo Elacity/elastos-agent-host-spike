@@ -7,8 +7,9 @@
   "role": "app",
   "type": "wasm",
   "runtime_abi": "elastos.component/v1",
-  "bus_contract": "elastos:bus@v1",
-  "wit_world_sha256": "7a026e0a641c8c04214576dc85a677e0b52c9f02866d231119f9a3ba609d49e2",
+  "wit_interfaces": {
+    "elastos:core@0.1": "462ea00fa860b685541e9ebf9eef16f3cdf1d3aeda61e15f914d69b0263166f3"
+  },
   "execution": "component",
   "projections": ["facts"],
   "entrypoint": "gba-viewer-core.component.wasm",

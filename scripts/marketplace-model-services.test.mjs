@@ -1,12 +1,14 @@
-import { isOver, passView } from "../capsules/marketplace/browser/src/app-pass.js";
-import { BUY_PROGRESS_SCHEMA_V1, buyOutcomeFromAnswer } from "../capsules/marketplace/browser/src/listing.js";
-import { DOWNLOAD_NO_ACCESS_COPY, downloadRefusalCopy, parseBuyOfferAnswer } from "../capsules/marketplace/browser/src/market-listing.js";
-import { detailPublisher, rowSubtitle } from "../capsules/marketplace/browser/model-services.js";
+import { isOver, passView } from "../scripts/fixtures/former-pages/marketplace/browser/src/app-pass.js";
+import { foundAction, foundApps, installFoundApp, missingServices } from "../scripts/fixtures/former-pages/marketplace/browser/src/found-apps.js";
+import { BUY_PROGRESS_SCHEMA_V1, buyOutcomeFromAnswer } from "../scripts/fixtures/former-pages/marketplace/browser/src/listing.js";
+import { DOWNLOAD_NO_ACCESS_COPY, downloadRefusalCopy, parseBuyOfferAnswer } from "../scripts/fixtures/former-pages/marketplace/browser/src/market-listing.js";
+import { detailPublisher, rowSubtitle } from "../scripts/fixtures/former-pages/marketplace/browser/model-services.js";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
-import { sharedModelOffers } from "../capsules/marketplace/browser/model-services.js";
+import { sharedModelOffers } from "../scripts/fixtures/former-pages/marketplace/browser/model-services.js";
+import { spoken } from "./words.mjs";
 
 const offer = () => ({
   id: "remote:grant-one:model:hosted-one", title: "Shared writing model", operation: "text.generate",
@@ -42,7 +44,7 @@ test("only current text offers with matching grant identity become shared cards"
 });
 
 test("Home accepts an exact remote offer handoff and rejects extra authority or malformed IDs", () => {
-  const source = readFileSync(new URL("../capsules/home/browser/home-shell-host.js", import.meta.url), "utf8");
+  const source = spoken(readFileSync(new URL("../capsules/home/browser/home-shell-host.js", import.meta.url), "utf8"));
   const fn = source.slice(source.indexOf("function marketplaceAssistantHandoffQuery("), source.indexOf("function hasExactMessageKeys("));
   const context = vm.createContext({ MODEL_CONTENT_CID: /^bafy[a-z2-7]{20,}$/, MODEL_OFFER_ID: /^model:/ });
   vm.runInContext(fn, context);
@@ -53,7 +55,7 @@ test("Home accepts an exact remote offer handoff and rejects extra authority or 
 });
 
 test("one refresh reads only granted shared models, never Services offers, and says when it fails", async () => {
-  const source = readFileSync(new URL("../capsules/marketplace/browser/marketplace.js", import.meta.url), "utf8");
+  const source = spoken(readFileSync(new URL("../scripts/fixtures/former-pages/marketplace/browser/marketplace.js", import.meta.url), "utf8"));
   const fn = source.slice(source.indexOf("  async function loadSharedModels()"), source.indexOf("  async function loadCatalogData()"));
   for (const readFails of [false, true]) {
     const urls = [];
@@ -80,7 +82,7 @@ test("one refresh reads only granted shared models, never Services offers, and s
 });
 
 test("Models show catalog and shared rows in one list, and a plain line when the catalog is unverified", () => {
-  const source = readFileSync(new URL("../capsules/marketplace/browser/marketplace.js", import.meta.url), "utf8");
+  const source = spoken(readFileSync(new URL("../scripts/fixtures/former-pages/marketplace/browser/marketplace.js", import.meta.url), "utf8"));
   const els = { storeSections: { innerHTML: "" } };
   const state = { search: "", sharedLoading: false, modelCatalogState: "verified", remoteAvailability: [],
     sharedModels: [] };
@@ -116,15 +118,16 @@ test("Models show catalog and shared rows in one list, and a plain line when the
 });
 
 function publisherFixture() {
-  const source = readFileSync(new URL("../capsules/marketplace/browser/marketplace.js", import.meta.url), "utf8");
+  const source = spoken(readFileSync(new URL("../scripts/fixtures/former-pages/marketplace/browser/marketplace.js", import.meta.url), "utf8"));
   const context = vm.createContext({
-    state: {}, detailPublisher, rowSubtitle, homeToken: "fixture", publicError: value => value,
+    state: {}, detailPublisher, rowSubtitle, homeToken: "fixture", publicError: (value, otherwise = "") => value || otherwise,
     publicTitle: capsule => capsule.name, publicDescription: () => "", appCategory: () => "apps",
     catalogIconRoute: () => "", appIcon: () => "", appGradient: () => "", appBadges: () => [],
     acceptedContentLabels: () => [], executableActions: () => [], appSortKey: app => app.id,
   });
   for (const [start, end] of [
     ["  async function loadCatalogData()", "  async function loadMediaData()"],
+    ["  function catalogErrorMessage(", "  async function fetchWithTimeout("],
     ["  function listedInMarketplace(", "  function appCategory("],
     ["  function packageLabel(", "  function openApp("],
   ]) vm.runInContext(source.slice(source.indexOf(start), source.indexOf(end)), context);
@@ -190,6 +193,18 @@ test("Marketplace lists only what a person can open or get", async () => {
     ["documents", "gba-ucity", "library", `model:bafybei${"a".repeat(52)}`, "wallet-metamask"]);
 });
 
+test("an answer that broke off on its way is no list without apps", async () => {
+  for (const lost of ["catalog", "interfaces"]) {
+    const context = publisherFixture();
+    context.fetch = async url => ({ ok: true, json: async () => {
+      if (url.endsWith(lost)) throw new TypeError("network error");
+      return { model_catalog_state: "verified", capsules: [], interfaces: [] };
+    } });
+    await context.loadCatalogData();
+    assert.match(context.state.appLoadError, /could not be loaded/, lost);
+  }
+});
+
 test("invalid or unavailable model catalog verification clears publisher cards", async () => {
   const context = publisherFixture();
   const model = { name: "fixture", source: "signed-model-catalog", role: "content", installed: false, launchable: false,
@@ -219,7 +234,7 @@ test("a signed model shows its own description and never Runtime's generic capsu
 });
 
 test("the catalog's protected-content policy decides whether Marketplace shows Media", async () => {
-  const source = readFileSync(new URL("../capsules/marketplace/browser/marketplace.js", import.meta.url), "utf8");
+  const source = spoken(readFileSync(new URL("../scripts/fixtures/former-pages/marketplace/browser/marketplace.js", import.meta.url), "utf8"));
   for (const enabled of [false, true]) {
     const mediaNav = { hidden: false };
     const context = publisherFixture();
@@ -238,7 +253,7 @@ test("the catalog's protected-content policy decides whether Marketplace shows M
 });
 
 test("an older answer never replaces a newer one: apps, items, passes and web access", async () => {
-  const source = readFileSync(new URL("../capsules/marketplace/browser/marketplace.js", import.meta.url), "utf8");
+  const source = spoken(readFileSync(new URL("../scripts/fixtures/former-pages/marketplace/browser/marketplace.js", import.meta.url), "utf8"));
   const context = publisherFixture();
   const asked = [], passes = new Map();
   const later = () => new Promise((resolve, reject) => asked.push({ resolve, reject }));
@@ -285,13 +300,14 @@ test("an older answer never replaces a newer one: apps, items, passes and web ac
 });
 
 test("when the page stops asking about a purchase, the details show what Home says now", async () => {
-  const source = readFileSync(new URL("../capsules/marketplace/browser/marketplace.js", import.meta.url), "utf8");
+  const source = spoken(readFileSync(new URL("../scripts/fixtures/former-pages/marketplace/browser/marketplace.js", import.meta.url), "utf8"));
   const start = source.indexOf("  async function lookAtPass("), end = source.indexOf("  // The installation the open details show.", start);
   for (const last of [{ state: "refused", code: "unavailable", started: true }, { state: "waiting", stage: "access_evidence" }, { state: "unknown" }, "waits, then lost", null]) {
     let now = 0, limit, asked = 0, painted;
     const state = { passes: new Map(), passPresses: new Map() };
     const context = vm.createContext({ state, isOver, AbortSignal: { timeout: (ms) => (limit = { get aborted() { return now >= ms; } }) }, BUY_POLL_MS: 4000, BUY_POLL_BUDGET_MS: 900_000,
-      pause: async (ms) => { now += ms; assert.ok(now <= 904_000, "the page asks without an end"); }, foundApp: () => ({ id: "a", name: "notes" }), asHome: (more) => more, newest: () => () => true,
+      pause: async (ms) => { now += ms; assert.ok(now <= 904_000, "the page asks without an end"); }, foundApp: () => ({ id: "a", name: "notes", needs: [] }), asHome: (more) => more, newest: () => () => true,
+      missingServices: () => [], installOffer: async () => ({ done: true }), say: (key) => key,
       buyPass: async ({ signal }) => {
         asked += 1;
         if (last === "waits, then lost") {
@@ -314,7 +330,7 @@ test("when the page stops asking about a purchase, the details show what Home sa
 });
 
 test("until Home says how a purchase ended, nothing leads to Buy again", async () => {
-  const source = readFileSync(new URL("../capsules/marketplace/browser/marketplace.js", import.meta.url), "utf8");
+  const source = spoken(readFileSync(new URL("../scripts/fixtures/former-pages/marketplace/browser/marketplace.js", import.meta.url), "utf8"));
   const cut = (from, to) => source.slice(source.indexOf(from), source.indexOf(to, source.indexOf(from)));
   const offered = { state: "offered", chain: "Base", offers: [{ price: "0x1", pay_token: "x" }] };
   for (const last of [{ state: "waiting", stage: "access_evidence" }, { state: "unknown" }, { state: "refused", code: "maybe_sent", message: "Look in your wallet." }]) {
@@ -325,6 +341,7 @@ test("until Home says how a purchase ended, nothing leads to Buy again", async (
     const none = (when) => assert.deepEqual([shown().offers, shown().button === "continue"], [[], false], `${last.state}, ${when}: ${shown().text}`);
     const context = vm.createContext({ state, isOver, AbortSignal: { timeout: (ms) => ({ get aborted() { return now >= ms; } }) }, BUY_POLL_MS: 4000, BUY_POLL_BUDGET_MS: 900_000,
       pause: async (ms) => { now += ms; assert.ok(now <= 900_000); }, foundApp: () => app, asHome: (more) => more, paintPass() {},
+      missingServices: () => [], installOffer: async () => ({ done: true }), say: (key) => key,
       readPass: () => new Promise((resolve) => looks.push(resolve)), buyPass: async () => {
         // The person closed and opened the details while Home was asked.
         if (!looks.length) context.lookAtPass(app);
@@ -351,10 +368,112 @@ test("until Home says how a purchase ended, nothing leads to Buy again", async (
 });
 
 const cutFrom = (source, from) => source.slice(source.indexOf(from), source.indexOf("\n  }\n", source.indexOf(from)) + 5);
+
+test("the next look shows Open when the installed app's helper starts", async () => {
+  const source = spoken(readFileSync(new URL("../scripts/fixtures/former-pages/marketplace/browser/marketplace.js", import.meta.url), "utf8"));
+  const helper = { id: "notes", cid: "1", state: "Waiting" };
+  const state = { services: [helper], apps: [{ id: "reader", launchable: false }] };
+  const market = { apps: [], services: [{ ...helper, state: "It runs." }], webspaces: [], looking: false };
+  let reads = 0;
+  const screens = [];
+  const context = vm.createContext({
+    state, shownFound: "", asHome: () => ({}), readMarket: async () => market,
+    loadCatalogData: async () => {
+      reads++;
+      state.apps = [{ id: "reader", launchable: market.services[0].state === "It runs." }];
+    },
+    render: () => screens.push(context.actionButton(state.apps[0])),
+    checkShownFound() {}, escapeAttr: String,
+  });
+  vm.runInContext(cutFrom(source, "  function newest(") + cutFrom(source, "  async function loadFoundApps(")
+    + cutFrom(source, "  function actionButton("), context);
+  await context.loadFoundApps();
+  assert.match(screens.at(-1), /data-action="open"/);
+  await context.loadFoundApps();
+  assert.equal(reads, 1);
+  market.services = [helper];
+  await context.loadFoundApps();
+  assert.equal(screens.at(-1), "");
+  assert.equal(reads, 2);
+});
+
+async function buyAsHelperDisappears(answer, pass) {
+  const source = spoken(readFileSync(new URL("../scripts/fixtures/former-pages/marketplace/browser/marketplace.js", import.meta.url), "utf8"));
+  const app = { name: "notes", bundle_cid: "notes", announcement: {}, access: {}, needs: [{ service: "weather", word: "weather" }] };
+  const helper = { name: "weather", bundle_cid: "weather", announcement: { name: "weather" }, service: { name: "weather" } };
+  const state = { foundApps: foundApps({ capsules: [app, helper] }), passes: new Map(), passPresses: new Map() };
+  const { id } = state.foundApps[0];
+  const offered = { state: "offered", offers: [{ price: "0x1", pay_token: "x" }] };
+  let details, toast, settle, current = offered;
+  const payment = new Promise(resolve => { settle = resolve; });
+  const started = Promise.withResolvers();
+  const calls = [];
+  const context = vm.createContext({
+    state, isOver, passView, foundAction, AbortSignal, BUY_POLL_BUDGET_MS: 900_000, homeToken: "fixture",
+    missingServices, installFoundApp, sheetStands: () => true, redrawing: false,
+    fetch: async (url, options) => {
+      calls.push([url, options.method, JSON.parse(options.body)]);
+      return { ok: true, json: async () => ({}) };
+    },
+    newest: () => () => true, buyPass: () => { started.resolve(); return payment; },
+    readMarket: async () => ({ apps: foundApps({ capsules: [app] }) }),
+    render() {}, readPass: async () => current, passSection: () => "",
+    els: { detailContent: { querySelector: () => details.body.includes("found-pass") ? {} : null } },
+    FOUND_ICON: {}, appIconHtml: () => "", aboutSection: String, requestSection: (_, rows) => rows.join(" "),
+    whatYouGet: () => [], escapeAttr: String, activateDetail() {}, renderDetail: view => { details = view; },
+    showToast: message => { toast = message; }, detailPreviousFocus: null,
+  });
+  vm.runInContext(source.slice(source.indexOf("  function asHome("), source.indexOf("  // The installation the open details show."))
+    + source.slice(source.indexOf("  function foundButton("), source.indexOf("  function passSection("))
+    + cutFrom(source, "  async function attempt(")
+    + cutFrom(source, "  function paintPass(") + cutFrom(source, "  function neededService(")
+    + cutFrom(source, "  function redrawDetail("), context);
+  context.showFoundDetail(id);
+  assert.match(details.actions, /install-found/);
+  const buying = context.buyFoundPass(id, offered.offers[0]);
+  // The offer disappears while payment is pending, after the service arrived.
+  await Promise.race([started.promise, buying.then(() => assert.fail("Buy ended before payment"))]);
+  assert.deepEqual(calls, [["/api/apps/marketplace/capsules/install", "POST", helper.announcement]]);
+  await context.loadFoundApps();
+  assert.match(details.body, /found-pass/);
+  current = pass ?? offered;
+  settle(answer instanceof Error ? Promise.reject(answer) : answer);
+  await buying;
+  assert.equal(calls.length, 1, "the app stays uninstalled after its helper disappears");
+  assert.equal(details.actions, "");
+  assert.doesNotMatch(details.body, /found-pass/);
+  assert.match(details.body, /Nobody offers it now/);
+  return toast;
+}
+
+test("a helper that disappears during Buy leaves the open details with a reason and no Install", async () => {
+  const toast = await buyAsHelperDisappears({ state: "held" });
+  assert.match(toast, /Nobody offers it now/);
+});
+
+test("when a helper disappears during Buy, the person still sees why payment stopped", async () => {
+  for (const [code, reason] of [
+    ["maybe_sent", /Look in your wallet/],
+    ["chain_refused", /The price was not paid. The fee was/],
+    ["not_enough_money", /Your wallet has less than the price and the fee/],
+    ["declined", /You declined this in your wallet/],
+    ["approval_expired", /This request expired/],
+  ]) {
+    assert.match(await buyAsHelperDisappears({ state: "refused", code, message: "Look in your wallet." }), reason, code);
+  }
+});
+
+test("when a helper disappears and Buy loses its reply, the person sees what Home recorded", async () => {
+  assert.match(await buyAsHelperDisappears({ state: "unknown" }, { state: "held" }), /You have the pass for this app/);
+  assert.match(await buyAsHelperDisappears(new DOMException("Timeout", "TimeoutError"),
+    { state: "buying", mine: true, paid: true }), /Your payment is confirmed\. Home is checking for your pass\./);
+  assert.match(await buyAsHelperDisappears({ state: "unknown" }), /Home’s answer did not arrive/);
+});
+
 const LOST = [async () => { throw new TypeError("gone"); }, async () => ({ ok: true, json: async () => { throw new SyntaxError("cut off"); } })];
 
 test("a lost answer to Buy sends no second Buy: the page shows what Home says now, and a person presses", async () => {
-  const source = readFileSync(new URL("../capsules/marketplace/browser/marketplace.js", import.meta.url), "utf8");
+  const source = spoken(readFileSync(new URL("../scripts/fixtures/former-pages/marketplace/browser/marketplace.js", import.meta.url), "utf8"));
   const says = (stage, resumable) => async () => ({ ok: true, json: async () => ({ status: "error",
     buy_progress: { schema: BUY_PROGRESS_SCHEMA_V1, stage, resumable, awaits_person: resumable } }) });
   for (const lost of LOST) {
@@ -389,7 +508,7 @@ test("a lost answer to Buy sends no second Buy: the page shows what Home says no
 });
 
 test("a lost answer about a copy or a listing is told as neither done nor failed", async () => {
-  const source = readFileSync(new URL("../capsules/marketplace/browser/marketplace.js", import.meta.url), "utf8");
+  const source = spoken(readFileSync(new URL("../scripts/fixtures/former-pages/marketplace/browser/marketplace.js", import.meta.url), "utf8"));
   const words = ["  const LOST =", "  const LOST_COPY_COPY ="].map((from) => source.slice(source.indexOf(from), source.indexOf("\n", source.indexOf(from))));
   const refused = async () => ({ ok: true, json: async () => ({ status: "error", code: "no_access", message: "no" }) });
   for (const [name, ask, bad] of [
@@ -423,7 +542,7 @@ test("a lost answer about a copy or a listing is told as neither done nor failed
 });
 
 test("a list whose answer broke off is an error, never an empty list", async () => {
-  const source = readFileSync(new URL("../capsules/marketplace/browser/marketplace.js", import.meta.url), "utf8");
+  const source = spoken(readFileSync(new URL("../scripts/fixtures/former-pages/marketplace/browser/marketplace.js", import.meta.url), "utf8"));
   const context = publisherFixture();
   const { state } = context;
   context.catalogErrorMessage = () => "could not be loaded";
@@ -452,4 +571,29 @@ test("a list whose answer broke off is an error, never an empty list", async () 
   assert.equal(await context.readCatalogOnce(() => true), false, "the market is not empty, it was not read");
   await context.loadShopsData();
   assert.equal(state.shopsLoadError, "could not be loaded");
+});
+
+test("Continue goes on with the purchase Home already kept, and starts none", async () => {
+  const source = spoken(readFileSync(new URL("../scripts/fixtures/former-pages/marketplace/browser/marketplace.js", import.meta.url), "utf8"));
+  const start = source.indexOf("  async function buyFoundPass(");
+  const fn = source.slice(start, source.indexOf("\n  // The installation the open details show.", start));
+  const offer = { seller: "0x1", price: "0x1", pay_token: "0x0" };
+  const asked = [];
+  const state = { passPresses: new Map(), passes: new Map() };
+  const context = vm.createContext({
+    state, isOver: (answer) => ["held", "refused"].includes(answer?.state), paintPass() {},
+    AbortSignal, BUY_POLL_BUDGET_MS: 60_000, BUY_POLL_MS: 1, missingServices, foundApp: () => ({ id: "app", needs: [] }),
+    asHome: (asked) => asked, buyPass: async (asked_) => { asked.push(asked_.goOn); return { state: "held" }; },
+    newest: () => () => {}, installFound: async () => {}, hasCopies: () => false, lookAtPass: async () => {},
+    say: (text) => text, showToast() {}, publisherAnswer: async () => "approved", pause: async () => {},
+  });
+  vm.runInContext(fn, context);
+  state.passes.set("app", { state: "buying", offer });
+  await context.buyFoundPass("app", offer);
+  assert.deepEqual(asked, [true]);
+  asked.length = 0;
+  state.passPresses.clear();
+  state.passes.set("app", { state: "offered", offers: [offer] });
+  await context.buyFoundPass("app", offer);
+  assert.deepEqual(asked, [false]);
 });

@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<!-- The page that a device keeps for the time when Home is silent. The worker
+     (away-worker.js) shows it at Home's own address, with every part of it
+     under ./kept/, where Home serves nothing. See docs/HOME_AWAY.md. -->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#050608" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="ElastOS Home" data-say-content="home.elastos_home" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <title data-say="home.home_elastos">Home · ElastOS</title>
+    <script src="./kept/home-language.js"></script>
+    <script type="module" src="./kept/words.js"></script>
+    <link rel="icon" href="./kept/elastos-home-icon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="./kept/elastos-ui.css" />
+    <link rel="stylesheet" href="./kept/style.css" />
+  </head>
+  <body class="home-away-page">
+    <img class="home-away-ground" src="./kept/wallpaper.webp" alt="" />
+    <main id="home-away" class="home-away">
+      <img class="home-away-logo" src="./kept/elastos-logo.svg" alt="ElastOS" />
+    </main>
+    <script type="module" src="./kept/away.js"></script>
+  </body>
+</html>

@@ -63,7 +63,7 @@ fn require_entries(document: &serde_json::Value) -> Result<&[serde_json::Value],
     Ok(entries)
 }
 
-/// Read the file an edit names, resolved from examples/agent-host the way the
+/// Read the file an edit names, resolved from capsules/agent-host the way the
 /// runner resolves it. Every path that resolves inside the repository is read
 /// and counted, including one outside this crate; a path that does not resolve
 /// is an error naming it.
@@ -73,11 +73,11 @@ fn require_entries(document: &serde_json::Value) -> Result<&[serde_json::Value],
 /// absolute name, a name whose folder resolves outside the repository, and a
 /// symbolic link at the name as written (decided before any link is followed).
 fn read_entry_file(crate_root: &Path, file: &str) -> Result<String, String> {
-    let lane_base = crate_root.join("../../examples/agent-host");
+    let lane_base = crate_root.join("../../capsules/agent-host");
     let path = lane_base.join(file);
     if Path::new(file).is_absolute() {
         return Err(format!(
-            "{file}: the path is absolute; edit paths are relative to examples/agent-host"
+            "{file}: the path is absolute; edit paths are relative to capsules/agent-host"
         ));
     }
     let folder = path
@@ -91,7 +91,7 @@ fn read_entry_file(crate_root: &Path, file: &str) -> Result<String, String> {
         .map_err(|error| format!("{file} does not resolve: {error}"))?;
     if folder != repository && !folder.starts_with(&repository) {
         return Err(format!(
-            "{file}: the path leaves the repository; edit paths are relative to examples/agent-host"
+            "{file}: the path leaves the repository; edit paths are relative to capsules/agent-host"
         ));
     }
     if path.is_symlink() {
@@ -114,7 +114,7 @@ fn every_lab_falsifier_edit_still_applies() {
     let document: serde_json::Value = serde_json::from_str(&data).expect("falsifiers.json is JSON");
     let entries = require_entries(&document).expect("falsifiers.json lists entries");
 
-    // The runner reads `file` while its working directory is examples/agent-host.
+    // The runner reads `file` while its working directory is capsules/agent-host.
     let read = |file: &str| read_entry_file(&crate_root, file);
     for entry in entries {
         let id = entry["id"].as_str().expect("every entry has an id");
@@ -192,11 +192,11 @@ mod rules {
     }
 
     /// A stand-in repository with the shape this one has: `<temp>/lab/
-    /// agent-conformance` as the crate root and `<temp>/examples/agent-host`
+    /// agent-conformance` as the crate root and `<temp>/capsules/agent-host`
     /// beside it, so a test can name a path outside it or plant a link in it.
     fn stand_in_repository() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
         let repository = tempfile::tempdir().expect("the stand-in repository is created");
-        let host = repository.path().join("examples/agent-host");
+        let host = repository.path().join("capsules/agent-host");
         std::fs::create_dir_all(&host).expect("the stand-in host folder is created");
         let crate_root = repository.path().join("lab/agent-conformance");
         std::fs::create_dir_all(&crate_root).expect("the stand-in crate root is created");
@@ -215,7 +215,7 @@ mod rules {
         let error = read_entry_file(&this_crate_root(), "/etc/hosts").unwrap_err();
         assert_eq!(
             error,
-            "/etc/hosts: the path is absolute; edit paths are relative to examples/agent-host"
+            "/etc/hosts: the path is absolute; edit paths are relative to capsules/agent-host"
         );
     }
 
@@ -226,7 +226,7 @@ mod rules {
         assert_eq!(
             error,
             "../../../../elsewhere.rs: the path leaves the repository; \
-             edit paths are relative to examples/agent-host"
+             edit paths are relative to capsules/agent-host"
         );
     }
 
@@ -245,7 +245,7 @@ mod rules {
     #[test]
     fn reads_a_file_outside_the_crate_that_sits_inside_the_repository() {
         let text = read_entry_file(&this_crate_root(), "falsify.py")
-            .expect("examples/agent-host/falsify.py is inside the repository");
+            .expect("capsules/agent-host/falsify.py is inside the repository");
         assert!(!text.is_empty(), "falsify.py reads with text");
     }
 

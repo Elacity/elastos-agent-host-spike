@@ -123,10 +123,20 @@ def firewall(n, remove=False):
     own_chain('iptables', relay_chain(n), [relay_hook(n)], relay_rules(n), remove)
 
 
+def root_number():
+    # The box of Browser's machine knows only the user who runs Home, and shows files of root and of everybody else with
+    # the overflow number. The folders up to / that only their owner may write say that root made what lies in them.
+    known = Path('/proc/self/uid_map')
+    if not known.exists() or any(row.split()[0] == '0' for row in known.read_text().splitlines()):
+        return 0
+    return int(Path('/proc/sys/kernel/overflowuid').read_text())
+
+
 def trusted_path(file):
+    root = root_number()
     for entry in [file, *file.parents]:
         info = entry.lstat()
-        if info.st_uid != 0 or info.st_mode & 0o022 or stat.S_ISLNK(info.st_mode):
+        if info.st_uid != root or info.st_mode & 0o022 or stat.S_ISLNK(info.st_mode):
             raise RuntimeError(f'untrusted setup path: {entry}')
 
 
@@ -226,9 +236,15 @@ def verify_owned_taps(uid, pool):
             raise RuntimeError(f"Browser TAP is not owned by this user: {n['tapName']}")
 
 
+def shown_folder(folder):
+    # The Home user looks into it, whatever the umask of this or an earlier run.
+    folder.mkdir(mode=0o755, parents=True, exist_ok=True)
+    trusted_path(folder)
+    folder.chmod(0o755)
+
+
 def prepare_locks(user, pool):
-    RUN.mkdir(mode=0o755, exist_ok=True)
-    trusted_path(RUN)
+    shown_folder(RUN)
     for n in pool:
         file = RUN / f"{n['tapName']}.lock"
         if not file.exists():
@@ -413,6 +429,7 @@ def configure(user, remove=False, transport=None, data_dir=None):
         if not list(STATE.glob('*.json')):
             HELPER.unlink(missing_ok=True)
     else:
+        os.umask(0o022)  # Runtime reads what this leaves as the Home user.
         for command in ['ip', 'iptables', 'ip6tables', 'setfacl', 'getfacl', 'systemctl', 'udevadm']:
             if not shutil.which(command):
                 raise RuntimeError(f'Install {command} before Browser network setup')
@@ -423,8 +440,7 @@ def configure(user, remove=False, transport=None, data_dir=None):
         data_dir = setup_data_dir(user, data_dir)
         if transport == 'userspace-vsock':
             require_userspace_backend(user, data_dir)
-        STATE.mkdir(mode=0o755, exist_ok=True)
-        trusted_path(STATE)
+        shown_folder(STATE)
         if not state.exists():
             acl = run('getfacl', '-cpn', '/dev/kvm').stdout.splitlines()
             previous = next((line.split()[0] for line in acl if line.startswith(f'user:{uid}:')), None)
@@ -438,8 +454,7 @@ def configure(user, remove=False, transport=None, data_dir=None):
             acl = run('getfacl', '-cpn', '/dev/vhost-vsock').stdout.splitlines()
             saved['previous_vsock_acl'] = next((line.split()[0] for line in acl if line.startswith(f'user:{uid}:')), None)
         write_json(state, saved)
-        HELPER.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-        trusted_path(HELPER.parent)
+        shown_folder(HELPER.parent)
         if HELPER.exists() or HELPER.is_symlink():
             trusted_path(HELPER)
         if Path(__file__).resolve() != HELPER:

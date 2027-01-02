@@ -42,7 +42,7 @@
 //! second cap, is refused at start ("memory count too high"); a `memory.grow`
 //! past the cap traps. `wasmer` gets none: its CLI has no memory cap flag
 //! (wc-010a). The flag is a test-only limit, never an engine choice; the
-//! engine choice is Anders's.
+//! production engine is a separate decision.
 //!
 //! Task 033 (M1 C0 lab half): the cap every engine applies is the module's own
 //! memory maximum (task 030: wasmtime 45.0.1 and wasmer 7.5.0 both apply it

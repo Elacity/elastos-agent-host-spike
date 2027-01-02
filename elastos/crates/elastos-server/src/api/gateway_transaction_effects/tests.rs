@@ -1317,36 +1317,48 @@ mod approved_request_resume_tests {
             RuntimeTransactionEffectProgress::InConnector("wallet-walletconnect".into())
         );
         // It may be started over only while it is known that nothing was sent.
-        for (reason, outcome, hash, closed) in [
+        // A hash says that it was, also after its owner gave it up.
+        let closed = RuntimeTransactionEffectProgress::ClosedWithoutSignature;
+        let signed = RuntimeTransactionEffectProgress::Signed;
+        let waits = RuntimeTransactionEffectProgress::InConnector("wallet-walletconnect".into());
+        // Its owner's word lets them start over, and it stays not known.
+        let unknown = RuntimeTransactionEffectProgress::HandoffExpired;
+        for (reason, outcome, hash, expected) in [
             (
                 elastos_wallet_contract::CONNECTOR_DECLINED_REASON,
                 json!("declined"),
                 None,
-                true,
+                &closed,
             ),
             (
                 elastos_wallet_contract::CONNECTOR_NOT_ASKED_REASON,
                 json!("declined"),
                 None,
-                true,
+                &closed,
             ),
             (
                 elastos_wallet_contract::OWNER_SAYS_NOT_SENT_REASON,
                 json!("declined"),
                 None,
-                true,
+                &unknown,
             ),
             (
                 elastos_wallet_contract::OWNER_SAYS_NOT_SENT_REASON,
                 json!("declined"),
                 Some("0xaa"),
-                false,
+                &signed,
             ),
             (
                 elastos_wallet_contract::WALLETCONNECT_DISMISSAL_REASON,
                 Value::Null,
                 None,
-                false,
+                &waits,
+            ),
+            (
+                elastos_wallet_contract::WALLETCONNECT_DISMISSAL_REASON,
+                Value::Null,
+                Some("0xaa"),
+                &signed,
             ),
         ] {
             {
@@ -1358,14 +1370,10 @@ mod approved_request_resume_tests {
                     json!(hash.map(|hash| json!({"transaction_hash": hash})));
             }
             assert_eq!(
-                runtime_transaction_effect_progress(&state, &authority, &effect_id)
+                &runtime_transaction_effect_progress(&state, &authority, &effect_id)
                     .await
                     .unwrap(),
-                if closed {
-                    RuntimeTransactionEffectProgress::ClosedWithoutSignature
-                } else {
-                    RuntimeTransactionEffectProgress::InConnector("wallet-walletconnect".into())
-                },
+                expected,
                 "{reason}, hash {hash:?}"
             );
         }
@@ -1484,6 +1492,85 @@ mod approved_request_resume_tests {
             assert_eq!(accepted.approval_request["status"], "pending");
             assert_eq!(wallet.request_approval_calls.load(Ordering::SeqCst), 1);
             assert_eq!(chain.calls.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    /// Home asked Wallet, and Wallet has nothing of it any more. Once its time is
+    /// over it ends, so its person can start another one, and nothing asks for it
+    /// again. Until then it can wait in another sign-in, and it stays as it is.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_request_that_wallet_forgot_ends_once_its_time_is_over() {
+        use super::super::gateway_provider_proxy::{
+            complete_runtime_custody_purchase_stage, RuntimeCustodyPurchaseStageOutcome as Outcome,
+        };
+
+        let expired = "This request expired. Your wallet may still have sent the transaction. Check your wallet before starting a new request.";
+        for (asked, copied, over) in [
+            (true, true, true),
+            // Wallet gave no answer, or Home stopped before it noted that.
+            (true, false, true),
+            // Home stopped before it asked Wallet at all.
+            (false, false, true),
+            (true, true, false),
+        ] {
+            let case = format!("asked {asked}, copied {copied}, over {over}");
+            let root = tempfile::tempdir().unwrap();
+            let app = test_authority("principal:test", "session:now", "library", "launch:one");
+            let (request, mut effect, mut approval, _) = exact_resume_fixture(&app);
+            effect.requested_audit_completed = asked;
+            if copied {
+                approval["status"] = json!("pending");
+                approval["connector_id"] = json!("wallet-metamask");
+                approval.as_object_mut().unwrap().remove("signed_result");
+                effect.approval_snapshot = Some(approval);
+                effect.state = TransactionEffectState::ApprovalPending;
+            }
+            if over {
+                effect.approval_expires_at = now_ts() - 1;
+            }
+            let wallet = Arc::new(MockApprovedWalletProvider::new(vec![]));
+            let registry = Arc::new(ProviderRegistry::new());
+            registry
+                .register_sub_provider("wallet", wallet.clone())
+                .await
+                .unwrap();
+            let state = test_gateway_state(root.path(), Some(registry));
+            let mut store = RuntimeTransactionEffectStore::empty("principal:test");
+            store.effects.push(effect);
+            save_transaction_effect_store(&state, &store).unwrap();
+            let before = serde_json::to_value(&store).unwrap();
+
+            let progress = runtime_transaction_effect_progress(&state, &app, &request.effect_id)
+                .await
+                .unwrap();
+            let refused = ensure_exact_runtime_transaction_approval(&state, &app, request.clone())
+                .await
+                .unwrap_err();
+            let stage = complete_runtime_custody_purchase_stage(&state, &app, &request).await;
+            if over {
+                assert_eq!(
+                    progress,
+                    RuntimeTransactionEffectProgress::Forgotten,
+                    "{case}"
+                );
+                assert_eq!(
+                    refused,
+                    (StatusCode::CONFLICT, expired.to_string()),
+                    "{case}"
+                );
+                let ended = stage.unwrap();
+                assert!(matches!(ended, Outcome::Forgotten), "{case}");
+                assert!(ended.ends_attempt(), "{case}");
+            } else {
+                assert_eq!(progress, RuntimeTransactionEffectProgress::Unknown);
+                assert_eq!(refused, approval_not_listed(), "{case}");
+                assert!(stage.is_err(), "{case}: the attempt stays");
+            }
+            assert_eq!(wallet.request_approval_calls.load(Ordering::SeqCst), 0);
+            // Also that Wallet never was asked stays known.
+            let after = load_transaction_effect_store(&state, "principal:test").unwrap();
+            assert_eq!(serde_json::to_value(after).unwrap(), before, "{case}");
         }
     }
 
@@ -2075,9 +2162,14 @@ mod approved_request_resume_tests {
     async fn a_full_list_makes_room_for_the_next_payment() {
         const METAMASK: Option<&str> = Some("wallet-metamask");
         const SENT_UNKNOWN: &str = "sent on, expired, unknown";
+        const NO_COPY: &str = "sent on, expired, no copy";
+        const NO_COPY_UNKNOWN: &str = "sent on, expired, no copy, unknown";
         for (actor, connector, end, data_bytes, room) in [
             (BROWSER_CAPSULE_ID, None, "expired", 2, true),
             (WALLET_CAPSULE_ID, None, "expired", 2, true),
+            // Only Wallet knows that it signed this one, and nobody has told it yet
+            // that Home stopped before it could send it.
+            (WALLET_CAPSULE_ID, None, "completed, expired", 2, false),
             // Full by size, long before 128 payments.
             (BROWSER_CAPSULE_ID, None, "expired", 14_000, true),
             ("library", None, "expired", 2, false),
@@ -2090,6 +2182,8 @@ mod approved_request_resume_tests {
             (BROWSER_CAPSULE_ID, METAMASK, "sent on, rejected", 2, false),
             (BROWSER_CAPSULE_ID, METAMASK, "sent on, approved", 2, false),
             (BROWSER_CAPSULE_ID, METAMASK, "sent on, declined", 2, true),
+            // Its owner says that it was not sent, and the other wallet did not.
+            (BROWSER_CAPSULE_ID, METAMASK, "sent on, given up", 2, false),
             // It ended before the other wallet got it.
             (BROWSER_CAPSULE_ID, METAMASK, "expired", 2, true),
             (BROWSER_CAPSULE_ID, METAMASK, "rejected", 2, true),
@@ -2099,7 +2193,19 @@ mod approved_request_resume_tests {
             (BROWSER_CAPSULE_ID, METAMASK, "expired, unknown", 2, true),
             (WALLET_CAPSULE_ID, METAMASK, "expired, unknown", 2, true),
             (BROWSER_CAPSULE_ID, METAMASK, SENT_UNKNOWN, 2, true),
+            // Home asked Wallet and stopped before it copied the answer.
+            (BROWSER_CAPSULE_ID, METAMASK, NO_COPY, 2, false),
+            (BROWSER_CAPSULE_ID, METAMASK, NO_COPY_UNKNOWN, 2, true),
+            (WALLET_CAPSULE_ID, METAMASK, NO_COPY_UNKNOWN, 2, true),
             ("library", METAMASK, "expired, unknown", 2, false),
+            // The next purchase of the same item finds this one here.
+            (
+                "marketplace",
+                METAMASK,
+                "sent on, given up, expired, unknown",
+                2,
+                false,
+            ),
             (BROWSER_CAPSULE_ID, METAMASK, "pending, unknown", 2, false),
             // Wallet answers without a list.
             (BROWSER_CAPSULE_ID, METAMASK, "expired, no list", 2, false),
@@ -2142,16 +2248,25 @@ mod approved_request_resume_tests {
                 let mut known = record.clone();
                 let status = end.trim_start_matches("sent on, ");
                 let status = status.split(',').next().unwrap();
-                known["status"] = json!(status.replace("declined", "rejected"));
+                let ended = ["declined", "given up"].contains(&status);
+                known["status"] = json!(if ended { "rejected" } else { status });
                 if end.starts_with("sent on, ") {
                     known["approved_at"] = json!(now - 30);
                 }
-                if status == "declined" {
+                if ended {
                     known["wallet_outcome"] = json!("declined");
+                }
+                if status == "given up" {
+                    known["rejection_reason"] =
+                        json!(elastos_wallet_contract::OWNER_SAYS_NOT_SENT_REASON);
                 }
                 if end == SENT_UNKNOWN {
                     // The site asked again, and Home copied Wallet's record then.
                     effect.approval_snapshot = Some(known.clone());
+                }
+                if end.contains("no copy") {
+                    effect.approval_snapshot = None;
+                    effect.requested_audit_completed = true;
                 }
                 if end.ends_with("unknown") {
                     known["request_id"] = json!(format!("wallet-request:other-{index}"));
@@ -2251,6 +2366,41 @@ mod approved_request_resume_tests {
         effect.requested_audit_completed = true;
         effect.projection_completed = true;
         effect.completion_audit_completed = true;
+    }
+
+    /// When the list of an earlier version joins and both are too many, a payment that
+    /// Wallet may have signed stays for Activity as long as anything else can go.
+    #[cfg(unix)]
+    #[test]
+    fn joined_lists_keep_a_payment_that_wallet_may_have_signed() {
+        let wallet = test_authority(
+            "principal:test",
+            "session:now",
+            WALLET_CAPSULE_ID,
+            "launch:one",
+        );
+        let (_, effect, _, hash) = approved_resume_fixture(&wallet);
+        let own = |index: usize| {
+            let mut own = effect.clone();
+            own.effect_id = format!("transaction-effect:sha256:{index:064x}");
+            own.approval_request_id = format!("wallet-request:{index}");
+            own
+        };
+        let mut left = own(0);
+        left.approval_expires_at = now_ts() - 1;
+        let mut sent = own(1);
+        sent.updated_at += 1;
+        complete_through_metamask(&mut sent, &hash);
+        let (left_id, sent_id) = (left.effect_id.clone(), sent.effect_id.clone());
+        let mut store = RuntimeTransactionEffectStore::empty("principal:test");
+        store.effects = vec![left, sent];
+        store.effects.extend((2..MAX_TRANSACTION_EFFECTS).map(own));
+        let mut earlier = RuntimeTransactionEffectStore::empty("principal:test");
+        earlier.effects.push(own(MAX_TRANSACTION_EFFECTS));
+        let joined = merge_transaction_effect_stores("principal:test", store, earlier).unwrap();
+        assert_eq!(joined.effects.len(), MAX_TRANSACTION_EFFECTS);
+        let has = |id: &str| joined.effects.iter().any(|one| one.effect_id == id);
+        assert!(has(&left_id) && !has(&sent_id));
     }
 
     /// A payment that may have been sent leaves the list only after Home noted
@@ -2373,6 +2523,126 @@ mod approved_request_resume_tests {
         assert_eq!(closed.unwrap().reason_label(), "maybe_sent");
         assert_eq!(wallet.request_approval_calls.load(Ordering::SeqCst), 0);
         assert_eq!(chain.calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// A creator set a publication aside and publishes the file again. That is
+    /// another item, so only the note of the first one tells Wallet about it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_new_publication_says_what_is_known_of_one_that_was_set_aside() {
+        use crate::protected_content_runtime::SetAsidePublication;
+        const SENT: &str = " It asked for the same before, and that one was sent.";
+        const NOBODY_KNOWS: &str =
+            " It asked for the same before, and nobody knows whether that one was sent.";
+
+        let root = tempfile::tempdir().unwrap();
+        let state = test_gateway_state(root.path(), None);
+        let app = test_authority("principal:test", "session:now", "creator", "launch:one");
+        let (request, mut effect, _, hash) = exact_resume_fixture(&app);
+        let mut store = RuntimeTransactionEffectStore::empty("principal:test");
+        store.maybe_sent.insert("left the list".to_string());
+        save_transaction_effect_store(&state, &store).unwrap();
+        complete_through_metamask(&mut effect, &hash);
+        for (id, refused) in [("sent", false), ("refused", true)] {
+            effect.effect_id = id.to_string();
+            effect.finalized_creator_revert = refused;
+            store.effects.push(effect.clone());
+        }
+        for (set_aside, says) in [
+            (vec![], ""),
+            (vec![("sent", true)], SENT),
+            (vec![("sent", false)], SENT),
+            // The chain refused it for good.
+            (vec![("refused", false)], ""),
+            (vec![("left the list", false)], NOBODY_KNOWS),
+            (vec![("left the list", false), ("sent", false)], SENT),
+            // Another wallet had it, and neither list knows of it.
+            (vec![("gone", true)], NOBODY_KNOWS),
+            (vec![("gone", false)], ""),
+        ] {
+            let set_aside: Vec<_> = set_aside
+                .iter()
+                .map(|(id, nobody_knows)| SetAsidePublication {
+                    effect_id: id.to_string(),
+                    nobody_knows: *nobody_knows,
+                })
+                .collect();
+            let stop = if says.is_empty() { "" } else { "." };
+            assert_eq!(
+                reason_told_of_earlier(&state, &app, &store, &request, &set_aside)
+                    .await
+                    .unwrap(),
+                format!("Creator mint approval{stop}{says}"),
+                "{set_aside:?}"
+            );
+        }
+    }
+
+    /// Home asked Wallet for a publication or a purchase and stopped before it
+    /// copied the answer. The next one says what Wallet knows of it, and that
+    /// nobody knows when Wallet let go of it too.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_request_that_home_has_no_copy_of_may_have_been_sent() {
+        use crate::protected_content_runtime::SetAsidePublication;
+        use elastos_wallet_contract::{CONNECTOR_DECLINED_REASON, OWNER_SAYS_NOT_SENT_REASON};
+        const NOBODY_KNOWS: &str =
+            ". It asked for the same before, and nobody knows whether that one was sent.";
+
+        for purchase in [false, true] {
+            for (asked, held, says) in [
+                // Home stopped before it asked Wallet at all.
+                (false, None, ""),
+                (true, None, NOBODY_KNOWS),
+                (true, Some(CONNECTOR_DECLINED_REASON), ""),
+                (true, Some(OWNER_SAYS_NOT_SENT_REASON), NOBODY_KNOWS),
+            ] {
+                let root = tempfile::tempdir().unwrap();
+                let app = test_authority("principal:test", "session:now", "library", "launch:one");
+                let (mut request, mut effect, mut record, _) = exact_resume_fixture(&app);
+                effect.requested_audit_completed = asked;
+                assert!(effect.approval_snapshot.is_none());
+                record["connector_id"] = json!("wallet-walletconnect");
+                record["status"] = json!("rejected");
+                record["approved_at"] = json!(now_ts());
+                record["wallet_outcome"] = json!("declined");
+                record["rejection_reason"] = json!(held);
+                record["signed_result"] = Value::Null;
+                let records = held.map(|_| record).into_iter().collect();
+                let registry = Arc::new(ProviderRegistry::new());
+                registry
+                    .register_sub_provider(
+                        "wallet",
+                        Arc::new(MockApprovedWalletProvider::new(records)),
+                    )
+                    .await
+                    .unwrap();
+                let state = test_gateway_state(root.path(), Some(registry));
+                let mut set_aside = Vec::new();
+                if purchase {
+                    let item = json!({
+                        "product_operation": "protected_content_purchase_buy",
+                        "token_id": "0x1",
+                    });
+                    effect.request_binding["metadata"] = item.clone();
+                    request.metadata = item;
+                } else {
+                    set_aside.push(SetAsidePublication {
+                        effect_id: effect.effect_id.clone(),
+                        nobody_knows: asked,
+                    });
+                }
+                let mut store = RuntimeTransactionEffectStore::empty("principal:test");
+                store.effects.push(effect);
+                assert_eq!(
+                    reason_told_of_earlier(&state, &app, &store, &request, &set_aside)
+                        .await
+                        .unwrap(),
+                    format!("Creator mint approval{says}"),
+                    "purchase {purchase}, asked {asked}, held {held:?}"
+                );
+            }
+        }
     }
 
     /// Wallet asks again for the payment that its passkey approved. When that
@@ -3690,6 +3960,68 @@ mod approved_request_resume_tests {
                 assert!(stored.effects[0].signed_transaction.is_none());
                 assert!(stored.effects[0].signed_result.is_none());
             }
+        }
+    }
+
+    /// The owner dismissed the request, and the other wallet sent the payment
+    /// afterwards. Home's own purchase goes on with its hash. Anything else that
+    /// asked keeps the rejection.
+    #[tokio::test]
+    async fn a_payment_sent_after_its_dismissal_goes_on_only_for_homes_own_purchase() {
+        for own in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let authority = test_authority(
+                "principal:test",
+                "session:s",
+                CREATOR_CAPSULE_ID,
+                "launch:l",
+            );
+            let (_, mut effect, mut approval, hash) = exact_resume_fixture(&authority);
+            effect.requested_audit_completed = true;
+            if own {
+                effect.request_binding["metadata"]["product_operation"] =
+                    json!("protected_content_purchase_buy");
+            }
+            approval["status"] = json!("rejected");
+            approval["rejection_reason"] =
+                json!(elastos_wallet_contract::WALLETCONNECT_DISMISSAL_REASON);
+            approval["approved_at"] = json!(effect.created_at);
+            approval["connector_id"] = json!("wallet-walletconnect");
+            approval["signed_result"]["schema"] =
+                json!("elastos.wallet.external-transaction-result/v1");
+            approval["signed_result"]
+                .as_object_mut()
+                .unwrap()
+                .remove("signed_transaction");
+            let registry = Arc::new(ProviderRegistry::new());
+            registry
+                .register_sub_provider(
+                    "wallet",
+                    Arc::new(MockApprovedWalletProvider::new(vec![approval])),
+                )
+                .await
+                .unwrap();
+            let state = test_gateway_state(dir.path(), Some(registry));
+            let mut store = RuntimeTransactionEffectStore::empty("principal:test");
+            store.effects.push(effect.clone());
+            save_transaction_effect_store(&state, &store).unwrap();
+            // No chain answers here, so neither of them ends well.
+            let (_, message) = complete_runtime_transaction_effect(
+                &state,
+                &authority,
+                RuntimeTransactionLookup::ApprovalId(&effect.approval_request_id),
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(message == TRANSACTION_APPROVAL_REJECTED, !own, "{message}");
+            let stored = load_transaction_effect_store(&state, "principal:test").unwrap();
+            assert_eq!(
+                stored.effects[0].wallet_transaction_hash,
+                own.then_some(hash),
+                "own={own}"
+            );
         }
     }
 

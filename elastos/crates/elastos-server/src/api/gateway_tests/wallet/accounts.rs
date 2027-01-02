@@ -58,7 +58,8 @@ fn raw_wallet_account_dispatch_is_absent_from_production_routes() {
         "raw Wallet account or managed Recovery Key dispatch remains in a production route"
     );
 
-    let recovery_bundle = std::fs::read_to_string(api_dir.join("auth_gateway.rs")).unwrap();
+    let recovery_bundle = std::fs::read_to_string(api_dir.join("auth_gateway.rs")).unwrap()
+        + &std::fs::read_to_string(api_dir.join("auth_gateway/root_readiness.rs")).unwrap();
     assert!(recovery_bundle.contains("ExportManagedRecoverySet"));
     assert!(recovery_bundle.contains("ImportManagedRecoverySet"));
     assert!(recovery_bundle.contains("ManagedRecoverySetV1"));

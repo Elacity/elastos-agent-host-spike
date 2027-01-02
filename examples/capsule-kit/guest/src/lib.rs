@@ -1,4 +1,4 @@
-//! The capsule kit's guest crate: one copy of what every Bus v1 component
+//! The capsule kit's guest crate: one copy of what each viewer
 //! capsule here shares, used by the photo and documents viewers as a Cargo
 //! path dependency.
 //!
@@ -11,11 +11,11 @@
 //! - [`text`]: is this text (UTF-8, no control character but tab and line ends);
 //! - [`image`]: PNG, JPEG and WebP magic bytes and frame dimensions;
 //! - [`fake`] (feature `fake`): the fake Runtime for guest tests;
-//! - [`component`] (feature `wit`, wasm32 only): the `elastos:bus@v1` glue and
+//! - [`component`] (feature `wit`, wasm32 only): the `elastos:core@0.1` glue and
 //!   `lifecycle.run`.
 //!
 //! [`list`], [`text`], [`image`] and [`uri`] need no feature, so a Bus v2
-//! guest can use them without carrying any Bus v1 binding.
+//! guest can use them without carrying the viewer bindings.
 
 pub mod carrier;
 pub mod image;
@@ -39,16 +39,16 @@ pub use read::{grant, read_at, read_bounded, read_counted, App, Refusal, READ_CH
 #[cfg(all(feature = "bus", any(test, feature = "fake")))]
 pub mod fake;
 
-/// The bindings of the `product-capsule-v1` world, generated once here. A
-/// guest implements `wit::exports::elastos::bus::lifecycle::Guest` and exports
+/// The bindings of the `core` world, generated once here. A
+/// guest implements `wit::exports::elastos::core::lifecycle::Guest` and exports
 /// it with `capsule_kit_guest::wit::export_lifecycle!(Guest with_types_in
 /// capsule_kit_guest::wit)`. The macro also writes the world's component type
 /// section into the guest's own crate, so it is always linked.
 #[cfg(all(feature = "wit", target_arch = "wasm32"))]
 pub mod wit {
     wit_bindgen::generate!({
-        path: "../../../elastos/wit",
-        world: "product-capsule-v1",
+        path: "../../../elastos/wit/packages-earlier/core-0.1",
+        world: "core",
         pub_export_macro: true,
         export_macro_name: "export_lifecycle",
         default_bindings_module: "capsule_kit_guest::wit",

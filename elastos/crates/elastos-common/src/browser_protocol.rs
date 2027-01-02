@@ -230,15 +230,15 @@ impl BrowserDisplayError {
 
     pub fn message(self) -> &'static str {
         match self {
-            Self::Busy => "Browser display attachment is already pending.",
-            Self::GenerationMismatch => "Browser display generation changed.",
-            Self::OwnerChanged => "Browser page ownership changed during display attachment.",
+            Self::Busy => say!("common.browser_display_attachment_is_already_pending"),
+            Self::GenerationMismatch => say!("common.browser_display_generation_changed"),
+            Self::OwnerChanged => say!("common.browser_page_ownership_changed_during_display"),
             Self::Unsupported => {
-                "Browser Engine does not support display attachment for this page."
+                say!("common.browser_engine_does_not_support_display")
             }
-            Self::Failed => "Browser display attachment failed. The page remains owned by Runtime.",
+            Self::Failed => say!("common.browser_display_attachment_failed_the_page"),
             Self::Uncertain => {
-                "Browser display attachment outcome is uncertain. Retry the same request."
+                say!("common.browser_display_attachment_outcome_is")
             }
         }
     }
@@ -594,24 +594,31 @@ pub enum BrowserEngineReadinessReason {
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, thiserror::Error)]
 #[serde(tag = "code", rename_all = "snake_case")]
 pub enum BrowserCompatibilityError {
-    #[error("Browser Engine and Runtime versions are incompatible. Update them to a compatible release.")]
+    #[error("{}", say!("common.browser_engine_and_runtime_versions_are"))]
     IncompatibleEngineProtocol,
     #[error("Browser Engine Adapter status authority is invalid")]
     InvalidEngineStatus,
-    #[error("Browser Engine is unavailable. Choose an available approved Engine.")]
+    #[error("{}", say!("common.browser_engine_is_unavailable_choose_an"))]
     EngineUnavailable,
-    #[error("The selected Browser Engine is unavailable. Choose an available approved Engine.")]
+    #[error("{}", say!("common.the_selected_browser_engine_is_unavailable"))]
     EngineNotFound,
-    #[error("Browser Engine is not ready: {reason}. Prepare this Engine or choose another approved Engine.")]
+    #[error("{}", engine_not_ready(.reason))]
     EngineNotReady {
         reason: BrowserEngineReadinessReason,
     },
     #[error(
-        "The selected Browser Engine does not support this display and isolation requirement."
+        "{}", say!("common.the_selected_browser_engine_does_not_support")
     )]
     IncompatibleEngineCapabilities,
-    #[error("An approved Browser Engine with the required display and isolation capabilities is needed.")]
+    #[error("{}", say!("common.an_approved_browser_engine_with_the_required"))]
     NoCompatibleEngine,
+}
+
+fn engine_not_ready(reason: &BrowserEngineReadinessReason) -> String {
+    format!(
+        say!("common.browser_engine_is_not_ready_reason_prepare"),
+        reason = reason
+    )
 }
 
 impl BrowserEngineInventory {

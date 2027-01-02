@@ -668,6 +668,7 @@ mod tests {
             agent: None,
             asks: Vec::new(),
             access: None,
+            part_makers: Default::default(),
             signature: None,
         }
     }

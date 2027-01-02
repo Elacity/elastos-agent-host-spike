@@ -1,8 +1,10 @@
 //! The installed, signed worker as a whole Home finds, checks and runs it.
+use crate::binaries::{run_isolated_with, Needs};
 use crate::bundle_start_tests::replace_program;
 use crate::runtime::{tests, Launch, Runtime};
-use crate::worker_load_home::{self, admit};
-use elastos_common::CapsuleManifest;
+use crate::worker_load_home::{self, admit, StoredProgram};
+use elastos_common::test_process::TestCommand as _;
+use elastos_common::{worker_load::Outcome, CapsuleManifest};
 use elastos_compute::providers::{ComponentProvider, STOPPED_BEFORE_RUN, STOPPED_DURING_START};
 use elastos_compute::{ComputeProvider, ResidentLifecycle};
 use elastos_runtime::signature::{hash_content, sign_capsule, SigningKey};
@@ -25,7 +27,12 @@ const WORKER: &str = "elastos-component-worker";
 // The shared bytes match a release build. `stop-test-fuel` stays off.
 pub(crate) fn worker_binary() -> &'static [u8] {
     static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
-    BYTES.get_or_init(|| build_worker(None)).as_slice()
+    BYTES
+        .get_or_init(|| {
+            let built = crate::binaries::Needs::Worker.handed_over();
+            built.unwrap_or_else(|| build_worker(None))
+        })
+        .as_slice()
 }
 
 /// v1 fuel raised to the stop-test ceiling. Only tests that stop a spinning
@@ -33,13 +40,16 @@ pub(crate) fn worker_binary() -> &'static [u8] {
 pub(super) fn stop_target_worker_binary() -> &'static [u8] {
     static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
     BYTES
-        .get_or_init(|| build_worker(Some("stop-test-fuel")))
+        .get_or_init(|| {
+            let built = crate::binaries::Needs::StopTargetWorker.handed_over();
+            built.unwrap_or_else(|| build_worker(Some("stop-test-fuel")))
+        })
         .as_slice()
 }
 
 fn build_worker(feature: Option<&str>) -> Vec<u8> {
-    // Both builds write one executable path, and some tests are processes of
-    // their own. Hold it across processes until the bytes are read.
+    // Both builds write one executable path, and other test programs build
+    // here too. Hold it across processes until the bytes are read.
     let held = std::env::current_exe()
         .unwrap()
         .with_file_name("worker-build.lock");
@@ -108,6 +118,14 @@ pub(crate) fn install_worker(data: &Path, bytes: &[u8]) {
     crate::installed_release::tests::sign_recorded_test_install(data, Some(records));
 }
 
+/// Only the program, where setup puts it, for a Home that no release signed.
+pub(crate) fn install_worker_program(data: &Path) {
+    fs::create_dir_all(data.join("bin")).unwrap();
+    fs::set_permissions(data.join("bin"), fs::Permissions::from_mode(0o700)).unwrap();
+    let path = data.join("bin").join(WORKER);
+    crate::test_support::write_from_child(&path, worker_binary(), 0o700);
+}
+
 /// A signed Home with the worker, and one signed app folder in it.
 async fn installed(
     v2: bool,
@@ -121,6 +139,14 @@ async fn installed(
     release_names(&data, &["load-app"]);
     let provider = worker_load_home::app_provider(&data);
     (runtime_of(&data, provider).await, home, folder)
+}
+
+/// A provider whose apps run in processes of their own, and the Home that holds
+/// its worker.
+pub(crate) async fn provider_with_worker() -> (Arc<ComponentProvider>, tempfile::TempDir) {
+    let (_, home, _) = installed(true, parked_guest(), worker_binary()).await;
+    let provider = worker_load_home::app_provider(&home.path().canonicalize().unwrap());
+    (Arc::new(provider), home)
 }
 
 /// Makes these apps members of the signed release, installed as setup does. In
@@ -147,8 +173,7 @@ fn signed_app(
     let mut manifest: CapsuleManifest =
         serde_json::from_str(&tests::component_manifest_json(name)).unwrap();
     if v2 {
-        manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V2_CONTRACT.into());
-        manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+        elastos_common::name_app_interfaces(&mut manifest);
     }
     manifest.window_policy = window.or(manifest.window_policy);
     sign_capsule(&key, &mut manifest, &hash_content(bytes)).unwrap();
@@ -229,7 +254,7 @@ async fn row(runtime: &Runtime, id: &str, wanted: &str) -> crate::runtime::Runni
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_launch_runs_the_app_in_its_own_process() {
     let name = "worker_load_installed_tests::a_launch_runs_the_app_in_its_own_process";
-    if !crate::binaries::run_isolated(name) {
+    if !run_isolated_with(name, &[Needs::Worker]) {
         return;
     }
     let (runtime, _home, folder) = installed(true, parked_guest(), worker_binary()).await;
@@ -245,7 +270,7 @@ async fn a_launch_runs_the_app_in_its_own_process() {
     let live: Vec<_> = children().difference(&before).copied().collect();
     let listed = Command::new("ps")
         .args(["-axo", "pid=,ppid=,etime=,stat=,command="])
-        .output()
+        .test_output()
         .unwrap();
     let listed = String::from_utf8_lossy(&listed.stdout).into_owned();
     let ours: Vec<_> = listed
@@ -307,8 +332,7 @@ async fn a_worker_swapped_between_admission_and_start_does_not_run() {
     let provider = worker_load_home::app_provider(&data);
     let mut manifest: CapsuleManifest =
         serde_json::from_str(&tests::component_manifest_json("swapped")).unwrap();
-    manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V2_CONTRACT.into());
-    manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+    elastos_common::name_app_interfaces(&mut manifest);
     let app = provider
         .load_admitted(parked_guest(), manifest)
         .await
@@ -381,7 +405,6 @@ async fn a_bus_v1_app_reads_through_its_own_process() {
 #[tokio::test]
 async fn resident_stop_before_spawn_is_a_start_error() -> anyhow::Result<()> {
     use crate::worker_resident::{StartFailure, TestStop};
-    use elastos_common::worker_load::Outcome;
 
     let (_, home, folder) = installed(true, parked_guest(), worker_binary()).await;
     let json = fs::read(folder.join("capsule.json"))?;
@@ -418,7 +441,7 @@ pub(crate) fn new_children(before: &std::collections::HashSet<u32>, count: usize
     if new.len() != count {
         let listed = Command::new("ps")
             .args(["-axwwo", "pid=,ppid=,etime=,stat=,command="])
-            .output()
+            .test_output()
             .unwrap();
         let listed = String::from_utf8_lossy(&listed.stdout).into_owned();
         let own = |line: &&str| {
@@ -433,14 +456,15 @@ pub(crate) fn new_children(before: &std::collections::HashSet<u32>, count: usize
 
 /// The live processes this one started, and those it has not reaped. One that is
 /// already ending (state E) is left out: `ps` lists a test helper of this
-/// program for a moment after it was waited for.
+/// program for a moment after it was waited for. The whole path of `ps`: for each
+/// folder of PATH without one, macOS makes a child that ends at once and is listed.
 pub(crate) fn children() -> std::collections::HashSet<u32> {
-    let mut ps = Command::new("ps");
+    let mut ps = Command::new("/bin/ps");
     ps.args(["-axo", "pid=,ppid=,stat="])
         .stdout(std::process::Stdio::piped());
-    let probe = ps.spawn().unwrap();
+    let mut probe = ps.spawn().unwrap();
     let id = probe.id();
-    let output = probe.wait_with_output().unwrap();
+    let output = elastos_common::test_process::finish(&mut probe, None).unwrap();
     assert!(output.status.success());
     let mut found = std::collections::HashSet::new();
     for line in String::from_utf8(output.stdout).unwrap().lines() {
@@ -463,7 +487,7 @@ async fn resident_owns_the_loaded_child() -> anyhow::Result<()> {
     use elastos_runtime::provider::bridge::take_worker_transfers;
     use futures_util::future::Either::Right;
     let name = "worker_load_installed_tests::resident_owns_the_loaded_child";
-    if !crate::binaries::run_isolated(name) {
+    if !run_isolated_with(name, &[Needs::Worker]) {
         return Ok(());
     }
     let bytes = parked_guest();
@@ -510,7 +534,7 @@ async fn installed_provider_owns_the_resident_child() -> anyhow::Result<()> {
     use crate::worker_resident::TestStop::{Cooperate, LoseWorker};
     use elastos_runtime::provider::bridge::take_worker_transfers;
     let name = "worker_load_installed_tests::installed_provider_owns_the_resident_child";
-    if !crate::binaries::run_isolated(name) {
+    if !run_isolated_with(name, &[Needs::StopTargetWorker]) {
         return Ok(());
     }
     use elastos_common::CapsuleStatus;
@@ -638,8 +662,7 @@ async fn an_app_that_needs_an_interface_the_worker_lacks_is_refused_by_name() {
     let provider = worker_load_home::app_provider(&data);
     let mut manifest: CapsuleManifest =
         serde_json::from_str(&tests::component_manifest_json("mail")).unwrap();
-    manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V2_CONTRACT.into());
-    manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+    elastos_common::name_app_interfaces(&mut manifest);
     let error = provider.load_admitted(app, manifest).await.unwrap_err();
     assert!(error.to_string().contains(name), "{error}");
 }
@@ -648,7 +671,7 @@ async fn an_app_that_needs_an_interface_the_worker_lacks_is_refused_by_name() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pinned_app_runs_in_its_own_process() {
     let name = "worker_load_installed_tests::a_pinned_app_runs_in_its_own_process";
-    if !crate::binaries::run_isolated(name) {
+    if !run_isolated_with(name, &[Needs::Worker]) {
         return;
     }
     let guest = include_str!("../../../tests/fixtures/components/v2-resident.wat")
@@ -659,7 +682,8 @@ async fn a_pinned_app_runs_in_its_own_process() {
     let mut manifest: CapsuleManifest =
         serde_json::from_str(&tests::component_manifest_json("pinned")).unwrap();
     let core = "elastos:core@0.1";
-    let digest = elastos_common::wit_interface_sha256(core).unwrap();
+    // The guest is written down in the earlier form.
+    let digest = elastos_common::earlier_wit_interface_sha256(core).unwrap();
     manifest.bus_contract = None;
     manifest.wit_world_sha256 = None;
     manifest.wit_interfaces.insert(core.into(), digest);
@@ -671,6 +695,38 @@ async fn a_pinned_app_runs_in_its_own_process() {
     provider.start(&app).await.unwrap();
     assert_eq!(children().difference(&before).count(), 1);
     provider.stop(&app).await.unwrap();
+    assert_eq!(children(), before);
+}
+
+/// The larger screen crosses the pipe of the app's own process: every element,
+/// rows, a file, a text and pictures that move.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_app_with_the_larger_screen_runs_in_its_own_process() {
+    use crate::bundle_start_tests::screen_kit::{kit, kit_source, meets_a_person, Page};
+    let name = "worker_load_installed_tests::an_app_with_the_larger_screen_runs_in_its_own_process";
+    if !run_isolated_with(name, &[Needs::Worker, Needs::Guest(&kit_source())]) {
+        return;
+    }
+    let (manifest, program) = kit();
+    let (_runtime, home, _) = installed(true, parked_guest(), worker_binary()).await;
+    let provider = worker_load_home::app_provider(&home.path().canonicalize().unwrap());
+    let before = children();
+    let manifest = serde_json::from_str(manifest).unwrap();
+    let app = provider.load_admitted(program.clone(), manifest);
+    let app = app.await.unwrap();
+    let person = "person:local:kit";
+    provider
+        .set_bridge_principal(&app.id, Some(person.into()))
+        .await;
+    provider.start(&app).await.unwrap();
+    assert_eq!(children().difference(&before).count(), 1);
+    let host = provider.host_state();
+    assert!(host.screen(Some("person:other"), &app.id).is_none());
+    let screen = host.screen(Some(person), &app.id);
+    let mut page = Page::of(screen.expect("the screen of the kit"));
+    meets_a_person(&mut page).await;
+    provider.stop(&app).await.unwrap();
+    assert!(page.screen.is_closed());
     assert_eq!(children(), before);
 }
 
@@ -727,7 +783,7 @@ async fn a_signed_home_refuses_the_worker_when_its_release_is_not_whole() {
 
 /// Home admits this app, and no compiler takes it: its one function returns
 /// nothing where it promised a number. The launch says so. It is not reported
-/// as started, and no row of it stays.
+/// as started, and it stays off the list.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_app_that_cannot_be_compiled_is_not_launched() {
     let text = include_str!("../../../tests/fixtures/components/v2-resident.wat");
@@ -761,8 +817,7 @@ async fn workers() -> (
 fn app_manifest(name: &str) -> CapsuleManifest {
     let mut manifest: CapsuleManifest =
         serde_json::from_str(&tests::component_manifest_json(name)).unwrap();
-    manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V2_CONTRACT.into());
-    manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+    elastos_common::name_app_interfaces(&mut manifest);
     manifest
 }
 
@@ -956,7 +1011,7 @@ async fn a_published_app_from_capsule_init_installs_on_another_home() {
 /// are loaded, and the next press compiles the app again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn only_the_program_made_from_an_app_opens_it() {
-    let (_home, workers, provider) = workers().await;
+    let (home, workers, provider) = workers().await;
     let prepare = |folder: &'static str, app: Vec<u8>| {
         let provider = &provider;
         async move {
@@ -976,7 +1031,9 @@ async fn only_the_program_made_from_an_app_opens_it() {
     assert_eq!(workers.kept.lock().unwrap().len(), 2, "both still wait");
 
     let mut swapped = (*a).clone();
-    *swapped.program.last_mut().unwrap() ^= 1;
+    let mut bytes = swapped.program.read().unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    swapped.program = StoredProgram::keep(home.path(), &bytes);
     let mut anothers = (*b).clone();
     anothers.app = a.app.clone();
     let mut engine = (*a).clone();
@@ -1054,7 +1111,7 @@ async fn an_early_press_leaves_its_program_to_the_preparing() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn prepared_programs_stay_within_their_limits() {
     use worker_load_home::{KEPT_APPS, KEPT_BYTES};
-    let (_home, workers, provider) = workers().await;
+    let (home, workers, provider) = workers().await;
     let prepare = |app: Vec<u8>| {
         let provider = &provider;
         async move {
@@ -1073,7 +1130,7 @@ async fn prepared_programs_stay_within_their_limits() {
 
     for (left, kept) in [(0, 1), (1, 1), (one.program.len() * 2, 2)] {
         let mut large = (*one).clone();
-        large.program = vec![0; KEPT_BYTES - left];
+        large.program = StoredProgram::keep(home.path(), &vec![0; KEPT_BYTES - left]);
         *workers.kept.lock().unwrap() = vec![(place(0), Arc::new(large))];
         prepare(other_guest()).await.unwrap();
         assert_eq!(
@@ -1091,7 +1148,7 @@ async fn prepared_programs_stay_within_their_limits() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_press_begins_the_one_worker_of_its_app() {
     let name = "worker_load_installed_tests::a_press_begins_the_one_worker_of_its_app";
-    if !crate::binaries::run_isolated(name) {
+    if !run_isolated_with(name, &[Needs::Worker]) {
         return;
     }
     use elastos_runtime::provider::bridge::take_worker_transfers;
@@ -1161,7 +1218,7 @@ async fn a_press_begins_the_one_worker_of_its_app() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_app_whose_compiler_died_opens_at_the_next_press() {
     let name = "worker_load_installed_tests::an_app_whose_compiler_died_opens_at_the_next_press";
-    if !crate::binaries::run_isolated(name) {
+    if !run_isolated_with(name, &[Needs::Worker]) {
         return;
     }
     use elastos_runtime::provider::bridge::take_worker_transfers;
@@ -1324,9 +1381,18 @@ impl elastos_compute::providers::AppPreparer for Slow {
 
 impl Slow {
     async fn has_begun(&self, count: usize) {
-        while self.begun.load(std::sync::atomic::Ordering::SeqCst) < count {
-            tokio::task::yield_now().await;
-        }
+        Self::reaches(&self.begun, count).await;
+    }
+
+    async fn reaches(counter: &std::sync::atomic::AtomicUsize, count: usize) {
+        let reached = async {
+            while counter.load(std::sync::atomic::Ordering::SeqCst) < count {
+                tokio::task::yield_now().await;
+            }
+        };
+        let within = std::time::Duration::from_secs(20);
+        let reached = tokio::time::timeout(within, reached).await;
+        reached.expect("the compiler does not get there");
     }
 }
 
@@ -1351,9 +1417,7 @@ async fn a_press_goes_before_preparing() {
         let provider = provider.clone();
         async move { open(&provider, parked_guest()).await }
     });
-    while slow.given_up.load(SeqCst) == 0 {
-        tokio::task::yield_now().await;
-    }
+    Slow::reaches(&slow.given_up, 1).await;
     assert_eq!(slow.begun.load(SeqCst), 1, "it waits for the press");
     told.add_permits(1);
     opening.await.unwrap().unwrap();
@@ -1409,17 +1473,27 @@ pub(crate) fn workers_that_wait(
     told: Arc<tokio::sync::Semaphore>,
     compiles: bool,
 ) -> ComponentProvider {
-    use elastos_common::worker_load::Outcome;
+    waiting_workers(told, compiles, Arc::default(), Outcome::Stopped)
+}
+
+fn waiting_workers(
+    told: Arc<tokio::sync::Semaphore>,
+    compiles: bool,
+    compiling: Arc<tokio::sync::Notify>,
+    on_stop: Outcome,
+) -> ComponentProvider {
     use elastos_compute::providers::WorkerStart;
     ComponentProvider::in_workers(Arc::new(move |_, _| {
         let told = told.clone();
+        let compiling = compiling.clone();
         Box::pin(async move {
             let start: WorkerStart = Box::new(move |job| {
                 Box::pin(async move {
                     let (ready, mut stop) = (job.ready, job.stop);
+                    compiling.notify_one();
                     tokio::select! {
                         permit = told.acquire() => permit.unwrap().forget(),
-                        _ = &mut stop => return Ok(Outcome::Stopped),
+                        _ = &mut stop => return Ok(on_stop),
                     }
                     if !compiles {
                         return Ok(Outcome::Trapped);
@@ -1435,7 +1509,7 @@ pub(crate) fn workers_that_wait(
 }
 
 /// However long the worker takes, the answer is its own: the same sentence for
-/// a late failure and for a stop that came first, and no row stays.
+/// a late failure and for a stop that came first, and neither stays listed.
 #[tokio::test]
 async fn a_slow_start_is_answered_by_what_became_of_it() {
     let home = tempfile::tempdir().unwrap();
@@ -1462,6 +1536,210 @@ async fn a_slow_start_is_answered_by_what_became_of_it() {
         assert_eq!(why.contains("could not be compiled"), !stopped, "{why}");
         assert!(runtime.list_capsules().await.is_empty());
     }
+}
+
+/// The compiler answers only when the provider asks it to stop.
+async fn compiling_home(
+    data: &Path,
+    on_stop: Outcome,
+) -> (Arc<Runtime>, PathBuf, Arc<tokio::sync::Notify>) {
+    let folder = signed_app(data, "slow", true, &parked_guest(), None);
+    install_worker(data, b"not started here");
+    release_names(data, &["slow"]);
+    let compiling = Arc::new(tokio::sync::Notify::new());
+    let told = Arc::new(tokio::sync::Semaphore::new(0));
+    let worker = waiting_workers(told, true, compiling.clone(), on_stop);
+    (Arc::new(runtime_of(data, worker).await), folder, compiling)
+}
+
+async fn within_stop_timeout(check: impl std::future::Future<Output = ()>) {
+    tokio::time::timeout(std::time::Duration::from_secs(20), Box::pin(check))
+        .await
+        .unwrap();
+}
+
+enum CompilationEnd<'a> {
+    Stopped,
+    Trapped,
+    WipeFailed(&'a Path),
+}
+
+/// The launch takes the worker's error before DELETE reads the end.
+async fn check_compiling_stop(end: CompilationEnd<'_>) {
+    use axum::http::StatusCode;
+    let home = tempfile::tempdir().unwrap();
+    let data = home.path().canonicalize().unwrap();
+    let on_stop = match end {
+        CompilationEnd::Trapped => Outcome::Trapped,
+        _ => Outcome::Stopped,
+    };
+    let (runtime, folder, compiling) = compiling_home(&data, on_stop).await;
+    let person = match end {
+        CompilationEnd::WipeFailed(_) => crate::enclave::bridge::tests::signed_in("visitor"),
+        _ => crate::resource_bridge::BridgePrincipal::for_test("person"),
+    };
+    let start = runtime.start_local_with_signer(&folder, vec![], Some(person), Some("slow"), None);
+    let (started, launch) = Launch::of(&runtime, Box::pin(start)).await;
+    let id = started.unwrap().0.id.0;
+    compiling.notified().await;
+    if let CompilationEnd::WipeFailed(guest) = end {
+        let slot = fs::read_dir(guest.join("enclaves"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        fs::rename(slot, guest.join("moved")).unwrap();
+    }
+    assert_eq!(runtime.get_capsule(&id).await.unwrap().status, "starting");
+    assert_eq!(runtime.list_capsules().await[0].id, id);
+
+    let stop = || {
+        crate::api::routes::stop_capsule(
+            axum::Extension(runtime.clone()),
+            axum::extract::Path(id.clone()),
+            axum::body::Bytes::new(),
+        )
+    };
+    let gate = runtime.arm_committed_stop_gate(&id);
+    let first = tokio::spawn(stop());
+    gate.entered().await;
+    let opened = launch.opened().await;
+    let cause = match end {
+        CompilationEnd::Trapped => {
+            "Compute error: its program could not be compiled, or failed while it started"
+        }
+        _ => "stopped: user",
+    };
+    assert_eq!(
+        opened.unwrap_err(),
+        format!("the app did not start: {cause}")
+    );
+    assert!(runtime.list_capsules().await.is_empty());
+    gate.release();
+    let first = first.await.unwrap();
+    let (code, status, cause) = match end {
+        CompilationEnd::Stopped => (StatusCode::OK, "stopped", "stopped: user"),
+        CompilationEnd::Trapped => (StatusCode::OK, "failed", cause),
+        CompilationEnd::WipeFailed(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "failed",
+            "stopped: user; guest storage wipe failed",
+        ),
+    };
+    for response in [first, stop().await] {
+        assert_eq!(response.status(), code);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["id"], id);
+        assert_eq!(body["status"], status);
+        assert_eq!(body["cause"], cause);
+    }
+}
+
+#[tokio::test]
+async fn a_stop_during_compilation_keeps_its_answer_after_launch_fails() {
+    within_stop_timeout(check_compiling_stop(CompilationEnd::Stopped)).await;
+}
+
+#[tokio::test]
+async fn a_stop_during_compilation_reports_the_trap() {
+    within_stop_timeout(check_compiling_stop(CompilationEnd::Trapped)).await;
+}
+
+#[test]
+fn a_stop_during_compilation_reports_the_failed_guest_wipe() -> anyhow::Result<()> {
+    use crate::enclave::bridge::tests::{signed_in, Visitor};
+
+    let home = tempfile::tempdir()?;
+    let guest = home.path();
+    let visitor = Visitor::new(guest)?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let person = signed_in("visitor");
+    let check = check_compiling_stop(CompilationEnd::WipeFailed(guest));
+    rt.block_on(within_stop_timeout(visitor.open(guest, &person, check)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_stop_during_compilation_stays_listed_until_revocation_is_saved() {
+    within_stop_timeout(check_revocation_retry()).await;
+}
+
+async fn check_revocation_retry() {
+    use elastos_runtime::capability::{Action, GrantDuration, ResourceId};
+    use elastos_runtime::session::SessionId;
+
+    let home = tempfile::tempdir().unwrap();
+    let data = home.path().canonicalize().unwrap();
+    let (runtime, folder, compiling) = compiling_home(&data, Outcome::Stopped).await;
+    let ctx =
+        crate::resource_bridge::tests::plan_wait_bridge_for_test(&data, "person", "slow", "slow");
+    let pending = ctx.pending_store;
+    let manager = ctx.capability_manager;
+    runtime
+        .set_provider_registry(
+            ctx.provider_registry.clone(),
+            manager.clone(),
+            pending.clone(),
+            data.clone(),
+        )
+        .await;
+    let (id, launch) = press(&runtime, &folder).await;
+    compiling.notified().await;
+    let resource = ResourceId::new("localhost://Local/note");
+    let ask = pending
+        .create_request(SessionId::from_string(&id), resource.clone(), Action::Read)
+        .await;
+    let token = manager.grant(&id, resource, ask.action, Default::default(), None);
+    pending
+        .grant_request(ask.id.as_str(), token.clone(), GrantDuration::Session)
+        .await
+        .unwrap();
+    let blocked = data.join("capability_store/pending_revocations");
+    fs::create_dir_all(&blocked).unwrap();
+
+    let ended = runtime.stop_capsule_by_id(&id).await.unwrap().unwrap();
+    assert!(!ended.authority_settled);
+    assert_eq!(
+        launch.opened().await.unwrap_err(),
+        "the app did not start: stopped: user"
+    );
+    let row = runtime.get_capsule(&id).await.unwrap();
+    assert_eq!(row.status, "failed");
+    assert!(row.ended_at.is_some() && !row.authority_settled);
+    assert!(row.cause.unwrap().contains("revocation not saved"));
+    assert!(!manager.can_still_validate(&token).await);
+    let listed = runtime.list_capsules().await;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, id);
+    assert!(!listed[0].authority_settled);
+
+    let publisher = SigningKey::from_bytes(&[0x71; 32]);
+    let cid = crate::setup::recorded_install_cid(&data, &folder).unwrap();
+    let notice = crate::bundle_start_tests::withdrawal(&publisher, &cid);
+    crate::bundle_revocation::record_revocations(&data, &[notice]).unwrap();
+    let error = runtime.stop_revoked_bundles(&data).await.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "revocation not saved: pending revocations not saved: not a regular file"
+    );
+    assert_eq!(runtime.list_capsules().await[0].id, id);
+    fs::remove_dir(&blocked).unwrap();
+    assert_eq!(
+        runtime.stop_revoked_bundles(&data).await.unwrap(),
+        std::slice::from_ref(&id)
+    );
+    assert_eq!(
+        fs::read_to_string(blocked).unwrap(),
+        format!("{}\n", token.id())
+    );
+    assert!(runtime.get_capsule(&id).await.unwrap().authority_settled);
+    assert!(runtime.list_capsules().await.is_empty());
 }
 
 /// A Home whose workers wait for `told`, and one one-window app a person opens.
@@ -1633,7 +1911,7 @@ async fn a_request_that_leaves_at_any_await_leaves_no_app() {
     let home = tempfile::tempdir().unwrap();
     let data = home.path().canonicalize().unwrap();
     let (runtime, told, folder) = slow_home(&data, true).await;
-    let (mut polls, mut listed) = (1, 0);
+    let (mut polls, mut listed, mut whole_runs) = (1, 0, 0);
     loop {
         let mut request = Box::pin(press(&runtime, &folder));
         let mut left = polls;
@@ -1654,10 +1932,13 @@ async fn a_request_that_leaves_at_any_await_leaves_no_app() {
             listed += usize::from(app.ended_at.is_none());
             ended(&runtime, &app.id).await;
         }
-        if whole {
+        whole_runs += usize::from(whole);
+        // On a busy machine all that a request waits for can be ready at its
+        // first look. Then nobody could leave it, and it is asked once more.
+        if whole && (polls > 1 || whole_runs == 1000) {
             break;
         }
-        polls += 1;
+        polls += usize::from(!whole);
     }
     assert!(polls > 1 && listed > 0, "{polls} awaits, {listed} apps");
     told.add_permits(1);
@@ -1693,8 +1974,8 @@ async fn a_request_that_leaves_a_loaded_app_leaves_nothing_of_it() {
     tokio::time::timeout(within, gone).await.unwrap();
 }
 
-/// Two launches wait for an app that fails. The first takes the answer and the
-/// row, and another app is opened. The second still gets the failure.
+/// Two launches wait for an app that fails. After the first reports the error,
+/// the next press starts a fresh app. The second still gets the same failure.
 #[tokio::test]
 async fn a_joined_launch_keeps_the_failure_of_its_app() {
     let home = tempfile::tempdir().unwrap();
@@ -1705,10 +1986,22 @@ async fn a_joined_launch_keeps_the_failure_of_its_app() {
     assert_eq!(joined, id);
     told.add_permits(1);
     let first = one.opened().await.unwrap_err();
-    assert!(runtime.get_capsule(&id).await.is_none());
+    assert!(runtime.list_capsules().await.is_empty());
+    let failed = runtime.get_capsule(&id).await.expect("retained for DELETE");
+    assert_eq!(failed.status, "failed");
+    assert_eq!(
+        first,
+        format!("the app did not start: {}", failed.cause.unwrap())
+    );
+    assert!(failed.ended_at.is_some() && failed.authority_settled);
     let (fresh, _third) = press(&runtime, &folder).await;
     assert_ne!(fresh, id, "a failed app is not joined");
     assert_eq!(two.opened().await.unwrap_err(), first);
+    let expires = failed.ended_at.unwrap() + crate::runtime::ENDED_CAPSULE_RETENTION;
+    let listed = runtime.list_capsules_at(expires).await;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, fresh);
+    assert!(runtime.get_capsule(&id).await.is_none());
 }
 
 /// One person opens two one-window apps. The first is still starting, and the
@@ -1912,4 +2205,76 @@ fn preview_runs_exactly_the_worker_bytes_it_read() {
         fs::read(held.exec_path()).unwrap(),
         b"the worker that was read"
     );
+}
+
+/// The label of the one field that `v2-remembers.wat` shows: all it was given.
+fn remembered(frame: &elastos_compute::providers::bus2_ui::Frame) -> String {
+    use elastos_compute::providers::bus2_ui::{Block, Span};
+    let [Block::Composer { spans, .. }] = &frame.nodes[..] else {
+        panic!("one field: {:?}", frame.nodes)
+    };
+    let [Span::Plain(label)] = &spans[..] else {
+        panic!("a plain label: {spans:?}")
+    };
+    label.clone()
+}
+
+/// Waits until `app` shows `person` this label, and answers with its revision.
+async fn shows(provider: &ComponentProvider, person: &str, app: &str, label: &str) -> u64 {
+    let mut last = None;
+    for _ in 0..2400 {
+        if let Some(frame) = provider.read_v2_frame(Some(person), app).await {
+            if remembered(&frame) == label {
+                return frame.revision;
+            }
+            last = Some(remembered(&frame));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("{app} shows {last:?} and not {label:?}");
+}
+
+async fn opened_for(provider: &ComponentProvider, person: &str) -> elastos_common::Result<String> {
+    let app = include_str!("../../../tests/fixtures/components/v2-remembers.wat");
+    let bytes = wat::parse_str(app).unwrap();
+    let app = provider.load_admitted(bytes, app_manifest("typed")).await?;
+    provider
+        .set_bridge_principal(&app.id, Some(person.into()))
+        .await;
+    provider.start(&app).await?;
+    Ok(app.id.0)
+}
+
+/// Forty apps, one after the other, each with a text that a person typed. None
+/// is refused, each stays one process of its own, and each still has its text
+/// when the person comes back to it: the second text stands behind the first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn forty_apps_open_one_after_the_other_and_keep_what_was_typed() {
+    let name =
+        "worker_load_installed_tests::forty_apps_open_one_after_the_other_and_keep_what_was_typed";
+    if !run_isolated_with(name, &[Needs::Worker]) {
+        return;
+    }
+    let (_home, _workers, provider) = workers().await;
+    let before = children();
+    let person = "person:local:one";
+    let mut open = Vec::new();
+    for number in 1..=40 {
+        let app = opened_for(&provider, person)
+            .await
+            .unwrap_or_else(|why| panic!("app {number} did not open: {why}"));
+        let at = shows(&provider, person, &app, "g").await;
+        let text = format!("app {number}");
+        let typed = provider.submit_v2_frame(Some(person), &app, at, "g", &text);
+        typed.await.unwrap();
+        open.push((app, text));
+    }
+    for (app, text) in &open {
+        let at = shows(&provider, person, app, text).await;
+        let typed = provider.submit_v2_frame(Some(person), app, at, "g", ", again");
+        typed.await.unwrap();
+        shows(&provider, person, app, &format!("{text}, again")).await;
+    }
+    let live = children().difference(&before).count();
+    assert_eq!(live, 40, "each app kept the process it had");
 }

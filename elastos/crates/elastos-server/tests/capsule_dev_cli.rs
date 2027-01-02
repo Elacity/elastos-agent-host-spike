@@ -7,6 +7,7 @@ use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -20,6 +21,7 @@ const WAIT: Duration = Duration::from_secs(60);
 
 struct Developer {
     root: tempfile::TempDir,
+    program: std::sync::OnceLock<elastos_common::ProgramDir>,
 }
 
 impl Developer {
@@ -40,12 +42,14 @@ impl Developer {
         let manifest = serde_json::json!({
             "schema": "elastos.capsule/v1", "version": "0.1.0", "name": "demo", "role": "app",
             "type": "wasm", "runtime_abi": "elastos.component/v1", "execution": "component",
-            "bus_contract": elastos_common::ELASTOS_BUS_V2_CONTRACT,
-            "wit_world_sha256": elastos_common::elastos_bus_v2_wit_sha256(),
+            "wit_interfaces": elastos_common::app_interfaces(),
             "projections": ["cli"], "entrypoint": "app.component.wasm",
         });
         fs::write(bundle.join("capsule.json"), manifest.to_string()).unwrap();
-        let developer = Self { root };
+        let developer = Self {
+            root,
+            program: std::sync::OnceLock::new(),
+        };
         // The preview runs the app in the installed worker, as Home does.
         let home = developer.data_dir();
         app_worker::install_binary(&home);
@@ -84,7 +88,8 @@ impl Developer {
     }
 
     fn sign(&self) -> Value {
-        let output = self.command(&["sign", "--json"]).output().unwrap();
+        use elastos_common::test_process::TestCommand as _;
+        let output = self.command(&["sign", "--json"]).test_output().unwrap();
         assert!(output.status.success(), "{}", text(&output));
         serde_json::from_slice(&output.stdout).unwrap()
     }
@@ -100,9 +105,11 @@ impl Developer {
 
     fn program_copy(&self) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
-        let program = self.path("program");
-        fs::create_dir(&program).unwrap();
-        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        let program = self
+            .program
+            .get_or_init(|| elastos_common::ProgramDir::new().unwrap())
+            .path();
+        fs::set_permissions(program, fs::Permissions::from_mode(0o700)).unwrap();
         let elastos = program.join("elastos");
         copied_program::copy_program(env!("CARGO_BIN_EXE_elastos").as_ref(), &elastos, 0o700);
         elastos
@@ -112,6 +119,8 @@ impl Developer {
         let mut command = Command::new(elastos);
         command
             .args(["capsule", "dev", "--no-open", "--json"])
+            // Concurrent previews would each start a Tokio thread per core.
+            .env("TOKIO_WORKER_THREADS", "2")
             .current_dir(self.path("app"))
             .env("HOME", self.path("home"))
             .env("XDG_DATA_HOME", self.path("home/data"))
@@ -176,6 +185,89 @@ fn wait(child: &mut Child) {
     }
 }
 
+struct Preview {
+    child: Child,
+    terminal: mpsc::Receiver<String>,
+    deadline: Instant,
+}
+
+impl Drop for Preview {
+    fn drop(&mut self) {
+        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+impl Preview {
+    fn start(mut command: Command) -> (Self, Value) {
+        let mut child = command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + WAIT;
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        let errors = BufReader::new(child.stderr.take().unwrap());
+        let (told, terminal) = mpsc::channel();
+        let preview = Self {
+            child,
+            terminal,
+            deadline,
+        };
+        std::thread::spawn(move || {
+            for line in errors.lines().map_while(Result::ok) {
+                let _ = told.send(line);
+            }
+        });
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(stdout.lines().next());
+        });
+        let left = deadline.saturating_duration_since(Instant::now());
+        let Ok(Some(Ok(line))) = rx.recv_timeout(left) else {
+            let errors: Vec<_> = preview.terminal.try_iter().collect();
+            panic!("preview did not announce its address: {errors:?}");
+        };
+        (preview, serde_json::from_str(&line).unwrap())
+    }
+
+    // The CLI may announce the address before the first screen. Only an
+    // empty, live frame can change into a screen. An ended frame is final.
+    fn first_frame(&mut self, client: &reqwest::blocking::Client, url: &str) -> Value {
+        let deadline = self.deadline;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "preview did not draw");
+            let frame: Value = client
+                .get(format!("{url}/api/dev/frame"))
+                .timeout(left.min(Duration::from_secs(30)))
+                .send()
+                .unwrap()
+                .json()
+                .unwrap();
+            assert!(frame.get("ended").is_none(), "{frame}");
+            assert!(Instant::now() < deadline, "{frame}");
+            if frame["revision"].as_u64().unwrap() > 0 {
+                return frame;
+            }
+            assert!(self.child.try_wait().unwrap().is_none(), "{frame}");
+            std::thread::sleep(Duration::from_millis(20).min(deadline - Instant::now()));
+        }
+    }
+
+    fn interrupt(mut self) {
+        // SAFETY: the child has not been reaped, so its id still names it.
+        assert_eq!(
+            unsafe { libc::kill(self.child.id() as i32, libc::SIGINT) },
+            0
+        );
+        wait(&mut self.child);
+        assert!(self.child.wait().unwrap().success());
+    }
+}
+
 #[test]
 fn preview_runs_without_the_private_key_and_removes_its_store() {
     let developer = Developer::new();
@@ -188,16 +280,7 @@ fn preview_runs_without_the_private_key_and_removes_its_store() {
     fs::remove_file(publisher.join("signing.key")).unwrap();
     // Cargo's own folder has a second name for each program it built.
     let elastos = developer.program_copy();
-    let mut child = developer
-        .preview_command(&elastos)
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut line = String::new();
-    BufReader::new(child.stdout.take().unwrap())
-        .read_line(&mut line)
-        .unwrap();
-    let said: Value = serde_json::from_str(&line).unwrap();
+    let (mut preview, said) = Preview::start(developer.preview_command(&elastos));
     assert_eq!(said["bundle_cid"], signed["cid"]);
     assert_eq!(said["signer_did"], signed["signer_did"]);
     assert_eq!(said["app_name"], "demo");
@@ -208,30 +291,8 @@ fn preview_runs_without_the_private_key_and_removes_its_store() {
         .no_proxy()
         .build()
         .unwrap();
-    // The command says its address after five seconds also when the app has
-    // not drawn yet, so ask until the first screen is there.
-    let deadline = Instant::now() + WAIT;
-    loop {
-        let frame: Value = client
-            .get(format!("{url}/api/dev/frame"))
-            .send()
-            .unwrap()
-            .json()
-            .unwrap();
-        if frame["revision"].as_u64().unwrap() > 0 {
-            break;
-        }
-        assert!(
-            child.try_wait().unwrap().is_none() && Instant::now() < deadline,
-            "{frame}"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
-
-    // SAFETY: `child` was not waited for, so its id still names it.
-    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
-    wait(&mut child);
-    assert!(child.wait().unwrap().success());
+    preview.first_frame(&client, url);
+    preview.interrupt();
     assert!(client.get(url).send().is_err());
     assert_empty(&developer.path("tmp"));
     assert!(!publisher.join("signing.key").exists());
@@ -253,25 +314,7 @@ fn preview_says_why_an_app_ended() {
     fs::write(program, wat::parse_str(app).unwrap()).unwrap();
     developer.sign();
     let elastos = developer.program_copy();
-    let mut child = developer
-        .preview_command(&elastos)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    // A killed command closes both, so a read ends in every case.
-    let (told, terminal) = std::sync::mpsc::channel();
-    let errors = BufReader::new(child.stderr.take().unwrap());
-    std::thread::spawn(move || {
-        for line in errors.lines().map_while(Result::ok) {
-            let _ = told.send(line);
-        }
-    });
-    let mut line = String::new();
-    BufReader::new(child.stdout.take().unwrap())
-        .read_line(&mut line)
-        .unwrap();
-    let said: Value = serde_json::from_str(&line).unwrap();
+    let (mut preview, said) = Preview::start(developer.preview_command(&elastos));
     let url = said["url"].as_str().unwrap();
     let client = reqwest::blocking::Client::builder()
         .no_proxy()
@@ -281,7 +324,8 @@ fn preview_says_why_an_app_ended() {
         let answer = client.get(format!("{url}/api/dev/{path}")).send();
         answer.unwrap().json().unwrap()
     };
-    let (meta, first) = (read("meta"), read("frame"));
+    let meta = read("meta");
+    let first = preview.first_frame(&client, url);
     let press = serde_json::json!({
         "app": meta["capsule_id"], "revision": first["revision"], "action": "g",
     });
@@ -295,23 +339,19 @@ fn preview_says_why_an_app_ended() {
     assert_eq!(pressed.status(), 204);
 
     let why = "The app ended: denied: no camera here";
+    let deadline = preview.deadline;
     let mut seen = Vec::new();
     while seen.last().is_none_or(|line| line != why) {
-        match terminal.recv_timeout(WAIT) {
-            Ok(line) => seen.push(line),
-            Err(_) => {
-                child.kill().unwrap();
-                panic!("the terminal did not name the error: {seen:?}");
-            }
+        let left = deadline.saturating_duration_since(Instant::now());
+        match preview.terminal.recv_timeout(left) {
+            Ok(line) if Instant::now() < deadline => seen.push(line),
+            _ => panic!("the terminal did not name the error: {seen:?}"),
         }
     }
     let last = read("frame");
     assert_eq!(last["ended"], why, "{last}");
     assert_eq!(last["nodes"], serde_json::json!([]));
-    // SAFETY: `child` was not waited for, so its id still names it.
-    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
-    wait(&mut child);
-    assert!(child.wait().unwrap().success());
+    preview.interrupt();
 }
 
 #[test]

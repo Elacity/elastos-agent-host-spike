@@ -7,7 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-const PAGE_FOLDERS = ["home", "system", "inbox", "home-gui"];
+const PAGE_FOLDERS = ["home", "system", "inbox", "home-desk"];
 
 function sha1Git(type, data) {
   const header = Buffer.from(`${type} ${data.length}\0`);

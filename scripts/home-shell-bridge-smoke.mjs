@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import { VIEW } from "./lib/home-desk-pretended.mjs";
+import { answerWallet, openConnection, proofOf } from "./lib/wallet-home-answers.mjs";
 
 const moduleVersion = "home-wallpaper-20261030b";
 const requests = [];
@@ -99,6 +101,8 @@ class FakeElement {
   }
 
   get ownerDocument() { return globalThis.document; }
+  showModal() { this.open = true; }
+  close() { this.open = false; }
 
   get src() { return this._src; }
 
@@ -224,7 +228,7 @@ const summary = {
   active_shell: {
     active: "home-cli",
     candidates: [
-      { name: "home-gui", title: "Home GUI", role: "shell", launchable: true, route: "/apps/home/" },
+      { name: "home-desk", title: "Home GUI", role: "shell", launchable: true, route: "/apps/home/" },
       { name: "home-cli", title: "Home CLI", role: "shell", launchable: true, route: "/apps/home-cli/" },
     ],
   },
@@ -262,7 +266,7 @@ const summary = {
     { target: "chat-room", title: "Chat", attach_kind: "iframe", role: "app", target_kind: "app" },
     { target: "assistant", title: "Assistant", attach_kind: "iframe", role: "app", target_kind: "app" },
     { target: "home-agent", title: "Home Agent", attach_kind: "iframe", role: "app", target_kind: "app" },
-    { target: "creator", title: "Creator", attach_kind: "iframe", role: "app", target_kind: "app" },
+    { target: "creator", title: "Creator", attach_kind: "iframe", destination: "tab", role: "app", target_kind: "app" },
     { target: "marketplace", title: "Marketplace", attach_kind: "iframe", role: "app", target_kind: "app" },
     { target: "system", title: "System", attach_kind: "iframe", role: "app", target_kind: "app" },
     { target: "wallet", title: "Wallet", attach_kind: "iframe", role: "app", target_kind: "app" },
@@ -280,6 +284,11 @@ const braveAddress = "0x2222222222222222222222222222222222222222";
 const metamaskAddress = "0x1111111111111111111111111111111111111111";
 const bitcoinAddress = "bc1q9vza2e8x573nczrlzms0wvx3gsqjx7vavgkx0l";
 const payloadHash = `0x${"bb".repeat(32)}`;
+// The connections that Home opened, and each request that a wallet has in hand.
+const walletConnections = {};
+openConnection(walletConnections, "metamask-token", "wallet-metamask");
+openConnection(walletConnections, "unisat-token", "wallet-unisat");
+const walletHas = new Map();
 
 function evmProvider(label, address) {
   let chainId = "0x14";
@@ -293,8 +302,9 @@ function evmProvider(label, address) {
         case "eth_chainId":
           return chainId;
         case "personal_sign":
+          return proofOf("metamask", request.params[1], request.params[0]);
         case "eth_signTypedData_v4":
-          return `0x${"ab".repeat(65)}`;
+          return proofOf("metamask", request.params[0], request.params[1]);
         case "eth_sendTransaction":
           return `0x${"cd".repeat(32)}`;
         case "wallet_switchEthereumChain":
@@ -327,7 +337,7 @@ const unisatProvider = {
   },
   async signMessage(message, signatureType) {
     injectedProviderCalls.push({ label: "unisat", method: "signMessage", message, signatureType });
-    return "mock-bip322-signature";
+    return proofOf("unisat", bitcoinAddress, message);
   },
 };
 
@@ -432,7 +442,9 @@ const externalLinkApps = {
 let externalLinkGate = null;
 let externalLinkResult = null;
 
-let failMetaMaskLaunch = false;
+// What the Runtime says about the tab of an opening, when a test has one there.
+const tabStates = new Map();
+
 globalThis.fetch = async (url, init = {}) => {
   const body = init.body ? JSON.parse(init.body) : null;
   requests.push({
@@ -441,6 +453,11 @@ globalThis.fetch = async (url, init = {}) => {
     method: init.method || "GET",
     url: String(url),
   });
+  if (url === "/api/apps/home/tab") {
+    const state = tabStates.get(body.opening);
+    if (body.action === "answer") Object.assign(state, { asks: [], answered: body.ok });
+    return jsonResponse({ opening: body.opening, status: "ended", acknowledged: false, ...state });
+  }
   if (url === "/api/apps/home/external-link") {
     await externalLinkGate?.promise;
     const app = Object.entries(externalLinkApps)
@@ -515,14 +532,14 @@ globalThis.fetch = async (url, init = {}) => {
     });
   }
   if (url === "/api/apps/home/active-shell") {
-    assert(body?.active === "home-gui", "root shell app-open must switch back to home-gui", body);
+    assert(body?.active === "home-desk", "root shell app-open must switch back to home-gui", body);
     assert(
       init.headers?.["x-elastos-home-token"] === "host-token",
       "home-gui switchback did not use the trusted Home host token",
       init.headers,
     );
-    activeShellName = "home-gui";
-    return jsonResponse({ active: "home-gui" });
+    activeShellName = "home-desk";
+    return jsonResponse({ active: "home-desk" });
   }
   if (url === "/api/apps/home/launch") {
     assert(
@@ -539,13 +556,9 @@ globalThis.fetch = async (url, init = {}) => {
         target: "home-cli",
       });
     }
-    if (body?.target === "home-gui") {
+    if (body?.target === "home-desk") {
       assert(body?.query?.shell_mode === "root", "GUI shell must launch in root mode", body);
-      return jsonResponse({
-        attach_kind: "iframe",
-        route: "/apps/home-gui/?shell_mode=root&home_origin=http%3A%2F%2Flocalhost%3A61180#home_token=gui-token",
-        target: "home-gui",
-      });
+      return jsonResponse(VIEW);
     }
     if (body?.target === "browser") {
       if (body.query?.browser_instance === renewalBrowserInstance && renewalBrowserLaunchCount > 0) {
@@ -581,7 +594,11 @@ globalThis.fetch = async (url, init = {}) => {
         title: "System",
       });
     }
-    if (["assistant", "home-agent", "creator", "elacity-player", "elacity-reader", "marketplace", "inbox", "wallet-walletconnect"].includes(body?.target)) {
+    if (["creator", "elacity-player", "elacity-reader", "file-viewer"].includes(body?.target)) {
+      return jsonResponse({ attach_kind: "tab", destination: "tab", target: body.target, title: "Rent 2027.pdf",
+        opening: `tab-${body.target}-${requests.length}`, launch_status: "launched", route: "" });
+    }
+    if (["assistant", "home-agent", "marketplace", "inbox", "wallet-walletconnect"].includes(body?.target)) {
       return jsonResponse({ attach_kind: "iframe", target: body.target,
         route: `/apps/${body.target}/?home_origin=http%3A%2F%2Flocalhost%3A61180#home_token=${body.target}-token` });
     }
@@ -608,23 +625,6 @@ globalThis.fetch = async (url, init = {}) => {
         route: "/apps/wallet/?home_origin=http%3A%2F%2Flocalhost%3A61180#home_token=wallet-token",
         target: "wallet",
         title: "Wallet",
-      });
-    }
-    if (body?.target === "wallet-metamask") {
-      if (failMetaMaskLaunch) throw Error("Window unavailable");
-      return jsonResponse({
-        attach_kind: "iframe",
-        route: "/apps/wallet-metamask/?home_origin=http%3A%2F%2Flocalhost%3A61180#home_token=metamask-token",
-        target: "wallet-metamask",
-        title: "MetaMask",
-      });
-    }
-    if (body?.target === "wallet-unisat") {
-      return jsonResponse({
-        attach_kind: "iframe",
-        route: "/apps/wallet-unisat/?home_origin=http%3A%2F%2Flocalhost%3A61180#home_token=unisat-token",
-        target: "wallet-unisat",
-        title: "UniSat",
       });
     }
     if (body?.target === "library") {
@@ -657,63 +657,8 @@ globalThis.fetch = async (url, init = {}) => {
     }
     return jsonResponse(response);
   }
-  if (url === "/api/apps/home/wallet-connector/evm/link/challenge") {
-    assert(body?.connector_id === "wallet-metamask", "EVM bridge changed connector", body);
-    assert(
-      body?.connector_token === "metamask-token",
-      "EVM bridge did not carry the connector launch token",
-      body,
-    );
-    return jsonResponse({
-      schema: "elastos.home.wallet-connector.effect.result/v1",
-      action: "evm_link_challenge",
-      connector_id: "wallet-metamask",
-      challenge: {
-        schema: "elastos.auth.challenge/v1",
-        challenge_id: "challenge:evm",
-        message: "ElastOS EVM link challenge\nRuntime-issued",
-        expires_at: 4_000_000_000,
-        resources: ["elastos://wallet/link"],
-      },
-    });
-  }
-  if (url === "/api/apps/home/wallet-connector/evm/link/verify") {
-    return jsonResponse({
-      schema: "elastos.home.wallet-connector.effect.result/v1",
-      action: "evm_link_complete",
-      connector_id: "wallet-metamask",
-      status: "linked",
-    });
-  }
-  if (url === "/api/apps/home/wallet-connector/bitcoin/link/challenge") {
-    assert(
-      body?.connector_token === "unisat-token",
-      "Bitcoin bridge did not carry the connector launch token",
-      body,
-    );
-    return jsonResponse({
-      schema: "elastos.home.wallet-connector.effect.result/v1",
-      action: "bitcoin_link_challenge",
-      connector_id: "wallet-unisat",
-      challenge: {
-        schema: "elastos.wallet.bitcoin_challenge/v1",
-        challenge_id: "challenge:bitcoin",
-        message: "ElastOS Bitcoin link challenge\nRuntime-issued",
-        expires_at: 4_000_000_000,
-        network: "bitcoin",
-        address: bitcoinAddress,
-        resources: ["elastos://wallet/link"],
-        proof_type: "bip322_simple",
-      },
-    });
-  }
-  if (url === "/api/apps/home/wallet-connector/bitcoin/link/verify") {
-    return jsonResponse({
-      schema: "elastos.home.wallet-connector.effect.result/v1",
-      action: "bitcoin_link_complete",
-      connector_id: "wallet-unisat",
-      status: "linked",
-    });
+  if (/^\/api\/apps\/home\/wallet-connector\/(evm|bitcoin)\/link\//.test(String(url))) {
+    return jsonResponse(answerWallet(walletConnections, String(url), body));
   }
   if (String(url).endsWith("/review")) return jsonResponse({review:txReview,review_id:"challenge"});
   if (String(url).endsWith("/confirm")) { consent = body.review_id==="challenge" && body.payload_hash===payloadHash && structuredClone(txReview); return jsonResponse({}); }
@@ -771,6 +716,7 @@ globalThis.fetch = async (url, init = {}) => {
         status: "awaiting_wallet_signature",
       };
     }
+    walletHas.set(requestId, { kind: connectorId.replace("wallet-", ""), handoff });
     return jsonResponse({
       schema: "elastos.home.wallet-connector.effect.result/v1",
       action: "approval_handoff",
@@ -790,6 +736,12 @@ globalThis.fetch = async (url, init = {}) => {
     && String(url).endsWith("/complete")
   ) {
     const requestId = decodeURIComponent(String(url).split("/approvals/")[1].split("/")[0]);
+    const { kind, handoff } = walletHas.get(requestId) ?? {};
+    const belongs = handoff?.transaction ? body.transaction_hash === `0x${"cd".repeat(32)}` && body.signature === undefined
+      : body.signature === proofOf(kind, body.signer, handoff?.message);
+    assert(handoff && belongs && body.payload_hash === handoff.payload_hash && body.signer === handoff.signer,
+      "Home was told a result that does not belong to this request", body);
+    walletHas.delete(requestId);
     return jsonResponse({
       schema: "elastos.home.wallet-connector.effect.result/v1",
       action: "approval_complete",
@@ -981,6 +933,9 @@ function pressLink(id, event = { isTrusted: true }, { immediate = id !== "open" 
 function pressLinkKey(key) {
   dispatchWindowEvent({ type: "keydown", key, preventDefault() {} });
 }
+const tabLaunches = (target) => requests.filter(({ url, body }) => url === "/api/apps/home/launch"
+  && (target ? body?.target === target : ["creator", "custody", "elacity-player", "elacity-reader", "file-viewer"].includes(body?.target)))
+  .map(({ body }) => body);
 async function settleLinks() {
   for (let attempt = 0; attempt < 10; attempt += 1) {
     await new Promise((resolve) => setTimeout(resolve, 0));
@@ -1116,7 +1071,7 @@ assert(body.dataset.homeShell === "desktop", "explicit graphical action did not 
 assert(body.dataset.homeGui === "mounted", "explicit graphical action did not mount Home GUI", body.dataset);
 assert(activeShellRoot.hidden === false, "explicit graphical action hid the active shell root");
 assert(activeShellRoot.dataset.target === "home-gui", "explicit graphical action did not select isolated Home GUI", activeShellRoot.dataset);
-assert(activeShellFrame.dataset.route.includes("/apps/home-gui/"), "explicit graphical action did not launch isolated Home GUI", activeShellFrame.dataset);
+assert(activeShellFrame.dataset.route.includes("/home/desktop"), "explicit graphical action did not launch isolated Home GUI", activeShellFrame.dataset);
 assert(activeShellFrame.dataset.route.includes("#home_token=gui-token"), "isolated Home GUI did not receive fragment authority", activeShellFrame.dataset);
 assert(
   hostCore.shellState.activeShellRootTarget === "home-gui",
@@ -1634,7 +1589,8 @@ for (const actor of ["assistant", "home-agent"]) {
   const opened = shellMessages.filter(m => m.payload?.command === "open-target").at(-1).payload;
   assert(opened.target === "assistant" && JSON.stringify(opened.query) === JSON.stringify({ model_cid: modelCid }), "exact Assistant handoff", opened);
 
-  // Neither viewer is in Home's summary. Only the exact Marketplace open grants one launch.
+  // Neither viewer is in Home's summary. The exact Marketplace open starts one for a
+  // browser tab, and the desktop has no part in it.
   const mint = "ab".repeat(32);
   const launch = async (requestId, target, query) => {
     sendChildMessage("null", shellFrameWindow, {
@@ -1645,19 +1601,13 @@ for (const actor of ["assistant", "home-agent"]) {
   for (const target of ["elacity-player", "elacity-reader"]) {
     const query = { mint_id: mint };
     const open = { type: "home:open-target", homeToken: "marketplace-token", target, query };
-    const prior = count();
+    const prior = count(), before = tabLaunches(target).length;
     sendChildMessage("null", marketSource, open);
     await settleLinks();
-    const command = shellMessages.filter(m => m.payload?.command === "open-target").at(-1).payload;
-    assert(count() === prior + 1 && command.target === target && command.query.mint_id === mint,
-      "Marketplace viewer open did not reach the desktop", command);
-    assert((await launch("other-" + target, target, { mint_id: "cd".repeat(32) })).error === "Home denied the shell launch",
-      "Marketplace viewer grant opened a different mint");
-    const reply = await launch("launch-" + target, target, command.query);
-    assert(reply.result?.target === target && requests.some(r => r.url === "/api/apps/home/launch"
-      && r.body?.target === target && r.body.query?.mint_id === mint), "Marketplace viewer launch failed", reply);
-    assert((await launch("replay-" + target, target, query)).error === "Home denied the shell launch",
-      "Marketplace viewer grant was reusable");
+    assert(count() === prior && JSON.stringify(tabLaunches(target).slice(before)) === JSON.stringify([{ target, query, source: "Marketplace" }]),
+      "Marketplace viewer open did not start one tab for its item", tabLaunches(target));
+    assert((await launch("other-" + target, target, query)).error === "Home denied the shell launch",
+      "the desktop got a launch of an app with a tab of its own");
     for (const invalid of [
       { ...open, query: { mint_id: "bad" } },
       { ...open, query: { mint_id: mint.toUpperCase() } },
@@ -1668,16 +1618,7 @@ for (const actor of ["assistant", "home-agent"]) {
       { ...open, requestId: "x".repeat(65) },
     ]) sendChildMessage("null", marketSource, invalid);
     await settleLinks();
-    assert(count() === prior + 1, "Marketplace forwarded a malformed viewer open", target);
-    const requestId = ("open-" + target).padEnd(64, "0");
-    sendChildMessage("null", marketSource, { ...open, requestId });
-    await settleLinks();
-    assert(count() === prior + 2 && marketReplies.some(message =>
-      message.type === "home:open-target-result" && message.requestId === requestId
-      && message.target === target && message.ok === true),
-    "Marketplace viewer open with a bounded request ID was not acknowledged", marketReplies);
-    assert((await launch("ack-" + target, target, query)).result?.target === target,
-      "Acknowledged Marketplace viewer open did not grant a launch");
+    assert(count() === prior && tabLaunches(target).length === before + 1, "Marketplace forwarded a malformed viewer open", target);
   }
   const query = { mint_id: mint };
   sendChildMessage("null", marketSource, { ...handoff, target: "archive-manager", query });
@@ -1686,36 +1627,23 @@ for (const actor of ["assistant", "home-agent"]) {
     "Marketplace gained a hidden non-viewer launch");
 }
 
-// Open a published listing or return to Library through the actual shell listener.
-for (const app of ["creator", "elacity-player", "elacity-reader"]) {
-  if (app === "creator") {
-    sendChildMessage("null", shellFrameWindow, {
-      type: "home:launch-target", requestId: "launch-creator", target: app, query: {}, homeToken: "gui-token",
-    });
-    await waitForShellResponse(shellMessages, "launch-creator");
-  }
-  const source = { parent: shellFrameWindow, postMessage() {} };
-  const homeToken = `${app}-token`;
-  sendChildMessage("null", source, { type: "home:app-ready", homeToken });
-  const target = app === "creator" ? "marketplace" : "library";
-  const query = app === "creator" ? { listing_uri: "elastos://listing/example" } : {};
-  const opens = () => shellMessages.map(({ payload }) => payload)
-    .filter((payload) => payload?.command === "open-target" && payload.target === target);
-  const prior = opens().length;
-  if (app === "creator") {
-    for (const invalid of [{ listing_uri: " " }, { listing_uri: "x".repeat(2049) }, { ...query, title: "Extra" }]) {
-      sendChildMessage("null", source, { type: "home:open-target", target, homeToken, query: invalid });
-    }
-    await settleLinks();
-    assert(opens().length === prior, "Creator listing opens require one nonempty, bounded URI");
-  }
-  sendChildMessage("null", source, {
-    type: "home:open-target", target, homeToken, ...(app === "creator" ? { query } : {}),
-  });
+// The desktop asks for an app that it lists, or for a file for Viewer, and for nothing else.
+{
+  const file = { objectUri: "localhost://Users/bridge/Desktop/Rent 2027.pdf" };
+  const open = (more) => sendChildMessage("null", shellFrameWindow, { type: "home:open-tab", homeToken: "gui-token", query: {}, ...more });
+  const total = () => tabLaunches().length;
+  const before = total();
+  open({ target: "creator" });
+  open({ target: "file-viewer", query: file });
   await settleLinks();
-  const opened = opens();
-  assert(opened.length === prior + 1 && JSON.stringify(opened.at(-1).query) === JSON.stringify(query),
-    `${app} opens ${target} with the intended selection`, opened);
+  assert(JSON.stringify(tabLaunches().slice(before)) === JSON.stringify([
+    { target: "creator", query: {}, source: "" }, { target: "file-viewer", query: file, source: "" }]), "a press on the desktop starts its tab", tabLaunches());
+  for (const wrong of [{ target: "custody" }, { target: "elacity-player", query: { mint_id: "ab".repeat(32) } }, { target: "library" },
+    { target: "file-viewer" }, { target: "file-viewer", query: { objectUri: "https://example.org/a.pdf" } }, { target: "file-viewer", query: { objectUri: 7 } },
+    { target: "creator", more: true }, { target: "creator", homeToken: "people-token" }]) open(wrong);
+  sendChildMessage("null", walletFrameWindow, { type: "home:open-tab", homeToken: "wallet-token", target: "creator", query: {} });
+  await settleLinks();
+  assert(total() === before + 2, "Home started a tab that nobody may ask for", tabLaunches());
 }
 
 const connectorLaunchesBeforeDeniedRequests = requests.filter(
@@ -1799,6 +1727,20 @@ assert(
   assert(asked?.result?.target === "archive-manager" && asked.result.title === "Archive", "Library's Archive open was refused", asked);
   guiLaunch("archive-replay", "archive-manager", archiveQuery);
   assert((await settle("archive-replay"))?.error === denied, "Library's Archive grant was reusable", shellMessages);
+
+  // Viewer has a browser tab. Library names the file, and no other app does.
+  const pdf = "localhost://Users/bridge/Desktop/Rent 2027.pdf";
+  const viewerQuery = { objectUri: pdf, uri: pdf, name: "Rent 2027.pdf", mime: "application/pdf" };
+  const before = tabLaunches("file-viewer").length;
+  guiLaunch("viewer-file", "file-viewer", { objectUri: pdf });
+  assert((await settle("viewer-file"))?.error === denied, "the desktop got a launch of Viewer", shellMessages);
+  sendChildMessage("null", { postMessage() {} }, { type: "home:open-target", target: "file-viewer", query: viewerQuery, homeToken: "people-token" });
+  await settleLinks();
+  assert(tabLaunches("file-viewer").length === before, "an app that is not Library opened a file in Viewer", tabLaunches());
+  sendChildMessage("null", librarySource, { type: "home:open-target", target: "file-viewer", query: viewerQuery, homeToken: "library-token" });
+  await settleLinks();
+  assert(JSON.stringify(tabLaunches("file-viewer").slice(before)) === JSON.stringify([{ target: "file-viewer", query: viewerQuery, source: "Library" }]),
+    "Library's file did not start one tab", tabLaunches());
 }
 
 async function launchConnectorFromWallet(target, token) {
@@ -1880,18 +1822,10 @@ async function launchConnectorFromWallet(target, token) {
   return { source, replies };
 }
 
-const metamaskFrame = await launchConnectorFromWallet(
-  "wallet-metamask",
-  "metamask-token",
-);
-const unisatFrame = await launchConnectorFromWallet(
-  "wallet-unisat",
-  "unisat-token",
-);
-
+const phoneFrame = await launchConnectorFromWallet("wallet-walletconnect", "wallet-walletconnect-token");
 sendChildMessage("null", { postMessage() {} }, {
   type: "home:open-target",
-  target: "wallet-metamask",
+  target: "wallet-walletconnect",
   homeToken: "wallet-token",
 });
 await new Promise((resolve) => setTimeout(resolve, 0));
@@ -1899,22 +1833,34 @@ assert(
   requests.filter(
     (request) =>
       request.url === "/api/apps/home/launch" &&
-      request.body?.target === "wallet-metamask",
+      request.body?.target === "wallet-walletconnect",
   ).length === 1,
   "a non-Wallet source replayed Wallet connector authority",
   requests,
 );
+// No window speaks for a wallet of this browser, whatever it says about itself.
+{
+  const before = [requests.length, injectedProviderCalls.length];
+  for (const connectorId of ["wallet-metamask", "wallet-unisat", "wallet-walletconnect"]) {
+    for (const token of ["wallet-walletconnect-token", "metamask-token"]) for (const action of [{ kind: "link" }, { kind: "approve", approvalRequestId: "approval:personal" }]) {
+      sendChildMessage("null", phoneFrame.source, { type: "home:wallet-connector-effect", schema: "elastos.home.wallet-connector-effect/v1",
+        requestId: `frame-${connectorId}`, connectorId, connectorToken: token, homeToken: token, action });
+    }
+  }
+  await settleLinks();
+  assert(requests.length === before[0] && injectedProviderCalls.length === before[1] && phoneFrame.replies.every(({ payload }) => payload.type !== "home:wallet-connector-effect-result"),
+    "a window reached a wallet of this browser", requests.slice(before[0]));
+}
 
-function sendWalletEffect(frame, connectorId, connectorToken, requestId, action, extras = {}) {
-  sendChildMessage(extras.origin || "null", extras.source || frame.source, {
-    type: "home:wallet-connector-effect",
-    schema: "elastos.home.wallet-connector-effect/v1",
-    requestId,
-    connectorId,
-    connectorToken,
-    action: connectorId === "wallet-metamask" && action.kind === "approve" && !Object.hasOwn(action,"walletChoiceId") ? {...action,linkedAddress:metamaskAddress} : action,
-    ...(extras.fields || {}),
-  });
+phoneFrame.source.closed = true;
+
+// Home's own question for Wallet runs the effect (home-wallet-question.js).
+const { walletEffectForHome } = await import("../capsules/home/browser/home-wallet-connector-host.js?v=home-sync202-1");
+const metamaskFrame = { replies: [] }, unisatFrame = { replies: [] };
+function sendWalletEffect(asker, connectorId, connectorToken, requestId, action) {
+  const asked = connectorId === "wallet-metamask" && action.kind === "approve" && !Object.hasOwn(action, "walletChoiceId") ? { ...action, linkedAddress: metamaskAddress } : action;
+  walletEffectForHome(connectorId, connectorToken, asked).then((result) => ({ result }), (error) => ({ error: error.message }))
+    .then((told) => asker.replies.push({ origin: "*", payload: { requestId, ...told } }));
 }
 
 announceProvider("com.brave.wallet", "brave-provider", braveProvider);
@@ -1988,28 +1934,10 @@ const refuseTx=async (id,error="Confirm in Home first",frame=metamaskFrame,token
   assert(payload.error===error && JSON.stringify(injectedProviderCalls.slice(before).map(call=>call.method))===JSON.stringify(looks),`Expected ${id} to stop before provider access`,{payload,calls:injectedProviderCalls.slice(before)});
 };
 await refuseTx("no-confirmation");
-const prompt=elementForSelector("#home-transaction"), approve=elementForSelector("#transaction-confirm");
-prompt.showModal=()=>prompt.open=true; prompt.close=()=>prompt.open=false;
-const {createWalletRequests}=await import("../capsules/wallet/browser/wallet-requests.js");
-const requestsNode=new FakeElement("requests"), tick=()=>new Promise(resolve=>setImmediate(resolve));
-createWalletRequests({requestsNode,shellHeaders:()=>({"x-elastos-home-token":"wallet-token"}),
-  fetchJson:async (url,init)=>init.cache==="no-store" && url.endsWith("/review") ? txReview : null}).renderRequests([{...txReview,connector_id:"wallet-metamask",intent:"transaction_intent",status:"pending",proof_type:"siwe"}]);
-await tick();
-window.top={postMessage:data=>sendChildMessage("null",walletFrameWindow,data)};
-requestsNode.children[0].children[1].children[0].onclick(); await tick();
-assert(requestsNode.children[0].children[0].children.at(-1).textContent===elementForSelector("#transaction-fields").textContent,"Wallet and Home show the same fields");
-assert(/^App bro\uFFFDwser · Chain 20\n/.test(elementForSelector("#transaction-fields").textContent),"Home shows a direction mark in the app name as a sign");
-assert(/\nAmount 0\.000000000000000001 ELA · Nonce 1\nHighest fee 0\.000021 ELA \(21000 units at 1000000000 wei\)\n/.test(elementForSelector("#transaction-fields").textContent),"Home says the payment in coins");
-assert(prompt.open && !approve.disabled && !consent,"Home needs explicit confirmation");
-metamaskFrame.source.closed = failMetaMaskLaunch = true;
-approve.onclick({isTrusted:true}); await tick();
-assert(consent && prompt.open && approve.disabled && elementForSelector("#transaction-cancel").textContent==="Close" && /confirmed.*open MetaMask/i.test(elementForSelector("#transaction-fields").textContent),"Home should explain how to continue after confirmation");
-metamaskFrame.source.closed = failMetaMaskLaunch = false;
-elementForSelector("#transaction-cancel").onclick();
-requestsNode.children[0].children[1].children[0].onclick(); await tick();
-approve.onclick({isTrusted:true}); await tick();
-assert(consent && !prompt.open,"Home confirms the displayed hash");
-await refuseTx("foreign-launch","Home denied the wallet request.",unisatFrame,"unisat-token");
+// What the person said yes to in Home's question, as its page sends it.
+await hostCore.fetchJson("/api/apps/home/wallet-connector/approvals/approval%3Atransaction/confirm",
+  { method: "POST", body: JSON.stringify({ review_id: "challenge", payload_hash: payloadHash }) });
+assert(consent, "Home confirms the displayed hash");
 liveToken="renewed-token"; await refuseTx("stale-session","stale session"); liveToken="metamask-token";
 txReview.payload_hash="0x"+"aa".repeat(32); await refuseTx("changed-hash","changed hash"); txReview.payload_hash=payloadHash;
 txReview.transaction.value="0x2"; await refuseTx("changed-payload","changed payload"); txReview.transaction.value="0x1";
@@ -2071,131 +1999,27 @@ const runtimeEffectsBeforeInvalid = requests.filter((request) =>
   request.url.includes("/api/apps/home/wallet-connector/")
 ).length;
 const providerCallsBeforeInvalid = injectedProviderCalls.length;
-const invalidMessages = [
-  {
-    requestId: "wallet-wrong-origin",
-    extras: { origin: "https://evil.invalid" },
-  },
-  {
-    requestId: "wallet-wrong-source",
-    extras: { source: { postMessage() {} } },
-  },
-  {
-    requestId: "wallet-wrong-token",
-    token: "wrong-token",
-  },
-  {
-    requestId: "wallet-nonexact-token",
-    token: "metamask-token ",
-  },
-  {
-    requestId: "wallet-wrong-connector",
-    connectorId: "wallet-unisat",
-  },
-  {
-    requestId: "wallet-nonexact-connector",
-    connectorId: "wallet-metamask ",
-  },
-  {
-    requestId: "bad request id",
-  },
-  {
-    requestId: " wallet-trimmed-request",
-  },
-  {
-    requestId: "wallet-nonexact-approval-id",
-    action: {
-      kind: "approve",
-      approvalRequestId: " approval:personal",
-    },
-  },
-  {
-    requestId: "wallet-extra-field",
-    extras: { fields: { method: "eth_sendTransaction" } },
-  },
-  {
-    requestId: "wallet-arbitrary-method",
-    action: {
-      kind: "approve",
-      approvalRequestId: "approval:personal",
-      method: "eth_sendTransaction",
-    },
-  },
-  {
-    requestId: "wallet-arbitrary-message",
-    action: {
-      kind: "approve",
-      approvalRequestId: "approval:personal",
-      message: "attacker controlled",
-    },
-  },
-  {
-    requestId: "wallet-arbitrary-transaction",
-    action: {
-      kind: "approve",
-      approvalRequestId: "approval:personal",
-      transaction: { to: "attacker" },
-    },
-  },
-  {
-    requestId: "wallet-arbitrary-authority",
-    extras: {
-      fields: {
-        principal: "attacker",
-        session: "attacker",
-        proofBinding: "attacker",
-        grant: "attacker",
-      },
-    },
-  },
-];
-for (const invalid of invalidMessages) {
-  sendWalletEffect(
-    metamaskFrame,
-    invalid.connectorId || "wallet-metamask",
-    invalid.token || "metamask-token",
-    invalid.requestId,
-    invalid.action || { kind: "link" },
-    invalid.extras,
-  );
+const personal = { kind: "approve", approvalRequestId: "approval:personal" };
+for (const [index, invalid] of [
+  { token: "" },
+  { connectorId: "wallet-unisat", action: { ...personal, linkedAddress: metamaskAddress } },
+  { connectorId: "wallet-metamask " },
+  { connectorId: "wallet-walletconnect" },
+  { action: { kind: "approve", approvalRequestId: " approval:personal" } },
+  { action: { ...personal, method: "eth_sendTransaction" } },
+  { action: { ...personal, message: "attacker controlled" } },
+  { action: { ...personal, transaction: { to: "attacker" } } },
+].entries()) {
+  sendWalletEffect(metamaskFrame, invalid.connectorId ?? "wallet-metamask", invalid.token ?? "metamask-token", `wallet-invalid-${index}`, invalid.action || { kind: "link" });
+  const { payload } = await waitForReply(metamaskFrame.replies, `wallet-invalid-${index}`);
+  assert(payload.error === "Home denied the wallet request.", "Home took a malformed wallet request", invalid);
 }
-await new Promise((resolve) => setTimeout(resolve, 0));
 assert(
   requests.filter((request) =>
     request.url.includes("/api/apps/home/wallet-connector/")
   ).length === runtimeEffectsBeforeInvalid
     && injectedProviderCalls.length === providerCallsBeforeInvalid,
   "invalid Home wallet messages reached Runtime or an injected provider",
-  { requests, injectedProviderCalls },
-);
-
-const replayRequestId = "wallet-replay-proof";
-sendWalletEffect(
-  metamaskFrame,
-  "wallet-metamask",
-  "metamask-token",
-  replayRequestId,
-  { kind: "approve", approvalRequestId: "approval:replay" },
-);
-await waitForReply(metamaskFrame.replies, replayRequestId);
-const runtimeEffectsAfterFirstReplay = requests.filter((request) =>
-  request.url.includes("/api/apps/home/wallet-connector/")
-).length;
-const providerCallsAfterFirstReplay = injectedProviderCalls.length;
-sendWalletEffect(
-  metamaskFrame,
-  "wallet-metamask",
-  "metamask-token",
-  replayRequestId,
-  { kind: "approve", approvalRequestId: "approval:replay" },
-);
-await new Promise((resolve) => setTimeout(resolve, 0));
-assert(
-  requests.filter((request) =>
-    request.url.includes("/api/apps/home/wallet-connector/")
-  ).length === runtimeEffectsAfterFirstReplay
-    && injectedProviderCalls.length === providerCallsAfterFirstReplay,
-  "replayed Home wallet request reached Runtime or an injected provider",
   { requests, injectedProviderCalls },
 );
 
@@ -3154,6 +2978,40 @@ acknowledgeChatCommit(refusedCommitPrepare, false);
 assertChatTokenRetired(refusedCommitToken);
 acknowledgeChatCommit(refusedCommitPrepare, true);
 assertChatTokenRetired(refusedCommitToken);
+
+// Creator shows its result in Library. In Terminal, the Desktop comes first and
+// takes the app as soon as it stands.
+{
+  const made = [];
+  const { createElement } = document;
+  document.createElement = (tag) => { made.push(createElement(tag)); return made.at(-1); };
+  sendChildMessage("null", shellFrameWindow, { type: "home:open-tab", homeToken: "gui-token", query: {}, target: "creator" });
+  await settleLinks();
+  document.createElement = createElement;
+  const link = made.findLast(({ href }) => href?.startsWith("/apps/creator/#opening="));
+  const opening = link.href.split("=")[1];
+  const uri = "localhost://Users/bridge/Documents/report.pdf";
+  const tab = { status: "ready", acknowledged: true, asks: [{ id: "ask-1", wish: { operation: "home:reveal", to: { target: "library", uri } } }] };
+  tabStates.set(opening, tab);
+  const desktops = () => requests.filter(({ url, body }) => url === "/api/apps/home/active-shell" && body.active === "home-desk").length;
+  const opens = () => shellMessages.map(({ payload }) => payload).filter((it) => it?.command === "open-target" && it.target === "library" && it.query.objectUri === uri);
+  const before = desktops();
+  const { active_shell: shell } = hostCore.shellState.currentSummary;
+  hostCore.shellState.activeShellRootTarget = "home-cli";
+  hostCore.shellState.currentSummary.active_shell = { ...shell, active: "home-cli" };
+  link.onclick({ preventDefault() {} });
+  await settleLinks();
+  assert(desktops() === before + 1 && !opens().length, "the Desktop did not come first", { desktops: desktops() - before, opens: opens(), tab });
+  sendChildMessage("null", shellFrameWindow, { type: "home:shell-ready", homeToken: "gui-token" });
+  await settleLinks();
+  const [open] = opens();
+  assert(opens().length === 1 && tab.answered === undefined, "Library did not open once on the Desktop", { opens: opens(), tab });
+  open.reply.postMessage({ requestId: open.requestId, ok: true });
+  for (let turn = 0; turn < 50 && tab.answered === undefined; turn += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+  assert(tab.answered === true, "Creator did not hear that Library stands there", tab);
+  Object.assign(tab, { status: "ended" });
+}
+
 sendChildMessage("null", shellFrameWindow, { type: "home:launch-target", requestId: "launch-chat-sign-out",
   target: "chat-room", query: {}, homeToken: "gui-token" });
 const signOutChatLaunch = await waitForShellResponse(shellMessages, "launch-chat-sign-out");

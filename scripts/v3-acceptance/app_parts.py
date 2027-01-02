@@ -179,6 +179,8 @@ def sign_by_hand(home, folder, key):
 
 def prove(home, proven):
     """The whole journey in a Home that is running and has an owner."""
+    from page_clicks import click_through
+
     key = re.search(r"^publisher key: (.+)$", home.run("keys", "publisher"), re.M).group(1)
     project = make_project(home)
     bundle = build(home, project, key)
@@ -202,9 +204,26 @@ def prove(home, proven):
     stranger = home.folder / "stranger.key"
     stranger.write_text(os.urandom(32).hex())
     stranger.chmod(0o600)
-    lent = make_project(home, "lent")
+    lent = make_project(home, "lent", [named_app("parts-lent")])
     sign_part(home, lent / PART, stranger)
-    lent = build(home, lent, key)
+    code, _, why = home.command("capsule", "build", lent, "--sign-key-file", key, timeout=900)
+    assert code != 0 and "the part greeting has a signature already" in why, f"the build does not name the stranger's part: {why}"
+    # With its maker's name in the app's manifest it is that maker's part. The person reads that before they install the app.
+    maker = json.loads(home.run("sign-payload", "--domain", "elastos.module.v1", "--key", stranger, stdin=b"who"))["signer_did"]
+    manifest = json.loads((lent / "capsule.json").read_text())
+    (lent / "capsule.json").write_text(json.dumps(dict(manifest, part_makers={"greeting": maker}), indent=2) + "\n")
+    theirs = build(home, lent, key)
+    accepted, their_cid = home.stage(theirs, home.sign(theirs)[1])
+    assert accepted, f"an app that names the maker of its part was refused: {their_cid}"
+    opened = home.launch(their_cid)
+    assert opened.status == 200, f"the app with another maker's part does not start: {opened}"
+    home.frame(opened.json["id"], "The part read: hello")
+    # The same app without the name, as somebody with a tool of their own could make it.
+    lent = copy(home, theirs, "parts-lent-unnamed")
+    (lent / "capsule.json").chmod(0o644)
+    card = json.loads((lent / "capsule.json").read_text())
+    del card["part_makers"]
+    (lent / "capsule.json").write_text(json.dumps(card))
     named(not_signed(home, lent), "was signed by someone else")
     accepted, why = home.stage(lent, sign_by_hand(home, lent, key)[1])
     assert not accepted, "an app with a part signed by someone else was installed"
@@ -290,9 +309,21 @@ def prove(home, proven):
     assert again.json["id"] != app, "Home showed the app that was already open instead of starting it again"
     home.frame(again.json["id"], "The part read: hello")
     ask(home, again.json["id"], "after the repair")
+
+    # End the developer's run so the launcher has to start the installed copy.
+    home.come_again()
+    home.add_app(bundle, cid)
+    try:
+        flip(slot / PART)
+        click_through(home, "app-parts-installed-home-browser.mjs", 1, slot / PART, bundle / PART)
+    finally:
+        if not (slot / PART).is_file() or (slot / PART).read_bytes() != saved:
+            (slot / PART).write_bytes(saved)
     assert home.get("/healthz").status == 200, "Home stopped answering"
     proven("an app ran its signed part and showed long and foreign text; the check inside the app refused wrong files "
-           "by itself; a changed, a missing and a stranger's part were refused by name; a false signature in the app's "
+           "by itself; Home's launcher named the changed and missing part and the repaired app answered again; "
+           "a stranger's part was refused by name; a part of another "
+           "maker ran once the app named that maker; a false signature in the app's "
            "own record was refused and left nothing behind; a part that never ends stopped only its own app, and System says why")
 
 
@@ -309,8 +340,12 @@ def main():
                 os.environ[name] = stack.enter_context(tempfile.TemporaryDirectory(dir=base))
         try:
             from v3home import Case
+            from run import browser_module, node_program
         except ModuleNotFoundError:
             sys.exit("v3home.py is not here; name the folder that holds it in V3_HARNESS")
+        for name, found in (("V3_NODE", node_program()), ("ELASTOS_PLAYWRIGHT_MODULE", browser_module(ROOT))):
+            if found:
+                os.environ[name] = found
         with Case("KIT-2") as case:
             home = case.home().install().start()
             home.enrol()

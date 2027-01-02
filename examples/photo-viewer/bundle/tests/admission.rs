@@ -720,7 +720,7 @@ fn two_policies_loaded_at_once_never_lower_the_floor() {
 
 #[test]
 fn a_policy_held_from_before_a_revocation_does_not_admit() {
-    // Codex's case: cache sequence 1, accept sequence 2 revoking the
+    // Cache sequence 1, accept sequence 2 revoking the
     // publisher, then admit with the cached policy.
     let world = World::new();
     let root_did = sign::did(&world.release_root);

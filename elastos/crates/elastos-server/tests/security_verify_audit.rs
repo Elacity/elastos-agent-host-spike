@@ -155,7 +155,7 @@ fn verify_audit_accepts_valid_fixture_and_boundary_inputs() {
         "Custodian-signed internal AI security review",
         fx.custodian_did.as_str(),
         SCHEMA,
-        "  sign-in-and-updates: 99 files",
+        "  sign-in-and-updates: 142 files",
         "    codex judged it (wrote 0 %)",
         COMMIT,
         "Not covered: messages between Homes.",
@@ -193,9 +193,11 @@ fn verify_audit_accepts_valid_fixture_and_boundary_inputs() {
         ok(&fx.verify(), "closed SECURITY.md");
     }
     fs::write(fx.repo.join("SECURITY.md"), "## Open Findings\n").unwrap();
-    // A record as large as the earlier limit passes, and so does one at the limit of today.
+    // With every file of the scope a record is past the limit of the other domains. It
+    // passes as it is, and so does one at the limit of a review.
     let mut padded = fs::read(&fx.envelope).unwrap();
-    for limit in [MAX_ENVELOPE_BYTES, MAX_REVIEW_BYTES] {
+    assert!(padded.len() > MAX_ENVELOPE_BYTES);
+    for limit in [padded.len(), MAX_REVIEW_BYTES] {
         padded.resize(limit, b' ');
         fs::write(&fx.envelope, &padded).unwrap();
         ok(&fx.verify(), "exact limit");
@@ -251,7 +253,7 @@ fn verify_audit_rejects_changed_byte_missing_files_and_oversized_inputs() {
     let mut oversized = fs::read(&fx.envelope).unwrap();
     oversized.resize(MAX_REVIEW_BYTES + 1, b' ');
     fs::write(&fx.envelope, &oversized).unwrap();
-    fail(&fx.verify(), "Audit envelope exceeds 106496 bytes");
+    fail(&fx.verify(), "Audit envelope exceeds 136192 bytes");
     fx.write_signed(&fx.key, &fx.record, DOMAIN);
     #[cfg(unix)]
     {
@@ -292,8 +294,13 @@ fn verify_audit_rejects_wrong_signer_and_invalid_custodians() {
     let mut pins = vec![other_did.as_str(); 64];
     pins.push(&fx.custodian_did);
     fail(&fx.run(&fx.envelope, r, &pins, None), "Too many custodians");
-    // Wrong signature domain and 1-byte tamper of the signature.
-    fx.write_signed(&fx.key, &fx.record, "other.domain.v1");
+    // Wrong signature domain and 1-byte tamper of the signature. Another domain has less
+    // room, so this record names no file: its own domain gets as far as its fields.
+    let mut short = fx.record.clone();
+    short["surfaces"] = json!([]);
+    fx.write_signed(&fx.key, &short, DOMAIN);
+    fail(&fx.verify(), "Invalid audit fields");
+    fx.write_signed(&fx.key, &short, "other.domain.v1");
     fail(&fx.verify(), "Invalid signed envelope");
     let raw = fx.write_signed(&fx.key, &fx.record, DOMAIN);
     let mut env_json: Value = serde_json::from_slice(&raw).unwrap();

@@ -66,7 +66,7 @@ for(const connector of ['metamask','walletconnect'])test(`round7 ${connector}: t
  for(let cycle=0;cycle<10;cycle++){
   await page.getByRole('button',{name:'Sign in',exact:true}).click();
   if(cycle===0){await dialog.getByLabel('Remember my choice').check();await dialog.locator('[data-choice="'+choice+'"]').click();}
-  if(connector==='walletconnect'){await page.locator('.signin-dialog[data-state=pairing]').waitFor();await page.locator('iframe[title=WalletConnect]').evaluate(frame=>frame.contentWindow.postMessage('fixture-pair','*'));}
+  if(connector==='walletconnect'){await page.locator('.signin-dialog[data-state=pairing]').waitFor();f.phone('fixture-pair');}
   await page.locator('.signin-dialog[data-state=error]').waitFor();assert.match(await dialog.innerText(),/wallet declined/);assert.equal(starts(f),cycle+1);
   if(cycle===9){await dialog.getByRole('button',{name:'Use passkey',exact:true}).click();await page.waitForFunction(()=>window.openedPrincipal==='principal:alex');assert.equal(passkeyStarts(f),1);}
   else {await dialog.getByRole('button',{name:'Cancel',exact:true}).click();await page.locator('.signin-dialog[data-state=options]').waitFor();assert(await dialog.getByLabel('Remember my choice').isChecked());await dialog.getByRole('button',{name:'Cancel',exact:true}).click();await dialog.waitFor({state:'detached'});}

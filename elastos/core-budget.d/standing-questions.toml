@@ -1,0 +1,2 @@
+delta = 48
+reason = "PendingRequestStore keeps the question of an app that went on until a person answers it (let_stand, take_up), and begins the time of a question anew while its asker looks (asker_is_there)."

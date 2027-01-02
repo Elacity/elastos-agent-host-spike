@@ -5,9 +5,9 @@ import { extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const repoRoot = resolve(fileURLToPath(new URL("../", import.meta.url)));
-const systemRoot = join(repoRoot, "capsules/system/browser");
+const systemRoot = join(repoRoot, "capsules/home/browser/settings");
 const homeRoot = join(repoRoot, "capsules/home/browser");
-const homeGuiRoot = join(repoRoot, "capsules/home-gui/browser");
+const homeGuiRoot = join(repoRoot, "capsules/home/browser/gui");
 
 export const { chromium } = requireProductSmokePlaywright();
 
@@ -65,7 +65,7 @@ export function makeAppearanceRecord(overrides = {}) {
 }
 
 export function makeSystemSummary(
-  appearance,
+  appearance = makeAppearanceRecord(),
   {
     proofBindingId = "proof:passkey:system-smoke",
     deviceDid = "did:key:z6Mkr7x1SystemSmokeDeviceDid111111111111111111",
@@ -143,6 +143,15 @@ export function inertSystemApiResponse(pathname) {
     return { schema: "elastos.community-presence/v1", configured: false, joined: false, community_presence: null };
   }
   if (pathname === "/api/apps/system/agents") return { agents: [] };
+  if (pathname === "/api/apps/system/storage") {
+    return { total: 500e9, available: 200e9, usable: 190e9, level: "fine", trash: 2e9, models: 5e9, cache_available: true };
+  }
+  if (pathname === "/api/apps/system/move") return { on: false };
+  // How fast this Home is: nothing is read yet.
+  if (pathname === "/api/apps/system/speed") return { rows: [], programs: [] };
+  if (pathname === "/api/apps/system/rights") {
+    return { schema: "elastos.rights/v1", lasts: "app_run", can_change: true, unused_days: 90, rows: [], refused: [], unread: [] };
+  }
   if (pathname === "/api/apps/system/app-rights") {
     return { apps: [
       { launch: "app-1", app: "\"Letters\" (publisher key 1f2e-3d4c-5b6a-7980)", opened_by_another: false, rights: [
@@ -152,12 +161,30 @@ export function inertSystemApiResponse(pathname) {
       { launch: "app-2", app: "\"Clock\"", opened_by_another: false, rights: [] },
     ] };
   }
+  if (pathname === "/api/apps/system/identity-key") {
+    return {
+      has_profile: true, renewal_file_kept: true, exchanges: 1, can_be_exchanged: true,
+      digits: "0412 7731 9025 6648 1180 3957",
+      contacts: [{ name: "Bo", confirmed: true }, { name: `Cy ${"with a long name ".repeat(4)}`, confirmed: null }],
+    };
+  }
   if (pathname === "/api/apps/system/connection") {
     return {
       supported: true, in_use: null, chosen: "bafy-module", restart_needed: false,
       problem: "Home did not accept the files or the approval of this module.",
       modules: [{ bundle_cid: "bafy-module", name: "same-computer", publisher_did: `did:key:z6Mk${"x".repeat(44)}` }],
     };
+  }
+  if (pathname === "/api/apps/system/number") {
+    return {
+      on: true, number: "2718-2814", resting: [], stand_in: true, problem: null, unread: false,
+      keeper_id: `did:key:z6Mk${"x".repeat(44)}`, offered_to: null, offers: [],
+      contacts: [{ id: "a1", name: "Alice" }, { id: "c3", name: "Carol" }], switch: { now: "here", connection: false },
+    };
+  }
+  if (pathname === "/api/apps/system/sleep") {
+    return { label: "Wake this computer from another device", on: false, can_change: true,
+      message: "Asleep, it does not answer. Switch this on, and it wakes up when another device opens your Home. For that, something at home has to stay on and pass the call along, such as an Apple TV or a HomePod. Anybody else who calls at your Home's address then wakes it, too. While you use your Home from another device, it does not fall asleep by itself." };
   }
   if (pathname === "/api/apps/system/agents/apps") return { apps: [] };
   if (pathname === "/api/apps/system/ai-provider") {
@@ -212,16 +239,17 @@ async function serveStaticAsset(response, url, host, fixtureOptions) {
     return;
   }
   if (pathname === "/fixture") {
-    const requestedSettings = url.searchParams.get("settings") || "";
     const body = Buffer.from(
       fixtureHtml({
         title: fixtureOptions.title,
         origin: `http://${host}`,
         background: fixtureOptions.background,
         hostScript: fixtureOptions.hostScript,
-        frameQuery: requestedSettings
-          ? `&settings=${encodeURIComponent(requestedSettings)}`
-          : "",
+        frameQuery: ["settings", "focus"]
+          .map((name) => [name, url.searchParams.get(name)])
+          .filter(([, value]) => value)
+          .map(([name, value]) => `&${name}=${encodeURIComponent(value)}`)
+          .join(""),
       }),
     );
     response.writeHead(200, {
@@ -240,10 +268,12 @@ async function serveStaticAsset(response, url, host, fixtureOptions) {
       pathname === "/apps/system/"
         ? "index.html"
         : pathname.slice("/apps/system/".length);
+  } else if (pathname.startsWith("/apps/home/settings/")) {
+    return textResponse(response, "Not found", 404);
   } else if (pathname.startsWith("/apps/home/")) {
     root = homeRoot;
     relative = pathname.slice("/apps/home/".length);
-  } else if (pathname === "/apps/home-gui/wallpaper.webp") {
+  } else if (pathname === "/apps/home/gui/wallpaper.webp") {
     root = homeGuiRoot;
     relative = "wallpaper.webp";
   }
@@ -320,6 +350,8 @@ export async function startSystemFixtureServer({
   await new Promise((resolvePromise) =>
     server.listen(0, "127.0.0.1", resolvePromise),
   );
+  // A test whose browser does not start ends then, although nobody closes this.
+  server.unref();
   const address = server.address();
   assert(address && typeof address === "object", "System fixture did not bind");
   return {

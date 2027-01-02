@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { VIEW } from "./lib/home-desk-pretended.mjs";
 
 const moduleVersion = "home-update-20261003a";
 const requests = [];
@@ -11,6 +12,7 @@ const hostStaticSelectors = new Set([
   ".home-host-shell",
   ".home-unlock-card",
   "#active-shell-frame",
+  "#home-desktop",
   "#active-shell-root",
   "#home-shell-boot-mask",
   "#home-unlock",
@@ -240,7 +242,7 @@ function summaryFor(activeShell) {
     active_shell: {
       active: activeShell,
       candidates: [
-        { name: "home-gui", title: "Home GUI", role: "shell", launchable: true, route: "/apps/home/" },
+        { name: "home-desk", title: "Home GUI", role: "shell", launchable: true, route: "/apps/home/" },
         { name: "home-cli", title: "Home CLI", role: "shell", launchable: false, route: "/apps/home-cli/" },
       ],
     },
@@ -327,19 +329,19 @@ globalThis.fetch = async (url, init = {}) => {
   }
   if (url === "/api/apps/home/launch") {
     assert(body?.target !== "home-cli", "Home launched a shell that cannot start", body);
-    return jsonResponse({ attach_kind: "iframe", route: "/apps/home/?shell_mode=root#home_token=root-token", target: body?.target });
+    return jsonResponse(VIEW);
   }
   return jsonResponse({ ok: true });
 };
 
 await import(`../capsules/home/browser/home-shell-host.js?v=${moduleVersion}&unavailable-shell`);
-for (let attempt = 0; attempt < 50 && savedShell !== "home-gui"; attempt += 1) {
+for (let attempt = 0; attempt < 50 && savedShell !== "home-desk"; attempt += 1) {
   await new Promise((resolve) => setTimeout(resolve, 0));
 }
 
 const resets = requests.filter((request) => request.url === "/api/apps/home/active-shell" && request.method === "POST");
-assert(savedShell === "home-gui", "Home kept a saved shell that cannot start", { savedShell, requests });
-assert(resets.length === 1 && resets[0].body?.active === "home-gui", "Home did not reset the saved shell to the Desktop once", resets);
+assert(savedShell === "home-desk", "Home kept a saved shell that cannot start", { savedShell, requests });
+assert(resets.length === 1 && resets[0].body?.active === "home-desk", "Home did not reset the saved shell to the Desktop once", resets);
 assert(!localStorageValues.has("elastos.home.active-shell-hint"), "Home kept the Terminal boot hint, so a reload would not land on the Desktop", [...localStorageValues]);
 assert(elementForSelector("#shell-host-recovery").hidden === true, "Home showed the shell recovery screen instead of falling back to the Desktop");
 assert(!requests.some((request) => request.url === "/api/apps/home/launch" && request.body?.target === "home-cli"), "Home tried to launch the unavailable shell", requests);

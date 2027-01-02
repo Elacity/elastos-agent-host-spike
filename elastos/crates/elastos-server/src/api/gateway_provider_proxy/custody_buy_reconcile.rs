@@ -109,10 +109,73 @@ pub(in crate::api::gateway) fn runtime_listing_buy_reverted(
     }
 }
 
+/// How a purchase ended whose request closed with these words. They are the
+/// ones that `ends_a_purchase` knows.
+pub(super) fn purchase_ended_by(message: &str) -> RuntimeCustodyPurchaseStageOutcome {
+    match message {
+        super::gateway_transaction_effects::TRANSACTION_APPROVAL_EXPIRED => {
+            RuntimeCustodyPurchaseStageOutcome::Lapsed
+        }
+        elastos_wallet_contract::OWNER_SAYS_NOT_SENT_REASON => {
+            RuntimeCustodyPurchaseStageOutcome::SaidNotSent
+        }
+        _ => RuntimeCustodyPurchaseStageOutcome::Declined,
+    }
+}
+
+/// What a stage of a purchase comes to when Home did not ask Wallet for it, or
+/// got no request there.
+pub(super) async fn purchase_not_asked(
+    state: &GatewayState,
+    authority: &RuntimeWalletAuthority,
+    request: &RuntimeTransactionRequest,
+    error: (StatusCode, String),
+) -> anyhow::Result<RuntimeCustodyPurchaseStageOutcome> {
+    use super::gateway_transaction_effects as effects;
+    use crate::protected_content_runtime::{
+        RuntimeCustodyApprovalClosed, RuntimeCustodyApprovalClosedReason,
+        RUNTIME_CUSTODY_MAYBE_SENT_MESSAGE,
+    };
+    match error.1.as_str() {
+        // While Wallet has it, the other wallet's answer can still come.
+        effects::TRANSACTION_APPROVAL_HANDOFF_EXPIRED => {
+            let progress =
+                runtime_transaction_effect_progress(state, authority, &request.effect_id).await;
+            return Ok(match progress {
+                Ok(RuntimeTransactionEffectProgress::Forgotten) => {
+                    RuntimeCustodyPurchaseStageOutcome::Forgotten
+                }
+                _ => RuntimeCustodyPurchaseStageOutcome::AwaitingExternalWalletResult,
+            });
+        }
+        // Nobody answered in time, and the app was opened anew since. Wallet asks
+        // again only for who asked first, and no other wallet got this one.
+        effects::TRANSACTION_APPROVAL_EXPIRED => {
+            return Ok(RuntimeCustodyPurchaseStageOutcome::Lapsed);
+        }
+        // The attempt stays: a new one would pay for the same item again.
+        RUNTIME_CUSTODY_MAYBE_SENT_MESSAGE => {
+            return Err(anyhow::Error::new(RuntimeCustodyApprovalClosed::new(
+                RuntimeCustodyApprovalClosedReason::MaybeSent,
+            )));
+        }
+        _ => {}
+    }
+    if let Some(refusal) = runtime_custody_stage_funds_refusal(&error) {
+        tracing::warn!(
+            effect_id = %request.effect_id,
+            code = refusal.code(),
+            "runtime custody purchase: the chain refused the stage at estimation; nothing signed"
+        );
+        return Err(super::runtime_market_buy_refused(refusal, line!()));
+    }
+    Err(purchase_unavailable!()(error))
+}
+
 /// The funds reasons an ERC-20 pay token gives when the chain estimates a
 /// purchase stage, before anything is signed. Any other refusal is `None`:
 /// it stays the plain failure, its attempt kept (M1).
-pub(super) fn runtime_custody_stage_funds_refusal(
+fn runtime_custody_stage_funds_refusal(
     error: &(StatusCode, String),
 ) -> Option<RuntimeMarketBuyRefusal> {
     let message = error.1.to_ascii_lowercase();

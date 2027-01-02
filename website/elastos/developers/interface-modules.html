@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src &#x27;none&#x27;; style-src &#x27;self&#x27;; font-src &#x27;self&#x27;; img-src &#x27;self&#x27;; base-uri &#x27;none&#x27;; form-action &#x27;none&#x27;">
+  <meta name="referrer" content="no-referrer">
+  <title>Parts of an app | ElastOS for developers</title>
+  <link rel="icon" href="../assets/elastos-mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="developers.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header><a href="index.html"><img src="../assets/elastos-mark.svg" width="28" height="28" alt="">ElastOS for developers</a></header>
+  <div class="sides">
+    <nav class="menu" aria-label="Pages">
+<h2>Begin</h2><ul><li><a href="index.html">Make an app for ElastOS</a></li><li><a href="start.html">Your first app</a></li><li><a href="app.html">How an app works</a></li><li><a href="files.html">Files and saved data</a></li><li><a href="test.html">Test an app</a></li></ul>
+<h2>The interface</h2><ul><li><a href="interfaces.html">Overview</a></li><li><a href="interface-core.html">Core</a></li><li><a href="interface-ui.html">Screen</a></li><li><a href="interface-modules.html" aria-current="page">Parts</a></li><li><a href="interface-messaging.html">Messages</a></li><li><a href="interface-access.html">Proof of a paid item</a></li></ul>
+<h2>Rules</h2><ul><li><a href="permissions.html">Asking for permissions</a></li><li><a href="manifest.html">capsule.json</a></li><li><a href="limits.html">Limits</a></li></ul>
+<h2>Give it to people</h2><ul><li><a href="publish.html">Publish an app</a></li><li><a href="updates.html">Bring out an update</a></li><li><a href="withdraw.html">Withdraw an app</a></li><li><a href="paid.html">Sell an app</a></li></ul>
+<h2>Look up</h2><ul><li><a href="commands.html">The commands</a></li><li><a href="bus-v1.html">From Bus v1</a></li><li><a href="refusals.html">Every refusal</a></li><li><a href="examples.html">Examples</a></li></ul>
+    </nav>
+    <main id="main">
+      <h1>Parts of an app</h1>
+<nav class="here" aria-label="On this page"><ul><li><a href="#run-a-part">Run a part</a></li><li><a href="#modulesinputs">modules.inputs</a></li><li><a href="#modulesinstantiate">modules.instantiate</a></li></ul></nav>
+<p><code>elastos:modules@0.1</code>. A part is a small program of its own inside your app. It gets bytes and gives bytes back. It has no files, no clock, no random bytes and no calls, so it is a good place for code that you do not want to trust: a reader for a file format, for example.</p>
+<figure class="run"><figcaption>Terminal</figcaption><pre tabindex="0"><code>elastos capsule init words-app --with-part
+cd words-app</code></pre></figure>
+<p>The project has the part in <code>parts/words</code>. This is all of it, and you change <code>answer</code>:</p>
+<figure class="from"><pre tabindex="0"><code>//! A part of the app: a program that imports nothing. The app gives it bytes and
+//! gets bytes back. Every call starts with fresh memory.
+//!
+//! Change `answer`. The two functions below it are how ElastOS calls a part.
+
+/// Count the words of a text.
+fn answer(input: &amp;[u8]) -&gt; Vec&lt;u8&gt; {
+    let text = String::from_utf8_lossy(input);
+    let words = text.split_whitespace().count();
+    let ending = if words == 1 { "" } else { "s" };
+    format!("The part read {words} word{ending}:").into_bytes()
+}
+
+/// Room for the input, `len` bytes.
+#[no_mangle]
+pub extern "C" fn alloc(len: u32) -&gt; *mut u8 {
+    Box::leak(vec![0; len as usize].into_boxed_slice()).as_mut_ptr()
+}
+
+/// Called once with the input in place. The result holds the answer's address in
+/// its high half and its length in its low half.
+///
+/// # Safety
+/// `input` comes from `alloc(len)`.
+#[no_mangle]
+pub unsafe extern "C" fn run(input: *const u8, len: u32) -&gt; u64 {
+    let answer = answer(std::slice::from_raw_parts(input, len as usize)).leak();
+    (answer.as_ptr() as u64) &lt;&lt; 32 | answer.len() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn it_counts_words() {
+        let answer = super::answer(b"hello there");
+        assert_eq!(answer, b"The part read 2 words:");
+    }
+}</code></pre></figure>
+<h2 id="run-a-part"><a href="#run-a-part">Run a part</a></h2>
+<p>With the library it is one call:</p>
+<figure class="from"><pre tabindex="0"><code>//! Your app. It sends what you write to its part, `parts/words`, and shows the
+//! answer. `screen` says what it shows, and `on_event` says what a text changes.
+//!
+//! A part is a small program of its own. It gets bytes and gives bytes back,
+//! and it has no files, no clock and no way to call Home.
+
+use elastos_capsule_os::{export_app, App, Block, Bus, Document, Event, HostError, Span};
+
+#[derive(Default)]
+struct MyApp {
+    text: String,
+    answer: String,
+}
+
+impl App for MyApp {
+    fn screen(&amp;self) -&gt; Result&lt;Document, String&gt; {
+        let mut page = Document::new();
+        page.heading(1, "Starter")?;
+        // One text holds at most 1000 bytes, so what you wrote is a text of its own.
+        page.push(Block::Paragraph {
+            spans: vec![
+                Span::Plain(format!("{} ", self.answer)),
+                Span::Plain(self.text.clone()),
+            ],
+        })?;
+        page.text_field("ask", "Send words to the part")?;
+        Ok(page)
+    }
+
+    async fn on_event&lt;B: Bus&gt;(&amp;mut self, event: Event, home: &amp;mut B) -&gt; Result&lt;(), HostError&gt; {
+        if let Event::TextSubmitted { text, .. } = event {
+            let answer = home.run_part("words", text.as_bytes()).await?;
+            self.answer = String::from_utf8_lossy(&amp;answer).into_owned();
+            self.text = text;
+        }
+        Ok(())
+    }
+}
+
+export_app!(MyApp);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use elastos_capsule_os::fake::{drive, FakeHost};
+
+    // `cargo test` runs this on your computer, without Home.
+    #[test]
+    fn a_text_goes_to_the_part_and_its_answer_is_shown() {
+        let (mut app, mut home) = (MyApp::default(), FakeHost::new());
+        home.parts.insert("words".into(), b"The part read 1 word:".to_vec());
+        // As much as a person can send at once.
+        let text = Event::text_submitted("ask".into(), "a".repeat(1000));
+        drive(app.on_event(text, &amp;mut home)).unwrap();
+        assert_eq!(app.answer, "The part read 1 word:");
+        app.screen().unwrap();
+    }
+}</code></pre></figure>
+<figure class="run"><figcaption>Terminal</figcaption><pre tabindex="0"><code>cargo test
+cargo test --manifest-path parts/words/Cargo.toml
+elastos capsule build
+elastos capsule sign</code></pre></figure>
+<figure class="preview"><figcaption>Terminal</figcaption><pre tabindex="0"><code>elastos capsule dev</code></pre></figure>
+<p><code>build</code> compiles every crate in <code>parts/</code>, checks that Home could run it, and signs it: the part itself carries its name, its SHA-256, your key and your signature. Then it writes the name and the SHA-256 of each signed part into the app's own record. Home checks both when the app is installed, and the app's record at each start.</p>
+<ul><li>An app whose parts carry no signature, from an earlier build, stays valid. Its record names every part.</li><li>A signature inside a part has to be yours and has to say the name that the part has in your app. Home refuses any other one.</li><li>A part that somebody else made and signed: name its maker in <code>capsule.json</code>, as <code>"part_makers": {"&lt;part&gt;": "did:key:…"}</code>. Then the part has to carry that maker's signature, and who installs the app reads whose part it is.</li></ul>
+<p><strong>Your app checks it too.</strong> Before the first part runs, <code>run_part</code> checks your signature and compares every part with it by name and content. One that is missing, added, there twice or changed stops them all, and the refusal names it. Then Home gets exactly the bytes that your app checked. You write nothing for this, and an app without parts does not have it.</p>
+<ul><li>One part has at most 2 MiB, all together 8 MiB, and an app has at most 32.</li><li>Its input and its answer have at most 1 MiB each.</li><li>It runs on the computing time and the memory of the app, and each call begins with fresh memory.</li><li>When a part breaks, the call fails and the app goes on.</li></ul>
+<p>A part that is ready, from another tool, goes into <code>modules/&lt;name&gt;.wasm</code>. It has to give out <code>memory</code>, <code>alloc</code> and <code>run</code>, and import nothing. <code>build</code> leaves its bytes as they are and tells you when it has no signature of its own.</p>
+<h2 id="modulesinputs"><a href="#modulesinputs">modules.inputs</a></h2>
+<figure class="from"><figcaption>The interface</figcaption><pre tabindex="0"><code>inputs: func() -&gt; result&lt;bundle-inputs, bus-error&gt;;</code></pre></figure>
+<p>The app's own files as Home admitted them: the program, the parts, and the publishers that signed.</p>
+<figure class="from"><figcaption>The interface</figcaption><pre tabindex="0"><code>record bundle-inputs { root: list&lt;u8&gt;, dependencies: list&lt;module-input&gt;, trusted-creators: list&lt;string&gt; }</code></pre></figure>
+<figure class="from"><pre tabindex="0"><code>/// The app's own files, as Home hands them over.
+fn list() -&gt; String {
+    match calls::inputs() {
+        Err(why) =&gt; format!("{why:?}"),
+        Ok(mine) =&gt; {
+            let parts = mine.dependencies.iter();
+            let parts: Vec&lt;_&gt; = parts
+                .map(|part| format!("{} ({} bytes)", part.name, part.bytes.len()))
+                .collect();
+            format!(
+                "A program of {} bytes, signed by {} publisher, with the parts {}",
+                mine.root.len(),
+                mine.trusted_creators.len(),
+                parts.join(", ")
+            )
+        }
+    }
+}</code></pre></figure>
+<h2 id="modulesinstantiate"><a href="#modulesinstantiate">modules.instantiate</a></h2>
+<figure class="from"><figcaption>The interface</figcaption><pre tabindex="0"><code>instantiate: async func(name: string, module: list&lt;u8&gt;, input: list&lt;u8&gt;) -&gt; result&lt;list&lt;u8&gt;, bus-error&gt;;</code></pre></figure>
+<p>Runs one part on <code>input</code>. <code>module</code> has to be exactly the bytes that the app's signature names under this name. <code>Parts::checked</code> of the app library makes sure of that inside your app, as <code>run_part</code> does:</p>
+<figure class="from"><pre tabindex="0"><code>/// The app checks every part against its own signature before it runs one.
+fn checked() -&gt; Result&lt;Mine, String&gt; {
+    let mine = calls::inputs().map_err(|why| format!("{why:?}"))?;
+    let files = mine.dependencies.into_iter();
+    Mine::checked(Brought {
+        program: mine.root,
+        files: files.map(|part| (part.name, part.bytes)).collect(),
+        makers: mine.trusted_creators,
+    })
+}
+
+/// Bytes in, bytes out. Home gets exactly the bytes that the app checked.
+async fn count(text: &amp;str) -&gt; String {
+    let parts = match checked() {
+        Ok(parts) =&gt; parts,
+        Err(why) =&gt; return why,
+    };
+    let Some(part) = parts.get("words") else {
+        return "This app has no part named words.".into();
+    };
+    match calls::instantiate("words".into(), part.to_vec(), text.as_bytes().to_vec()).await {
+        Ok(answer) =&gt; String::from_utf8_lossy(&amp;answer).into_owned(),
+        Err(why) =&gt; format!("{why:?}"), // the part broke; the app goes on
+    }
+}</code></pre></figure>
+<p>Copy <a href="examples.html#parts">this example</a> into <code>src/lib.rs</code>, and look at what your app brought:</p>
+<figure class="run"><figcaption>Terminal</figcaption><pre tabindex="0"><code>elastos capsule build --replace
+elastos capsule sign</code></pre></figure>
+<figure class="preview"><figcaption>Terminal</figcaption><pre tabindex="0"><code>elastos capsule dev</code></pre></figure>
+      <nav class="turn" aria-label="Pages before and after"><a class="before" href="interface-ui.html">The screen</a><a class="next" href="interface-messaging.html">Messages to people</a></nav>
+    </main>
+  </div>
+  <footer>Built from the ElastOS source. These pages load nothing from other places and count nobody.</footer>
+</body>
+</html>

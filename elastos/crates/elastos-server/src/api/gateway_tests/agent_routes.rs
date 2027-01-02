@@ -11,6 +11,7 @@ const DISABLE: &str = "/api/apps/system/agents/disable";
 const CREATE: &str = "/api/apps/system/agents/create";
 const RETIRE: &str = "/api/apps/system/agents/retire";
 const RENAME: &str = "/api/apps/system/agents/rename";
+const EXCHANGE: &str = "/api/apps/system/agents/exchange-key";
 const ACTIVATE: &str = "/api/apps/system/agents/activate";
 #[cfg(not(feature = "prototype-agents"))]
 const LAUNCH: &str = "/api/apps/system/agents/launch";
@@ -131,6 +132,7 @@ mod off {
     }
 
     fn tcp_listeners() -> Vec<String> {
+        use elastos_common::test_process::TestCommand as _;
         if let Some(rows) = linux_listening_sockets() {
             return rows;
         }
@@ -143,7 +145,7 @@ mod off {
                 "-iTCP",
                 "-sTCP:LISTEN",
             ])
-            .output()
+            .test_output()
             .expect("lsof");
         let mut rows: Vec<String> = String::from_utf8_lossy(&output.stdout)
             .lines()
@@ -224,6 +226,10 @@ mod off {
                 "/api/apps/system/agents/document",
                 Some(json!({"agent_id": &agent_id, "path": "Documents/task.txt"})),
             ),
+            (
+                "/api/apps/system/agents/screen",
+                Some(json!({ "agent_id": &agent_id })),
+            ),
             (ENABLE, None),
             (DISABLE, None),
             (CREATE, Some(create)),
@@ -232,6 +238,10 @@ mod off {
             (
                 RENAME,
                 Some(json!({ "agent_id": &agent_id, "display_name": "Helper 2" })),
+            ),
+            (
+                EXCHANGE,
+                Some(json!({ "agent_id": &agent_id, "step_up_token": "step-up" })),
             ),
             (
                 ACTIVATE,
@@ -1244,6 +1254,86 @@ mod on {
         assert_eq!(std::fs::read(path).unwrap(), disk);
     }
 
+    /// The owner sees by name what stands in their agent's folder. Only files
+    /// are named, only to the owner, and a look takes no row in the audit.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn owner_document_route_names_the_agents_documents() {
+        let installed = installed_home();
+        let data = &installed.home.data;
+        let owner = &installed.owner;
+        let caller = crate::agents::Caller {
+            principal_id: &owner.principal_id,
+            proof_binding_id: &owner.proof_binding_id,
+            session_id: "document-names",
+        };
+        crate::agents::set_enabled(data, &caller, true, now_ts()).unwrap();
+        let body = Some(create_body("document-names"));
+        let (status, created) = call(&installed.app, CREATE, &owner.system_token, body).await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        let created: Value = serde_json::from_str(&created).unwrap();
+        let id = created["agent_id"].as_str().unwrap();
+        let ask = |token: &str, body: Value| {
+            let (app, token) = (installed.app.clone(), token.to_string());
+            async move {
+                let route = "/api/apps/system/agents/document";
+                let (status, body) = call(&app, route, &token, Some(body)).await;
+                (status, serde_json::from_str(&body).unwrap_or(Value::Null))
+            }
+        };
+        let look = json!({"agent_id": id, "path": "Documents"});
+        let (status, nothing) = ask(&owner.system_token, look.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(nothing, json!({"path": "Documents", "files": []}));
+
+        let task = json!({"agent_id": id, "path": "Documents/task.txt", "content": "Pack"});
+        assert_eq!(ask(&owner.system_token, task).await.0, StatusCode::OK);
+        let root = crate::agents::agent_record(data, id)
+            .unwrap()
+            .record
+            .localhost_root;
+        let uri = format!("{root}/Documents/packing.md");
+        let path = elastos_common::localhost::rooted_localhost_fs_path(data, &uri).unwrap();
+        crate::auth::write_protected_principal_root_object(data, id, &root, &uri, &path, b"Shoes")
+            .unwrap();
+        let folder = path.parent().unwrap();
+        std::fs::create_dir(folder.join("a folder")).unwrap();
+        std::os::unix::fs::symlink(&path, folder.join("a link")).unwrap();
+        let rows = || crate::auth::load_auth_state(data).unwrap().audit.len();
+        let before = rows();
+        let (_, named) = ask(&owner.system_token, look.clone()).await;
+        assert_eq!(named["files"], json!(["packing.md", "task.txt"]), "{named}");
+        assert_eq!(rows(), before, "a look took a row in the audit");
+        let open = json!({"agent_id": id, "path": "Documents/packing.md"});
+        let (_, opened) = ask(&owner.system_token, open).await;
+        assert_eq!(opened["content"], "Shoes", "{opened}");
+
+        // Nobody else sees the names, and the folder takes no text.
+        let other = passkey_authority_with_name_role_credential(
+            data,
+            Some("Other"),
+            crate::auth::RuntimePrincipalRole::Admin,
+            "document-names-other",
+        );
+        let write = json!({"agent_id": id, "path": "Documents", "content": "Pack"});
+        for (token, body, refused) in [
+            (&other.system_token, look.clone(), StatusCode::CONFLICT),
+            (&"invalid".to_string(), look.clone(), StatusCode::FORBIDDEN),
+            (&owner.system_token, write, StatusCode::CONFLICT),
+        ] {
+            assert_eq!(
+                ask(token, body.clone()).await,
+                (refused, Value::Null),
+                "{body}"
+            );
+        }
+        // A link in place of the folder is not followed.
+        let moved = folder.with_file_name("Elsewhere");
+        std::fs::rename(folder, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, folder).unwrap();
+        assert_eq!(ask(&owner.system_token, look).await.0, StatusCode::CONFLICT);
+    }
+
     fn create_body(request_id: &str) -> Value {
         json!({"display_name": "Helper", "agent_host": AGENT_HOST, "request_id": request_id})
     }
@@ -1448,6 +1538,13 @@ mod on {
                     "display_name": "Helper 2"
                 }),
             ),
+            (
+                EXCHANGE,
+                json!({
+                    "agent_id": "agent:v2:0123456789abcdef0123456789abcdef",
+                    "step_up_token": "step-up"
+                }),
+            ),
         ] {
             for token in [&unproved, &guest.system_token] {
                 let answer = call(&app, path, token, Some(body.clone())).await;
@@ -1510,6 +1607,13 @@ mod on {
                 Some(json!({
                     "agent_id": "agent:v2:0123456789abcdef0123456789abcdef",
                     "display_name": "Helper 2"
+                })),
+            ),
+            (
+                EXCHANGE,
+                Some(json!({
+                    "agent_id": "agent:v2:0123456789abcdef0123456789abcdef",
+                    "step_up_token": "step-up"
                 })),
             ),
         ];
@@ -1631,6 +1735,38 @@ mod on {
         let (status, text) = call(&app, RENAME, token, Some(unknown)).await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert!(text.starts_with("agent request is invalid: "), "{text}");
+
+        // A stolen key is exchanged with a yes for this very agent. The agent
+        // keeps its identity, and the yes works once.
+        let yes = |agent_id: &str| {
+            step_up_token_for_app_context(
+                &home.data,
+                SYSTEM_CAPSULE_ID,
+                token,
+                "system.agent.exchange_key",
+                &json!({ "agent_id": agent_id }),
+            )
+        };
+        let exchange = |yes: &str| json!({ "agent_id": &agent_id, "step_up_token": yes });
+        let written = std::fs::read(agent_file(&home.data)).unwrap();
+        for bad in [
+            String::new(),
+            yes("agent:v2:0123456789abcdef0123456789abcdef"),
+        ] {
+            assert_eq!(
+                call(&app, EXCHANGE, token, Some(exchange(&bad))).await,
+                conflict("Confirm this with your passkey and try again.")
+            );
+        }
+        assert_eq!(std::fs::read(agent_file(&home.data)).unwrap(), written);
+        let good = yes(&agent_id);
+        let (status, body) = call(&app, EXCHANGE, token, Some(exchange(&good))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let exchanged: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(exchanged["agent_did"], renamed["agent_did"]);
+        assert_eq!(exchanged["key_exchanges"], 1);
+        let (status, _) = call(&app, EXCHANGE, token, Some(exchange(&good))).await;
+        assert_eq!(status, StatusCode::CONFLICT);
 
         let retire = json!({ "agent_id": &agent_id });
         let (status, body) = call(&app, RETIRE, token, Some(retire.clone())).await;

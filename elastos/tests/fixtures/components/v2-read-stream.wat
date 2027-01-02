@@ -3,7 +3,7 @@
 ;; an error and this guest reads no chunk. A one-chunk read is then dropped;
 ;; the trailer is an error and those bytes are not recorded.
 (component
-  (import "elastos:bus/types@2.0.0" (instance $types
+  (import "elastos:core/types@0.1.0" (instance $types
     (type $request (record (field "resource" string) (field "operation" string)
       (field "grant" (option string)) (field "params" (list u8))))
     (export "invoke-request" (type (eq $request)))
@@ -32,7 +32,7 @@
   (type $trailer (future $unit-result))
   (type $invoke-result (result (tuple $status $body $trailer) (error $error)))
   (type $invoke (func async (param "request" $request) (param "body" (option $body)) (result $invoke-result)))
-  (import "elastos:bus/providers@2.0.0" (instance $providers
+  (import "elastos:core/providers@0.1.0" (instance $providers
     (export "invoke-request" (type (eq $request)))
     (export "invoke-status" (type (eq $status)))
     (export "bus-error" (type (eq $error)))
@@ -376,4 +376,4 @@
   (func $run (type $run)
     (canon lift (core func $guest-run) (memory $memory) async (callback $guest-callback)))
   (instance $lifecycle (export "run" (func $run)))
-  (export "elastos:bus/lifecycle@2.0.0" (instance $lifecycle)))
+  (export "elastos:core/lifecycle@0.1.0" (instance $lifecycle)))

@@ -1,7 +1,7 @@
 //! Row 7, room card and trusted authority. Entries:
 //! `home_room_profile_card_projection_for_context`
 //! (gateway_home_system.rs:6545) and `trusted_chat_room_profile_authority`
-//! (gateway_room.rs:1361), which the Chat room session routes call.
+//! (gateway_room/owner_answers.rs), which the Chat room session routes call.
 
 use super::*;
 

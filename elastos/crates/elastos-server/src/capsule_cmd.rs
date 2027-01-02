@@ -7,16 +7,21 @@ fn parse_config_object(
     config: Option<String>,
 ) -> anyhow::Result<serde_json::Map<String, serde_json::Value>> {
     let value = match config {
-        Some(raw) => serde_json::from_str::<serde_json::Value>(&raw)
-            .map_err(|e| anyhow!("Invalid --config JSON for capsule '{}': {}", name, e))?,
+        Some(raw) => serde_json::from_str::<serde_json::Value>(&raw).map_err(|e| {
+            anyhow!(
+                say!("cli.invalid_config_json_for_capsule_name_value"),
+                name = name,
+                value = e
+            )
+        })?,
         None => serde_json::json!({}),
     };
 
     match value {
         serde_json::Value::Object(map) => Ok(map),
         _ => bail!(
-            "Invalid --config JSON for capsule '{}': expected a JSON object payload",
-            name
+            say!("cli.invalid_config_json_for_capsule_name_expected"),
+            name = name
         ),
     }
 }
@@ -87,13 +92,27 @@ fn load_capsule_manifest(
     name: &str,
 ) -> anyhow::Result<elastos_common::CapsuleManifest> {
     let manifest_path = capsule_dir.join("capsule.json");
-    let data = elastos_common::capsule_manifest_file::read(&manifest_path)
-        .map_err(|e| anyhow!("Failed to read capsule manifest for '{}': {}", name, e))?;
-    let manifest: elastos_common::CapsuleManifest = serde_json::from_slice(&data)
-        .map_err(|e| anyhow!("Invalid capsule manifest for '{}': {}", name, e))?;
-    manifest
-        .validate()
-        .map_err(|e| anyhow!("Invalid capsule manifest for '{}': {}", name, e))?;
+    let data = elastos_common::capsule_manifest_file::read(&manifest_path).map_err(|e| {
+        anyhow!(
+            say!("cli.failed_to_read_capsule_manifest_for_name"),
+            name = name,
+            value = e
+        )
+    })?;
+    let manifest: elastos_common::CapsuleManifest = serde_json::from_slice(&data).map_err(|e| {
+        anyhow!(
+            say!("cli.invalid_capsule_manifest_for_name_value"),
+            name = name,
+            value = e
+        )
+    })?;
+    manifest.validate().map_err(|e| {
+        anyhow!(
+            say!("cli.invalid_capsule_manifest_for_name_value"),
+            name = name,
+            value = e
+        )
+    })?;
     if manifest.has_pinned_requirements() {
         bail!("pinned requirements need signed bundle admission");
     }
@@ -148,7 +167,7 @@ async fn run_component_capsule(
 
     let app = async {
         let ran = runtime.run_local(&capsule_dir, Vec::new()).await;
-        ran.map_err(|e| anyhow!("Component capsule failed: {}", e))
+        ran.map_err(|e| anyhow!(say!("cli.component_capsule_failed_value"), value = e))
     };
     let data_dir = default_data_dir();
     let app = crate::runtime_control::while_home_stays_open(&data_dir, &runtime, app);
@@ -241,16 +260,14 @@ pub async fn run_capsule(
             | elastos_common::CapsuleType::NativeProvider
             | elastos_common::CapsuleType::NativeHost
     ) {
-        anyhow::bail!(
-            "Web projections and native helpers use their existing Runtime-owned host paths"
-        );
+        anyhow::bail!(say!("cli.web_projections_and_native_helpers_use_their"));
     }
 
     if manifest.capsule_type == elastos_common::CapsuleType::Wasm {
         if !manifest.is_component_capsule() {
             bail!(
-                "WASI Preview 1 capsules are not supported; '{}' must use runtime_abi=\"elastos.component/v1\" (Runtime projections open through Home)",
-                manifest.name
+                say!("cli.wasi_preview_1_capsules_are_not_supported"),
+                name = manifest.name
             );
         }
         return run_component_capsule(
@@ -347,20 +364,13 @@ mod tests {
         };
         write(
             "v2-app",
-            elastos_common::ELASTOS_BUS_V2_CONTRACT,
-            elastos_common::elastos_bus_v2_wit_sha256(),
+            elastos_common::ELASTOS_BUS_V1_CONTRACT,
+            elastos_common::elastos_bus_v1_wit_sha256(),
         );
-        let message = load_capsule_manifest(directory.path(), "v2-app")
-            .unwrap_err()
-            .to_string();
-        assert!(
-            message.contains(elastos_common::ELASTOS_BUS_V2_CONTRACT),
-            "{message}"
-        );
-        assert!(message.contains("POST /api/capsules"), "{message}");
         crate::build_cmd::pin_core(directory.path());
         let err = load_capsule_manifest(directory.path(), "v2-app").unwrap_err();
         assert_eq!(err.to_string(), crate::runtime::BOUNDED_V2_REFUSAL);
+        assert!(err.to_string().contains("POST /api/capsules"), "{err}");
         write(
             "v1-app",
             elastos_common::ELASTOS_BUS_V1_CONTRACT,

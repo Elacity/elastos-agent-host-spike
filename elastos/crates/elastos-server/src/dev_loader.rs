@@ -6,6 +6,8 @@ use subtle::ConstantTimeEq;
 
 const HOME_FRAME: &[u8] = include_bytes!("../../../../capsules/home/browser/home-frame.js");
 const DEV_SHELL: &[u8] = include_bytes!("dev_loader/dev-shell.js");
+/// What the two scripts say, in each language (docs/WORDS.md).
+const DEV_WORDS: &[u8] = include_bytes!("dev_loader/words.js");
 
 #[derive(Clone, Copy, Debug)]
 struct Script {
@@ -19,13 +21,15 @@ impl Script {
         let hex = hex::encode(digest);
         if !bool::from(hex.as_bytes().ct_eq(self.sha256.as_bytes())) {
             return Err(format!(
-                "The SHA-256 digest for {name} does not match the build."
+                say!("cli.the_sha_256_digest_for_name_does_not_match"),
+                name = name
             ));
         }
         let sri = format!("sha256-{}", STANDARD.encode(digest));
         if !bool::from(sri.as_bytes().ct_eq(self.sri.as_bytes())) {
             return Err(format!(
-                "The integrity tag for {name} does not match the script."
+                say!("cli.the_integrity_tag_for_name_does_not_match_the"),
+                name = name
             ));
         }
         Ok(())
@@ -37,6 +41,7 @@ impl Script {
 pub struct EmbeddedLoaderReceipt {
     frame: Script,
     shell: Script,
+    words: Script,
 }
 
 impl EmbeddedLoaderReceipt {
@@ -55,13 +60,26 @@ pub fn verify_embedded_loader() -> Result<EmbeddedLoaderReceipt, String> {
             sha256: env!("ELASTOS_EMBEDDED_DEV_SHELL_SHA256"),
             sri: env!("ELASTOS_EMBEDDED_DEV_SHELL_SRI"),
         },
+        Script {
+            sha256: env!("ELASTOS_EMBEDDED_DEV_WORDS_SHA256"),
+            sri: env!("ELASTOS_EMBEDDED_DEV_WORDS_SRI"),
+        },
     )
 }
 
-fn verify_scripts(frame: Script, shell: Script) -> Result<EmbeddedLoaderReceipt, String> {
+fn verify_scripts(
+    frame: Script,
+    shell: Script,
+    words: Script,
+) -> Result<EmbeddedLoaderReceipt, String> {
     frame.verify("home-frame.js", HOME_FRAME)?;
     shell.verify("dev-shell.js", DEV_SHELL)?;
-    Ok(EmbeddedLoaderReceipt { frame, shell })
+    words.verify("words.js", DEV_WORDS)?;
+    Ok(EmbeddedLoaderReceipt {
+        frame,
+        shell,
+        words,
+    })
 }
 
 pub fn render_dev_index_html(receipt: &EmbeddedLoaderReceipt) -> String {
@@ -70,16 +88,18 @@ pub fn render_dev_index_html(receipt: &EmbeddedLoaderReceipt) -> String {
 <html lang="en"><head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Capsule preview</title>
+<title data-say="cli.capsule_preview">Capsule preview</title>
 <link rel="stylesheet" href="/loader/style.css">
+<link rel="modulepreload" href="/loader/words.js" integrity="{}" crossorigin="anonymous">
 <link rel="modulepreload" href="/loader/home-frame.js" integrity="{}" crossorigin="anonymous">
 <script type="module" src="/loader/dev-shell.js" integrity="{}" crossorigin="anonymous"></script>
 </head><body>
-<header id="dev-verification" role="status" data-sha256="{}">Checking the preview session…</header>
+<header id="dev-verification" role="status" data-sha256="{}" data-say="cli.checking_the_preview_session">Checking the preview session…</header>
 <main>
 <p id="dev-frame-status" role="status"></p>
 <section id="dev-frame-root" aria-describedby="dev-frame-status" hidden></section>
 </main></body></html>"#,
+        receipt.words.sri,
         receipt.frame.sri,
         receipt.shell.sri,
         receipt.loader_sha256()
@@ -89,7 +109,7 @@ pub fn render_dev_index_html(receipt: &EmbeddedLoaderReceipt) -> String {
 const STYLE: &str = "
 body { max-width: 48rem; margin: auto; padding: 1rem; font: 1rem/1.5 system-ui; }
 header { white-space: pre-line; overflow-wrap: anywhere; padding: 1rem;
-         background: #edf6ff; color: #173451; border-left: .25rem solid #276494; }
+         background: #edf6ff; color: #173451; border-inline-start: .25rem solid #276494; }
 button, textarea, select { font: inherit; padding: .5rem; box-sizing: border-box; }
 textarea { display: block; width: 100%; }
 /* The renderer's own heading is the running app's id; the header names the app. */
@@ -115,6 +135,7 @@ pub fn dev_loader_router(receipt: EmbeddedLoaderReceipt) -> Router {
         .route("/", asset("text/html; charset=utf-8", html.into()))
         .route("/loader/home-frame.js", asset(js, HOME_FRAME.into()))
         .route("/loader/dev-shell.js", asset(js, DEV_SHELL.into()))
+        .route("/loader/words.js", asset(js, DEV_WORDS.into()))
         .route(
             "/loader/style.css",
             asset("text/css; charset=utf-8", STYLE.into()),
@@ -137,6 +158,7 @@ mod tests {
             "/",
             "/loader/home-frame.js",
             "/loader/dev-shell.js",
+            "/loader/words.js",
             "/loader/style.css",
         ] {
             let write = Request::post(path).body(Body::from("x")).unwrap();
@@ -156,17 +178,22 @@ mod tests {
     }
 
     #[test]
-    fn refuses_tampered_digest_or_sri_for_either_script() {
-        let EmbeddedLoaderReceipt { frame, shell } = verify_embedded_loader().unwrap();
-        for (name, is_frame, script, other) in [
-            ("home-frame.js", true, frame, shell),
-            ("dev-shell.js", false, shell, frame),
+    fn refuses_tampered_digest_or_sri_for_each_script() {
+        let EmbeddedLoaderReceipt {
+            frame,
+            shell,
+            words,
+        } = verify_embedded_loader().unwrap();
+        for (name, script, other) in [
+            ("home-frame.js", frame, shell),
+            ("dev-shell.js", shell, words),
+            ("words.js", words, frame),
         ] {
             let refusal = |bad| {
-                if is_frame {
-                    verify_scripts(bad, shell)
-                } else {
-                    verify_scripts(frame, bad)
+                match name {
+                    "home-frame.js" => verify_scripts(bad, shell, words),
+                    "dev-shell.js" => verify_scripts(frame, bad, words),
+                    _ => verify_scripts(frame, shell, bad),
                 }
                 .unwrap_err()
             };
@@ -217,15 +244,29 @@ mod tests {
         let js = "text/javascript; charset=utf-8";
         let frame = fetch(&router, "/loader/home-frame.js", js).await;
         let shell = fetch(&router, "/loader/dev-shell.js", js).await;
+        let words = fetch(&router, "/loader/words.js", js).await;
         let style = fetch(&router, "/loader/style.css", "text/css; charset=utf-8").await;
         assert_eq!(frame, HOME_FRAME);
         assert_eq!(shell, DEV_SHELL);
+        assert_eq!(words, DEV_WORDS);
         assert_eq!(style, STYLE);
         let sri = |bytes: &[u8]| STANDARD.encode(Sha256::digest(bytes));
         assert!(html.contains(&format!(
             r#"<link rel="modulepreload" href="/loader/home-frame.js" integrity="sha256-{}" crossorigin="anonymous">"#,
             sri(&frame)
         )));
+        assert!(html.contains(&format!(
+            r#"<link rel="modulepreload" href="/loader/words.js" integrity="sha256-{}" crossorigin="anonymous">"#,
+            sri(&words)
+        )));
+        // Each of the two scripts brings the words by their name beside it.
+        for script in [&frame, &shell] {
+            let script = std::str::from_utf8(script).unwrap();
+            let brought = script
+                .lines()
+                .filter(|line| *line == "import \"./words.js\";");
+            assert_eq!(brought.count(), 1);
+        }
         assert_eq!(html.to_ascii_lowercase().matches("<script").count(), 1);
         assert!(html.contains(&format!(
             r#"<script type="module" src="/loader/dev-shell.js" integrity="sha256-{}" crossorigin="anonymous"></script>"#,

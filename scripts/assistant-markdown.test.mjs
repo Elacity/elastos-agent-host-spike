@@ -14,7 +14,7 @@ globalThis.window = Object.assign(new EventTarget(), {
   location: { href: "http://home.invalid/apps/assistant/", hash: "#home_token=fixture" },
   setTimeout, clearTimeout, setInterval, clearInterval,
 });
-const { renderMarkdown } = await import("../capsules/assistant/browser/agent-stream.js");
+const { renderMarkdown } = await import("../scripts/fixtures/former-pages/assistant/browser/agent-stream.js");
 
 const count = (html, pattern) => (html.match(pattern) || []).length;
 
@@ -96,7 +96,7 @@ test("a different list kind or an unindented paragraph after a blank ends the li
 function renderBounded(text) {
   const script =
     'globalThis.window = Object.assign(new EventTarget(), { location: { href: "http://home.invalid/", hash: "" }, setTimeout, clearTimeout, setInterval, clearInterval });' +
-    `const { renderMarkdown } = await import(${JSON.stringify(new URL("../capsules/assistant/browser/agent-stream.js", import.meta.url).href)});` +
+    `const { renderMarkdown } = await import(${JSON.stringify(new URL("../scripts/fixtures/former-pages/assistant/browser/agent-stream.js", import.meta.url).href)});` +
     "process.stdout.write(renderMarkdown(process.argv[1]));";
   return execFileSync(process.execPath, ["--input-type=module", "-e", script, text], { encoding: "utf8", timeout: 5000 });
 }

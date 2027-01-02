@@ -13,7 +13,7 @@ use std::process::Command;
 use std::sync::Arc;
 
 struct BoxedHome {
-    _folder: tempfile::TempDir,
+    _folder: elastos_common::ProgramDir,
     home: PathBuf,
     bridge: Arc<ProviderBridge>,
     registry: Arc<ProviderRegistry>,
@@ -46,7 +46,8 @@ fn provider_binary() -> PathBuf {
 
 impl BoxedHome {
     async fn start() -> Self {
-        let folder = tempfile::tempdir().unwrap();
+        use elastos_common::test_process::TestCommand as _;
+        let folder = elastos_common::ProgramDir::new().unwrap();
         let home = folder.path().canonicalize().unwrap();
         fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
         private(&home.join("identity/device.key"), &[7; 32]);
@@ -62,7 +63,7 @@ impl BoxedHome {
                 .args(["-pthread", "-o"])
                 .arg(&engine)
                 .arg(source)
-                .status()
+                .test_status()
                 .unwrap();
             assert!(built.success());
         }
@@ -341,6 +342,32 @@ async fn a_capsule_is_fetched_through_the_box_only_as_the_content_it_names() {
     boxed.stop().await;
 }
 
+/// The computer went off in the middle of a copy. Only a file that has something
+/// in it has to be emptied, so a copy to a new place does not show this.
+#[tokio::test]
+async fn a_copy_that_was_cut_off_begins_anew_in_the_box() {
+    let boxed = BoxedHome::start().await;
+    let cid = crate::content::file_cid(b"whole", cid::Version::V0, false).to_string();
+    if boxed.real_engine {
+        let added = boxed.storage().add_bytes(b"whole", "content").await;
+        assert_eq!(added.unwrap(), cid);
+    }
+    boxed.answers(&format!("cat_{cid}"), "whole");
+    let out = super::collect(&boxed.home).unwrap();
+    let dest = out.path.join("content");
+    let left = out.path.join("content.elastos-part");
+    fs::write(&left, b"half of something longer").unwrap();
+    let request = serde_json::json!({
+        "op": "cat_to_path", "cid": cid, "dest": dest.to_str().unwrap(),
+    });
+    let answer = boxed.bridge.send_raw(&request).await.unwrap();
+    assert_eq!(answer["status"], "ok", "{answer}");
+    assert_eq!(fs::read(&dest).unwrap(), b"whole");
+    assert!(!left.exists());
+    drop(out);
+    boxed.stop().await;
+}
+
 #[tokio::test]
 async fn a_developers_file_is_published_through_the_box() {
     let boxed = BoxedHome::start().await;
@@ -513,6 +540,7 @@ async fn a_provider_works_with_the_engine_that_another_one_started() {
 #[test]
 fn a_helper_in_its_box_sees_that_its_program_has_ended() {
     use elastos_common::process_identity::{has_ended, observe_exit};
+    use elastos_common::test_process::TestCommand as _;
     use std::process::Stdio;
     use std::time::{Duration, Instant};
 
@@ -565,7 +593,7 @@ fn a_helper_in_its_box_sees_that_its_program_has_ended() {
             ] {
                 let mut helper = plan.unwrap().command(&program).unwrap();
                 helper.env(outside, std::process::id().to_string());
-                let done = as_role(helper, "helper").output().unwrap();
+                let done = as_role(helper, "helper").test_output().unwrap();
                 let said = String::from_utf8_lossy(&done.stdout);
                 assert!(said.contains("1 passed"), "{said} {done:?}");
             }

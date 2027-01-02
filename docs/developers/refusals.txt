@@ -1,0 +1,2431 @@
+# Every refusal that a developer can meet, and what to do. scripts/developer-site/refusals.py holds this list to the
+# source code in both directions; it prints what is missing. `…` stands for what the program fills in.
+# == a group, about its words, = one refusal, says the exact words of the program, why, do.
+
+== Making a project
+about These come from `elastos capsule init`, `elastos init` and `elastos capsule renew`.
+
+= The name of the app is not possible
+says Capsule name must be 1-64 lowercase letters, numbers, or hyphens, without a leading or trailing hyphen
+why The name becomes a folder, a file name and the name of the app's own folder in Home.
+do For a Rust app, start with a lowercase letter. Use 1 to 64 lowercase letters, digits and hyphens. End with a letter or a digit, as in `my-notes`.
+
+= The name belongs to a package that every app brings
+says Capsule name '…' conflicts with a reserved Bus v2 Cargo.lock entry
+why The locked list of packages already has a package of this name, and two would be mixed up.
+do Choose another name, for example with a word in front of it.
+
+= The folder is already there
+says Directory '…' already exists
+why `init` never writes into a folder that exists.
+do Choose another name, or go into the folder and go on working there.
+
+= The kind of project is unknown
+says Unknown capsule type '…'. Supported: wasm, bus2, content
+why `elastos init --type` knows three kinds.
+do For an app use `elastos capsule init <name>`. For documents use `elastos init <name> --type content`.
+
+= This computer lacks something that a build needs
+says Rust needs a C compiler. On Ubuntu or Debian, run:
+says sudo apt install build-essential
+says Install Rust: open https://rustup.rs and follow the step it shows.
+says Then open a new terminal and run:
+says rustup target add wasm32-unknown-unknown
+says Rust needs one more part to build apps. Run:
+why Your project is made. The build needs Rust with its part for apps, and on Linux a C compiler.
+do Run the commands that `init` prints, open a new terminal, and go on with `elastos capsule build`.
+
+= The program's own template is damaged
+says Bus v2 Cargo.lock template must contain the conformance package once
+says Missing Bus v2 Cargo.lock version
+why The installed program does not hold the list of packages that it should.
+do Install ElastOS again. If it stays, report it with the output of `elastos --version`.
+
+= The old interface has ended
+says … is deprecated and will be removed on …. Name each interface that the app uses in wit_interfaces, as `elastos capsule init` does.
+says … was removed on …. Name each interface that the app uses in wit_interfaces, as `elastos capsule init` does.
+says Bus v1 sunset check needs a UTC YYYY-MM-DD date, got …
+says host clock is before 1970-01-01 UTC; Bus v1 admission is refused
+says host clock did not yield a UTC YYYY-MM-DD date; Bus v1 admission is refused
+why Apps on `elastos:bus@v1` work until the end of 30 March 2027 (UTC). Home needs the date of the day to decide that, so a computer whose clock stands far in the past refuses too.
+do Move the app: [Moving from Bus v1](bus-v1.md). If the date on this computer is wrong, set it.
+
+= There is no app library to renew
+says this folder has no app library to renew; `elastos capsule init` writes one
+why `renew` replaces the copy in `lib/`, and this folder has none.
+do Go into the folder of a project that `elastos capsule init` made.
+
+= Somebody changed the app library or an interface by hand
+says lib/ or wit/ was changed by hand, and renewing would lose that.… Move your change to src/, or keep this copy
+says … Nothing was changed.
+says The first changed file is ….
+says … is damaged
+why Renewing would lose that change. Nothing was changed.
+do Move your change into `src/`, put the files back as they were, and run `elastos capsule renew` again. You can also keep this copy: it goes on working.
+
+= A source file uses the whole interface file itself
+says … uses … itself, and renewing would take that file away. Nothing was changed. First write that source with the app library
+why Renewing would take the file away that your source reads. Nothing was changed. No release had that file, and Home refuses an app that names it.
+do Write that source with the app library, or with the packages in `wit/`, then renew.
+
+= The manifest does not name an interface that the project has
+says … does not name the interface in …
+says … names no interface
+why `renew` keeps the names in `capsule.json` and gives them their new digests. It cannot do that for a name that is missing.
+do Add the interface to `wit_interfaces` as the page about [capsule.json](manifest.md) shows, then renew.
+
+= A folder of the project is a link, or holds files that ElastOS did not write
+says cannot write …
+says … is a link to a folder
+says … is not a folder of its own
+says … is where the renewed library goes; move yours away first
+says … is too deep
+says … holds a file that elastos did not write
+says … holds files that elastos did not write
+says … is empty; elastos did not make it
+says … is not a regular file
+says … is larger than any file that elastos writes
+why `renew` replaces only files that it knows, in folders of the project itself. So it never deletes something of yours. A build of an app in C reads `src/` and says the same of a link or a folder that is too deep there.
+do Move the file or the link that the message names out of `lib/`, `wit/` or `src/`, then run the command again.
+
+= Renewing stopped in the middle
+says could not finish: …. The old and the new library are both in …
+says the app library is renewed, but a file changed while this ran. Nothing is lost: the files from before are in …
+why Something else changed the folder, or the disk refused a write. Both copies are still there.
+do Look into the folder that the message names, move back what you need, and run `elastos capsule renew` again.
+
+= The name does not begin with a letter
+says The name of an app starts with a letter: Cargo builds no other
+why The name becomes the name of a Rust package.
+do Put a letter first: `game-2048`, not `2048-game`.
+
+= The app is made with a newer ElastOS
+says This app uses the app library of …, which is newer than your elastos …. Update elastos first.
+why The older program does not know everything in that library, and renewing would take it away.
+do Update ElastOS, then run the command again.
+
+= An app in JavaScript
+says An app in JavaScript brings its own engine for it, and this ElastOS has none to give. Apps can be written in Rust, and in C as a first version
+why An app is one file with everything it needs, and Home gives no engine for a language.
+do Write the app in Rust, or in C.
+
+== What capsule.json may say
+about The build, the install and every start read the file by the same rules, so you meet these early. Home puts a code in front: `bundle_manifest_invalid` for a wrong value and `bundle_manifest_field_refused` for a field that an app may not have. The page about [capsule.json](manifest.md) shows a whole file.
+
+= The file cannot be read
+says Open the project folder that contains capsule.json and run the build there.
+says capsule.json is not a regular file
+says capsule.json exceeds … bytes
+why The manifest is an ordinary file of a limited size, not a link or a folder.
+do Put a plain `capsule.json` into the folder and keep long texts out of it.
+
+= The manifest cannot be read as an app
+says Fix capsule.json and build again. …
+why The file contains a typing mistake or a field has the wrong form.
+do Check the named field or the line and column in the message. Keep the commas between fields.
+
+= The program has the wrong file name
+says In capsule.json, change entrypoint from … to a file name ending in .component.wasm.
+why The build writes a component.
+do Use the name from the new project, for example `notes.component.wasm`.
+
+= A basic field is wrong or empty
+says unsupported schema "…", expected "…"
+says manifest version must not be empty
+says manifest name must not be empty
+says … must not be empty
+says … must not contain surrounding whitespace
+says … must be 128 bytes or shorter
+says … must not contain whitespace or control characters
+why Each manifest needs its schema, a name and a version, without spaces at the ends.
+do Write `"schema": "elastos.capsule/v1"`, a name and a version such as `0.1.0`.
+
+= A path leads out of the app
+says entrypoint "…" contains path traversal (".." is not allowed)
+says entrypoint "…" must be a relative path
+says icon must not be empty when declared
+says icon "…" contains path traversal (".." is not allowed)
+says icon "…" must be a relative path
+says microvm.kernel "…" must be a file inside the capsule
+says viewer "…" contains path traversal (".." is not allowed)
+says viewer "…" must be a relative path or capsule name
+why Every file that a manifest names is inside the app.
+do Write the path from the app's folder, without `..` and without a `/` in front.
+
+= A window rule without a window
+says window_policy requires an app or viewer with component execution or a web projection
+why `window_policy` is about an app that shows something.
+do Remove the field, or make the project an app.
+
+= Two screens, or the screen of Home itself
+says wit_interfaces names two screens; an app has one
+says only a view of Home may name "…"
+why An app has the small screen `elastos:ui@0.2` or the larger one `elastos:ui@0.3`. The desktop is Home's own.
+do Pin one of the two screens in `wit_interfaces`, and nothing that begins with `elastos:home-view`.
+
+= The fields of the app's kind do not fit together
+says this app names elastos:bus@2.0.0, the one interface file that only test versions of ElastOS 3.0 had. In its project, run `elastos capsule renew`, then build the app and install it again
+says WASI Preview 1 is not a supported product capsule ABI; use elastos.component/v1 or elastos.runtime-projection/v1
+says WASI Preview 1 execution metadata is not supported for product capsules
+says content capsules may only declare content projection metadata
+says wit_interfaces is only allowed on component capsules
+says component capsules must use type=wasm
+says component capsules must declare runtime_abi="elastos.component/v1"
+says component capsules must declare execution="component"
+says component capsules must name their interfaces in wit_interfaces
+says component capsules must declare wit_world_sha256="…" for …
+says manifest declares duplicate projection …
+says content capsules must use type=data
+says data execution metadata requires type=data
+why An app is `"type": "wasm"`, `"runtime_abi": "elastos.component/v1"` and `"execution": "component"`. Programs for the system interface WASI are not apps.
+do Take these fields as `elastos capsule init` writes them. Only documents use `"type": "data"`.
+
+= The interfaces are named wrongly
+says modular component capsules cannot declare wit_world_sha256
+says modular component capsules cannot declare bus_contract="…"
+says modular component capsules must pin "elastos:core@0.1"
+says wit_interfaces names unknown interface "…"
+says wit_interfaces names invalid interface "…"
+says wit_interfaces digest for "…"
+says wit_interfaces digest for "…" does not match the pinned package. In the app's project, run `elastos capsule renew`, then build it again
+says … must be a 64-character SHA-256 hex digest
+says … must use lowercase SHA-256 hex
+why An app names each interface package that it uses, by its version and the SHA-256 of its file. Another version or another digest is another interface.
+do Run `elastos capsule renew`. It writes the names and digests that your `elastos` knows. An app names packages or the whole file, never both.
+
+= The app was made with the interfaces of a test version
+says this app was made for a test version of ElastOS 3.0, and its interfaces have changed since. In its project run `elastos capsule renew`, then build it again. What a person keeps in it stays
+says "…" does not fit "…": …
+why A right and a person became handles before 3.0 was released, under the same names. An app speaks one of the two forms, never both.
+do Run `elastos capsule renew` and build again. Home's library hides most of the change; an app without it asks with `handles.request` and lends the grant to each call.
+
+= A permission is written wrongly
+says ask_invalid: the ask for "…" lists no action
+says ask_invalid: the ask for "…" repeats the action "…"
+says ask_invalid: "…" is asked for twice
+says ask_invalid: "…" is not a Runtime action
+says Invalid action: …. Expected: read, write, execute, delete, message, admin, buy
+why Each entry of `asks` names one place and what the app wants to do there, once.
+do Join the actions of one place in one entry. The actions are `read`, `write`, `delete`, `message`, `execute`, `buy` and `admin`. See [Asking for permissions](permissions.md).
+
+= Permissions in two places
+says asks_conflict: a manifest with asks may not also declare capabilities or storage permissions
+why `asks` is the whole of what an app may ask for. The older fields `capabilities` and `permissions.storage` would be a second list.
+do Move everything into `asks` and remove the other two.
+
+= The name of a place is not the one spelling
+says ask … requires elastos://
+says ask … names a resource reserved for Runtime
+says ask … must use a canonical resource name
+says Invalid rooted localhost path: …
+says localhost provider request missing path
+says Invalid rooted localhost URI: …
+says elastos URI missing provider
+says resource URI must use elastos:// or localhost://
+says localhost paths cannot contain ..
+says a resource uri names one root
+says a resource uri stays under its root
+says a resource name must be spelled exactly, like localhost://did/get_did
+says a name for a blockchain, published content or other people uses elastos://, not localhost://
+says Unsupported resource scheme. Allowed: elastos://, localhost://
+says a right that is only about the person is asked by its exact name and action
+says an app can ask for the folder of one person only, not for several at once
+why Every place has one name, so nobody can ask for the same place in two ways. Places that belong to Home itself cannot be asked for.
+do Write `localhost://Users/self/Documents/*` or a service such as `elastos://messaging/inbox/send`, in the spelling of the page about [permissions](permissions.md).
+
+= Something that only a service may do
+says … capsules cannot request guest_network; use a provider capsule for raw network backends
+says … capsules cannot request host-process execution; use a provider capsule for host services
+says … capsules cannot provide protocol namespaces
+says … capsules cannot require external host dependencies; put protocol/tool adapters behind provider capsules
+says … capsules cannot choose provider implementations; the runtime/provider layer owns local vs network routing
+says … capsules cannot expose microVM HTTP ports; use a host adapter or a provider capsule
+says host-process execution requires a provider capsule with an explicit provides namespace
+says guest_network requires a provider capsule with an explicit provides namespace
+says only provider capsules can provide protocol namespaces
+says authority metadata is only valid on provider capsules
+says unsupported URI scheme in capability "…"; allowed: elastos://, localhost://
+says … capsules cannot request system-only backend capability "…"; use the product/provider contract instead
+says … capsules cannot request runtime system-service storage "…"
+says unsupported URI scheme in storage permission "…"; allowed: elastos://, localhost://
+says … capsules cannot request system-only backend storage "…"; use the product/provider contract instead
+why An app has no connections, no programs of the computer and no files of its own. It asks Home, and a service does the work.
+do Remove the field. Name what the app needs in `asks`.
+
+= A viewer without documents
+says viewer is only valid on content capsules
+says requirement name must not be empty
+why Only documents name the app that shows them, and each thing that is needed has a name.
+do Remove `viewer` from an app, and give each entry of `requires` its name.
+
+= `capsule.json` says one thing twice
+says duplicate key `…`
+says requirement_duplicate
+why Two entries with the same name can say different things, and every program that reads the file has to read the same.
+do Keep one of the two: each name stands once in an object, and each needed app and each ID once in `requires`.
+
+= The ID of a needed app has the wrong form
+says pin_form_invalid
+why Only a needed app has a `cid`, and that is the whole ID of the signed app.
+do Copy the whole ID into the `cid` of that entry, or take the field away when the entry names no app.
+
+= The declared methods are incomplete
+says interface … version must not be empty
+says interface … must declare at least one method
+says interface … declares duplicate method id …
+says interface … method … resource … uses an unsupported URI scheme; allowed: elastos://, localhost://
+says manifest declares duplicate interface id …
+says … schema must be a JSON object or boolean
+why `interfaces` describes methods for other apps. A half description would mislead them.
+do Give each interface a version and at least one method with its own id, or leave `interfaces` out. An app does not need it.
+
+= The app's paid item is written wrongly
+says access_policy_not_allowed_for_role: only a bounded Bus component may declare access, not a … … capsule
+says access_policy_invalid_chain: … is not 1 to 64 of a-z, 0-9 and -
+says access_policy_invalid_contract: … is not 0x and 40 lowercase hex digits
+says access_policy_invalid_item_id: … is not a uint256 in decimal without leading zeros
+why Home asks the chain about exactly one item, so each of the three fields has one spelling.
+do Write `access` as the page about [paid apps](paid.md) shows it.
+
+= The maker of a part is named wrongly
+says part_makers_not_allowed: only an app that brings parts names their makers
+says part_makers_too_many: an app has at most 32 parts
+says part_makers_invalid_part: … is not the name of a part
+says part_makers_invalid_maker: … is not a maker's did:key
+why `part_makers` says for each part that somebody else made whose it is, so that Home can check that person's signature.
+do Write the part's name and its maker's ID, for example `"part_makers": {"reader": "did:key:z6Mk…"}`. Leave it out when all parts are yours.
+
+= The declaration of an agent
+says an agent declaration requires role "app"
+why Only an app can declare an agent.
+do Use `"role": "app"`, or remove `agent`.
+
+= The description of a model
+says model_content requires passive content/data without execution authority
+says unsupported model_content format, engine, interface or resource requirement
+says model_content display facts exceed their bounds
+says model_content entrypoint must name its GGUF file
+says model_content first profile requires Apache-2.0 license facts
+says model_content provenance requires an owner/repository identifier
+says model_content provenance requires an exact lowercase Git revision
+says model_content path must be a bounded canonical relative path
+why A model for Home's own AI is data with a fixed set of facts: format, license, source and size.
+do Take the manifest of a model that Home ships as your pattern.
+
+= The manifest of a service
+says confinement requires provider authority
+says provider rights declared in two places
+says confinement requires explicit provider rights
+says provider capsules must declare a provides namespace
+says provider capsules must declare authority metadata
+says unsupported URI scheme in provides "…"; allowed: elastos://, localhost://
+says provider authority reason must not be empty
+says provider authority must declare at least one capability schema
+says provider authority must declare expected audit events
+says provider authority audit event must not be empty
+says provider authority right "…" is not an approved right id
+says provider authority right "…" is declared more than once
+says provider authority right "…" must declare its rules
+says provider authority right "…" must not declare an empty rule
+says provider authority right "…" declares the same rule more than once
+says unsupported URI scheme in provider authority resource "…"; allowed: elastos://, localhost://
+says provider authority capability must declare actions
+says provider authority capability must declare operations
+says unsupported provider authority action "…"
+says provider authority operation must not be empty
+says native providers require role=provider, type=native-provider, execution=native-provider and runtime_abi=elastos.provider-stdio/v1 or elastos.carrier-library/v1
+says Carrier libraries require provides=elastos://carrier or elastos://carrier/*
+says native providers cannot declare microVM, component or projection execution metadata
+says native-host metadata describes only the existing trusted shell helper: role=shell, name=shell, entrypoint=shell, type/execution/runtime_abi=native-host
+says microVM execution metadata requires type=microvm
+says elastos://carrier requires runtime_abi elastos.carrier-library/v1, not elastos.provider-stdio/v1
+says provider shape is not native-provider
+says provider scheme missing
+says provides … must name one service, with an optional /*
+says provides … names a Home folder
+says provides … requires elastos://
+says provides … names a system-only service
+says Invalid …: …
+why A service works for other apps with rights that an app never has, so it names all of them, each with its reason.
+do If you write an app, use `"role": "app"` and remove `authority` and `provides`. If you write a service, fill in what the message names.
+
+= The manifest of a web page
+says web projection capsules must use type=wasm (legacy) or web-projection
+says web projection capsules require an app, viewer or shell role
+says web projection capsules must declare execution=web-projection
+says web projection capsules cannot declare microVM or component metadata
+says web projection capsules must declare runtime_abi="elastos.runtime-projection/v1"
+says web projection capsules must declare bus_contract="…"
+says web projection capsules must declare a web projection
+why Home's older pages use this form. New apps draw their screen with the interface instead.
+do Start with `elastos capsule init`.
+
+== The build
+about These come from `elastos capsule build`. Nothing of an earlier build is lost when one of them appears.
+
+= The app is already built
+says bundle directory … already exists; add --replace to build this app again
+says … is not what a build of this app made there, so --replace leaves it as it is
+why A build never writes over an earlier one by itself, and `--replace` replaces only what a build made there.
+do Run `elastos capsule build --replace`. If the message says that the folder is not what a build made, move that folder away first.
+
+= The list of files beside the build is not one
+says … is not a list that a build wrote; the build needs that name
+says too many kept folders beside …
+says cannot put the new build at …: ….
+says The … one is at ….
+why The build keeps `dist/bundle.built.json` to know its own files, and keeps folders that somebody changed.
+do Move the file or the `dist/bundle.kept-…` folders that the message names to another place, then build again.
+
+= The app uses an interface that its manifest does not name
+says is not pinned
+says …. If the app needs it, add this line to wit_interfaces in capsule.json: "…": "…"
+says component import … is not pinned
+says unsupported component bus contract …
+says the manifest must name each interface in wit_interfaces, as `elastos capsule init` does
+why Home gives an app exactly the interfaces that its signed manifest names.
+do Add the line that the message prints to `wit_interfaces` in `capsule.json`, then build again.
+
+= An interface file in the project was changed
+says Cannot read … for … (…)
+says … does not match …. If you did not edit it, run elastos capsule renew
+why The app is compiled against the files in `wit/`. If one differs from the interface that the manifest names, Home would refuse the app.
+do Run `elastos capsule renew`. If you changed the file yourself, put it back first.
+
+= The program does not compile
+says cargo … failed: …
+says the part …
+why The Rust compiler found a mistake. Its own words stand above this line.
+do Fix the first mistake that the compiler names. `cargo test` in the project shows the same mistakes faster.
+
+= Rust is missing or cannot be asked
+says rustc --print sysroot failed to start: …
+says rustc --print sysroot failed: …
+says rustc sysroot is not utf-8
+says rustc sysroot cannot be remapped
+says runtime source root cannot be remapped
+why The build uses the Rust of this computer.
+do Install Rust from [rustup.rs](https://rustup.rs) and run `rustup target add wasm32-unknown-unknown`. `elastos capsule init` names what is missing.
+
+= The crate is not one app
+says component Cargo package not found in metadata
+says component crate must expose exactly one cdylib target
+says missing built core module …
+says manifest runtime_abi must be elastos.component/v1
+says manifest execution must be component
+says missing cdylib target
+says component crate must expose a cdylib target
+says missing cdylib name
+says invalid cdylib name
+why The build makes one program from one crate of the kind `cdylib`.
+do Keep `[lib]` with `crate-type = ["cdylib"]` in `Cargo.toml` and the fields of `capsule.json` as `elastos capsule init` wrote them.
+
+= The program does not have the shape of an app
+says expected a component
+says component must export …
+says the built component does not decode: …
+why Home starts an app through its function `lifecycle.run` and gives it the interfaces of Home, and no others.
+do Use `export_app!(MyApp);` from the app library. If you write the bindings yourself, export `lifecycle` as the page about [the core interface](interface-core.md) shows.
+
+= A file in the project is a link, or lies outside
+says capsule directory is a symlink
+says this platform cannot open bundle files without following links
+says bundle path … contains a symlink
+says invalid bundle path …
+says entrypoint … must stay within the capsule directory
+says entrypoint … is a symlink; refusing to write outside the capsule directory
+says … … has a symlink or non-directory parent …
+says cannot create parent … for … …
+says cannot open icon …
+says icon size changed during build
+why The build reads and writes ordinary files inside the project. A link could lead to another place.
+do Put the file itself into the project.
+
+= The folder for the result is not possible
+says expected a bundle directory name
+says invalid bundle directory …
+says missing bundle parent
+says choose a bundle directory outside the capsule or use dist/bundle
+says the build directory must stay outside the capsule
+says JSON output requires a UTF-8 bundle path
+says the bundle has no name
+why The result is a new folder of its own, outside the source or at `dist/bundle`.
+do Leave `--out` away, or name a new folder outside the project.
+
+= The app is too large
+says This app is too large. Its files have … together, … more than the byte budget of an app, … MiB (…). The largest: …. Make them smaller and build again. Nothing was written.
+why The finished app exceeds the [build limit](limits.md#the-app-as-a-file) of 2 MiB. The builder counts the program, `capsule.json`, all parts and all icons together.
+do Start with the largest files in the message. Reduce the total by at least the number of extra bytes shown, then build again.
+
+= The builder cannot read the size limit
+says elastos/perf-budgets.json does not say how large an app may be
+why The builder needs a whole number for `standard_app_package_mib` in its copy of `elastos/perf-budgets.json`.
+do Use a builder from a complete release. If you build ElastOS from source, restore the budget file and rebuild ElastOS.
+
+= The files in `modules/` are too large to read
+says bundle exceeds byte budget
+why The files in `modules/` exceed the 64 MiB limit for reading them. The finished app has a separate [build limit](limits.md#the-app-as-a-file).
+do Remove unused parts and reduce the size of the remaining parts. Then build again.
+
+= A file changed while the build ran
+says capsule.json changed during staging
+says parts/ changed during staging
+says modules/….wasm changed during build
+why The result would be a mixture of two versions.
+do Save your files, then build again.
+
+= The build could put your home folder into the app
+says HOME is not UTF-8; refusing to build a capsule that could embed a home path
+says HOME is unset; refusing to build a capsule that could embed a home path
+says module … contains an unremapped host path
+says emitted component contains an unremapped host path
+says cannot remap a non-UTF-8 build path
+says remap path for … cannot be encoded
+why The path of your home folder says who you are, so the build takes such paths out of the program. Here it could not.
+do Run the build in an ordinary terminal, from a folder whose name has only plain letters. If one of your parts holds such a path, build it in the project's `parts/` folder.
+
+= The signature inside a part is not the right one
+says the part … has a signature already, and it is not yours for this name; take the part without it
+says the part … does not carry the signature of the maker that part_makers in capsule.json names
+says The app's part "…" is missing.
+says the part …: …
+why A part carries the signature of whoever made it, over its name and its content. Home refuses another one at the install. The build also stops when `part_makers` names a part that is not there.
+do For your own part, keep its source in `parts/` and let the build sign it. For the part of somebody else, take the file that they signed, under the name that they signed, and name them in `part_makers`.
+
+= The key was given on the command line
+says pass the signing key in a file with --sign-key-file
+why Whatever stands on a command line can be read by other programs of this computer.
+do Leave it away: the build finds your publisher key itself. For another key use `--sign-key-file <path>`.
+
+= A part of the app cannot be used
+says the part … is in parts/ and in modules/; keep one of them
+says module file name must be UTF-8
+says invalid module file name: …
+says modules must be a directory without links
+says too many module dependencies
+says modules/….wasm must be a regular file
+says duplicate module: …
+says modules/….wasm must have 1 to … bytes
+says the files in modules pass … bytes together
+says parts must be a directory without links
+says parts/… must be a folder with a crate
+says parts/… needs its own …
+why A part is one crate in `parts/<name>/`, or one ready file `modules/<name>.wasm`. One part has at most 2 MiB, all parts together 8 MiB, and there are at most 32.
+do Give the part one place, a plain name and its own `Cargo.toml` and `Cargo.lock`. See [Parts of an app](interface-modules.md).
+
+= An app with parts needs your key at the build
+says this app has parts, so its build needs your key; or pass --sign-key-file
+why The signature inside the app names each part and its digest, so the build has to make it.
+do Run `elastos capsule build` in an account where you may keep your publisher key, or pass `--sign-key-file <path>`.
+
+== The sealed build
+about These come from `elastos capsule build --hermetic`, which builds in a container so that two computers give the same app.
+
+= No container program is here, or it does not run
+says hermetic builds require docker or podman on Linux or macOS
+says building with …… requires docker or podman on Linux or macOS
+says hermetic builds require docker or podman on PATH
+says . The builder is an amd64 image, so this computer must be able to run amd64 programs: Rosetta in a virtual machine on a Mac, or QEMU
+why The build runs in Docker or Podman, in an image for Intel and AMD processors.
+do Install and start one of the two. On a Mac with an Apple chip switch on Rosetta in its virtual machine; on another ARM computer a handler for such programs is needed.
+
+= The image is missing or is another one
+says cannot inspect the local builder image digest for …. Start … if it is not running. If the image is missing, fetch it: … pull --platform=linux/amd64 …
+says cannot verify builder image digest
+says local builder image digest does not match …
+says expected a builder image REF@sha256:<64 hex digits>
+says builder-pin.json has no builder image digest. Supply --builder-image REF@sha256:<64 hex digits>
+why The image is named by its digest, so everybody builds with the same one.
+do Run the fetch command that the message prints, then build again. An image of your own is written as `NAME@sha256:<64 digits>`.
+
+= The Rust library for apps is missing or changed
+says Run rustup toolchain install … --target …
+says no Rust … install found. …
+says Rust … has no … library. …
+says cannot copy the … library
+says the … library of Rust … does not match builder-pin.json. Reinstall that toolchain
+says and the Rust … library …
+why The image has no library for the apps' processor, so it takes yours, and only if each file is the known one.
+do Run the `rustup toolchain install` command that the message prints.
+
+= A package is not here
+says missing ….crate in the Cargo cache
+says ….crate checksum does not match Cargo.lock
+says . Run cargo fetch --locked or pass --vendor <dir>
+says git dependency … requires --vendor <dir>
+says dependency … is outside /workspace. Pass --vendor <dir>
+says cannot read Cargo.lock for offline vendor
+says missing source for … in Cargo.lock
+says unsupported source for …. Pass --vendor <dir>
+says invalid Cargo.lock package …
+says missing or invalid Cargo.lock checksum for …
+says hermetic builds require a regular Cargo.lock file
+says hermetic builds require --vendor <DIR> or a vendor directory in the capsule
+says cannot find --vendor directory
+says vendor directory contains the build directory
+says cannot stage --vendor directory
+why The container cannot fetch anything, so every package has to be here before, with the digest in `Cargo.lock`.
+do Run `cargo fetch --locked` in the project, or put the packages into `vendor/` and pass `--vendor <folder>`.
+
+= A package or the source is not as it should be
+says cannot open …
+says expected regular … within byte limit
+says … exceeds byte limit
+says too many vendor entries
+says unsupported tar entry
+says vendor byte limit exceeded
+says invalid crate path
+says invalid file path
+says truncated tar entry
+says trailing bytes after gzip stream
+says cannot extract ….crate
+says cannot list capsule directory
+says non-UTF-8 source name
+says source symlink at …
+says expected regular file or directory at …
+says too many source entries
+says source tree too deep
+says expected a regular entrypoint file
+says expected regular source file
+says source exceeds byte limit
+says source changed during staging
+says cannot open built core module
+says expected regular core module within size limit
+says core module changed during read
+says cannot resolve relative host path …
+says container mount path contains a colon
+why The build copies ordinary files of a limited size and number, without links, and compares them while it does.
+do Take links, very large files and build results out of the project. For a damaged package remove it from Cargo's cache and fetch it again. A project folder with a `:` in its name cannot be shown to a container.
+
+= The build in the container failed
+says hermetic cargo build failed (…)…
+says missing image digest
+says missing scratch directory name
+why The compiler's own words stand above this line.
+do Try `elastos capsule build` without `--hermetic` first. If that works, compare the Rust version in the message with yours.
+
+= An app in C has no sealed build
+says … is written in C, and the builder of --hermetic has no compiler for it. Build without --hermetic: c.lock keeps the app the same on every computer
+why The image for the sealed build holds the tools for Rust only.
+do Build without `--hermetic`. `c.lock` names the compiler, so another computer gets the same app.
+
+= Another build of this app is running
+says Could not lock this project. Check for another build and try again.
+says This file changed. Reload and try again.
+why Two builds of one app in C would write the same `c.lock`, so only one at a time puts its result in place.
+do Wait until the other `elastos capsule build` has ended, then run yours again.
+
+= This computer is not set up for apps in C
+says Apps in C are a first version and switched off. To switch them on: elastos config set … true
+says A program in C needs the compiler clang with its WebAssembly part, and this computer has none. On Ubuntu or Debian: sudo apt install clang. On a Mac: update Apple's command line tools, or run: brew install llvm
+says A program in C needs the linker of Rust …. To install it: rustup toolchain install …
+why A build in C uses clang and the linker that comes with Rust. Apps in Rust need neither the switch nor clang.
+do Run the command that the message names, then build again.
+
+= The program in C does not compile
+says the C compiler stopped: …
+says the C compiler could not write … for the linker: …
+says the linker stopped. The compiler may be too new for it (…): …
+why The build passes on what the C tools of this computer said.
+do Repair the line that the message names. When the linker stopped, build with an older clang.
+
+= The program in C calls something that is not there
+says the program has no main. Write int main(void) in a file that includes <elastos.h>, or <elastos_part.h> for a part
+says the program calls …, which is neither in src/ nor in its C library (…)
+says … includes …, which is not in the project
+why A program in C is made of its own `src/` and the library in `lib/elastos-c`, and of nothing else on your computer. So another computer makes the same one.
+do Copy the missing source into `src/`, or write the function yourself.
+
+= The C library is missing
+says the project has no C library. Copy lib/elastos-c from a project that `elastos capsule init --language c` made
+says … is missing
+why Each app in C carries its library, so that a newer `elastos` changes nothing in it.
+do Copy the whole folder `lib/elastos-c` from a new project.
+
+= The source in C cannot be read as it is
+says … has a file whose name a build cannot use
+says … holds more than a build reads
+why The build reads every file in `src/` and `lib/elastos-c`, and their names stand in a list of the compiler.
+do Take a backslash, a quotation mark or a line break out of the name. Move files that are no source out of these folders.
+
+= This computer makes another program of the same C source
+says … did not change, but this computer's compiler makes another program of it, so the app would get another content ID. before: … here: … Build it where it was built before. To take the program of this computer instead, delete … and build again
+says … is not a file that a build wrote
+why `c.lock` keeps which compiler made which program. Another program under the same source would be another app for everybody who has it.
+do Build where it was built before. If the program of this computer shall count from now on, delete `c.lock` and build again.
+
+== Signing
+about These come from `elastos capsule sign`, `elastos sign-bundle` and `elastos keys publisher`.
+
+= There is nothing to sign yet
+says There is no built app at '…'. Go to your app's folder and run `elastos capsule build` first.
+says the app's program … is missing; build the app again
+why Signing and the preview need the folder that a build made.
+do Go into your project and run `elastos capsule build` first.
+
+= The program changed after it was signed
+says … in the bundle does not verify for this publisher key: …
+says the module record cannot be made: …
+says the signed record inside the app does not verify for this publisher key: …
+says the app has its signed record inside; remove record.json and sign again
+why The folder holds a signed record of the program, by another key or for other bytes. Signing over it would hide the change.
+do Run `elastos capsule build --replace`, then `elastos capsule sign`.
+
+= The signature file cannot stand there
+says the signature file would sit inside the bundle and change its name
+says Home keeps its bundles and signatures in capsules/by-cid. Use --out to save the signature outside that folder, for example in Documents.
+says the bundle folder has no name, so pass --out
+says the bundle folder has no parent, so pass --out
+says the signature file has no name
+says the signature path has too many symlinks
+says the opened signature path cannot be resolved on this operating system
+why A file inside the app's folder would change the app that it signs, and Home's own store is not for your files.
+do Leave `--out` away. The signature then lies beside the folder, as `dist/bundle.sig.json`.
+
+= The publisher key is not usable
+says the publisher key stays out of the temporary data folder
+says publisher key custody is unsupported on this operating system
+says the publisher key lock is not a regular file
+says the publisher key lock could not be held
+says the publisher key file is not a regular file
+says the publisher key file is corrupt
+says the publisher key file is truncated
+says the publisher key stays in the ElastOS folder
+says On another computer the copy opens with the passphrase that your Home has today. Write it down with the copy.
+why The key is one ordinary file in your ElastOS folder that nobody else may change. A link, a cut-off file or another program that holds it stops the command.
+do Close other `elastos` commands and try again. If the file is damaged, put your private copy of the `publisher` folder back. Never make a new key for an app that people already have: they could not get its updates.
+
+= The saved public half of your key is damaged
+says the saved public key is not a regular file
+says the saved public key is damaged; sign the app again to replace it
+why The preview reads only the public half, so that no app runs beside your secret key.
+do Run `elastos capsule sign` again. It writes that file anew.
+
+== The preview
+about These come from `elastos capsule dev`. The preview uses the same checks as Home, so the refusals under [The checks at install and at every start](#the-checks-at-install-and-at-every-start) can appear here too.
+
+= The preview shows only an app that you built and signed
+says … The preview shows only an app that you built and signed. In your app's folder, run: elastos capsule build --replace elastos capsule sign elastos capsule dev
+why The line above it names the check that failed.
+do Run the three commands that the message prints: build, sign, dev.
+
+= The app ended before it showed a screen
+says The app ended before it showed a screen: …
+says no reason was given
+why The app returned, or it broke, before its first call of `present`.
+do Read the reason behind the colon. `cargo test` in your project shows most of these mistakes.
+
+= The preview cannot draw the larger screen yet
+says This preview draws apps with elastos:ui@0.2. This app has the larger screen, elastos:ui@0.3: test it with cargo test, or install it and open it in Home.
+why Home draws the larger screen, and the preview does not have that part yet.
+do Test with `cargo test`, or install the app and open it in Home.
+
+= The page of the preview is not the right one
+says Open the preview at its local address.
+says Reload the preview to get a valid token.
+says The preview is busy. Try again.
+says Wrong preview app.
+why The page belongs to one start of the preview. An older tab, another address or very many requests at once are refused.
+do Open the address that the command printed last, and reload the page.
+
+= The preview cannot start here
+says it is not available on this system
+says … is no longer this preview's folder, so it was not deleted
+says Start the preview outside the managed Home.
+says Cannot create a preview token: …
+says app_worker_unavailable: this app did not start in a process of its own: …
+says app_worker_unavailable: this Home has no program to run apps separately
+why The preview runs the app in a separate program, as Home does, and keeps its files in a temporary folder of its own.
+do Run `elastos setup` once, which brings that program. Run the preview on macOS or Linux, in your project and not in Home's own folder.
+
+= The preview needs what the app asks for
+says A signed app cannot have `…`. In capsule.json, name what your app may ask for in `asks`, for example:
+why The older way to name rights has no place in a signed app.
+do Move the rights into `asks`, then build, sign and start the preview again.
+
+= The app ended in the preview
+says The app ended.
+says The app ended: …
+says The app ended because of an error.
+why The program of the app returned, or it stopped at a fault. The preview says the reason when there is one.
+do Look at the last lines that the app wrote, repair it, and start the preview again.
+
+== What a screen may hold
+about The app library checks a screen before Home sees it, and Home checks it again. `Document` returns the refusal as an error, and `Bus::present` as `HostError::Invalid` or `HostError::Denied`. The page about [limits](limits.md) has all numbers.
+
+= The screen is too large
+says a document has at most … …
+says a text has at most … bytes
+says a document has at most … buttons
+says a document has 1 to … blocks
+says a document has at most … blocks
+says a document has at most … quote paragraphs
+says a document has at most … list items
+says a document has at most … spans
+says size cap …
+says the answer does not fit
+why One screen has at most 32 blocks, 64 pieces of text, 32 list entries, 8 controls and 16 KiB of text, and one text has at most 1,000 bytes.
+do Show less at once: pages with a button for the next one, tabs, or a shorter list. Cut a long text into several.
+
+= A text has a sign that a screen does not take
+says a text has a control character other than newline or tab
+says the bytes are not utf-8 text
+why A text is UTF-8 with new lines and tabs. Other control signs could hide or change what a person reads.
+do Leave them out: `text.chars().filter(|ch| !ch.is_control())`.
+
+= The name of an action is not possible or stands twice
+says an action has 1 to 64 bytes from [a-z0-9._-]
+says actions are unique within a frame
+says a control names an action
+why Home sends the name back when the person uses the control, so each one is different on a screen.
+do Use 1 to 64 signs from `a-z`, `0-9`, `.`, `_` and `-`, for example `remove-3`.
+
+= A control names a permission that is not there
+says a control names a grant
+says … is spent
+says the button grant has expired
+says the composer grant has expired
+says the choice grant has expired
+why A button, a field or a choice can depend on a permission. Without it the control would do nothing.
+do Use the `id` of the grant that Home gave this run, and draw the screen again after [the end of a permission](permissions.md).
+
+= Blocks stand inside each other in a way that a screen has not
+says depth cap …
+says a nested block stays in the nested set
+says a … belongs at the top level
+why A list may hold blocks, and those hold only text. Tabs, tables, cards, badges, questions, pictures and the file button stand at the top.
+do Move the block out of the list.
+
+= A heading, a table, a choice, a tab or a badge is not complete
+says a heading level is 1 to 6
+says a select has 1 to … options
+says a select option is a unique action id
+says a select names a declared option
+says a table has 1 to … columns
+says a table has at most … rows
+says a table row has one cell per column
+says tab count is outside the document item budget
+says a status badge names a label and a state
+says a select needs 1 to … unique option ids and a declared selection
+why A heading has a level from 1 to 6. A table has 1 to 8 columns, at most 32 rows and a cell for each column. A choice has 1 to 16 different options, one of them chosen. A badge has a label and a state.
+do Fill in what the message names.
+
+= A picture is refused
+says a document has at most one picture
+says a picture names a file the app has read
+says one top-level media surface is allowed
+says … media exceeds … bytes
+says … media measures too many pixels, or does not say how many
+says … media type is not allowed
+says … has no completed media read
+says … is not an image
+says … does not allow read
+why A screen shows one PNG, JPEG or WebP picture of at most 12 KiB and 2,048 by 2,048 points that does not move, from a file that the app has read.
+do Read the file first, ask `fits_as_picture(&bytes)`, and show the picture only then.
+
+= A press came for an earlier screen
+says the frame revision is stale
+says the frame does not declare this action
+says the composer is disabled
+says the choice is disabled
+says the button is disabled
+says the composer already submitted
+says the choice already changed
+says the button was already pressed
+says the file picker request was already answered
+says the action type does not match the file picker
+says this app cannot use the file picker
+says a toggle value must be a boolean
+says the select does not declare this option
+says the control is not declared
+says text exceeds 1000 UTF-8 bytes
+why Each screen takes each control once. After it the app shows a new screen, and a press on the old one counts for nothing.
+do In an app you need do nothing: the person's page loads the new screen. In a test of your own, read the screen again and send its `revision`.
+
+== Asking for permissions, and calls to Home
+about These reach the app as an error of its call: `HostError` in the app library, `bus-error` in the interface. A refusal is an answer. An app that goes on without the thing is better than one that ends.
+
+= The app did not say in its manifest that it may ask for this
+says capsule manifest does not declare authority to … …
+says capsule manifest does not declare authority for …
+says this capsule was started with no authority: it has no bridge
+why The person who installs the app reads in advance what it may ask for, so it cannot ask for more later.
+do Add the place and the action to `asks` in `capsule.json`, then build, sign and install a new version. An app without `asks` can ask for nothing.
+
+= The person said no
+says Denied by user
+why The person who is asked decides, and does not have to say why.
+do Show what the app can do without it, and offer the button again. Do not ask again by yourself.
+
+= The person has no public name to give
+says the Profile names this computer's identity
+says this app runs for nobody with a public identity
+why Somebody without a profile in this Home, and this computer itself, have none.
+do Go on without a name. `principal-did` stays empty.
+
+= The person did not answer in time
+says This question still waits for your answer in Inbox.
+says Request timed out
+says capability request expired
+says Home gave no answer in time
+why One call waits 30 seconds. Nobody said no: the question stays in Inbox until the person answers it or the app ends. The app can also get only the word `timeout`.
+do Say on your screen that the question waits in Inbox, and offer the button again. The next `request_grant` for the same thing takes the same question up, or gets the answer that came.
+
+= One question names several actions
+says component capability requests currently require exactly one action
+why A person decides about one thing at a time.
+do Ask once for each action: first `read`, then `write`.
+
+= The call names no permission, or one that is over
+says resource invoke requires a capability grant
+says the grant is …
+says the grant does not read that resource
+says the grant is closed
+says the grant is spent
+says the runtime did not count the grant
+says use_spent
+says the grant was revoked
+says the grant book is closed
+says … is not a grant this guest holds
+says … was revoked
+says … is not among the …
+says resource_invoke requires a capability token
+says invalid_token
+says Invalid capability token
+says capability_denied
+says Capability validation failed
+says the grant was not stored
+says this call has ended
+says this app has ended
+says this app may no longer read this
+says Home could not issue the grant
+says the person did not allow this app that
+says this right was taken back
+says the app does not hold this right, or it is over
+why Every call carries the permission for exactly its place and action. The permission ends when the person takes it back, when its time or its number of uses is over, and when the app stops.
+do Listen for `GrantRevoked`, and ask again when the person next wants the thing. Do not keep the `id` for a later start.
+
+= Nobody could sign the permission
+says not_signed
+says nobody could sign the permission
+says nobody could sign the permission; try again
+why The key that signs permissions is in a program of its own. It answers only while Home is open, and it had just ended or Home was locked. Nothing was used up.
+do Ask again when Home is open.
+
+= The document was already read
+says document_read_spent
+says this document was already read
+why The document that somebody opened with your app may be read once for each start.
+do Keep what you read for as long as the app runs, and do not ask a second time.
+= The app asks for a file that it was not given
+says this app was not given such a file
+why The name of a file in an answer of Home is good for the run that got the answer, and as long as the person leaves the app its right. It is good to `read`.
+do Ask Home for the file again, and then for the right by the name in the new answer.
+
+= The app names the proof of a pass and sells nothing
+says access_item_missing: wit_interfaces names elastos:access@0.1, and access names no item that the app sells
+why Only an app whose `capsule.json` names the item that it sells may ask who holds the pass.
+do Name the item in `access`, see the page about paid apps, or take `elastos:access@0.1` out of `wit_interfaces`.
+
+= The app keeps too many handles
+says this app has too many handles, and has to let go of some
+why Each right and each person that an app gets is a handle until the app lets go of it. One run has at most 65,536.
+do Let go of a handle when you no longer need it. In Rust, drop it.
+
+= The place cannot be reached by an app
+says Runtime owns this backend
+says Carrier-by-DID is not yet available
+says peer calls are not available
+says providers are not available in this slice
+says system backends are not app capabilities; use elastos://content
+says launch names are answered by this Runtime only
+says generic Wallet dispatch is limited to read-only localhost://wallet/meta/status; use the private Runtime Wallet Bus for authority-bound operations
+says Unsupported provider operation action mapping: …/…
+says Unsupported provider scheme: …
+says generic Wallet access is limited to read-only localhost://wallet/meta/status; use the private Runtime Wallet Bus for authority-bound operations
+says no content launch binds this name for this capsule
+says this service has its own interface; the app must pin it
+says the general call does not reach this; docs/BUS_V2.md lists what it does reach
+says no content launch binds this name
+says this is not available on this Home
+says This service is not on this Home.
+says this service needs a Home
+why Some services belong to Home alone, some have an interface of their own, and some calls to people are not there yet.
+do For messages use [the messages interface](interface-messaging.md). For files use the app's own folder or the file button. Other services appear on the page about [permissions](permissions.md).
+
+= A service of Home is asked for by its whole name
+says this right is for another service
+says this is not the name of a service
+says a service of Home is asked for by its exact name, to read or to write
+why The person reads which service it is and whether the app only looks or also changes something.
+do Ask for one service at a time, by its exact name and with `read` or `write`.
+
+= Only an app of Home itself can ask for this
+says this service belongs to one app of Home, and no other app can ask for it
+says only the app that comes with this Home can ask for this
+says only Home's own People app can ask for this
+says only Home's own Chat app can ask for this
+says only Home's own Wallet can show the wallet of a person
+says Only Archive can look into an archive you opened.
+says this is not a name of Home's own app
+says Invalid sharing URI
+says Invalid system URI
+why Some names belong to one app that comes with Home, and no yes of a person gives them to another app.
+do Use the services on the page about [permissions](permissions.md), or let the person open Home's own app.
+
+= The operation is unknown
+says Unsupported chain provider operation: …
+says Unsupported … operation: …
+says Unsupported … provider operation: …
+says Unsupported localhost provider operation: …
+says Unsupported content provider operation: …
+says Unsupported inspect provider operation: …
+says Unsupported exit provider operation: …
+says Unsupported browser-engine provider operation: …
+says Unsupported net provider operation: …
+says Unsupported wallet provider operation: …
+says Unsupported model provider operation: …
+says resource_invoke missing operation
+says resource_invoke missing uri
+says Unknown action: …
+why Each service has a fixed list of operations, and one operation belongs to one action.
+do Compare the word with the table on the page about [the core interface](interface-core.md). For the person's files they are `read` and `write`.
+
+= The values of the call are not as they should be
+says this call is not complete
+says write content is no base64: …
+says component invoke body must be JSON: …
+says provider invoke body must be JSON: …
+says invoke body must be a JSON object
+says document is not JSON
+says duplicate key …
+says a utf-16 surrogate is not a pair
+says resource_invoke body must be a JSON object
+says invoke body was not opened
+says invoke body was not finished
+says Invalid JSON from guest
+why `params` is one JSON object without repeated names, and a body that was begun has to be finished.
+do Build the text with a JSON library, or check it with `cargo test`.
+
+= The call is too large, or too many are open
+says invoke body is over the cap
+says provider invoke is over the bridge frame
+says the host read cap is already in use
+says the host transfer cap is already in use
+says resource frame exceeds maximum size
+says resource response exceeds maximum size
+says too many app calls
+says too many apps ask at the same time
+why One call carries at most 1 MiB, one read 16 MiB, and all open calls of an app share a fixed amount of memory.
+do Send large things in pieces, and wait for one call before you start the next.
+
+= The app asks too often
+says too many questions in one minute
+says this app answers too many services
+says too many calls in one minute
+says this app asks its services too much at once
+why Home counts what an app asks in a minute, and how many questions are open at the same time.
+do Wait a moment and ask again. Keep what you have and ask for what is new.
+
+= The question to the person is over
+says Capability request not found
+says Capability request is no longer pending
+says the app no longer waits for an answer
+says Cannot cancel another session's request
+says Capability request exceeds maximum field size
+says Revocation could not be saved
+why A question in Inbox counts once and only for the run of the app that asked. An answer that comes later, or for another run, changes nothing.
+do Ask again when the app needs the permission. If the message says that something could not be saved, look whether the disk is full, and press again.
+
+= The person signed out before they answered
+says This question was for another session.
+why Home puts a question to one sign-in of a person. It ends with that sign-in, and an answer from anywhere else does not count.
+do Ask again when the person is back and uses that part of your app.
+
+= Nobody knows what the wallet did
+says Home does not know what your wallet did.
+why The person signed out after their yes, while their wallet was at work. It may have signed or sent.
+do Do not send it a second time. Look first whether the payment or the signature is there, and say so to the person.
+
+= Home could not finish the call
+says this is not available on this system
+says provider invoke was not encoded
+says unexpected component bridge response: …
+says Provider operation failed
+says Guest file access failed.
+says component bridge is not configured
+says provider result is not JSON
+says failed to encode provider result: …
+says app call panicked
+says provider reply for …/… was not JSON (HTTP …)
+says the provider ended without a result
+why Something on this computer failed, not your values.
+do Try once more. For a write, read first whether the content is already there. If it stays, look into Home's log.
+
+= Home is locked
+says Unlock Home to use these files.
+says home_locked
+says Unlock Home first.
+why Private files stay closed until the owner types the passphrase.
+do Show the message, and let the person try again after unlocking Home.
+
+= A part that others can use is asked wrongly
+says this is not a name of the command set
+says this session runs no app
+why Only a running app can ask another one, by a name that both know.
+do Use the names of `docs/COMMAND_SET.md`, and call from the app itself.
+
+= The person took the answer back
+says the answer behind it was taken back
+why The person had allowed this for longer than one run, and ended it in This Home > Permissions.
+do Ask again when the person uses that part of your app, and go on without it when the answer is no.
+
+= The picture of the screen is cut off
+says the frame is not complete
+why Home got only the first part of what the app sent.
+do Send the whole screen again. With the app library this does not happen.
+
+== Files and saved data
+
+= A read names no size, or a wrong one
+says a read names a positive byte cap
+says read params …; expected {"offset": O, "length": L} or {"max_bytes": N}
+says are over 256 bytes
+says are not JSON
+says are not an object
+says read params …
+says invalid range fields
+says length is outside 1..=16 MiB
+says offset + length overflow
+says have other keys
+says have no whole max_bytes
+says ask for 0 bytes
+says ranged must be a boolean
+says if_revision must be a non-empty string
+says offset is not a u64
+says ranged read of a whole-object store is limited to 16 MiB until a chunked format exists
+why An app says how much it is ready to take, so a large file cannot fill its memory.
+do Send `{"max_bytes": 65536}`, or `{"offset": 0, "length": 65536}` for a piece. The largest is 16 MiB.
+
+= The file is larger than the app allowed
+says object is … bytes, over the cap of …
+says Home sent more than the … bytes asked for; none are used
+says object is over the read cap
+why The app gets a whole file or none of it, never a cut one.
+do Ask for more bytes, or read the file in pieces.
+
+= The file changed between two pieces
+says ranged read needs revision
+says the object changed during the read
+why Pieces of two versions would give a file that never was.
+do Send the `revision` of the first piece as `if_revision` with each next one, and begin again when it no longer fits.
+
+= The read broke off
+says the read was cut short
+says read ended after … of … bytes; the trailer is not ok
+says Home could not read the shared file
+says read result has no content
+says read content is not bytes
+why The last word of a read says whether all of it came. Here it did not, so the app gets nothing.
+do Read again. If the person took the file back, the app also hears `GrantRevoked`.
+
+= The file is not there
+says failed to read: the file is not there
+why No file has this name now. The word in front is `not_found`, so an app can tell it from a file that Home cannot open.
+do Begin with an empty document, or let the person choose another file.
+
+= A read got something to send
+says a read takes no body
+why `read` takes its values in `params` and no body.
+do Pass `None` as the body.
+
+= A write has no content
+says write request missing content
+says write content must be bytes or string: …
+why The content of a file is a text or a list of bytes, in the field `content`.
+do Send `{"content": "my text"}`.
+
+= The write names two rules at once
+says create_only must be a boolean
+says create_only and if_revision cannot both be set
+says create_only and if_revision need principal-root protection
+why `create_only` writes only a new file, and `if_revision` only over the version that you read.
+do Send one of the two, or none.
+
+= This is another app's folder
+says An app keeps its files in its own folder, localhost://Users/self/.AppData/<its name>/.
+says This folder is no longer open to apps. Files an older app saved there are still on this computer.
+says This folder belongs to another app
+says …: … is not this app's own folder
+why Each publisher's app has a folder of its own, and nobody else gets into it.
+do Write `localhost://Users/self/.AppData/<your app's name>/…`, with exactly the name from your `capsule.json`. To share a file, let the person save it in Documents.
+
+= The path belongs to another person or to nobody
+says localhost://Users roots must use Users/self or the active principal root
+says Capsules cannot access a localhost user area root
+says … requires a principal-scoped launch context
+says … is not this principal's root area
+says localhost://… roots must use …/self or the active principal root
+says root_not_offered
+says … is not offered
+says invalid principal-root object path
+says Managed Home principal paths require an operation supported by protected parent storage
+says principal-root storage requires a local runtime data directory
+says principal-root storage requires an in-runtime protected storage bridge
+why `self` is the person who opened the app. An app never works for somebody else, and never without a person.
+do Begin with `localhost://Users/self/`. Open the app from Home or in the preview.
+
+= The file that the person wanted to hand over
+says the file store is unavailable
+says unlock Home to choose a file
+says Home could not open this folder
+says sign in again to share a file
+says the selected file is not available
+says the app cannot read this file
+says this app does not ask for files like this one
+says this folder is not there
+says this Home has no Library
+why Home shows the person their files, and this one is gone, lies outside what the app named in `asks`, or Home is locked.
+do Name the folder in `asks` with `read`, and offer the button again.
+
+= A viewer goes beyond what its window was opened with
+says the file that a window was opened with is read only
+says a saved game is loaded and kept by its name under …
+says a viewer is opened by a person of this Home
+why A window with a file reads that file, and keeps saved games only under the name that Home gave it.
+do Read the file by the name that the start gives, and keep a saved game with `load` and `keep`.
+
+= A visitor's app wants saved files
+says Guests cannot save the Assistant workspace.
+says Guests cannot read the saved Assistant workspace.
+says Guests can use only local scratch files.
+why A visitor of a Home has no saved files there.
+do Tell the person that this needs an account of their own.
+
+= Too many files of a shared space at once
+says too many files in one minute
+says Home gave no answer in time. Look whether it changed before you try again.
+why Home limits how often one app opens files in a shared space, and a change can arrive although its answer is late.
+do Wait a minute. Before you write again, read the file and look whether your change is there.
+
+== Parts of an app
+
+= The app has no part of this name
+says the app has no part named …
+says dependency not declared in signed module record
+says missing dependency: …
+says extra dependency: …
+says duplicate supplied dependency
+says duplicate supplied dependency: …
+says is not one the app's signature names
+says module bundle is missing
+says a verified module bundle is required
+why Your app and Home both check the parts, and only those run that the app's signature names. When one is missing or one too many came along, none runs.
+do Give `run_part` the name of the folder in `parts/`, then build and sign again.
+
+= A part does not match its signature
+says dependency hash mismatch
+says dependency hash mismatch: …
+says module hash mismatch
+says dependency list mismatch
+says was changed after the app was signed
+says was signed by someone else
+says has a signature of its own that is damaged or does not fit it
+says has no signature this Home accepts
+says module bundle is in use
+says module bundle root mismatch
+why Somebody or something changed the file after the build. Your app refuses such a part itself, also when a Home hands it over.
+do Run `elastos capsule build --replace` and `elastos capsule sign`.
+
+= A part is not a program that Home runs
+says child compilation failed
+says expected a core module
+says child imports are forbidden
+says expected core exports
+says invalid memory, alloc or run export
+says more memory or tables than a part may have
+says WebAssembly that Home does not run
+says is not a file an app can load
+says module is not wasm
+why A part imports nothing and gives out `memory`, `alloc` and `run`. It has no files, no clock and no calls.
+do Start from the part that `elastos capsule init <name> --with-part` writes.
+
+= A part, its input or its answer is too large
+says dependency size must be 1 to 2097152 bytes
+says child input exceeds 1048576 bytes
+says child input exceeds 4294967295 bytes
+says child output exceeds 1048576 bytes
+says is empty or too large; one part may have 2 MiB and all parts 8 MiB
+says too many dependencies
+why One part has at most 2 MiB, an input and an answer at most 1 MiB.
+do Give the part its work in pieces.
+
+= A part broke, or used more than the app could lend
+says the part used up the computing time its app could lend
+says input outside child memory
+says child execution stopped
+says output outside child memory
+says child could not start
+says child fuel setup failed
+says the app has no memory left to run another part
+why A part runs on the computing time and memory of its app. It ended without an answer; the app goes on.
+do Give it less work in one call. A panic in the part ends it too: test it with `cargo test` in its own folder.
+
+= Home had no time for a part
+says compiler wait expired: …
+says compiler is closed: …
+says module worker stopped: …
+says engine setup failed
+why Compiling a part waits its turn. Home was busy or was stopping.
+do Try again after a moment.
+
+= The signed record is damaged
+says record too deep
+says noncanonical creator did
+says empty trusted creator set
+says blank trusted creator
+says noncanonical trusted creator
+says missing module record section
+says duplicate elastos.module.v1 custom section
+says module signed under another name
+why The record inside the app names its parts, its publisher and their digests in one exact form.
+do Build and sign again with the installed `elastos`. Do not write or change the record by hand.
+
+== Messages to people
+about These are the cases of `messaging-error`. The page about [the messages interface](interface-messaging.md) shows an app that answers them.
+
+= The app may not send or receive yet
+says missing message capability for …
+says this is no right for …, or it is over
+says this app names no right to write to people or to ask them, so it cannot ask for a person
+why Sending, receiving and telling that a message was shown are three permissions, and the person gives each one. Each call takes the right for itself.
+do Ask for `message` on `elastos://messaging/inbox/send`, on `elastos://messaging/inbox/next_event` to receive, and on `elastos://messaging/inbox/shown` to tell. Name them in `asks`. An app that asks the apps of a contact names `elastos://connections/ask/` with its service instead.
+
+= A person is chosen, and gives no right
+says an app asks for a person with people.choose, and gets no right
+says this app already asks for a person
+why Home shows the contacts, and the person chooses one. The app gets that person as a handle.
+do Call `choose` and wait for its answer before you ask again.
+
+= Nobody has the message on the screen
+says nobody looks at this app now
+why Home tells a sender that a message was shown only while the person has the app in front of them.
+do Call `shown` when the message is on the screen. After `opened`, and with the next thing that the person does in your app, try again.
+
+= The app may not read what it wants to attach
+says this app may not read an attachment
+why An app can attach only what it could read itself.
+do Ask for `read` on that place first.
+
+= The message is too large
+says message exceeds the frame size limit
+says message body exceeds 32 KiB
+says too many attachments (maximum 16)
+says attachment reference exceeds 512 bytes
+why A message has at most 32 KiB of text and 16 attachments, each named in at most 512 bytes.
+do Shorten the text, or attach a file that the other person can open.
+
+= Nobody knows yet whether the message arrived
+says messaging operation timed out
+why Home could not say in time whether it has the message. The answer holds the name of the message.
+do Show the message as not certain, and ask with `look-up` later. Do not send it again by yourself.
+
+= The message was refused
+says message request was refused
+says could not encode message request
+says this is not text
+says messaging service returned an invalid reply
+says unexpected reply from messaging service
+says Home's answer cannot be read
+why You can write only to your accepted contacts, and the other Home decides by the same rule.
+do Tell the person to add the contact in People first.
+
+= Messages are not to be had now
+says messaging service is unavailable
+says this app is stopping
+says the activation was stopped
+says this app already waits for a message
+says too many messages in one minute
+says this app has no Home that knows people
+says this app was not made for messages: write export_app!(MyApp, messages)
+why Home's messages are not running, the app is ending, or it already waits for a message.
+do Wait for one `next_event` at a time, and try again later.
+
+= A number cannot be asked now
+says too many numbers in one minute
+says the number could not be looked up now
+says Home did not say whom this number reaches
+why An app reached for a person by their number. Home limits how often one app looks numbers up, and the devices that know the number did not answer.
+do Wait a minute and ask again. A number that never answers is mistyped or was given back: let the person check it.
+
+= A visitor has no numbers to call
+says a visitor reaches nobody by a number
+why Whom a number reaches stands in the book of a person with an account of this Home. A visitor has none.
+do Tell the person that this needs an account of their own.
+
+= A message that came in is damaged
+says messaging reply omitted message id
+says received message is missing required identity fields
+says delivered event omitted message id
+says read event omitted message id
+says messaging reply carried an unknown inbox event
+why Home gave the app something that is no message.
+do Ask for the next one. If it stays, report it.
+
+== The checks at install and at every start
+about Home checks an app when somebody installs it and again at every start. The first word is a code that never changes, so you can look for it here.
+
+= The app is not signed
+says bundle_unsigned
+says …: no signature file beside the bundle
+why Home installs only what a publisher signed.
+do Run `elastos capsule sign`, and pass the file with `--signature dist/bundle.sig.json`.
+
+= Nobody on this Home approved the publisher
+says bundle_trust_set_empty
+says …: this Home trusts no signing key and no approved publisher
+says bundle_signature_not_accepted
+says …: the bundle's signature is not accepted
+says bundle_not_release_row
+says … is not a signed member of this Home's release
+says Capsule signature verification has no trusted keys configured
+says Capsule '…' is unsigned and not from the installed signed release: …
+says Capsule '…' is unsigned; only a source or development Home with dev_mode = true runs unsigned capsules
+says Capsule signature verification failed for the installed publisher
+why The signature is right, but this Home does not know the key behind it. In the preview it means that another key than yours signed the app.
+do Let the owner compare the key and approve it in Home, then run the command again. See [Publish an app](publish.md). In the preview, sign the app yourself.
+
+= The signature file is damaged
+says bundle_signature_unparsed
+says could not read the signature file: …
+says the signature file is over … bytes
+says schema is not …
+says signature is not 128 lower-case hex characters
+why The file is not what `elastos capsule sign` writes.
+do Sign again.
+
+= The app changed after it was signed
+says bundle_signature_names_another_cid
+says …: the signature file names …, the bundle is …
+says bundle_cid_mismatch
+says …: the store's slot for … holds files that are …
+says bundle_record_hash_mismatch
+says …: the module record names different entrypoint bytes
+says bundle_cid_mismatch: WASM folder changed after admission
+says bundle_cid_mismatch: folder manifest changed before admission
+says Capsule '…' changed while its folder was walked: its manifest is no longer a component manifest
+says Capsule manifest differs from the admitted bytes
+says Capsule signature verification failed
+why One byte more or less gives another app. The signature belongs to the one before.
+do Sign again after every build. If you got the app from somebody, get it again.
+
+= The signature inside the app is from another key
+says bundle_record_creator_mismatch
+says …: creator_did is not the bundle signer
+says bundle_record_missing
+says bundle_record_unparsed
+says …: a Carrier bundle has no record.json
+says a Carrier bundle was not walked, so its record cannot be checked
+why The record of the program and the signature of the whole app must be by the same publisher.
+do Remove `record.json` from the folder, or build again, then sign with your key.
+
+= A part of the app is refused
+says bundle_part_changed
+says bundle_part_missing
+says bundle_part_not_pinned
+says bundle_part_other_signer
+says bundle_part_bad_record
+says bundle_part_no_signature
+says bundle_part_unsigned
+says bundle_part_bad_file
+says bundle_part_too_large
+says …: the app's part "…" …
+why The message names the part and says what is wrong with it.
+do Look under [Parts of an app](#parts-of-an-app), then build and sign again.
+
+= The manifest has a field that an installed app may not have
+says bundle_manifest_field_refused
+says bundle_manifest_invalid
+says the bundle has no …
+why Home knows each field of an app and refuses the others by name, so nothing is overlooked.
+do Remove the field that the message names. The page about [capsule.json](manifest.md) lists the ones that are allowed.
+
+= The program is not an app that Home can start
+says bundle_not_a_component
+says entrypoint … is not a file of the bundle
+says role …, type …, runtime_abi …, execution …, bus_contract …
+says ComponentProvider only accepts elastos.component/v1 manifests
+says This Runtime cannot link …
+says Component does not match the v2 contract
+says failed to parse component entrypoint: …
+says component entrypoint must be a WebAssembly component
+says failed to parse component import section: …
+says component generated type import "…" must be a type import
+says component generated run import must be a function import
+says component import "…" is not allowed; allowed imports: …
+says component import "…" must be an interface instance import
+says failed to parse component core import section: …
+says component contains more than one … section
+says component must export elastos:core/lifecycle@0.1.0
+says component entrypoint is empty
+says component core module import "…::…" is forbidden
+says component core module import "…::…" is not allowed; use only the interfaces that the app names
+says App installation requires Bus v2
+says a resident bundle start needs the interfaces of the app in wit_interfaces, got bus_contract …
+says Apps that name their interfaces in wit_interfaces run as Home residents. Start this app with POST /api/capsules.
+says Component folders must use the staged Component start
+says WASM capsule must use runtime_abi="elastos.component/v1"
+says Capsule '…' entrypoint '…' is not a file of its bundle
+says Entrypoint must be a relative path within the capsule directory
+says Failed to read entrypoint …: …
+says failed to read component entrypoint …: …
+why The kind, the interfaces and the program in the folder have to fit together.
+do Build the folder with `elastos capsule build` and change nothing in it.
+
+= The program is too large
+says component file is larger than the … byte limit
+says component is larger than the … byte limit
+says component has more than … functions
+says component function body of … bytes is over the … byte limit
+says component function declares … locals, over the … limit
+says component has more than … canonical functions
+says failed to parse component function locals: …
+why One program has at most 8 MiB.
+do Keep `opt-level = "s"`, `lto = true` and `strip = true` in `Cargo.toml`, and put data into files or parts.
+
+= Home is just being stopped
+says this Home is ending
+why Somebody stopped Home while the app was starting, or while it asked for something. Home starts nothing new then.
+do Start Home again, and open the app once more.
+
+= The app does not start
+says bundle_start_failed
+says Failed to compile component capsule: …
+says Failed to instantiate component capsule
+says Failed to instantiate v2 component
+says Component compiler is unavailable
+says Timed out waiting for the component compiler
+says its program could not be compiled, or failed while it started
+says component run ended before the guest started
+says Component run ended without publishing an outcome
+says the app did not start: …
+says its start was lost
+says nobody waited for it to open
+says activation task ended before its outcome
+says the program was not admitted
+says No component compute provider is configured
+says No compute provider supports capsule type: …
+says missing component provider
+why Home compiled the app and opened it once, and that did not work.
+do Try `elastos capsule dev`: it shows the reason. If Home is busy, try again after a moment.
+
+= The app asks for too much
+says bundle_ask_too_wide
+says …: the ask for … covers a whole scheme
+says bundle_asks_for_another_apps_data
+why An app cannot ask for everything of a kind, nor for the folder of another app.
+do Name the places that you need, one entry for each.
+
+= The name of the app cannot be used
+says resident_name_reserved
+says an app's name may hold only letters, digits, dots, dashes and underscores, starts with a letter or digit, and is at most 64 characters long
+why Home opens an app by its name. Home's own apps keep theirs.
+do Choose another name in `capsule.json`: letters, digits, dots, hyphens and underscores.
+
+= The publisher withdrew the app
+says The publisher withdrew this version, so Home did not install it.
+says bundle_revoked
+says …: the publisher withdrew bundle …. …
+why The publisher signed a notice that says so, with the reason.
+do Look for a newer version of the app. As its publisher, publish one. See [Withdraw an app](withdraw.md).
+
+= Another version is installed
+says bundle_not_active_version
+says …: Home has another version of this app installed
+why Home opens only the version that is in its list.
+do Open the app from Home, or install this version first.
+
+= Another publisher has the same files here
+says bundle_installed_from_another_publisher
+says bundle_publisher_changed
+says These files are installed from another publisher. Remove that app first. Its saved data stays.
+says The files of this app now carry another publisher's signature. Get the app again from the publisher with the key …. Your saved data is still there.
+why One set of files has one signature on a Home, so nobody can take over somebody else's app.
+do Remove the installed app first; its saved data stays. Or get the app from the publisher whose key the message names.
+
+= This app needs others
+says bundle_requirement_name_invalid
+says bundle_requirement_unpinned
+says bundle_requirement_mismatch
+says bundle_closure_too_deep
+says bundle_closure_too_many
+says …: the bundle staged under the pin is called …
+says …: a pin sits below depth …
+says …: more than … bundles
+says … (requirement …)
+says explicit CIDs below the first dependency level are not supported yet
+says pinned requirements need signed bundle admission
+says Capsule '…' requires provider for scheme '…' which is not registered
+says This app needs …. Get … again from the publisher, then try again.
+why Each needed app is named by its ID, is on this Home already, and there are at most 16 of them, four levels deep.
+do Install the needed apps first, and name them in `requires` with their IDs.
+
+= The app is not on this Home
+says bundle_missing
+says …: this Home's store holds no bundle …
+says bundle_cid_form_invalid
+says …: … is not a bundle's CID
+says Capsule '…' is not installed: its folder walk CID … is not a by-CID bundle this Home accepted and no install recorded it
+why The command got an ID, and Home has no app with it.
+do Copy the whole ID, which begins with `baf`, and run `elastos stage-bundle` first.
+
+= The folder holds something that is no part of an app
+says bundle_walk_over_budget
+says bundle_walk_no_manifest
+says bundle_walk_manifest_unparsed
+says bundle_walk_manifest_invalid
+says bundle_walk_not_regular_file
+says bundle_walk_non_utf8_name
+says bundle_walk_duplicate_path
+says bundle_walk_bad_path_part
+says bundle_walk_file_and_directory
+says bundle_walk_file_over_chunk_limit
+says bundle_walk_file_over_leaf_limit
+says bundle_walk_directory_over_block_limit
+says bundle_walk_changed
+says bundle_walk_unreadable
+says bundle_walk_invalid_root_path
+says bundle_walk_pin_refused
+says bundle_walk_manifest_replaced
+says bundle_walk_not_a_cid
+says bundle_walk_name_mismatch
+says … has no parent folder
+says folder has no capsule.json
+says bundle_walk_no_manifest: capsule.json not found in …
+says Failed to parse capsule.json: …
+says capsule.json not found in …
+says Failed to read capsule.json: …
+says Folder … is not a bundle a folder start accepts: …
+why An app is a folder of ordinary files with readable names, without links, up to 64 MiB, with `capsule.json` in it.
+do Use the folder `dist/bundle` that the build made, and do not add files to it.
+
+= Home's store has a problem
+says bundle_slot_differs
+says bundle_store_io
+says …: the store's slot for … does not hold that bundle: …
+says could not look into the bundle store at …: not a directory
+says could not look into the bundle store at …: …
+says could not look at the slot for …: …
+says the stored signature changed while the app was checked
+says Signed capsule staging is unavailable on this platform
+why The files on this computer are not what Home stored.
+do Install the app again. If it stays, look at the disk and at Home's log.
+
+= Documents with a program in them
+says bundle_content_not_passive
+says bundle_content_requires_invalid
+says bundle_content_listing_too_long
+says …: content pins its one viewer; this pins …
+says …: the listing of the content's files is … bytes
+says bundle_viewer_core_invalid
+says bundle_member_kind_refused
+says … is a service from outside this Home's release. This Home takes services only from its release, so nothing was added
+why Documents are data. They name the one app that shows them, and nothing else.
+do Start with `elastos init <name> --type content`. A service from outside Home's release cannot be installed yet.
+
+= Visitors cannot open it
+says bundle_closed_to_visitors
+says Visitors cannot open installed apps on this Home.
+says a resident bundle start requires a verified human principal
+says this app was not opened from Home
+why The owner of this Home keeps installed apps for people with an account.
+do Open the app with your own account on this Home.
+
+= Home could not check the app now
+says Home could not check this app now. It was not installed. Try again.
+says Home is being updated. Install the app afterwards.
+says bundle_not_tried
+says bundle_home_is_updating
+says An update of Home has not finished yet. Trust this publisher when it has finished.
+why Home was busy with something else, or an update of Home itself was not at its end. Your app is not the reason.
+do Try again a little later.
+
+= The app is larger than Home takes
+says app_too_large
+why One app may take only so much memory when it starts.
+do Make the program smaller. Large data belongs into files that the app reads when it needs them.
+
+== The approval of a publisher
+about These come from `elastos stage-bundle` and from the question in Home.
+
+= Nobody has approved you yet
+says Nobody on this Home has approved this app's publisher (key …). Open Home, compare the key and approve it, then try again.
+why Home does not install an app of an unknown publisher. The command has asked for you: the question now waits in Home.
+do Open Home, compare the key with the one that `elastos keys publisher` prints, approve it, and run the same command again.
+
+= Home is not running, or is locked
+says Start Home first.
+says Home is locked. Open Home and type your passphrase, then run this command again.
+says Start Home first. This command needs a running Home.
+says Home is not running. Start Home, then request the terminal grant again.
+says Home did not answer. Request the terminal grant again.
+why Only the running, unlocked Home can ask its owner.
+do Start Home with `elastos home --browser`, type the passphrase, then run the command again.
+
+= Home could not take the question
+says Home could not take this publisher request.
+says Home URL is not valid: …
+says Home URL must not include a query or fragment
+says random source unavailable
+says invalid publisher requester secret
+says publisher request origin refused
+says invalid publisher app name
+says publisher request lock unavailable
+says publisher request capacity
+says publisher request unavailable
+why Home keeps a small number of open questions, each with a plain name and a key.
+do Answer the questions that wait in Home, then run the command again.
+
+= The approval was not saved
+says publisher registry lock unavailable
+says Home could not read or save publisher approvals. Check config.toml and its lock, then try again.
+says publisher request is not waiting
+says trusted_publishers must be an array
+says publisher DID missing
+says publisher fingerprint mismatch
+says publisher approval time missing
+why The list of approved publishers in `config.toml` cannot be read, or the question is no longer open.
+do Ask again. If you changed `config.toml` by hand, put it back.
+
+= The publisher is no longer approved, but its apps may still run
+says The publisher is no longer approved, but Home could not make sure that all its open apps have stopped. Restart Home.
+why Home ends the open apps of a publisher whose approval is taken back, and one did not answer.
+do Restart Home.
+
+== Installing, updating and removing
+about These come from `elastos capsule install` and `remove`, and from Marketplace.
+
+= The app is not on this Home yet
+says This app is not here yet. Run stage-bundle first.
+says this app is not installed
+says The files of this app were changed.
+why `install` takes an app that `elastos stage-bundle` has stored, with exactly the files of its ID.
+do Run `elastos stage-bundle dist/bundle --signature dist/bundle.sig.json`, then install the ID that it prints.
+
+= The owner did not approve
+says Home declined. …
+says Check the approval in Home.
+says This was not approved in Home. Nothing changed.
+says cli mint request was cancelled
+says cli mint request was refused
+says cli mint request expired
+says cli mint request timed out
+says a human Home owner is required
+says admin passkey required
+why Every install, update and removal needs the owner's passkey. The words behind it say more.
+do Run the command again and approve it in Home.
+
+= The app is already here, or newer
+says Cannot downgrade an installed app
+says This version already has an active bundle
+says You have a newer version of this app. It stays.
+says You have this version with other files. It stays. The publisher has to give the new files a higher version number.
+why Home never goes back to an older version by itself, and one version number means one set of files.
+do Give your new build a higher `version` in `capsule.json`.
+
+= The name is taken
+says An installed app has the same name, with other capital letters. Remove that one first.
+says One of Home's own apps has this name, or it starts with "home" or "wallet". Ask the publisher for this app under another name.
+says Home keeps this name for its own apps, like every name that starts with "home" or "wallet". No Home would install your app. Choose another name.
+says An app with this name from another publisher is already installed. Remove that one first. Its saved data stays.
+why Home opens apps by their name, and a person has to be able to tell two apps apart.
+do Remove the other app first; its saved data stays. As a publisher, choose a name that nobody else uses.
+
+= The app is not installed
+says This app is not installed.
+says This app is not installed
+says Two publishers have an app of this name. Choose one with --publisher.
+why There is no installed app with this name, or there are two.
+do Copy the name from Home. With two publishers add `--publisher <key>`.
+
+= Something changed while you were deciding
+says The publisher does not offer this version any more, so Home installed nothing. Inbox shows a newer one if there is one.
+says This news is no longer current. Your app was updated or removed, or its publisher has another version now.
+says The installed apps changed since this was asked
+says This app was installed again since you asked. Look at it and ask again.
+says Pending app update changed
+says This app has no pending update
+says This app update is no longer pending.
+why An approval counts for exactly what you saw.
+do Look at the app again and repeat the command.
+
+= The app needs a helper program
+says This app needs a helper program of its own. Home cannot install such apps yet.
+why Home installs services only from its own release for now.
+do As the publisher, do without the service. As the owner, choose another app.
+
+= The app needs another app of yours
+says This app needs …, and you do not offer that one. Publish … first. A helper program cannot come along, only another app.
+says This app needs too many other apps. At most … can come along.
+why What an app names under `requires` comes with it, so people have to be able to get it from you.
+do Publish the other app first, then this one.
+
+= A picture for Marketplace cannot be shown
+says The pictures in screenshots/ are too large. Together they may have 24 KiB.
+says screenshots/….png is no PNG picture of at most 2048 by 2048 pixels.
+why The pictures travel with every offer of the app, also to people who only look.
+do Make them smaller, or leave them out.
+
+= The app asks for something that Home does not allow
+says This app asks for the saved data of another app. Home does not allow that.
+says This app asks for more than one app may have. Home does not allow that.
+says The publisher withdrew this app. It was not installed.
+why These are the owner's words for a refusal of the checks above.
+do As the publisher, look up the refusal under [The checks at install and at every start](#the-checks-at-install-and-at-every-start).
+
+= Home cannot take more apps, or is busy
+says Too many installed apps
+says Too many apps are being removed
+says install_store_full
+says Home is busy with other files. Try again.
+says Installed app ledger too large
+says The other version of this app is still closing. Try again.
+says cli mint request capacity
+why Home keeps at most 128 apps from other people and does one change at a time.
+do Remove an app that nobody uses, or try again after a moment.
+
+= Home cannot read its list of apps
+says Unknown installed app ledger format
+says The installed app list has an invalid publisher key for a dependency.
+says Duplicate installed app
+says Invalid previous app version
+says Invalid pending app update
+says Expected a regular installed app ledger
+says Invalid installed app directory
+says The app has no publisher
+says Installed app lock failed
+says Installed app storage unsupported
+why The list on the disk is not what Home wrote.
+do Put the file back from your backup of Home. Do not edit it by hand.
+
+= Marketplace could not get the app
+says publisher_not_reached
+says publisher_busy
+says transfer_failed
+says not_published
+says offer_ended
+says catalog_download_failed
+says catalog_staging_failed
+says catalog_refresh_unavailable
+says Catalog refresh unsupported
+says published bundle stream deadline
+says published bundle request deadline
+says published bundle request was refused
+says published bundle header is not usable
+says published signature exceeds its cap
+says published bundle signature is missing
+says published bundle has no files
+says published bundle was truncated
+says published bundle has extra bytes
+says fetched bundle CID mismatch
+says published bundle header deadline
+says published bundle header is too large
+says published bundle header was truncated
+says published bundle idle deadline
+says published bundle paths conflict
+says published bundle parent is missing
+says No trusted source for this publisher
+why The publisher's Home hands the app out itself, so it has to be running and reachable. An offer also ends after a day, or when the publisher withdraws it.
+do Try again later. As the publisher, keep your Home running.
+
+= The offer and the app do not fit together
+says announcement_manifest_mismatch
+says publisher_mismatch
+says invalid_holder
+says invalid_announcement
+says announcement_too_large
+says stale_announcement
+says inventory_unavailable
+says app_cannot_open
+says installed_from_another_publisher
+why Home compares the app that arrived with every word of the signed offer.
+do As the owner, do not install it. As the publisher, publish the app again with the installed `elastos`.
+
+= Marketplace shows no more offers
+says discovery_full
+why It keeps 256 offers, at most 8 from one publisher.
+do As the publisher, withdraw apps that you no longer offer.
+
+= The app was removed while its update was loading
+says You removed this app while another window was loading it. It stays removed.
+says You removed this app while its update was loading. It stays removed.
+why The later wish counts.
+do Install the app again if you want it back. Its saved data is still there.
+
+== Publishing and withdrawing
+about These come from `elastos publish --bundle` and `elastos catalog`.
+
+= Home has to have started once
+says Start Home once before you publish an app
+why Your Home hands the app to other people, and it gets its own address at its first start.
+do Run `elastos home --browser` once, then publish again.
+
+= Another key than yours
+says Choose this Home's publisher key, …, or leave --key out.
+says This Home has no publisher key yet. `elastos capsule sign` makes it. If you published apps before, put your copy of the folder … back first.
+why An app is published with the publisher key of this Home.
+do Pass the file that `elastos keys publisher` prints.
+
+= The app is made for the old interface
+says app_requires_bus_v2
+why Other Homes install apps of the present interface only.
+do Move the app: [Moving from Bus v1](bus-v1.md).
+
+= An app and a service have one name
+says You offer an app and a service under one name. Give this one another name.
+why In your list the one would take the place of the other for everybody.
+do Give the new one another `name` in `capsule.json`, then build, sign and publish.
+
+= The version has the wrong form
+says Set version in capsule.json to a value like 1.0.0. Then run elastos capsule build --replace and publish again.
+why Marketplace needs a version number that Home can compare with the previous one.
+do Use three numbers separated by dots. Use a higher version for an update.
+
+= The version is not newer
+says Publish a newer app version: raise `version` in capsule.json and build again
+says Give a repaired version a higher number than the withdrawn one. A Home that has the withdrawn version updates only to a higher one.
+why People who have the app get only a higher version.
+do Raise `version` in `capsule.json`, then build, sign and publish.
+
+= You cannot publish a withdrawn version again
+says This app version was revoked
+why A withdrawal stays.
+do Publish a higher version.
+
+= Too many apps or withdrawals
+says Catalog exceeds … apps
+says Catalog exceeds … withdrawals
+says Signed catalog exceeds … bytes
+says published capsule store is full
+why One publisher's list holds 48 apps, 64 withdrawals and 64 KiB in all.
+do Shorten the reasons of your next withdrawals, and withdraw apps that you no longer keep up.
+
+= You do not offer this app
+says Nothing was withdrawn. You offer no app with this ID now. Publishing can give an app another ID than its build had. … To withdraw an app that is not listed, such as an earlier version, add --unlisted.
+why Publishing signs a copy of your app, and that gives it another ID than the build printed. Nothing was withdrawn.
+do Take the ID from the list in the message. For an earlier version add `--unlisted`.
+
+= The place of your published apps is not usable
+says published capsule store
+says published capsule store is not usable
+says published capsule store contains an invalid CID
+says published capsule writer unavailable
+says published capsule lock is not usable
+says published capsule store is busy
+says published path is a reparse point
+says … must be a regular file
+says … is too large
+says published folder is not usable
+says published folder is not a directory
+says published signature is not usable
+says published slot does not match its CID
+says published index replaced but directory sync failed
+why Home keeps a copy of each app that you offer, and one was changed or cannot be written.
+do Publish the app again. If it stays, look at the disk, and put the folder `marketplace-published` back from your backup of Home.
+
+= The folder cannot be published
+says No capsule.json found at …
+says Invalid manifest: …
+says Entrypoint … not found
+says Expected an app component
+says Bundle changed after signing
+says published_slot_mismatch
+says published bundle exceeds the staging budget
+says published bundle path is not allowed
+why Only the folder of a built app can be published, and it may not change meanwhile.
+do Publish `dist/bundle` after `elastos capsule build`.
+
+= Your list of published apps is missing or does not fit
+says Catalog state differs from publisher
+says Published catalog conflicts with state
+says Publisher catalog state is missing
+says Catalog sequence exhausted
+says Catalog lock failed
+says Expected a regular catalog file
+says Catalog files are unsupported on this platform
+says Publisher key changed
+why Other Homes accept only a list that goes on from the last one they read. It lies in your `publisher` folder beside your key.
+do Put your private copy of the whole `publisher` folder back, then publish again. See [Publish an app](publish.md).
+
+= Another publisher's list is not in order
+says Unknown catalog schema
+says Catalog signer differs from publisher
+says Invalid catalog sequence
+says Another publisher signed a withdrawal
+says Missing or duplicate app name
+says Invalid catalog archive
+says Unexpected catalog publisher
+says Too many publisher cursors
+says Catalog cursor lock failed
+says Catalog storage unsupported
+why Home takes a list only when its publisher signed it whole and it is newer than the last one.
+do Try `elastos catalog refresh` again later. If it stays, ask the publisher.
+
+= The notices of withdrawn apps cannot be read
+says expected one revocation signature
+says expected a regular file
+says invalid revocation directory
+says revocation store too large
+says Cannot verify the bundle revocation store
+says too many revocations
+says revocation lock failed
+says this publisher's share of the revocations is full
+says revocation storage unsupported
+why Home opens no app while it cannot tell which ones were withdrawn.
+do Restart Home. If it stays, put the files back from your backup.
+
+= The app needs a service that is not here
+says app_needs_service
+says service_not_here
+why An app can ask for a service of another maker. Home installs the app only when that service is here.
+do Let the person install the app in Marketplace, which shows the service and brings it too. On the command line the service comes first.
+
+= The files of a service break a rule
+says bundle_service_refused
+why A service answers other apps, so Home checks its names and its operations too. The words behind the code say which rule it is.
+do Change what the words name, then build and sign again.
+
+= You offer as many apps as other Homes show
+says Other Homes show 8 apps of one publisher, and you offer 8 already. A new version of an app that you offer can always be published. An app makes room when you have withdrawn every version of it that you offer. `elastos catalog revoke` withdraws one version and lists what you still offer. A withdrawn version also stops for the people who have it.
+why Marketplace shows a limited number of apps of each publisher.
+do Withdraw an app that nobody needs any more, or publish the new one in place of another.
+
+= The catalog of a publisher was not renewed
+says Home stopped before the refresh ended. Start Home, then run this command again.
+says The files of this publisher did not load from where Home saved them. Start Home, then run this command again. A running Home also finds a publisher who has a new address or a new computer.
+why The command asks the running Home, which loads the files from the publisher.
+do Start Home and run the command again.
+
+= A service says what it can do
+says Say in service.json, under "says", what each operation is for, what it takes and what it gives. Apps and agents read it. A new project from elastos service init shows how.
+why Nobody can use an operation that is only a name. Home shows your words to people and to programs, and holds the service to them.
+do Describe each operation under `says`. Look at the `service.json` of a new project from `elastos service init`.
+
+== Paid apps
+about The page about [paid apps](paid.md) shows when Home asks.
+
+= The paid app has no pass yet
+says This app has no pass yet, so nothing was built. In Home, open Marketplace, choose Paid apps, and put its pass up for sale. Then run elastos capsule pass in this folder. For an app without a price, take elastos:access@0.1 out of wit_interfaces in capsule.json
+why The program compares its own item with the one that Home answers for, so it needs the item before it is built.
+do Put the pass up for sale in Marketplace, run `elastos capsule pass`, then build.
+
+= The installation needs a pass holder
+says bundle_paid_app_not_installable
+says Home cannot install a paid app yet.
+why Home needs a person whose pass it can check. An automatic refresh has nobody to ask.
+do Open Marketplace in the Home that holds the pass and install the app there.
+
+= A new version of a paid app does not come by itself
+says A paid app has a new version. Whoever holds its pass can update it in Marketplace.
+why Installing it asks for the pass of one person, so nobody else's update can do it.
+do Tell people in the app that a new version is there.
+
+= The person does not hold the item
+says this person does not hold the paid item
+says access_not_held
+says access_denied
+says You need the pass for this app. Add the wallet that holds it to Home, then install the app.
+why Home asked the chain, and no wallet of this person has the item.
+do Let the person buy the item, or choose the wallet that holds it in Wallet.
+
+= There is no person, or no wallet to ask about
+says a paid app starts only for a signed-in person
+says no verified wallet on this Home can be checked for this paid item
+says access_sign_in
+says access_no_wallet
+why Home checks a wallet that it knows to be this person's.
+do Sign in, and add or connect a wallet in Wallet.
+
+= Home cannot check this item
+says this Home has no rights check configured, so a paid app does not start
+says this Home has no rights check for chain …
+says access_not_supported
+says This Home cannot check the pass for this app. The app was not installed.
+why This Home has no check for the chain that the app names.
+do Name a chain that Home knows, as the page about paid apps shows.
+
+= The check could not be made now
+says the rights check is unavailable: …
+says access_web
+says access_unchecked
+says the rights check is unavailable until the owner allows it:
+says Home may not ask for your pass yet. The app was not installed. An owner can allow it in System > Models > Web access.
+says Home could not check your pass right now. The app was not installed. Try again.
+says allow it in System > Models > Web access
+says it took too long
+says a check is still open
+says Home could not sign the proof
+says access_unavailable
+why The chain did not answer, or the owner has not allowed the web address that Home needs for it. No answer is not a yes.
+do Allow the address in System > Models > Web access, or try again.
+
+= The wallet has not said yes yet
+says the wallet with the pass has to say yes first
+says access_wallet_yes
+says Your wallet has to say yes once for this app. The app was not installed. Answer the request in Wallet, then install the app again.
+why The app names witnesses in its manifest, and they want to see that the wallet belongs to the person who opens the app.
+do Answer the request in Wallet, then open the app again. The yes lasts 30 days.
+
+= Only a contract wallet holds the pass
+says a wallet that is a contract cannot say yes to this app
+says access_contract_wallet
+says The pass for this app is in a contract wallet, and this app cannot take its yes. The app was not installed. It opens when an ordinary wallet holds the pass.
+why The witnesses check the signature of the wallet's own key, and a wallet that is a contract has none.
+do Open the app with the pass in an ordinary wallet. An app without witnesses also opens with a contract wallet.
+
+= The witnesses of the app did not answer
+says too few of the nodes that this app believes gave an answer
+says nobody else answered this question of the app
+why More than half of the witnesses in the manifest have to say yes. Fewer is not a no.
+do Try again later.
+
+= The witnesses in the manifest do not fit
+says access_policy_invalid_witnesses: … is not … to …
+says access_policy_invalid_witnesses: … is not an Ed25519 did:key
+says access_policy_invalid_witnesses: … is not https:// and a lowercase host
+says access_policy_invalid_witnesses: … or its address is named twice
+why Nobody may count twice, and more than half of three to seven nodes have to agree.
+do Name 3 to 7 witnesses, each with a key and an address of its own. The address has no path and no `/` at the end.
+
+= The proof that the app asks for is refused
+says not_found
+says this session has no paid launch
+says supply 16 to 64 challenge bytes with at least one nonzero byte
+says Home has no data folder
+says this session has ended
+why A proof answers a fresh question of a running paid app. The question has 16 to 64 bytes.
+do Take the bytes from `random.fill`, and ask again for each new check.
+
+= A numbered copy is missing
+says You have no copy of this app that you can open now. The app was not installed. Look under Your copies in Marketplace.
+says access_no_copy
+says this person has no copy that opens now
+why This app opens only for somebody who has a numbered copy that is not sold or lent.
+do Look under Your copies in Marketplace. Buy a copy, or ask for the one you lent.
+
+== When a running app ends
+about The person sees that the app closed. In the preview the command prints the words.
+
+= The app made room for another one
+says Home runs this app once. It was opened again, so it ended here.
+says nobody looked at it, and another app needed its place
+why A Home runs a limited number of apps at the same time. When one more is opened, an app that nobody has looked at for a while ends.
+do Keep what the person must not lose in the app's own folder. Opening the app again starts it anew.
+
+= The app ended by itself
+says the app ended:
+says Component capsule denied:
+says V2 lifecycle run failed: (ending: …)
+says V2 lifecycle run failed
+says Component lifecycle run failed
+says worker guest trapped
+why The app returned an error, or it broke. Behind it stands the app's own text or the name of the ending: `fuel-exhausted` and `execution-bound` mean too much computing in one go, `epoch-deadline` too long without a pause.
+do Handle the error in `on_event` and show it, instead of returning it. Divide long work, and wait for an event in between.
+
+= The app used more than an app may have
+says worker execution limit
+says random.fill request of … bytes exceeds the … byte limit
+says frame revisions exhausted
+why An app has 128 MiB of memory and a limited amount of computing time that fills up again while it waits.
+do Keep less in memory. Ask `random.fill` for at most 64 KiB at once.
+
+= Your open apps fill your share of Home
+says v2 person share is used up
+why Home reserves room for other people.
+do Close one of your apps and try again.
+
+= Home is busy opening apps
+says v2 places are busy
+why Home cannot make room for another app yet.
+do Wait for the other apps to open and try again.
+
+= Too many apps run at the same time
+says v2 resident cap …
+says v2 component is already running
+says component … is already running
+why One Home runs 16 apps at once, and lets the others rest. A person can keep about 40 small ones open.
+do Wait a moment. If it stays, close an app that you do not need: after 2 minutes it makes room.
+
+= The person signed out, or the app was closed
+says the person who opened it is no longer signed in
+says the sign-in that opened it was removed
+says the app was not found
+says the app is not running
+says the app has no frame
+says the frame belongs to another principal
+says the app has stopped
+says the guest event pipe is closed
+says the guest is not reading events
+says component was stopped before its run began
+says v2 guest was stopped before it was published
+says Compute error: stopped by request
+says guest … is still running
+says the app has ended
+says Guest session ended.
+says stopped by request
+says Revoked by user via API
+says Revoked by user
+why An app runs for the person who opened it, as long as that person is signed in.
+do Save what matters when it changes. Do not wait for `Closed`.
+
+= The app's own process did not go on
+says worker ended before GuestReady: …
+says late worker write
+says deadline has elapsed
+says an app runs from its compiled program
+says unconfirmed worker stop
+says worker pipe closed
+says output after Ended
+says invalid worker length
+says start caller left
+says app message cut off by Ended
+says missing worker status
+says incomplete worker event
+says unexpected worker EOF
+says abnormal worker exit
+says v2 guest start task ended without answering
+why Each app runs in a process of its own, and this one ended without a proper goodbye.
+do Open the app again. If it stays, run `elastos capsule dev` and report what it prints.
+
+== Models and agents
+about An app that works with an AI model of this Home, or that is an agent, can also meet these.
+
+= The call to a model is not complete
+says model provider request missing offer_id
+says model provider request missing run_id
+says model run_id must be a canonical run:sha256 identifier
+says model offer_id must be a trimmed non-empty string
+says model offer_id exceeds 256 bytes
+says model runs_create needs offer_id, operation, request_id and input
+says model offer must be listed before a run
+says invalid model input
+says invalid model run binding
+says request_id conflicts with an existing model hold
+why A run names an offer that the app has listed before, an operation, a name of its own for the request and the input.
+do Call `offers_list` first, and use a new `request_id` for each run.
+
+= The budget of the agent is used up
+says model_budget_exceeded: signed ceiling is …
+says model_budget_exceeded: agent account unavailable
+says model_budget_exceeded: run needs … tokens; … of … held
+says model_budget_exceeded: holds are full
+says The agent record cannot be charged for this run.
+says model budget worker failed
+says model budget admission worker failed
+says model budget admission refused: …
+says the model-token ceiling is the one admission recorded
+says a model run did not confirm its end and may still go on
+why An agent has a signed limit for the words it may use with a model.
+do Let the person who owns the agent give it more, or ask the model for less.
+
+= The agent was stopped, or is not the one it was
+says the agent was stopped before this step was sent
+says the agent was stopped
+says agent can no longer dispatch
+says the agent's identity is not the one this run was started with
+says agent plan submission requires an agent principal
+says agent plan submission requires an admitted agent principal
+says agent plan submission requires the Runtime data directory
+says agent '…' cannot start after it was turned off
+says agent launch grant expired
+says agent launch grant was already used
+says this agent is stopping
+says this agent is already running
+says Capsule '…' declares an agent but no trusted key signed it
+says an agent knows its own identity and cannot ask for the person's
+says an agent cannot ask for what is only about a person
+says an agent cannot ask for one of Home's services
+says a paid app does not start as an agent
+why A person can stop an agent at any time, and a stopped one does nothing more.
+do Start the agent again in System.
+
+= A step of the agent's plan was refused
+says the model or its settings changed since this plan was made
+says too many agents are waiting for a plan decision
+says agent plan has no settled result
+says agent plan result worker failed
+says plan dispatch abandoned
+says admission_missing
+says agent plan admission is unavailable
+says admission_mismatch
+says agent plan admission changed
+says agent plan step changed
+says invalid_step
+says agent plan step is invalid
+says agent plan resource invoke was refused
+says agent needs an admin capability grant for this resource
+says agent plan grant was not registered
+says one-use plan grant spent
+says plan effect did not succeed
+says agent plan authority lock is poisoned
+says grant not registered
+says plan_file_not_named
+says this plan cannot open that file
+says a dispatch cannot survive a restart
+why Each step runs once, with the permission that the person gave to exactly this step.
+do Read which step it was, make a new plan with the rest, and let the person decide again.
+
+= An agent's plan names files in a way that Home does not take
+says an agent plan names a file as Home names it
+says an agent plan with these files must be one that its card says in full
+says an agent plan with a file of the owner uses only the owner's and the agent's files
+says an agent plan names a file of the owner that it writes only once
+says an agent plan names a file of the owner that it writes only once, and names that differ only in upper and lower case count as one
+why A person reads on one card which files a plan reads and writes. So a plan names a file of the person as `localhost://Users/self/…` and a file of the agent as `localhost://UsersAI/self/…`, and each step only reads or writes that file.
+do Name each file in one of these two ways, and name a file of the person that the plan writes in one step only.
+
+= A file of the person that an agent's plan names was not opened
+says plan_file_link
+says plan_file_moved
+says plan_file_not_there
+says plan_file_folder
+says plan_file_unseen
+says plan_file_older
+says plan_file_replaced
+says plan_file_too_large
+why The result of the step holds this code. The name is a link or stands beside one, the file or its folder was moved, the file was missing, the name is a folder, Home could not look at the file when the plan was made, an earlier Home stored the plan, the file was replaced or changed since, or the file is longer than a plan takes.
+do Make a new plan that names one file of the person, and let the person decide again.
+
+= A file that Browser keeps among the person's own
+says Browser keeps this file, and no app reaches it
+why Browser has the person's sign-ins to websites in `BrowserProfiles/default`. They are not among the files that a person can give to an app.
+do Ask for another place in the person's files.
+
+= The place of an agent's own records
+says Runtime protects this agent's signing key
+says This folder holds an agent's signing key and cannot be deleted
+says only read and write are allowed under .AppData/Agents/
+says paths under .AppData/Agents/ must be spelled exactly, with lower-case segments of letters, digits, '.', '_' or '-' that do not end in '.'
+says Agent journals under .AppData/Agents/ require principal-root protection
+says append is read-then-write; Agent journals are written whole with a revision precondition
+says append does not take create_only or if_revision
+says Agent journal writes need create_only or if_revision
+why An agent's records are written whole and never over a version that somebody else wrote. Its key stays closed to every app.
+do Read the record, keep its `revision`, and write with `if_revision`; a new record with `create_only`.
+
+= The files that came with one start
+says a launch's output is named by a name under …
+says a digest names content, not the output
+says a launch name is … or …, or a name under one of them
+says a launch's content is read only
+says a digest names one file of a launch's content, under …, not its listing
+says a launch's output is one plain name directly under it
+says a launch's output may hold 64 KiB in all, names included, and 16 names
+says launch reads use max_bytes
+why An app that was started with files of its own reads them under one name and leaves its results under another, up to 64 KiB.
+do Use the two names as Home gave them, with one plain name behind the second.
+
+= The call belongs to Assistant or to a wallet
+says chain provider request missing network
+says Invalid chain network: …
+says object requests require a principal-scoped launch context
+says object_principal_mismatch
+says object request principal_id must match the principal this capsule was launched for
+says Invalid Assistant workspace URI
+says Open Assistant on the Home that stores your workspace.
+says model runs require the in-runtime Bus bridge, which binds them to a principal
+why These calls work for one signed-in person of this Home, with values that the service knows.
+do Open the app from Home as that person, and compare the values with the service's own page.
+
+= The model gave no answer
+says Home's models do not answer. Open Assistant and look there.
+says The app of this agent may not ask the model you chose. Open Assistant and choose another model.
+says Installed apps cannot use Library or the AI of this Home yet.
+says model_failed
+says model_no_answer
+says model_run_wait_timeout
+why An app asks the model that the person chose in Assistant. It may be switched off, still loading, or not allowed for this app.
+do Show the person that the model did not answer, and go on without it. In your own Home, open Assistant and look whether it answers there.
+
+== Faults of Home itself
+about These are not about your app.
+
+= Home could not set up the program
+says the app was not linked to its interfaces
+says Compute error: …
+says a person or an agent cannot have this computer's identity
+says launch context is already in use
+says launch selector unavailable
+says launch selector refused
+says launch selector queue full
+says deadline ticker: …
+says Failed to configure component engine: …
+says v2 deadline ticker: …
+says Failed to configure v2 component engine: …
+says Component load task join error: …
+says v2 guest runtime: …
+says v2 guest thread: …
+says v2 guest thread ended before it started
+says v2 guest thread ended
+says Component check task join error: …
+says Failed to link bus imports: …
+says Failed to set component fuel: …
+says v2 fuel slice
+says Failed to open v2 events
+says worker activation order is missing
+says worker already claimed
+says Component task join error: …
+says component file not found: …
+says Failed to read component capsule: …
+why Something in Home or on this computer failed before the app had its turn.
+do Restart Home. If it stays, report the words and the version that `elastos --version` prints.
+
+= The question from the terminal and the answer in Home do not fit
+says cli mint owner session mismatch
+says cli mint request is not waiting for approval
+says cli mint request is already decided
+says cli mint request is already waiting for approval
+says cli mint request asks for something that this page does not show
+says cli mint request is not approved
+says cli mint grant was already delivered
+says cli mint requester secret does not match
+says cli mint request mismatch
+says cli mint passkey origin mismatch
+says cli mint request origin is refused
+says cli mint passkey credential is unavailable
+says cli mint used a different registered passkey
+says Home did not answer the terminal. A grant may already have been delivered. Do not approve again.
+says unsupported cli mint request schema
+says unsupported cli mint begin schema
+says unsupported cli mint approve schema
+says unsupported cli mint claim schema
+says unsupported cli mint cancel schema
+says unsupported cli mint waiting schema
+says cli mint state lock is poisoned
+says cli mint requester secret is not a 43 to 128 character base64url value
+says missing home launch token
+says Approve terminal request
+why Each command asks once, and one answer with one passkey belongs to it.
+do Look first whether the change is already there. If not, run the command again and answer in one window of Home.
+
+= Home could not answer
+says Guest identity is unavailable.
+says the system clock is before the Unix epoch
+says no bridge context
+says attached component bridge requires a local runtime API URL; rejecting remote transport: …
+says capability response missing request_id
+says Resource frame ended before the newline
+says Resource frame was not finished in time
+says installed app list unavailable
+says installed component inventory unavailable
+says … capsule did not stop cleanly
+says an app of a revoked publisher did not stop
+says revocation store unreadable
+says revoked capsule did not stop cleanly
+says revocation not saved: …
+says revocation not saved: no pending list for the unlisted tokens
+says Revocation could not be saved: …
+says guest storage wipe failed
+says This app's earlier files could not be removed yet. Try again, or sign out first.
+why The connection between the app and Home broke, or this computer's clock stands before 1970.
+do Open the app again, and set the clock if it is wrong.

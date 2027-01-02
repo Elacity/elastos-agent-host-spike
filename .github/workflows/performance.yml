@@ -1,0 +1,159 @@
+name: Speed and memory limits
+
+# PERF-1: installs what a release ships in a clean Home, starts it as a person does and holds it to
+# elastos/perf-budgets.json: how fast an app opens, how big it and its helper are, and what an idle Home
+# needs. scripts/perf-gate.py says how. A limit that is lost turns its system red; one that holds with
+# little room is called TIGHT in the summary, so that it is seen before it is lost.
+#
+# The gate waits until the machine is calm. An opening that is too slow on a machine that stays busy is
+# NO RESULT, and that is red too: nobody knows whether the limit holds.
+#
+# The fourth machine is held to what a small home server has: Home gets two processors at half their time and
+# 2 GiB. It shows a fault early and stands in for no real server. The ARM machine also makes the one file
+# with which somebody who has such a server measures it: "home-server-check" at the run of a night.
+# The receipts close PERF-1: scripts/v3-acceptance/combine.py --perf reads them.
+#
+# Every pull request, merge-queue candidate, push and nightly run measures performance so an ordinary
+# app or Runtime change cannot reach review without a measurement.
+on:
+  push:
+    branches: [spike/agent-host, develop, main]
+  schedule:
+    # After the installed paths.
+    - cron: "43 21 * * *"
+  workflow_dispatch:
+  merge_group:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: performance-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  performance:
+    name: ${{ matrix.result }}
+    strategy:
+      # One system's numbers say nothing about the others.
+      fail-fast: false
+      matrix:
+        include:
+          - result: performance-amd64
+            os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            home_server: ''
+          - result: performance-arm64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            home_server: ''
+          - result: performance-home-server
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            home_server: '1'
+          - result: performance-mac
+            os: macos-15
+            target: aarch64-apple-darwin
+            home_server: ''
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    env:
+      # What a release ships, and Home as a person starts it: nothing else counts.
+      V3_BUILD: shipped
+      V3_START: home
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          # The branch itself, not its trial merge, so that the receipt names a commit that exists.
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@035fceb3c12fb0c6a9461b52775e16473133e591 # 1.95.0
+        with:
+          targets: wasm32-unknown-unknown,${{ matrix.target }}
+      - name: install the musl compiler of the release job
+        if: runner.os == 'Linux'
+        timeout-minutes: 13
+        env:
+          CI_APT_PACKAGES: musl-tools
+        run: bash scripts/ci-apt-prerequisites.sh
+      - name: install Playwright system libraries
+        if: runner.os == 'Linux'
+        timeout-minutes: 13
+        env:
+          # The list of ci.yml; scripts/ci-release-policy-test.py compares them.
+          CI_APT_PACKAGES: >-
+            fonts-freefont-ttf fonts-ipafont-gothic fonts-liberation fonts-noto-color-emoji
+            fonts-tlwg-loma-otf fonts-unifont fonts-wqy-zenhei gstreamer1.0-libav
+            gstreamer1.0-plugins-bad gstreamer1.0-plugins-base gstreamer1.0-plugins-good
+            libasound2t64 libatk-bridge2.0-0t64 libatk1.0-0t64 libatomic1 libatspi2.0-0t64
+            libavif16 libcairo-gobject2 libcairo2 libcups2t64 libdbus-1-3 libdrm2 libenchant-2-2
+            libepoxy0 libevent-2.1-7t64 libflite1 libfontconfig1 libfreetype6 libgbm1
+            libgdk-pixbuf-2.0-0 libgles2 libglib2.0-0t64 libgstreamer-gl1.0-0
+            libgstreamer-plugins-bad1.0-0 libgstreamer-plugins-base1.0-0 libgstreamer1.0-0
+            libgtk-4-1 libharfbuzz-icu0 libharfbuzz0b libhyphen0 libicu74 libjpeg-turbo8
+            liblcms2-2 libmanette-0.2-0 libnspr4 libnss3 libopus0 libpango-1.0-0
+            libpangocairo-1.0-0 libpng16-16t64 libsecret-1-0 libvpx9 libwayland-client0
+            libwayland-egl1 libwayland-server0 libwebp7 libwebpdemux2 libwoff1 libx11-6
+            libx264-164 libxcb1 libxcomposite1 libxdamage1 libxext6 libxfixes3 libxkbcommon0
+            libxml2 libxrandr2 libxslt1.1 xfonts-cyrillic xfonts-scalable xvfb
+        run: bash scripts/ci-apt-prerequisites.sh
+      # Playwright 1.59.1's installer hangs under Node 26.
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24'
+      - name: install the browser that signs in and opens the app
+        timeout-minutes: 20
+        run: |
+          python3 -I scripts/repeat-download.py npm ci --ignore-scripts --prefix elastos/tools/browser-playwright-engine
+          npx --prefix elastos/tools/browser-playwright-engine playwright install chromium
+          echo "ELASTOS_PLAYWRIGHT_MODULE=$GITHUB_WORKSPACE/elastos/tools/browser-playwright-engine/node_modules/playwright/index.mjs" >> "$GITHUB_ENV"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '26'
+      - name: let this user hold a program to a share of the machine
+        # The gate asks systemd for the share and refuses to call the machine a home server when it does not get it.
+        if: matrix.home_server == '1'
+        run: |
+          # Ubuntu lets a user share out time and memory. Naming the two processors needs cpuset as well.
+          sudo mkdir -p /etc/systemd/system/user@.service.d
+          printf '[Service]\nDelegate=cpu cpuset memory pids\n' | sudo tee /etc/systemd/system/user@.service.d/cpuset.conf
+          sudo systemctl daemon-reload
+          sudo loginctl enable-linger "$(id -un)"
+          # One that runs already was started without it.
+          sudo systemctl restart "user@$(id -u).service"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+      - name: install Home and hold it to its limits
+        env:
+          V3_HOME_SERVER: ${{ matrix.home_server }}
+          V3_RUNTIME: ${{ runner.os == 'Linux' && 'glibc' || '' }}
+        run: |
+          # The verdict is the gate's, not that of tee.
+          set -o pipefail
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/performance-target"
+          status=0
+          scripts/v3-installed-binary-acceptance.sh --perf --out "$RUNNER_TEMP/performance" 2>&1 | tee performance.log || status=$?
+          { echo "### ${{ matrix.result }}"; echo '```'; sed -n '/^round 1: /,$p' performance.log | grep . || echo 'no reading'; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+      - name: keep the receipt
+        if: always()
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: ${{ matrix.result }}
+          path: ${{ runner.temp }}/performance/perf.json
+          retention-days: 30
+          if-no-files-found: warn
+      - name: make the one file for a home server
+        # From the same programs, and after they were measured here: a file that could not be made hides no reading.
+        if: ${{ !cancelled() && matrix.result == 'performance-arm64' && contains(fromJSON('["schedule","workflow_dispatch"]'), github.event_name) }}
+        run: |
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/performance-target"
+          python3 -I scripts/home-server-check.py pack "$RUNNER_TEMP/home-server"
+      - name: keep the one file for a home server
+        if: ${{ !cancelled() && matrix.result == 'performance-arm64' && contains(fromJSON('["schedule","workflow_dispatch"]'), github.event_name) }}
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: home-server-check
+          path: ${{ runner.temp }}/home-server/elastos-home-server-check.run
+          retention-days: 30
+          if-no-files-found: error

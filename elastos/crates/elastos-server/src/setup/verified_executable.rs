@@ -91,7 +91,10 @@ impl VerifiedExecutable {
     /// host's activation window. The probe still hashes the open file, copies
     /// those bytes, hashes the copy, and execs the copy.
     pub fn prepare_for_probe(path: &Path, checksum: &str) -> Result<Self> {
-        Self::hold(path, Some(checksum), false)
+        let mut probe = Self::hold(path, Some(checksum), false)?;
+        // Like confined_command, attach_std must name the held probe, not an old updater's candidate.
+        probe.installed_path.clone_from(&probe.exec_path);
+        Ok(probe)
     }
 
     /// A source Home's `dev_mode = true` start: the same held bytes, no digest.
@@ -154,6 +157,18 @@ impl VerifiedExecutable {
                     checksum: None,
                 });
             }
+            if durable_copy {
+                if let Some((exec_path, copy_lock)) = running_copy_of(&content_sha256) {
+                    return Ok(Self {
+                        _copy_lock: Some(copy_lock),
+                        _private_dir: None,
+                        exec_path,
+                        installed_path: path.to_path_buf(),
+                        content_sha256,
+                        checksum: checksum.map(str::to_owned),
+                    });
+                }
+            }
             let private_dir = tempfile::Builder::new()
                 .prefix(EXEC_COPY_PREFIX)
                 .tempdir()?;
@@ -172,7 +187,7 @@ impl VerifiedExecutable {
             file.seek(SeekFrom::Start(0))?;
             #[cfg(test)]
             crate::install_transaction::room_for(&exec_path)?;
-            std::io::copy(&mut file, &mut copy)?;
+            elastos_common::program_copy::copy_program(&mut file, &mut copy)?;
             // A version probe drops this copy when the check returns. Syncing
             // it here is a second fsync in front of binary activation.
             if durable_copy {
@@ -342,6 +357,18 @@ impl VerifiedExecutable {
         clear_env: bool,
     ) -> Result<()> {
         self.attach_std(command.as_std_mut(), clear_env)
+    }
+}
+
+/// A private copy that macOS still checks stays, with its lock, until the answer.
+#[cfg(target_os = "macos")]
+impl Drop for VerifiedExecutable {
+    fn drop(&mut self) {
+        if let Some(dir) = self._private_dir.take() {
+            let folder = dir.path().to_path_buf();
+            let held = (self._copy_lock.take(), dir);
+            elastos_common::first_check::remove_after_check(&folder, held);
+        }
     }
 }
 
@@ -715,6 +742,87 @@ mod tests {
         }
     }
 
+    /// A copy that an ended process left behind goes when Home starts next.
+    #[test]
+    fn home_removes_left_copies_when_it_starts() {
+        use elastos_common::test_process::TestCommand as _;
+        const ALONE: &str = "ELASTOS_TEST_LEFT_COPY";
+        if std::env::var_os(ALONE).is_none() {
+            let temp = tempfile::tempdir().unwrap();
+            let name = "setup::verified_executable::tests::home_removes_left_copies_when_it_starts";
+            let ran = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env(ALONE, "1")
+                .env("TMPDIR", temp.path())
+                .test_output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&ran.stdout);
+            assert!(ran.status.success() && said.contains("1 passed"), "{said}");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let installed = dir.path().join("installed");
+        fs::write(&installed, [0xcf, 0xfa, 0xed, 0xfe]).unwrap();
+        let digest = sha256_hex(&mut File::open(&installed).unwrap()).unwrap();
+        let probe = VerifiedExecutable::prepare_for_probe(&installed, &format!("sha256:{digest}"));
+        let mut probe = probe.unwrap();
+        let left = probe._private_dir.take().unwrap().keep();
+        drop(probe);
+        age(&left);
+        age(&left.join(EXEC_COPY_LOCK));
+        let home = dir.path().join("home");
+        fs::create_dir(&home).unwrap();
+        let young = private_dir();
+        drop(create_exec_copy_lock(&young).unwrap());
+        let host = crate::host_lock::start_host_for_agents(&home, "gateway", "fixture", |_| Ok(()));
+        let _host = host.unwrap();
+        assert!(!left.exists(), "the left copy stayed after Home started");
+        assert!(young.exists(), "a young copy was removed");
+        assert!(reap_dead_exec_copies_in(&std::env::temp_dir()));
+        age(&young.join(EXEC_COPY_LOCK));
+        assert!(!reap_dead_exec_copies_in(&std::env::temp_dir()));
+        assert!(!young.exists(), "the young copy stayed once it was old");
+    }
+
+    /// When macOS has not answered its check, the start goes on, and the copy
+    /// stays with its lock until that answer has come.
+    #[test]
+    fn a_copy_that_macos_still_checks_stays_until_the_answer() {
+        use elastos_common::first_check::slow_check;
+        use elastos_runtime::provider::FencePlan;
+        for boxed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let installed = dir.path().join("installed");
+            fs::write(&installed, [0xcf, 0xfa, 0xed, 0xfe]).unwrap();
+            let digest = sha256_hex(&mut File::open(&installed).unwrap()).unwrap();
+            let image = VerifiedExecutable::prepare(&installed, &format!("sha256:{digest}"));
+            let image = image.unwrap();
+            let copy = image.exec_path().to_path_buf();
+            let folder = copy.parent().unwrap().to_path_buf();
+            let ((), slow) = slow_check(|| {
+                if boxed {
+                    let plan = FencePlan::helper(None, Default::default()).unwrap();
+                    image.confined_command(plan).unwrap();
+                } else {
+                    let mut command = std::process::Command::new(&copy);
+                    image.attach_std(&mut command, false).unwrap();
+                }
+            });
+            drop(image);
+            assert!(copy.exists(), "the copy went while macOS checked it");
+            age(&folder);
+            age(&folder.join(EXEC_COPY_LOCK));
+            reap_dead_exec_copies();
+            assert!(copy.exists(), "the copy was reaped while macOS checked it");
+            drop(slow);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while folder.exists() {
+                assert!(std::time::Instant::now() < deadline, "the copy stayed");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+    }
+
     /// Without room for a private copy the installed file runs, and still only
     /// with the signed bytes.
     #[test]
@@ -733,6 +841,102 @@ mod tests {
         assert_eq!(held.exec_path(), path);
         fs::write(&path, b"changed").unwrap();
         assert!(VerifiedExecutable::prepare_with_any_room(&path, &checksum).is_err());
+    }
+
+    #[test]
+    fn a_start_shares_the_running_copy_only_if_it_is_private_and_has_the_same_bytes() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = private_dir();
+        let exe = dir.join("executable");
+        drop(create_exec_copy_lock(&dir).unwrap());
+        let write = |bytes: &[u8]| {
+            let _ = fs::remove_file(&exe);
+            fs::write(&exe, bytes).unwrap();
+            fs::set_permissions(&exe, fs::Permissions::from_mode(0o500)).unwrap();
+            let meta = fs::metadata(&exe).unwrap();
+            (meta.dev(), meta.ino())
+        };
+        let digest = hex::encode(sha2::Sha256::digest(b"program"));
+        let image = write(b"program");
+        age(&dir.join(EXEC_COPY_LOCK));
+        let (path, lock) = checked_copy(&exe, image, &digest).unwrap();
+        assert_eq!(path, exe);
+        assert!(!copy_is_old(&lock.metadata().unwrap()));
+        let other = File::open(dir.join(EXEC_COPY_LOCK)).unwrap();
+        assert!(other.try_lock().is_err(), "the shared copy is not held");
+        drop(lock);
+
+        // Another file than the one that runs, even with the same bytes.
+        assert!(checked_copy(&exe, (image.0, image.1 + 1), &digest).is_none());
+        // Other bytes, in the program or asked for.
+        assert!(checked_copy(&exe, image, &"0".repeat(64)).is_none());
+        let changed = write(b"progrem");
+        assert!(checked_copy(&exe, changed, &digest).is_none());
+        // A file that others can write or reach under another name.
+        let image = write(b"program");
+        for mode in [0o700, 0o520, 0o502, 0o4500] {
+            fs::set_permissions(&exe, fs::Permissions::from_mode(mode)).unwrap();
+            assert!(checked_copy(&exe, image, &digest).is_none(), "{mode:o}");
+        }
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(checked_copy(&exe, image, &digest).is_some());
+        fs::hard_link(&exe, dir.join("second")).unwrap();
+        assert!(checked_copy(&exe, image, &digest).is_none());
+        fs::remove_file(dir.join("second")).unwrap();
+        // A folder that others can open, and one without its lock.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(checked_copy(&exe, image, &digest).is_none());
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_file(dir.join(EXEC_COPY_LOCK)).unwrap();
+        assert!(checked_copy(&exe, image, &digest).is_none());
+        // This program does not run from a private copy, so it shares none.
+        assert!(running_copy_of(&digest).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_the_last_program_that_runs_from_a_copy_removes_it() {
+        const RUNS: &str = "ELASTOS_TEST_RUNS_FROM_A_SHARED_COPY";
+        if std::env::var_os(RUNS).is_some() {
+            let _ = std::io::stdin().read_to_end(&mut Vec::new());
+            return;
+        }
+        let dir = private_dir();
+        let exe = dir.join("executable");
+        fs::write(&exe, b"copy").unwrap();
+        let own = fs::canonicalize(&exe).unwrap();
+        let another = PathBuf::from("/bin/sleep");
+        assert!(shared(
+            &exe,
+            Some(vec![own.clone(), another.clone(), own.clone()])
+        ));
+        assert!(!shared(&exe, Some(vec![own.clone(), another])));
+        assert!(shared(&exe, None), "nobody can tell what runs");
+        // Two programs from one copy: it stays until the second has ended.
+        fs::remove_file(&exe).unwrap();
+        fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o500)).unwrap();
+        // They are ended below, and must not be held by macOS any more by then.
+        elastos_common::first_check::let_macos_check([exe.clone()]);
+        let start = || {
+            std::process::Command::new(&exe)
+                .args(["--exact", "setup::verified_executable::tests::only_the_last_program_that_runs_from_a_copy_removes_it"])
+                .env(RUNS, "1")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap()
+        };
+        let (mut one, mut two) = (start(), start());
+        remove_last_used_copy(&dir);
+        let kept = exe.exists();
+        for child in [&mut one, &mut two] {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        assert!(kept, "the copy was removed under two running programs");
+        remove_last_used_copy(&dir);
+        assert!(!dir.exists());
     }
 
     #[test]
@@ -836,7 +1040,42 @@ fn open_exec_copy_lock(dir: &Path) -> Result<File> {
     Ok(file)
 }
 
-/// Holds the caller's private exec copy until drop, then removes it.
+/// The private copy this process runs from, if every byte of it is the program
+/// that is to be started. macOS examines a new program file of this size for a
+/// second before it runs; this one it has examined. The caller has the same
+/// checked, private and read-only file as with a new copy of its own.
+#[cfg(target_os = "macos")]
+fn running_copy_of(content_sha256: &str) -> Option<(PathBuf, File)> {
+    let exe = std::env::current_exe().ok()?;
+    let image = crate::running_executable::mapped_executable_identity().ok()?;
+    checked_copy(&exe, image, content_sha256)
+}
+
+#[cfg(target_os = "macos")]
+fn checked_copy(exe: &Path, image: (u64, u64), content_sha256: &str) -> Option<(PathBuf, File)> {
+    use std::os::unix::fs::MetadataExt;
+    let copy_lock = open_exec_copy_lock(&private_exec_dir(exe)?).ok()?;
+    let mut copy = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(exe)
+        .ok()?;
+    let meta = copy.metadata().ok()?;
+    let private = meta.is_file()
+        && meta.nlink() == 1
+        && meta.uid() == unsafe { libc::geteuid() }
+        && meta.mode() & 0o7777 == 0o500
+        && (meta.dev(), meta.ino()) == image;
+    if !private || sha256_hex(&mut copy).ok()? != content_sha256 {
+        return None;
+    }
+    // The next program has the time of a new copy to take the lock.
+    copy_lock.set_modified(std::time::SystemTime::now()).ok()?;
+    Some((exe.to_path_buf(), copy_lock))
+}
+
+/// Holds the caller's private exec copy until drop, then removes it, unless
+/// another process runs from it.
 #[cfg(target_os = "macos")]
 pub struct ExecCopyGuard {
     dir: PathBuf,
@@ -846,7 +1085,26 @@ pub struct ExecCopyGuard {
 #[cfg(target_os = "macos")]
 impl Drop for ExecCopyGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.dir);
+        remove_last_used_copy(&self.dir);
+    }
+}
+
+/// The last process that runs from a copy removes it. If that cannot be told,
+/// the copy stays for [`reap_dead_exec_copies`] of a later start.
+#[cfg(target_os = "macos")]
+fn remove_last_used_copy(dir: &Path) {
+    if !shared(&dir.join("executable"), running_programs()) {
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+/// Whether more than this process runs from its file. Not being able to tell
+/// counts as yes.
+#[cfg(target_os = "macos")]
+fn shared(exe: &Path, programs: Option<Vec<PathBuf>>) -> bool {
+    match (programs, fs::canonicalize(exe)) {
+        (Some(programs), Ok(exe)) => programs.iter().filter(|other| **other == exe).count() > 1,
+        (_, exe) => exe.is_ok(),
     }
 }
 
@@ -873,7 +1131,7 @@ pub(crate) fn release_running_exec_copy() {
     let Some(dir) = private_exec_dir(&exe) else {
         return;
     };
-    let _ = fs::remove_dir_all(dir);
+    remove_last_used_copy(&dir);
 }
 
 #[cfg(target_os = "macos")]
@@ -966,12 +1224,35 @@ pub(crate) fn reap_dead_exec_copies() {
     reap_dead_exec_copies_in(&std::env::temp_dir());
 }
 
+/// As Home starts: removes the copies that ended processes left. A copy that
+/// is still young is looked at again once it is old.
 #[cfg(target_os = "macos")]
-fn reap_dead_exec_copies_in(temp: &Path) {
+pub(crate) fn reap_left_exec_copies() {
+    static LATER: std::sync::Once = std::sync::Once::new();
+    if !reap_dead_exec_copies_in(&std::env::temp_dir()) {
+        return;
+    }
+    LATER.call_once(|| {
+        let later = std::thread::Builder::new()
+            .name("exec-copy-cleanup".into())
+            .spawn(|| {
+                std::thread::sleep(COPY_REAP_AFTER + std::time::Duration::from_secs(1));
+                reap_dead_exec_copies();
+            });
+        if let Err(error) = later {
+            tracing::warn!("later clean-up of program copies did not start: {error}");
+        }
+    });
+}
+
+/// Answers whether a copy is still too young to be removed.
+#[cfg(target_os = "macos")]
+fn reap_dead_exec_copies_in(temp: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     let Ok(entries) = fs::read_dir(temp) else {
-        return;
+        return false;
     };
+    let mut young = false;
     let mut old_copies = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name();
@@ -1003,10 +1284,16 @@ fn reap_dead_exec_copies_in(temp: &Path) {
                 old_copies.push(OldCopy::WithoutLock { dir, dir_meta });
                 continue;
             }
-            Err(_) => continue,
+            Err(error) => {
+                young |= error.kind() == std::io::ErrorKind::NotFound;
+                continue;
+            }
         };
-        if !copy_is_old(&lock_meta)
-            || !lock_meta.is_file()
+        if !copy_is_old(&lock_meta) {
+            young = true;
+            continue;
+        }
+        if !lock_meta.is_file()
             || lock_meta.nlink() != 1
             || lock_meta.uid() != unsafe { libc::geteuid() }
             || lock_meta.mode() & 0o777 != 0o600
@@ -1039,10 +1326,10 @@ fn reap_dead_exec_copies_in(temp: &Path) {
         });
     }
     if old_copies.is_empty() {
-        return;
+        return young;
     }
     let Some(programs) = running_programs() else {
-        return;
+        return young;
     };
     for copy in old_copies {
         match copy {
@@ -1086,11 +1373,11 @@ fn reap_dead_exec_copies_in(temp: &Path) {
             }
         }
     }
+    young
 }
 
 fn sha256_hex(file: &mut File) -> Result<String> {
-    file.seek(SeekFrom::Start(0))?;
-    crate::running_executable::sha256_of_all(file)
+    crate::running_executable::sha256_of_file(file)
 }
 
 #[cfg(test)]
@@ -1101,6 +1388,7 @@ mod name_tests {
     /// `install.sh` stops only a process whose command names the installed file.
     #[test]
     fn the_process_list_names_the_installed_file_not_the_checked_copy() {
+        use elastos_common::test_process::TestCommand as _;
         const CHILD: &str = "ELASTOS_NAMED_CHILD";
         if std::env::var_os(CHILD).is_some() {
             // Until the test ends it. The end of its input could stay away, as a
@@ -1130,7 +1418,7 @@ mod name_tests {
         let mut child = command.spawn().unwrap();
         let listed = Command::new("ps")
             .args(["-ww", "-p", &child.id().to_string(), "-o", "command="])
-            .output()
+            .test_output()
             .unwrap();
         // It still ran when it was listed.
         assert!(child.try_wait().unwrap().is_none());

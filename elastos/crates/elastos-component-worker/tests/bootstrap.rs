@@ -660,17 +660,16 @@ async fn exchange(
     let stop = record("stop", 3);
     let started = Instant::now();
     if case == "grace" {
-        let slept = std::time::Instant::now();
+        // The worker measured the wait itself: on a full machine this test may
+        // read GuestReady when the wait is over. Without a Stop only a whole
+        // wait ends so; the guest would have returned.
         let mut end = record("ended", 3);
-        end["outcome"] = json!("returned");
+        end["outcome"] = json!("stop_deadline");
         assert_eq!(read_loaded(&mut output).await, end, "{case}");
-        let waited = slept.elapsed();
+        assert!(sent.elapsed() >= Duration::from_millis(200));
+        let waited = started.elapsed();
         assert!(
-            waited >= std::time::Duration::from_millis(200),
-            "stop grace waited {waited:?}"
-        );
-        assert!(
-            waited < std::time::Duration::from_secs(2),
+            waited < Duration::from_secs(2),
             "stop grace waited {waited:?}"
         );
     }
@@ -905,7 +904,8 @@ async fn compiled_app(bus: u64, app: &[u8]) -> (Vec<u8>, serde_json::Value) {
 
 fn start_message() -> serde_json::Value {
     serde_json::json!({"start": {"principal": "person", "capsule": "app", "session": "live",
-        "device": null, "cid": null, "sealed": false, "creators": []}})
+        "device": null, "cid": null, "sealed": false, "creators": [],
+        "pins": ["elastos:core@0.1", "elastos:ui@0.2"], "handles": false}})
 }
 
 /// Runs an app from its compiled program, as Home does. Returns that Run.
@@ -1032,9 +1032,10 @@ async fn confined_v2_app_calls_home() {
         let asked = read_app(&mut channel).await;
         let blocks = &asked["ask"]["ask"]["present"]["blocks"];
         assert_eq!(blocks[0]["Image"]["grant"], "g");
-        let shown = json!({"answer": {"id": 3, "answer": {"presented": {}}}});
+        let shown = json!({"answer": {"id": 3, "answer": {"presented": {"revision": 1}}}});
         send_app(&mut channel, &shown).await;
-        send_app(&mut channel, &json!({"event": {"grant_revoked": "g"}})).await;
+        let revoked = json!({"event": {"revision": 1, "input": {"grant_revoked": "g"}}});
+        send_app(&mut channel, &revoked).await;
 
         // The guest shows its picture again. Home refuses, as it should.
         let asked = read_app(&mut channel).await;
@@ -1066,7 +1067,7 @@ async fn an_app_without_its_start_message_never_runs() {
     use serde_json::json;
     let (program, made) = compiled_app(2, &v2_bytes("app")).await;
     for first in [
-        json!({"event": "opened"}),
+        json!({"event": {"revision": 1, "input": "opened"}}),
         json!({"revoked_all": {}}),
         json!({"start": {"capsule": "app"}}),
     ] {
@@ -1079,7 +1080,11 @@ async fn an_app_without_its_start_message_never_runs() {
         let bound = std::time::Duration::from_secs(7);
         tokio::time::timeout(bound, read).await.unwrap().unwrap();
         assert!(left.is_empty(), "the worker went on after {first}");
-        assert!(!child.wait().await.unwrap().success());
+        let status = tokio::time::timeout(bound, child.wait())
+            .await
+            .unwrap_or_else(|_| panic!("worker stayed alive after {first}"))
+            .unwrap();
+        assert!(!status.success());
     }
 }
 
@@ -1290,26 +1295,29 @@ async fn kill_home(test: &str) {
             let mut channel = worker.into_worker_channel().unwrap();
             let (output, input) = tokio::io::split(&mut channel);
             exchange(input, output, 2, &case).await;
-            // This isolated Home has just one child besides the ps probe.
-            let ps = std::process::Command::new("ps")
-                .args(["-axo", "pid=,ppid="])
+            // This isolated Home has just one child besides the ps probe. The
+            // whole path: for each folder of PATH without a `ps`, macOS makes a
+            // child that ends at once, and a busy Mac still lists it here.
+            let mut ps = std::process::Command::new("/bin/ps")
+                .args(["-axo", "pid=,ppid=,command="])
                 .stdout(std::process::Stdio::piped())
                 .spawn()
                 .unwrap();
             let probe = ps.id();
-            let rows = ps.wait_with_output().unwrap();
+            let rows = elastos_common::test_process::finish(&mut ps, None).unwrap();
             assert!(rows.status.success());
-            let children: Vec<_> = std::str::from_utf8(&rows.stdout)
-                .unwrap()
+            let rows = String::from_utf8_lossy(&rows.stdout);
+            let children: Vec<_> = rows
                 .lines()
                 .filter_map(|line| {
-                    let mut ids = line.split_whitespace().map(|id| id.parse::<u32>().unwrap());
-                    let pid = ids.next()?;
-                    (ids.next()? == std::process::id() && pid != probe).then_some(pid)
+                    let mut ids = line.split_whitespace().map(|id| id.parse::<u32>());
+                    let pid = ids.next()?.unwrap();
+                    let child = ids.next()?.unwrap() == std::process::id() && pid != probe;
+                    child.then_some((pid, line))
                 })
                 .collect();
-            assert_eq!(children.len(), 1);
-            println!("worker={}", children[0]);
+            assert_eq!(children.len(), 1, "{children:?}");
+            println!("worker={}", children[0].0);
             std::future::pending::<()>().await;
         }
         let (mut worker, mut input, mut output) = ready_worker().await;
@@ -1362,5 +1370,156 @@ async fn kill_home(test: &str) {
                 std::io::ErrorKind::BrokenPipe
             );
         }
+    }
+}
+
+/// Order the loaded program to answer questions, as Home does.
+async fn answering(
+    program: &[u8],
+    part: bool,
+) -> impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin {
+    let (_data, worker) = confined_worker(Path::new(WORKER)).await;
+    let mut channel = worker.into_worker_channel().unwrap();
+    let (mut order, seq) = load_all(&mut channel, program).await;
+    order["op"] = serde_json::json!("answer");
+    order["seq"] = serde_json::json!(seq);
+    if part {
+        order["part"] = serde_json::json!(true);
+    }
+    write_load(&mut channel, order).await;
+    assert_eq!(read_loaded(&mut channel).await["op"], "guest_ready");
+    channel
+}
+
+/// Send `head` with `bytes`, and hear what comes next.
+async fn say(
+    channel: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
+    head: serde_json::Value,
+    bytes: &[u8],
+) -> (serde_json::Value, Vec<u8>) {
+    use elastos_common::worker_load::app::{next_frame, pack, unpack};
+    use tokio::io::AsyncWriteExt;
+    let message = pack(&head, bytes).unwrap();
+    let mut sent = 0;
+    while sent < message.len() {
+        let frame = next_frame(&message, &mut sent);
+        channel.write_all(&frame).await.unwrap();
+    }
+    channel.flush().await.unwrap();
+    let heard = tokio::time::timeout(Duration::from_secs(20), read_message(channel));
+    unpack(heard.await.expect("an answer in time")).unwrap()
+}
+
+/// The rules of a WebSpace under the real fence: it answers, it remembers
+/// nothing, and one question that never ends breaks itself alone.
+#[tokio::test]
+async fn a_confined_worker_answers_with_the_program_of_a_webspace() {
+    use serde_json::json;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let program = wat::parse_str(
+        r#"(module (memory (export "memory") 1) (global $n (mut i32) (i32.const 0))
+            (data (i32.const 64) "xxxxxxxx")
+            (func (export "alloc") (param i32) (result i32) i32.const 1024)
+            (func (export "run") (param i32 i32) (result i64)
+                (if (i32.eqz (local.get 1)) (then (loop $on (br $on))))
+                (global.set $n (i32.add (global.get $n) (local.get 1)))
+                (i64.or (i64.shl (i64.const 64) (i64.const 32))
+                    (i64.extend_i32_u (global.get $n)))))"#,
+    )
+    .unwrap();
+    let mut worker = answering(&program, false).await;
+    for (number, question, head, answer) in [
+        (1, &b"ab"[..], "said", &b"xx"[..]),
+        (2, b"ab", "said", b"xx"),
+        (3, b"", "broke", b""),
+        (4, b"a", "said", b"x"),
+    ] {
+        let asked = json!({"asked": {"number": number}});
+        let (heard, bytes) = say(&mut worker, asked, question).await;
+        let why = String::from_utf8_lossy(&bytes);
+        assert_eq!(heard, json!({head: {"number": number}}), "{why}");
+        if head == "said" {
+            assert_eq!(bytes, answer);
+        }
+    }
+    // Home closes the pipe, and the worker ends without a word.
+    let no_start = STARTS.write().await;
+    worker.shutdown().await.unwrap();
+    drop(no_start);
+    let mut more = [0];
+    let rest = tokio::time::timeout(Duration::from_secs(2), worker.read(&mut more));
+    assert_eq!(rest.await.unwrap().unwrap(), 0);
+}
+
+/// The programs of the cameras, as `elastos-abilities` builds them for its tests.
+fn camera(name: &str) -> Vec<u8> {
+    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples/cameras");
+    let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cameras");
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cargo = std::process::Command::new(env!("CARGO"));
+    cargo.args(["build", "--release", "--locked"]);
+    cargo.args(["--target", "wasm32-unknown-unknown", "--manifest-path"]);
+    cargo.arg(example.join("Cargo.toml"));
+    cargo.env("CARGO_TARGET_DIR", &target);
+    for flags in ["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS"] {
+        cargo.env_remove(flags);
+    }
+    for wrapper in ["RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER"] {
+        cargo.env_remove(wrapper);
+    }
+    assert!(cargo.status().unwrap().success());
+    let built = target.join("wasm32-unknown-unknown/release");
+    let core = std::fs::read(built.join(format!("{name}.wasm"))).unwrap();
+    let encoder = wit_component::ComponentEncoder::default();
+    let encoder = encoder.module(&core).unwrap();
+    encoder.validate(true).encode().unwrap()
+}
+
+/// A part under the real fence. It describes itself, and what it wants from
+/// others it asks this process for, as it would ask Home.
+#[tokio::test]
+async fn a_confined_worker_runs_a_part_and_asks_home_for_the_rest() {
+    use serde_json::json;
+    let mut worker = answering(&camera("wall"), true).await;
+    let work = serde_json::to_vec(&json!("describe")).unwrap();
+    let (heard, done) = say(&mut worker, json!({"asked": {"number": 1}}), &work).await;
+    let why = String::from_utf8_lossy(&done);
+    assert_eq!(heard, json!({"said": {"number": 1}}), "{why}");
+    let done: serde_json::Value = serde_json::from_slice(&done).unwrap();
+    let described = &done["described"];
+    assert_eq!(described["doors"], json!(["others"]), "{done}");
+    let ability = &described["portrait"]["abilities"][0];
+
+    let act = json!({"act": {
+        "ability": ability["name"], "action": ability["actions"][0]["name"], "input": [],
+    }});
+    let act = serde_json::to_vec(&act).unwrap();
+    let mut heard = say(&mut worker, json!({"asked": {"number": 2}}), &act).await;
+    let mut wanted = 0;
+    while heard.0 == json!({"wants": {"number": 2}}) {
+        wanted += 1;
+        let wish: serde_json::Value = serde_json::from_slice(&heard.1).unwrap();
+        // There is no other part here.
+        let given = match wish == "known" {
+            true => json!({"known": []}),
+            false => json!({"found": []}),
+        };
+        let given = serde_json::to_vec(&given).unwrap();
+        heard = say(&mut worker, json!({"given": {"number": 2}}), &given).await;
+    }
+    assert!(wanted > 0, "it never asked for a camera");
+    assert_eq!(heard.0, json!({"said": {"number": 2}}));
+    let done: serde_json::Value = serde_json::from_slice(&heard.1).unwrap();
+    assert!(done["acted"].is_object(), "{done}");
+
+    // What is no part says so, and the worker goes on.
+    let mut worker = answering(b"\0asm\x01\0\0\0", true).await;
+    for number in 1..3 {
+        let asked = json!({"asked": {"number": number}});
+        let (heard, why) = say(&mut worker, asked, &work).await;
+        assert_eq!(heard, json!({"broke": {"number": number}}));
+        let why = String::from_utf8(why).unwrap();
+        assert!(why.contains("no program that Home can run"), "{why}");
     }
 }

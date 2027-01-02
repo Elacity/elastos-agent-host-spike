@@ -1,5 +1,12 @@
-capsules/gba-emulator/browser/mgba.js -diff linguist-generated=true
-capsules/gba-emulator/browser/mgba.wasm -diff linguist-generated=true
+# Tests cut these files at line ends, also in a checkout on Windows.
+# The rules for exact bytes below come later and win.
+*.rs text eol=lf
+*.py text eol=lf
+*.sb text eol=lf
+*.sh text eol=lf
+examples/gba-viewer/page/browser/mgba.js -diff linguist-generated=true
+examples/gba-viewer/page/browser/mgba.wasm -diff linguist-generated=true
+capsules/gba-emulator/engine/mgba.wasm -diff linguist-generated=true
 # Preserve identified upstream bytes and unified-diff context lines.
 third-party/selkies/upstream/** -whitespace
 third-party/selkies/licenses/** -whitespace
@@ -15,12 +22,12 @@ scripts/fixtures/repeat-failed-test-split-result.txt -whitespace
 lab/capsule-identity/recipes/** -text
 # Manifest ABI hashes include these WIT files as raw bytes.
 elastos/wit/elastos-bus-v1.wit -text
-elastos/wit-bus-v2/elastos-bus-v2.wit -text
-elastos/wit-bus-v2/deps/**/*.wit -text
-examples/bus2-proof/wit/bus2.wit -text
-examples/bus2-proof/wit/deps/**/*.wit -text
 # Modular pin digests hash these package files as raw bytes.
 elastos/wit/packages/**/*.wit -text
+elastos/wit/packages-earlier/**/*.wit -text
+examples/people-commands/wit/**/*.wit -text
+# Frozen apps, their signatures and their tapes are compared byte for byte.
+elastos/goods/*/** -text -whitespace
 # Minified upstream template literals retain meaningful whitespace in the bundle.
 capsules/wallet-walletconnect/vendor/reown-appkit.js -whitespace linguist-generated=true
 # This file keeps upstream licence bytes verbatim.

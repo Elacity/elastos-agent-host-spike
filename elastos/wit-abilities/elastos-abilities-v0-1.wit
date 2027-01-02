@@ -1,0 +1,122 @@
+// Parts that say themselves what they can do. A first version for review: Home
+// uses it only while the owner's switch `abilities` is on.
+//
+// This package stands beside the interfaces that freeze with ElastOS 3.0
+// (elastos:bus, elastos:ui, elastos:messaging) and changes none of them.
+
+package elastos:abilities@0.1.0;
+
+interface types {
+  /// What a field holds. A picture is a PNG.
+  enum kind { truth, whole, decimal, text, picture, data }
+
+  /// One thing that an action takes or gives.
+  record field {
+    name: string,
+    /// In plain words, for a person and for an AI.
+    about: string,
+    kind: kind,
+    /// It may be left out.
+    optional: bool,
+    /// The smallest and the largest number. Only for whole and decimal.
+    least: option<f64>,
+    most: option<f64>,
+    /// The only words allowed. Only for text; empty means any text.
+    choices: list<string>,
+  }
+
+  /// `looks` finds something out. `changes` makes something different.
+  enum effect { looks, changes }
+
+  record action {
+    name: string,
+    about: string,
+    effect: effect,
+    takes: list<field>,
+    gives: list<field>,
+  }
+
+  /// One thing a part can do. Its name, its version and every word below it
+  /// are its identity: two parts with the same ability are interchangeable.
+  record ability {
+    name: string,
+    version: u32,
+    about: string,
+    actions: list<action>,
+  }
+
+  /// Where the maker says that the results come from. Only the owner sees it.
+  enum source { made-up, this-computer, other-parts }
+
+  record portrait {
+    name: string,
+    about: string,
+    source: source,
+    abilities: list<ability>,
+  }
+
+  variant value {
+    truth(bool),
+    whole(s64),
+    decimal(f64),
+    text(string),
+    picture(list<u8>),
+    data(list<u8>),
+  }
+
+  record entry { name: string, value: value }
+
+  /// The same few words for every part, so that no program can tell parts
+  /// apart by them. The owner's record says more.
+  enum trouble { not-allowed, unknown, wrong-input, no-answer }
+}
+
+/// What every part exports.
+interface part {
+  use types.{portrait, entry};
+
+  /// What this part can do. Home asks without giving any door, so the answer
+  /// depends on nothing but the part's own bytes.
+  describe: func() -> portrait;
+
+  /// Home calls it only with input that fits the description, and passes the
+  /// result on only when that fits it too. The error text is for the owner.
+  act: func(ability: string, action: string, input: list<entry>) -> result<list<entry>, string>;
+}
+
+/// The one folder that the owner connected to this part, to read only.
+interface folder {
+  names: func() -> list<string>;
+  read: func(name: string) -> option<list<u8>>;
+}
+
+interface clock {
+  /// Milliseconds since 1970.
+  now: func() -> u64;
+}
+
+/// Other parts, for a program that is made of them.
+interface others {
+  use types.{ability, entry, trouble};
+
+  /// One part that this program may use. The label is the owner's choice. The
+  /// handle means nothing to any other program.
+  record offer { handle: string, label: string }
+
+  /// Every ability that the owner lets this program use now.
+  known: func() -> list<ability>;
+
+  /// The parts with exactly this ability. A program that finds none has still
+  /// asked: the owner sees what it would like to use.
+  find: func(wanted: ability) -> list<offer>;
+
+  act: func(handle: string, action: string, input: list<entry>) -> result<list<entry>, trouble>;
+}
+
+/// A part, an app and an AI's helper are the same kind of program.
+world program {
+  import folder;
+  import clock;
+  import others;
+  export part;
+}

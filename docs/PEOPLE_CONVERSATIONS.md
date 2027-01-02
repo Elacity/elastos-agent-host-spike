@@ -60,6 +60,10 @@ Use these concepts consistently:
   update time, and the currently authorized delivery device bindings.
 - `Device DID`: a routing and signing identity for one Runtime device. It is
   not the human contact identity.
+- `Identity key`: the key that signs the Profile. The Profile DID is the name of
+  the first one. After an exchange the Profile carries a signed step for each
+  exchange, and the last step names the key that signs now
+  (`identity_renewal.rs`, [A stolen identity key](../SECURITY.md#a-stolen-identity-key)).
 - `DeviceBinding`: an authorization inside the signed Profile document that
   links one current device DID to that Profile DID. A Profile authorizes
   exactly one device: the wire format carries a list, but the product path
@@ -77,7 +81,8 @@ Use these concepts consistently:
 - `Conversation`: a direct, group, or public thread between profile identities.
 - `Message`: a signed object in a conversation.
 - `Attachment`: a byte-backed Chat attachment or object handle shared into a
-  shared conversation. Direct conversations are text-only for now.
+  shared conversation. Photos and files in a direct conversation go from Home to
+  Home ([Chat between friends](#chat-between-friends)).
 
 Passkey, Principal, Profile DID, and Device DID are separate on purpose:
 
@@ -98,7 +103,7 @@ sync are later work; normal UI shows neither device labels nor device DIDs.
 The People app opens on the contacts and leads from there to Add, Profile and
 Public. Public is the word people read; code, APIs and schemas keep the name
 Discovery. The app runs as a component and asks Home for what it shows
-(`capsules/people/README.md`).
+(`capsules/_next/people/README.md`).
 
 ### People / Profile
 
@@ -133,6 +138,7 @@ User-facing actions:
   See [Before a request goes out](#before-a-request-goes-out).
 - Start chat.
 - Remove contact.
+- Block somebody, see who is blocked, and end it.
 
 ### People / Public
 
@@ -179,6 +185,44 @@ Near-term UI copy should avoid defaulting to "owner/admin/member" unless the
 user opens advanced room controls. The normal participant list should show
 signed Profile names only, for example `Alex`; device labels and DIDs remain
 routing or diagnostic detail.
+
+### Chat as an app that runs apart
+
+`capsules/chat-room/app` is Chat as a Component with the larger screen,
+`elastos:ui@0.3`. It has one right, `localhost://chat/app/*`, that only the Chat
+of Home's own release gets, for the person who opened it. Its calls go through
+the private door between Home's two processes (`api/home_door.rs`) and are
+answered by the functions that the page's routes use
+(`api/gateway_chat_app.rs`). No answer holds a session, a token or a place on
+the computer. Home gives a public ID only when a person asks to copy it.
+Release and source installations use the Chat component. Guests use the
+separate page described below.
+
+### Guests by link
+
+A Home without Community has one room of its own. People without a Home can come
+into it by its link, on a page of their own (`capsules/chat-room/app/guest`):
+
+- An admin of the Home opens the door in Chat, under Access. It is closed until
+  then, and a Home with Community has none.
+- The front door lets in only the calls of that page: ask to join, hear the
+  answer, and with the session of a guest who was let in read, write, send a
+  file, fetch a file and leave. They come from this gateway's own origin and
+  carry no Home session.
+- An owner says yes in Inbox, with the passkey. At most 32 requests wait at once,
+  each for ten minutes.
+- Removing a guest or closing the door ends it at the next call. When the door
+  opens again, everybody asks again.
+- The room takes in everybody with an account on this Home, also after the owner
+  opened the door, but nobody whom the owner removed. When the account of the
+  owner is removed, Home stands for nobody in the room: its members stay, and
+  nobody new comes in.
+- The door is open for the guests of whoever opened it: a member who may have
+  guests and whose account is on this Home. When they go, the door is closed and
+  their guests are out, also while the owner is here. Whoever wants guests then
+  opens a door of their own.
+- A door whose file cannot be read is closed. Nobody asks there, and whoever
+  opens it again starts without the guests and questions from before.
 
 ## UI Patterns
 
@@ -330,6 +374,13 @@ Contacts added by DID live in their own file beside the Discovery contact
 store, so Undo to 0.8.0-alpha.25 keeps People and direct messages for
 Discovery contacts but does not show contacts added by DID.
 
+### An ID after an exchange of the key
+
+`Your ID` is then `did:key:<new key>#<name of the first key>`. Whoever adds this
+person by it accepts only that key or one that it was exchanged for, so a thief
+who answers for the same person is refused. A Home of an earlier version reads up
+to the `#` and asks a key that answers nobody, not the stolen one.
+
 ### Before a request goes out
 
 People asks this Home who an ID belongs to (the app's call `look`; `POST
@@ -343,6 +394,39 @@ while the most requests are waiting. The answer names the person by the signed
 name this Home holds, or says that it does not know them yet, and gives the last
 six characters of the ID to compare. Names are not unique; an ID is. The person
 then sends the request with `Send request`.
+
+## Blocking
+
+A person can block a contact, somebody who asks, somebody in `Public now`, or a
+Profile DID. A block belongs to this Profile on this Home. It signs nothing,
+deletes nothing and tells nobody:
+
+- A blocked contact is no contact here: no direct message goes out or comes in,
+  no presence, no shared object, no Profile update. The conversation stays
+  readable, as after a removal.
+- A message to them that still waits stays with this Home. It goes out when the
+  block ends, and Chat says so. Deleting the message keeps it from going out.
+- A new request of theirs is taken and not kept, as in the time after a Decline.
+  One that already waits is not shown in Inbox and cannot be answered.
+- This Profile's own waiting request to them is not sent. Adding them again is
+  refused with `You blocked this person. Unblock them in People first.`
+- They stand in no list but Blocked, and not in `Public now`. Home's summary
+  counts them in no list of contacts. Every People app has Blocked with Unblock,
+  also the one that cannot block.
+- In a shared conversation both still see each other. The person is told so
+  before the block.
+
+When the block ends, a contact is a contact again, with the same conversation,
+and a request that has not expired is shown again. Remove is something else: it
+is signed, both sides see it, and only a new request undoes it.
+
+The list is `.AppData/ElastOS/People/blocked-people.json` in the protected
+principal root, beside the two contact files, with at most 2,000 people. An
+earlier version leaves it alone and reads the contacts as before, so there a
+blocked contact is a contact until Home is updated again. A list that cannot be
+read lets nobody through: contacts then do not load, and Home says so. The Full
+Recovery Bundle carries it as `blocked_people`; an earlier version leaves that
+part aside.
 
 ## QR, Code, and Link Flow
 
@@ -503,10 +587,9 @@ group Chat is unchanged. Bilateral removal, shared-room Profile attribution,
 and incoming-message notifications have landed with it. A message alert and its
 unread dot belong to the account that received the message: many accounts can
 share one Home, so Home, Inbox and Chat show each account only its own alerts,
-and only that account can read, dismiss or clear them. Direct conversations
-are text-only for now: attachments need object handling and a delivery path of
-their own, designed on the unified delivery layer, and until then the attach
-control is visibly unavailable in direct mode rather than silently missing.
+and only that account can read, dismiss or clear them. A message waits until it
+arrives, and it can carry photos, files and an answer to another message:
+[Chat between friends](#chat-between-friends) says how.
 
 Scope:
 
@@ -526,8 +609,8 @@ Scope:
   before admitting the message. The sender and recipient own Direct plaintext
   and authority; the Community bootstrap node supplies network discovery.
 - Plaintext direct-message content exists only in the sender's and recipient's
-  protected principal-root direct-message store under
-  `.AppData/ElastOS/Chat/direct-messages.json`.
+  protected principal roots, under `.AppData/ElastOS/Chat/`: in
+  `direct-messages.json`, `direct-messages-newer.json` and `files/`.
 
 User test:
 
@@ -538,6 +621,85 @@ User test:
   Profile` action instead of entering signed group or direct Chat under a
   device, principal, or guest fallback. Profile save remains explicit and
   passkey-authorized; public guest invites remain a separate mode.
+
+### Chat between friends
+
+Status: implemented. The code is in `collaboration_direct_messages/`; the routes
+in `api/gateway_room_friends.rs` and the page module `friend-chat.js` only ask it.
+
+- **A message waits until it arrives.** Sending is the person's order to deliver
+  the message (`direct-notes.json`). Home keeps to it without a session, for as
+  long as it takes, under the same passkey rule as receiving. It ends when the
+  friend's Home has signed for the message, when the person deletes it, or when
+  the contact is removed. Tries go from 15 seconds to 5 minutes apart, and start
+  again at once when the friend's Home speaks to this one. Both Homes must be on
+  together at some time: no third party keeps the message.
+- **A press of Send sends, or the words stay in the field and Chat says so.** That
+  holds also for a press that came while the message before was going out, or for a
+  chat that is no longer open: the words stand in the field of that chat, below
+  others that stand there. One known limit: when a message comes back while the
+  person is typing without a pause, their own typing takes the place of those
+  words in the field, as in 2.0.2. Chat cannot tell such typing from an edit.
+  Home keeps the words of each message that is on its way under the name of that
+  message, also when Chat closes: when Home takes it they go, and when not they
+  are there again. A photo that was still coming is not kept. What may have arrived
+  already is never called unsent. Of a message that went with a photo, a file or an
+  answer only the words are kept, and Chat says so. Home keeps up to 256 KiB for
+  each chat, and 1 MiB for all of them; when that is full, Chat says that it is not
+  kept.
+  Several quick messages to Community are kept each under its name, also when Chat
+  closes before Home has answered: one that arrives goes out of what is kept, and
+  one press of Send sends the others again, each under its own name.
+  Known limits: Community's list does not name the request of a message, so one
+  that arrived after all is still offered to be sent again; unchanged it arrives
+  once.
+  Words that come back and may have arrived go as a new message when the person
+  changes them. When a whole text was sent on top of an uncertain one, its first
+  words can stand in the conversation twice.
+- **An envelope still lives one day.** Before it runs out Home signs the same
+  message again under the same `request_id`, with `written_at`. The receiving
+  Home knows the message by its sender and `request_id`, stores it once, and signs
+  for the new envelope. There it stands where it came, and says when it was
+  written and when it arrived. A chat stands in the order in which each Home saved
+  it, whatever the clocks say. One exception, among the friend's own words only: of
+  those that came one after another, one that had to wait stands as it was written.
+  Whether it waited is read from its delay and from what the last five minutes
+  showed of the two clocks. So when these are ten seconds or more apart, or one of
+  them is put right among such words, the friend's words can still stand otherwise,
+  and so can two that the friend wrote in the same second.
+  An older Home shows messages by the time of their envelopes, so the new one is
+  dated before what was written later. If words went to an older Home under such a
+  later time, a photo that follows them carries its `place` behind them. That place
+  is kept with the waiting photo, so it holds when those words are deleted here. A
+  message sent without an order (by a Home before this one) ends after its day, as
+  before.
+- **Ticks.** One tick: this Home has stored the message and delivers it. Two
+  ticks: the friend's Home has signed an acceptance receipt for it. Nothing else
+  makes a tick.
+- **Photos and files** go from Home to Home, never through content publishing.
+  The sender's Home sends parts of 256 KiB (`file_part`) and goes on where a
+  transfer stopped. The message goes last, and the receiving Home takes it only
+  when every file it names is whole and has the signed hash. So two ticks stand
+  for the files too. Home tells a photo by its bytes; everything else is only
+  handed over to be saved. Limits: 100 MB for a file, 10 files for a message,
+  2 GB from one friend.
+- **An answer** names the other message and carries none of its words. Each Home
+  shows them from its own copy.
+- **An older Home** is asked first what it takes (`able`). It gets plain words
+  without the time of writing and without what they answer; the sender's own Home
+  goes on showing that. A photo or a file waits until that Home is updated. The
+  answer is kept with the waiting message, so Chat goes on saying so after a start.
+- **The version before** opens its messages after a step back: what it does not
+  know lies in `direct-messages-newer.json`, which it leaves alone.
+- **Delete for me** removes the message and its files from this Home. The
+  friend keeps theirs. A second copy that comes later is not taken again. It is
+  a copy only with the same words and files. A deletion that an earlier version
+  noted, or wrote again after a step back, does not say which words it was: there
+  every message of that name counts as a copy.
+- **Search** looks into one chat, on this Home, and keeps the words nowhere.
+- **Quiet hours** are minutes of the day in the clock of the page. In them the
+  desktop raises no notice for a friend's message. It arrives and counts as unread
+  all the same.
 
 ### Slice 7 - Custody messages between contacts
 
@@ -587,9 +749,10 @@ described in [PROTECTED_CONTENT.md](PROTECTED_CONTENT.md#finding-nodes-among-con
 Both conversation transports have a stated reach limit for a peer that stays
 offline, and neither invents a third party to hide it:
 
-- Direct messages: while the sender is signed in, their Runtime durably retries
-  until the envelope's lifetime ends, then the message is terminal and visibly
-  `expired`. There is no store-and-forward; the
+- Direct messages: the sender's Home goes on until the message has arrived
+  ([Chat between friends](#chat-between-friends)). A message from before this
+  rule is terminal and visibly `expired` when its envelope ends. There is
+  no store-and-forward, so both Homes must be on together at some time; the
   [encrypted mailbox follow-up](DEFERRED_WORK.md#collaboration-identity-and-carrier-boundary)
   is the deliberate path to more reach.
 - The shared room: gossip topic buffers are in-memory on whichever peer holds
@@ -623,6 +786,9 @@ offline, and neither invents a third party to hide it:
   repeat can bring that moment nearer. Measured in 5,000 random simulated
   orders: 33 of 111,171 posts and 65 of 99,925 confirmations did not arrive,
   and 13,063 posts and 12,878 confirmations arrived only with the repeats.
+- An exchanged identity key: a contact needs no revision in between, so it
+  arrives however long their Home was off. A contact who has no proof of it is on
+  hold, and the sender's Home goes on announcing until the digits were typed.
 - Profile updates: the announcement chain segment retains the last 8 signed
   revisions. A contact more than 8 renames behind cannot be bridged; the
   receiving store refuses the gap explicitly ("accepted profile chain skips a
@@ -670,8 +836,12 @@ Each limit is a constant in the Runtime and refuses only the extra item:
   only messages of the last 24 hours, takes the room from the fullest other
   conversation. The messages one contact sent in the last 24 hours take at
   most a quarter of the store; past that the Home refuses that contact's next
-  message, and the sender's Home keeps trying. Chat opens a conversation with
-  its newest 200 messages; Show earlier messages asks for 200 more.
+  message, and the sender's Home keeps trying. A message that waits for a
+  friend's Home is never given up for room.
+  A store that holds more, after a stop in the middle of a change or a step
+  back, stays readable; the next message makes the room. Chat opens a
+  conversation with its newest 200 messages; Show earlier messages asks for
+  200 more.
 - Requests by DID: the relay accepts one new request per device every 5
   seconds, at most 8 per sender Profile, 16 per device, 16 per recipient and
   512 in total; a newer request to the same person replaces the older one,
@@ -686,18 +856,14 @@ Each limit is a constant in the Runtime and refuses only the extra item:
 
 ## Near-Term Non-Goals
 
-- Attachments in direct conversations. Deferred by decision, not omission:
-  attachment bytes need object handling, retention, and a delivery path of
-  their own, and that path is designed on the unified delivery layer together
-  with the encrypted mailbox rather than as another ad-hoc transport. The UI
-  states the deferral where the person meets it.
 - Full public global chat.
 - Permanent global user directory.
 - Multi-device person sync or global account identity beyond the signed Profile
   document and its current device bindings.
 - Profile-level device pairing and cross-device sync UX before the Profile-DID
   contact model is complete.
-- Contact blocking/moderation beyond simple Accept, Decline, and Remove.
+- Moderation of a shared conversation. Blocking somebody (below) is this
+  person's own and does not change what others see.
 - Rich moderation system.
 - Separate `contacts`, `profile`, and `conversations` WASM capsules.
 - Large refactor of `room_service.rs`.

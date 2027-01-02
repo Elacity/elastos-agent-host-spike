@@ -1,10 +1,10 @@
 # B0: one macOS root-read baseline for did, wallet and model
 
 Measurement only. This record changes no provider profile and no Runtime code.
-Base: `ea80c9ef` on `claude/confine-b0-rootread`. Host: `Darwin 25.5.0 arm64`,
+Base: `ea80c9ef`. Host: `Darwin 25.5.0 arm64`,
 rustc 1.91.0 (receipt lines 5-6); `sandbox-exec` ran in the suites (229).
 
-The evidence is two receipts in `~/Sparks/office/evidence/confine-b0-fix/`.
+Separate receipts cover the normal run and the interrupt check.
 The first, `receipt-6676d467.log`, holds the control and plant runs; it pins
 head `6676d467` and tree `d87a2130` (receipt line 3), and bare line numbers in
 this record refer to it. The second, `receipt-<head8>-interrupt.log`, holds
@@ -12,12 +12,12 @@ the interrupt check and is described under Runs. For the first receipt: Its sha2
 `shasum -a 256`, is
 `e49a33b6e1d1d30eedc3734b2b063a78b49dfa15675ffc417dbfed492917c608`. The sibling
 `receipt-6676d467.sha256` holds two lines because
-`~/Sparks/office/receipt-local.sh:32` appends the digest with `tee -a` while
+the measurement script appends the digest with `tee -a` while
 the log itself is overwritten; its second line is current and matches the
 recompute, and its first line (`1851b828...`) is an earlier write of the same
 path. The log prints the head, tree, toolchain and every command with its
 exit and its output, apart from the Cargo progress lines (`Compiling`,
-`Checking`, `Downloading` and the like) that `receipt-local.sh:26` filters.
+`Checking`, `Downloading` and the like) that the script filters.
 
 ## The committed forms
 

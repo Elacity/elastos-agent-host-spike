@@ -103,7 +103,7 @@ fn stopped_while_starting() -> bool {
 }
 
 /// What a person does when no backup has the file that a start needs.
-pub(crate) const A_NEW_HOME: &str = "Without a backup, give its data folder (usually ~/Library/Application Support/elastos on a Mac, ~/.local/share/elastos on Linux) and the program ~/.local/bin/elastos other names. Then run the install command again and choose “I already have a Home” with your Recovery Kit.";
+pub(crate) const A_NEW_HOME: &str = say!("cli.without_a_backup_give_its_data_folder_usually");
 
 /// The key or sign-in file that this reason of a check is about: what is wrong
 /// with it, and what to put back.
@@ -116,20 +116,20 @@ fn file_to_put_back(reason: &str) -> Option<(&'static str, &'static str)> {
         | "the wrapped key file is too large"
         | "wrong wrapped key format or purpose" => (
             "its key file ElastOS/System/Auth/recovery-archive.key.enc is damaged",
-            "Put that file back from a backup",
+            say!("cli.put_that_file_back_from_a_backup"),
         ),
         #[cfg(any(unix, test))]
         crate::auth_state_files::RECOVERY_ARCHIVE_KEY_MISSING => (
             "its key file ElastOS/System/Auth/recovery-archive.key, or recovery-archive.key.enc on a Home with a passphrase, is missing",
-            "Put that file back from a backup",
+            say!("cli.put_that_file_back_from_a_backup"),
         ),
         "identity credentials cannot be verified with device.key" => (
             "identity/device.key and identity/credentials.json do not belong together",
-            "Put both files back from one backup",
+            say!("cli.put_both_files_back_from_one_backup"),
         ),
         "identity credentials exist but device.key is missing" | "identity device.key is missing" => (
             "identity/device.key is missing",
-            "Put that file back from a backup",
+            say!("cli.put_that_file_back_from_a_backup"),
         ),
         _ => return None,
     })
@@ -142,7 +142,10 @@ fn name_the_file(error: anyhow::Error) -> anyhow::Error {
         return error;
     };
     error.context(format!(
-        "Home cannot start: {what}. {back}, then start Home again. {A_NEW_HOME}"
+        say!("cli.home_cannot_start_what_back_then_start_home"),
+        what = what,
+        back = back,
+        A_NEW_HOME = A_NEW_HOME
     ))
 }
 
@@ -189,12 +192,13 @@ pub(crate) fn verify_ready_at_start(data_dir: &std::path::Path) -> anyhow::Resul
     if crate::auth::reads::protection_was_stopped(data_dir)?
         && matches!(
             crate::HomeKeyVault::inspect(data_dir),
-            Ok(crate::home_key_custody::HomeKeyState::NoPassphrase(_))
+            // The key is here, or in the process that keeps it.
+            Ok(crate::home_key_custody::HomeKeyState::NoPassphrase(_)
+                | crate::home_key_custody::HomeKeyState::Kept { passphrase: false })
         )
     {
-        api::auth_gateway::finish_stopped_protection(data_dir, &|| Ok(())).context(
-            "Home was stopped while it protected some of your files, and it could not finish that",
-        )?;
+        api::auth_gateway::finish_stopped_protection(data_dir, &|| Ok(()))
+            .context(say!("cli.home_was_stopped_while_it_protected_some_of"))?;
     }
     let checked = verify_ready_after_prepare(data_dir);
     #[cfg(unix)]
@@ -224,6 +228,7 @@ pub async fn run_gateway_direct<F, Fut, P>(
     publish: Option<PathBuf>,
     setup_control_plane: F,
     prepare_files: P,
+    on_ready: Option<fn(&str)>,
 ) -> anyhow::Result<()>
 where
     F: Fn() -> Fut + Copy + Send + Sync + 'static,
@@ -239,7 +244,7 @@ where
         publish,
         setup_control_plane,
         prepare_files,
-        None,
+        on_ready,
     )
     .await
 }
@@ -261,7 +266,7 @@ where
     if public {
         anyhow::ensure!(
             on_ready.is_none(),
-            "Home browser launch requires a local gateway"
+            say!("cli.home_browser_launch_requires_a_local_gateway")
         );
         return run_gateway_public(addr, cache_dir, publish, setup_control_plane, prepare_files)
             .await;
@@ -296,6 +301,7 @@ where
     };
     let cache_path = cache_dir.unwrap_or_else(|| data_dir.join("gateway-cache"));
     std::fs::create_dir_all(&cache_path)?;
+    crate::speed::start_step("own files");
     let Some(GatewayControlPlane {
         provider_registry,
         approved_provider_runtime,
@@ -330,10 +336,19 @@ where
         return result;
     }
     let _dev_receipt = record_dev_mode_loopback_carrier(&data_dir, carrier_service.as_ref()).await;
+    // Kept until this function ends, so the look at what the owner says goes on.
+    let built_webspaces =
+        crate::built_webspaces::open_in_home(&data_dir, &provider_registry, enclaves.as_ref())
+            .await;
+    if let Some(people) = collaboration_context.discovery_service.clone() {
+        use crate::built_webspaces::{by_did::Shelf, open_by_did};
+        let shelf = Shelf::new(&data_dir, &provider_registry, people);
+        open_by_did(&provider_registry, shelf, built_webspaces.is_some()).await;
+    }
     let provider_updates = approved_provider_runtime.as_ref().map(|runtime| {
         crate::provider_install::watch_updates(runtime, &provider_registry, &data_dir)
     });
-    // Only the Home gateway owns the public IPFS store (Ruling R3).
+    // Only the Home gateway owns the public IPFS store.
     let public_ipfs = crate::public_ipfs_store::PublicIpfsSupervisor::spawn(
         provider_registry.clone(),
         data_dir.clone(),
@@ -414,8 +429,8 @@ where
     let components_path = data_dir.join("components.json");
     if !components_path.exists() {
         anyhow::bail!(
-            "components.json not found at {}. Run: elastos setup --list",
-            components_path.display()
+            say!("cli.components_json_not_found_at_components_path"),
+            components_path = components_path.display()
         );
     }
 
@@ -566,7 +581,10 @@ where
             start_public_gateway(&sup, &handles, bind_addr, cache_dir).await?;
         teardown = Some((sup.clone(), handles));
 
-        println!("Gateway: http://{}", effective_addr);
+        tell!(
+            "cli.gateway_http_effective_addr",
+            effective_addr = effective_addr
+        );
 
         let port = effective_addr.rsplit(':').next().unwrap_or("8090");
         let tunnel_target = if let Some(ref host_ip) = tunnel_host_ip {
@@ -602,15 +620,15 @@ where
             Some(&public_base),
         )
         .unwrap_or_default();
-        println!("Public URL: {}", public_base);
+        tell!("cli.public_url_public_base", public_base = public_base);
         for hosted in hosted_apps
             .iter()
             .filter(|hosted| hosted.canonical_url.is_some())
         {
-            println!(
-                "Hosted app: {} {}",
-                hosted.app,
-                hosted.canonical_url.as_deref().unwrap_or_default()
+            tell!(
+                "cli.hosted_app_app_canonical_url",
+                app = hosted.app,
+                canonical_url = hosted.canonical_url.as_deref().unwrap_or_default()
             );
         }
 
@@ -624,11 +642,17 @@ where
                     let install_url = format!("{}s/{}/{}", public_base, cid, filename);
 
                     println!();
-                    println!("Install:   curl -fsSL {} | bash", install_url);
+                    tell!(
+                        "cli.install_curl_fssl_install_url_bash",
+                        install_url = install_url
+                    );
                 }
                 Err(e) => {
                     eprintln!("[gateway] failed to publish {:?}: {}", publish_path, e);
-                    println!("Installer URL template: {}s/<cid>/install.sh", public_base);
+                    tell!(
+                        "cli.installer_url_template_public_base_s_install",
+                        public_base = public_base
+                    );
                 }
             }
         }
@@ -797,15 +821,11 @@ async fn register_installed_ipfs_provider(
     data_dir: &Path,
     registry: &Arc<provider::ProviderRegistry>,
 ) -> anyhow::Result<()> {
-    let ipfs_binary = resolve_verified_native_provider_binary_with_data_dir(
-        data_dir,
-        "ipfs-provider",
-    )?
-    .ok_or_else(|| {
-        anyhow::anyhow!(
-            "ipfs-provider not found. Install with:\n\n  elastos setup --with kubo --with ipfs-provider"
-        )
-    })?;
+    let ipfs_binary =
+        resolve_verified_native_provider_binary_with_data_dir(data_dir, "ipfs-provider")?
+            .ok_or_else(|| {
+                anyhow::anyhow!(say!("cli.ipfs_provider_not_found_install_with_elastos"))
+            })?;
 
     // Public startup may already own an IPFS slot from the control plane. Verify
     // the selected artifact before retiring it, then await the reserved slot's
@@ -813,7 +833,12 @@ async fn register_installed_ipfs_provider(
     registry
         .unregister_sub_provider("ipfs")
         .await
-        .map_err(|error| anyhow::anyhow!("Failed to retire existing IPFS provider: {error}"))?;
+        .map_err(|error| {
+            anyhow::anyhow!(
+                say!("cli.failed_to_retire_existing_ipfs_provider_error"),
+                error = error
+            )
+        })?;
     let config = crate::ipfs::ipfs_provider_config(crate::ipfs::IpfsHostRole::Gateway);
     let bridge = provider::ProviderBridge::spawn_ipfs(
         &checked_native_provider_with_data_dir(data_dir, &ipfs_binary),
@@ -821,14 +846,19 @@ async fn register_installed_ipfs_provider(
         data_dir,
     )
     .await
-    .map_err(|e| anyhow::anyhow!("Failed to spawn ipfs-provider: {}", e))?;
+    .map_err(|e| anyhow::anyhow!(say!("cli.failed_to_spawn_ipfs_provider_value"), value = e))?;
     let ipfs_provider: Arc<dyn provider::Provider> = Arc::new(
         provider::CapsuleProvider::with_scheme(Arc::new(bridge), "ipfs"),
     );
     registry
         .register_sub_provider("ipfs", ipfs_provider)
         .await
-        .map_err(|e| anyhow::anyhow!("Failed to register elastos://ipfs sub-provider: {}", e))
+        .map_err(|e| {
+            anyhow::anyhow!(
+                say!("cli.failed_to_register_elastos_ipfs_sub_provider"),
+                value = e
+            )
+        })
 }
 
 async fn supervisor_require_ok(
@@ -1058,6 +1088,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn gateway_entry_refuses_managed_root_before_bootstrap() {
+        use elastos_common::test_process::TestCommand as _;
         // run_gateway_direct reads this process's data directory. The child
         // half proves the refusal; a suite run must not mark the real home.
         if std::env::var_os("GATEWAY_MANAGED_ROOT_FIXTURE").is_some() {
@@ -1074,7 +1105,7 @@ mod tests {
             .env("HOME", home.path())
             .env("XDG_DATA_HOME", home.path())
             .env("GATEWAY_MANAGED_ROOT_FIXTURE", "1")
-            .output()
+            .test_output()
             .unwrap();
         let reported = format!(
             "{}{}",
@@ -1110,6 +1141,7 @@ mod tests {
                     None,
                     || async { anyhow::bail!("unexpected control plane setup") },
                     |_| anyhow::bail!("unexpected file preparation"),
+                    None,
                 )
                 .await
                 .unwrap_err();

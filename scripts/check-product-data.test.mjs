@@ -1,14 +1,151 @@
+import { findings } from "./check-public-source.mjs";
 import {validateConnectionDisclosures} from './check-product-data.mjs';
 import assert from "node:assert/strict";
 import test from "node:test";
 import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { checkProductData, validateProductWording, parsePublishData, validatePublishData, testInstalls, validateTestInstalls, validateCapsule, validateComponents, validateContracts, validateLocalNames, walletViewAssets, validateWalletViewAssets } from "./check-product-data.mjs";
+import { capsuleManifestPath, checkProductData, validateProductWording, parsePublishData, validatePublishData, testInstalls, validateTestInstalls, validateCapsule, validateComponents, validateContracts, validateLocalNames, walletViewAssets, validateWalletViewAssets } from "./check-product-data.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
+
+test("public source reports the line and category without copying private text", () => {
+  for (const [kind, line] of [
+    ["home directory", "/Users/" + "sample-owner/work"],
+    ["home directory", "/home/" + "sample-owner/src"],
+    ["review credit", "Author: " + "Codex"],
+    ["personal account", "Author: " + "Sample Writer"],
+    ["review credit", "Codex" + " judged"],
+    ["work directory", "$HOME/" + "office/log"],
+    ["personal account", "ssh " + "sample@machine"],
+    ["local host", "192.168." + "22.13"],
+    ["local host", "example-host" + ".local"],
+    ["mailbox", "sample@" + "my-mail.dev"],
+    ["review credit", "Reviewed by " + "Codex"],
+    ["review credit", "Claude" + " verdict"],
+    ["review credit", "reviews PASS: " + "claude"],
+    ["review credit", "The " + "Codex" + "'s case"],
+    ["review credit", "Codex" + " r1"],
+    ["sign-off", "Kept for rollback (user " + "decision 2026-01-02)"],
+    ["sign-off", "User " + "decision 2026-01-02 03:04: one key"],
+    ["sign-off", "Owner " + "2026-01-02: one key"],
+    ["sign-off", "Lead " + "ruling C1: one key"],
+    ["sign-off", "Removal " + "approved 2 Jan 03:04"],
+    ["sign-off", "Reviewer" + "'s case: two keys"],
+    ["sign-off", "Needs " + "Sample's yes"],
+    ["sign-off", "An own number (removal " + "approved 2 Jan 03:04)"],
+    ["sign-off", "See sample-" + "ruling-12"],
+    ["sign-off", "One refusal (Sample " + "1234 sec. 3)"],
+    ["sign-off", "It waits for " + "Sample's answer"],
+    ["sign-off", "The builder" + "'s Mac built it"],
+    ["sign-off", "Critical 1 in the fix" + " round"],
+    ["workplace", "See ~/" + "Work/DECISIONS.md"],
+    ["workplace", "Measured on li" + "ma7"],
+    ["workplace", "At 03:04 " + "Bangkok"],
+    ["workplace", "It timed out on the " + "R" + "OG"],
+    ["workplace", "The c" + "x-wasm-audit lane owns it"],
+    ["work branch", "team/" + "local-test-demo"],
+    ["work branch", "feat/" + "example-task"],
+    ["work branch", "origin/" + "feat/" + "example-task"],
+    ["private number", "Found by a draft (#" + "1546)"],
+    ["home directory", "/Users/" + "fixture/work"],
+    ...["Pack 2", "reader 3", "Round 4", "CTO", "last night", "night shift", "READY", "HOLD"]
+      .map((text) => ["work note", text]),
+  ]) {
+    assert.deepEqual([...findings("docs/example.md", "First line\n" + line)], [[2, kind]]);
+  }
+  const mixed = "192.168." + "5.2 and 192.168." + "22.13";
+  assert.deepEqual([...findings("ops/studio-runner/README.md", mixed)], [[1, "local host"]]);
+  assert.deepEqual([...findings("sample.test.mjs", "const peer = '192.168.22.13';")], []);
+  assert.deepEqual([...findings("src/app.js", 'const peer = "sample' + '.local";')], [[1, "local host"]]);
+  // Issues of the public repository have lower numbers, and a colour is no number.
+  assert.deepEqual([...findings("demo.md", "See #178 and #785. The line is #1a2b3c.")], []);
+  assert.deepEqual([...findings("demo.md", "localhost://Users/self/Documents/notes")], []);
+  assert.deepEqual([...findings("demo.md", "Run the pack command. The reader waits 700 ms.")], []);
+  assert.deepEqual([...findings("capsules/agent-host/handoff/example.md", "")], [[1, "handover"]]);
+  for (const path of ["lab/sample/LOG.md", "examples/sample/HANDOFF.md", "BACKLOG.md", "examples/sample/handoff/PLAN.md",
+    "lab/sample/REVIEW.md", "lab/sample/SECOND-REVIEW-RERUN.md"])
+    assert.deepEqual([...findings(path, "")], [[1, "handover"]], path);
+  assert.deepEqual([...findings("elastos/CHANGELOG.md", "")], []);
+  assert.deepEqual([...findings("lab/sample.py", "reads, approved " + "21 Nov 2026 and measured")], [[1, "sign-off"]]);
+  assert.deepEqual([...findings("lab/redteam/README.md", "Reviewed by " + "Codex")], [[1, "review credit"]]);
+  for (const text of ["It waits for Home's answer.", "Press Command and open ~/Library/Logs", "The user decides."])
+    assert.deepEqual([...findings("docs/example.md", text)], [], text);
+  const notices = "capsules/home/browser/settings/assets/notices.json";
+  assert.deepEqual([...findings(notices, '"text": "Copyright sample@' + 'my-mail.dev"')], []);
+  assert.deepEqual([...findings(notices, '"from": "/Users/' + 'sample-owner/work"')], [[1, "home directory"]]);
+});
+
+test("public source checks production Rust after a test module declaration", () => {
+  const source = [
+    "#[cfg(test)]", "mod checks;",
+    'const HOST: &str = "sample' + '.local";',
+    'const DIR: &str = "/Users/' + 'fixture/work";',
+  ];
+  assert.deepEqual([...findings("src/lib.rs", source.join("\n"))], [[3, "local host"], [4, "home directory"]]);
+});
+
+test("public source limits Rust samples to the annotated item", () => {
+  const sample = 'let peer = "192.168.' + '22.13";';
+  for (const attribute of ["#[cfg(test)]", "#[test]", "#[tokio::test]"]) {
+    const source = [
+      "impl Example {", "    " + attribute, "    fn check() {",
+      "        if ready() {", '            run("{"); // {', "        }",
+      "        " + sample, "    }", "    fn start() { " + sample + " }", "}",
+    ];
+    assert.deepEqual([...findings("src/lib.rs", source.join("\n"))], [[9, "local host"]]);
+  }
+  const inline = "#[test]\nfn check() { " + sample + " }";
+  assert.deepEqual([...findings("src/lib.rs", inline)], []);
+  assert.deepEqual([...findings("src/lib.rs", inline + " fn start() { " + sample + " }")], [[2, "local host"]]);
+});
+
+test("public source CLI reports only locations and categories for tracked and new text", () => {
+  const cwd = mkdtempSync(join(tmpdir(), "public-source-"));
+  try {
+    const env = { PATH: process.env.PATH, HOME: cwd, TMPDIR: tmpdir(), GIT_CONFIG_NOSYSTEM: "1" };
+    const scan = () => spawnSync(process.execPath, [join(root, "scripts/check-public-source.mjs")],
+      { cwd, env, encoding: "utf8" });
+    const text = "first line\n/Users/" + "sample-owner/work\n";
+    execFileSync("git", ["init", "-q"], { cwd, env });
+    writeFileSync(join(cwd, "binary"), text + "\0");
+    writeFileSync(join(cwd, ".git", "sample"), text);
+    symlinkSync(".git/sample", join(cwd, "link"));
+    const clean = scan();
+    assert.equal(clean.status, 0);
+    assert.equal(clean.stderr, "");
+    assert.equal(clean.stdout, "");
+
+    writeFileSync(join(cwd, "tracked.md"), text);
+    execFileSync("git", ["add", "tracked.md"], { cwd, env });
+    writeFileSync(join(cwd, "new.md"), text);
+    const result = scan();
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, "");
+    assert.deepEqual(result.stderr.trimEnd().split("\n").sort(),
+      ["new.md:2: home directory", "tracked.md:2: home directory"]);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("three-home fetch explains the required directory before checking it", () => {
+  const run = (...args) => spawnSync("bash", [join(root, "scripts/p26-three-home-fetch.sh"), ...args],
+    { env: { PATH: process.env.PATH }, encoding: "utf8" });
+  for (const flag of ["--help", "-h"]) {
+    const result = run(flag);
+    assert.equal(result.status, 0);
+    assert.equal(result.stderr, "");
+    assert.match(result.stdout, /Usage: .*p26-three-home-fetch\.sh/);
+    assert.match(result.stdout, /P26_EVIDENCE_DIR/);
+  }
+  const missing = run("--skip-build");
+  assert.equal(missing.status, 1);
+  assert.match(missing.stderr, /Set P26_EVIDENCE_DIR/);
+});
 
 test("product wording uses the rejected terms list across release, docs and capsule sources", () => {
   const dir = mkdtempSync(join(tmpdir(), "product-wording-"));
@@ -17,12 +154,14 @@ test("product wording uses the rejected terms list across release, docs and caps
       mkdirSync(dirname(join(dir, path)), { recursive: true });
       writeFileSync(join(dir, path), text);
     };
-    put("scripts/rejected-terms.txt", '# 2026-11-16, Anders: "phone wallet"\nphone wallet\nrejected phrase\n');
-    const paths = ["elastos/CHANGELOG.md", "scripts/walletconnect/adapter.mjs", "docs/nested/wallet.md", "capsules/app/browser/view.js", "capsules/app/browser/src/view.ts", "capsules/provider/src/lib.rs", "capsules/_shared/view.mjs"];
+    put("scripts/rejected-terms.txt", '# 2026-11-16, editor: "phone wallet"\nphone wallet\nrejected phrase\n');
+    const paths = ["elastos/CHANGELOG.md", "scripts/walletconnect/adapter.mjs", "docs/nested/wallet.md", "capsules/app/browser/view.js", "capsules/app/browser/src/view.ts", "capsules/provider/src/lib.rs", "capsules/_shared/view.mjs", "elastos/crates/home/src/api/lib.rs"];
     for (const path of paths) put(path, "Connect wallet");
     put("capsules/app/vendor/sdk.js", "phone wallet");
     put("capsules/app/browser/vendor/sdk.js", "phone wallet");
     put("capsules/provider/target/cache.txt", "phone wallet");
+    put("elastos/crates/home/src/line.rs", "    /// The phone wallet's line.\nfn line() {}\n");
+    put("elastos/crates/home/Cargo.toml", "phone wallet");
     validateProductWording(dir);
     for (const path of paths) {
       for (const text of ["Your PHONE WALLET.", "Your phone\nwallet.", "A rejected phrase."]) {
@@ -42,12 +181,13 @@ test("product wording uses the rejected terms list across release, docs and caps
 
 test("shipped product wording contains no rejected terms", () => validateProductWording(root));
 const json = (path) => JSON.parse(readFileSync(resolve(root, path), "utf8"));
+const sealedConnector = "capsules/wallet-walletconnect/sealed/capsule.json";
 const manifests = {};
 const paths = [];
 for (const base of ["capsules", "elastos/capsules"]) {
   for (const entry of readdirSync(resolve(root, base), { withFileTypes: true })) {
     if (!entry.isDirectory()) continue;
-    const path = `${base}/${entry.name}/capsule.json`;
+    const path = capsuleManifestPath(base, entry.name);
     try {
       const value = json(path);
       manifests[value.name] = value;
@@ -58,6 +198,36 @@ for (const base of ["capsules", "elastos/capsules"]) {
   }
 }
 const components = json("components.json");
+
+test("Agent Host lives only in capsules", () => {
+  assert.ok(paths.includes("capsules/agent-host/capsule.json"));
+  assert.equal(existsSync(join(root, "examples/agent-host/capsule.json")), false);
+  assert.equal(existsSync(join(root, "examples/agent-host")), false);
+});
+
+test("only the Agent Host component at its capsule path can omit app interfaces", () => {
+  const path = "capsules/agent-host/capsule.json";
+  const host = json(path);
+  validateCapsule(host, path);
+  validateCapsule({ ...host, description: "Agent Host: 📄", resources: {
+    ...host.resources, metadata: { source: { revision: "a".repeat(40), sha256: "b".repeat(64) } },
+  } }, path);
+  const refuses = (value, label) => assert.throws(() => validateCapsule(value, label),
+    { message: `${label}: interfaces are missing` });
+  for (const name of ["AGENT-HOST", "Agent-Host", "agent-hosts", "agentHost", "agent-host?",
+    "agent-host#", "", ".", "..", "::1", "alias"]) {
+    refuses(host, `capsules/${name}/capsule.json`);
+    if (name) refuses({ ...host, name }, path);
+  }
+  refuses({ ...host, role: "viewer" }, path);
+  refuses({ ...host, execution: "other" }, path);
+  refuses({ ...host, agent: { kind: "other" } }, path);
+  refuses({ ...host, agent: { other: "agent" } }, path);
+  assert.throws(() => validateCapsule({ ...host, name: "" }, path),
+    { message: `${path}: name must be nonempty` });
+  assert.throws(() => validateCapsule({ ...host, interfaces: [] }, path),
+    { message: `${path}: interfaces are empty` });
+});
 
 // Frozen from v2.0.2 manifest.rs (deny_unknown_fields) and setup.rs:2007,4183.
 // Permissions, resource limits and MicroVmConfig allow extensions.
@@ -116,12 +286,12 @@ test("NS1 ordinary apps leave raw services to Runtime on both schemes", () => {
       "NET?x", "IpFs#x", "/./ExIt/stream", "exit:1/open_stream", "net//../x"]) {
       const uri = `${scheme}://${path}`;
       for (const field of [{ capabilities: [uri] }, { permissions: { storage: [uri] } }]) {
-        assert.throws(() => validateCapsule({ ...manifests["gba-emulator"], ...field }),
-          { message: `gba-emulator: Runtime owns backend resource ${uri}` });
+        assert.throws(() => validateCapsule({ ...manifests["elacity-player"], ...field }),
+          { message: `elacity-player: Runtime owns backend resource ${uri}` });
       }
     }
   }
-  const valid = { ...manifests["gba-emulator"], capabilities: [
+  const valid = { ...manifests["elacity-player"], capabilities: [
     "localhost://nets/*", "localhost://netApp/read", "localhost://Public/🦀:notes", "elastos://content/asset",
   ] };
   const original = clone(valid);
@@ -132,12 +302,12 @@ test("NS1 ordinary apps leave raw services to Runtime on both schemes", () => {
 test("NS1 ordinary apps require a service or root name", () => {
   for (const path of ["/", ".", "../net", "[::1]/net", "?net", "#exit"]) {
     const uri = `localhost://${path}`;
-    assert.throws(() => validateCapsule({ ...manifests["gba-emulator"], capabilities: [uri] }),
-      { message: `gba-emulator: invalid resource name ${uri}` });
+    assert.throws(() => validateCapsule({ ...manifests["elacity-player"], capabilities: [uri] }),
+      { message: `elacity-player: invalid resource name ${uri}` });
   }
   const key = { "localhost://net/*": "read" };
-  assert.throws(() => validateCapsule({ ...manifests["gba-emulator"], capabilities: [key] }),
-    { message: "gba-emulator: invalid capability resource [object Object]" });
+  assert.throws(() => validateCapsule({ ...manifests["elacity-player"], capabilities: [key] }),
+    { message: "elacity-player: invalid capability resource [object Object]" });
 });
 
 test("NS1 shipped providers use local names", () => {
@@ -149,8 +319,57 @@ test("NS1 shipped providers use local names", () => {
   }
 });
 
+const serverSource = file => readFileSync(join(root, "elastos/crates/elastos-server/src", file + ".rs"), "utf8");
+
+test("NS1 startup looks up the local Engine and model", () => {
+  const source = serverSource("server_infra").split("mod tests {")[0] + serverSource("server_infra/from_environment");
+  const lookups = [...source.matchAll(/\.registration_for_uri\(\s*"([^"]+)"/g)];
+  assert.deepEqual(lookups.map(match => match[1]), ["localhost://browser-engine/status", "localhost://model/offers"]);
+});
+
+test("NS1 both startup paths use the translated IPFS registration error", () => {
+  for (const file of ["server_infra", "gateway_cmd"])
+    assert.ok(serverSource(file).includes('say!("cli.failed_to_register_elastos_ipfs_sub_provider")'), file);
+});
+
+// The registry also accepts old spellings, so a successful lookup alone cannot check the caller.
+for (const [file, names] of [
+  ["gateway_provider_proxy/library_transfer", Array(4).fill("localhost://object/*")],
+  ["gateway_home_system_ai_provider", ["localhost://model/offers"]],
+  ["gateway_browser_engine", ["localhost://browser-engine/status"]],
+  ["gateway_browser_remote", ["localhost://browser-engine/launch"]],
+  ["gateway_browser_operator", ["localhost://browser-engine/page/input"]],
+  ["gateway_browser", ["localhost://browser-engine/launch", "localhost://browser-engine/meta/status",
+    "localhost://browser-engine/close_page", "localhost://browser-engine/page/inspect"]],
+]) {
+  test(`NS1 ${file} looks up the local provider by its current name`, () => {
+    const source = serverSource("api/" + file);
+    const lookups = [...source.matchAll(/\.registration_for_uri\(\s*"([^"]+)"/g)];
+    assert.deepEqual(lookups.map(match => match[1]), names);
+  });
+}
+
+for (const [file, count] of [["gateway_browser", 11], ["gateway_browser_stream", 2], ["gateway_browser_operator", 1]]) {
+  test(`NS1 ${file} calls local providers by their current names`, () => {
+    const source = serverSource("api/" + file);
+    const calls = [...source.matchAll(/browser_provider_resource_call\(\s*"([^"]+)",\s*"[^"]+",\s*"([^"]+)"/g)];
+    assert.equal(calls.length, count);
+    for (const [, provider, uri] of calls) assert.ok(uri.startsWith(`localhost://${provider}/`), uri);
+  });
+}
+
+for (const language of ["en", "de"]) {
+  test(`NS1 startup errors name the local providers in ${language}`, () => {
+    const words = JSON.parse(readFileSync(join(root, "words", language, "cli.json"), "utf8"));
+    for (const [provider, suffix] of [["ipfs", ""], ["did", ""], ["did", "_2"]]) {
+      const message = words[`cli.failed_to_register_elastos_${provider}_sub_provider${suffix}`];
+      assert.ok(message.includes(`localhost://${provider}`), message);
+    }
+  });
+}
+
 test("NS1 shell launches and Browser use local names", () => {
-  for (const name of ["home-gui", "home-cli"])
+  for (const name of ["home-cli", "home-desk"])
     assert.equal(manifests[name].interfaces[0].methods.find(m => m.id === "capsule.open").resource, "localhost://capsules/*");
   for (const item of ["page", "display", "exit", "profile", "wallet-bridge"])
     assert.ok(manifests.browser.capabilities.includes(`localhost://browser/${item}`));
@@ -192,13 +411,13 @@ const rustPublish = readFileSync(resolve(root, "elastos/crates/elastos-server/sr
 const publish = parsePublishData(shellPublish, rustPublish);
 
 for (const [name, mutate, message] of [
-  ["missing shell default capsule", (_components, lists) => lists.shellDefault = lists.shellDefault.filter((name) => name !== "home-gui"), /shellDefault: published capsules/],
+  ["missing shell default capsule", (_components, lists) => lists.shellDefault = lists.shellDefault.filter((name) => name !== "home-desk"), /shellDefault: published capsules/],
   ["missing Rust Home capsule", (_components, lists) => lists.rustHome = lists.rustHome.filter((name) => name !== "people"), /rustHome: published capsules/],
   ["hidden capsule published as a Home capsule", (_components, lists) => lists.rustHome.push("creator"), /rustHome: published capsules/],
   ["missing shell required capsule", (_components, lists) => lists.shellRequired = lists.shellRequired.filter((name) => name !== "wallet-provider"), /shellRequired: missing Home capsule wallet-provider/],
-  ["demo capsule in default publication", (_components, lists) => lists.shellDefault.push("gba-emulator"), /shellDefault: published capsules/],
+  ["demo capsule in default publication", (_components, lists) => lists.shellDefault.push("gba-ucity"), /shellDefault: published capsules/],
   ["Home installation without publication parity", (value) => value.profiles.home.components = value.profiles.home.components.filter((name) => name !== "assistant"), /published capsules/],
-  ["different supported capsule sets", (_components, lists) => lists.shellRequired.push("gba-emulator"), /supported publish capsules must match/],
+  ["different supported capsule sets", (_components, lists) => lists.shellRequired.push("gba-ucity"), /supported publish capsules must match/],
   ["an app for agents that no script packs", (_components, lists) => lists.shellUniversal = lists.shellUniversal.filter((name) => name !== "helper"), /no script packs helper, an app for agents/],
   ["a listed app that no script packs", (_components, lists) => lists.shellUniversal = lists.shellUniversal.filter((name) => name !== "documents"), /shellUniversal: a release packs exactly/],
   ["a packed app that components.json does not list for all systems", (_components, lists) => lists.shellUniversal.push("home-cli"), /shellUniversal: a release packs exactly/],
@@ -214,14 +433,14 @@ test("publish parser reads declared values and ignores comments", () => {
   const commented = rustPublish.replace('    "localhost-provider",', '$& // "comment-capsule"');
   assert.notEqual(commented, rustPublish, "inject a Rust comment into the Home list");
   assert.deepEqual(parsePublishData(shellPublish.replace("DEFAULT_CAPSULES=(", "DEFAULT_CAPSULES=( # comment-capsule"), commented), publish);
-  assert.deepEqual(parsePublishData(shellPublish.replace("\n    home-gui\n", '\n    "home-gui"\n'), rustPublish), publish);
+  assert.deepEqual(parsePublishData(shellPublish.replace("\n    home-desk\n", '\n    "home-desk"\n'), rustPublish), publish);
   assert.throws(() => parsePublishData(shellPublish.replace("DEFAULT_CAPSULES=(", "DEFAULT_CAPSULES=(\n    home"), rustPublish), /duplicate entries/);
   assert.throws(() => parsePublishData(shellPublish.replace("DEFAULT_CAPSULES=(", "DEFAULT_CAPSULES=(\n    $(untrusted)"), rustPublish), /invalid publish capsule data/);
   assert.throws(() => parsePublishData(shellPublish, rustPublish.replace('"people"', "true")), /invalid publish capsule data/);
 });
 
 for (const [name, shell, rust, message] of [
-  ["shell default", shellPublish.replace(/(DEFAULT_CAPSULES=\([\s\S]*?)\n    home-gui\n/, "$1\n"), rustPublish, /shellDefault: published capsules/],
+  ["shell default", shellPublish.replace(/(DEFAULT_CAPSULES=\([\s\S]*?)\n    home-desk\n/, "$1\n"), rustPublish, /shellDefault: published capsules/],
   ["shell required", shellPublish.replace(/(REQUIRED_SUPPORTED_CAPSULES=\([\s\S]*?)\n    wallet-provider\n/, "$1\n"), rustPublish, /shellRequired: missing Home capsule/],
   ["Rust Home", shellPublish, rustPublish.replace(/(const HOME_PUBLISH_CAPSULES:[\s\S]*?)\n    "people",/, "$1"), /rustHome: published capsules/],
 ]) {
@@ -239,7 +458,7 @@ for (const path of Object.keys(testInstalls)) {
       return name === path ? changed : source;
     };
     validateTestInstalls(components, read);
-    for (const app of ["helper", "library"]) {
+    for (const app of ["helper", "library", "media-viewer", "gba-emulator", "gba-nonogram"]) {
       assert.throws(() => validateTestInstalls(components, without(app)), { message: `${path}: does not pack ${app}, which every Home has` });
     }
     assert.throws(() => validateTestInstalls(components, (name) => name === path ? "" : read(name)), /missing declared list of apps/);
@@ -273,20 +492,20 @@ for (const [name, mutate, message] of [
   ["missing method approval", (value) => delete value.interfaces[0].methods[0].approval, /method approval/],
 ]) {
   test(`capsule refuses ${name}`, () => {
-    const value = clone(manifests["gba-emulator"]);
+    const value = clone(manifests["elacity-player"]);
     mutate(value);
     assert.throws(() => validateCapsule(value), message);
   });
 }
 
 for (const [name, field, invalid, message] of [
-  ["gba-emulator", "type", "microvm", /projection type/],
+  ["elacity-player", "type", "microvm", /projection type/],
   ["home-cli", "type", "native-provider", /native provider execution/],
-  ["home-gui", "type", "microvm", /projection type/],
+  ["home", "type", "microvm", /projection type/],
   ["browser", "execution", "component", /projection execution/],
-  ["gba-emulator", "execution", null, /projection execution/],
-  ["gba-emulator", "runtime_abi", "elastos.provider-stdio/v1", /projection ABI/],
-  ["gba-emulator", "microvm", {}, /projection.*metadata/],
+  ["elacity-player", "execution", null, /projection execution/],
+  ["elacity-player", "runtime_abi", "elastos.provider-stdio/v1", /projection ABI/],
+  ["elacity-player", "microvm", {}, /projection.*metadata/],
   ["chain-provider", "type", "microvm", /native provider type/],
   ["chain-provider", "type", "wasm", /native provider type/],
   ["chain-provider", "execution", "microvm", /native provider execution/],
@@ -315,27 +534,98 @@ test("old and new provider and web projection formats validate during expansion"
   validateCapsule(old);
   validateCapsule({...old, type: "wasm"});
   validateCapsule({...old, type: "native-provider", execution: "native-provider", runtime_abi: "elastos.provider-stdio/v1", entrypoint: old.name});
-  assert.equal(manifests["gba-emulator"].type, "wasm");
-  validateCapsule(manifests["gba-emulator"]);
-  validateCapsule({...manifests["gba-emulator"], type: "web-projection"});
+  assert.equal(manifests["elacity-player"].type, "wasm");
+  validateCapsule(manifests["elacity-player"]);
+  validateCapsule({...manifests["elacity-player"], type: "web-projection"});
 });
 
-test("Archive is a sealed app that may ask only its three questions about an opened archive", () => {
+test("each sealed app of Home names its interfaces one by one", () => {
+  const sealed = Object.values(manifests).filter((it) => it.execution === "component");
+  assert.deepEqual(sealed.map((it) => it.name).sort(),
+    ["agent-host", "archive-manager", "assistant", "chat-room", "documents", "gba-emulator", "helper", "home-cli", "home-desk", "inbox", "library", "marketplace", "media-viewer", "people", "services", "system", "wallet-walletconnect"]);
+  for (const app of sealed) {
+    const file = capsuleManifestPath("capsules", app.name);
+    validateCapsule(app, file);
+    const whole = { bus_contract: "elastos:bus@2.0.0", wit_world_sha256: "0".repeat(64) };
+    for (const [key, value] of Object.entries(whole)) {
+      assert.throws(() => validateCapsule({ ...app, [key]: value }, file), /names a whole interface file/);
+    }
+    assert.throws(() => validateCapsule({ ...app, wit_interfaces: undefined }, file), /names no elastos:core@0\.1/);
+  }
+});
+
+test("Archive is a sealed app with the larger screen that asks about the opened archive, and Library when a person looks through it", () => {
+  const read = (path) => readFileSync(resolve(root, path));
   const archive = manifests["archive-manager"];
+  validateCapsule(archive);
   assert.equal(archive.execution, "component");
   assert.equal(archive.runtime_abi, "elastos.component/v1");
-  assert.equal(archive.bus_contract, "elastos:bus@2.0.0");
-  assert.equal(archive.wit_world_sha256, manifests.documents.wit_world_sha256);
+  assert.deepEqual(Object.keys(archive.wit_interfaces).sort(), ["elastos:core@0.1", "elastos:ui@0.3"]);
   assert.equal(archive.projections, undefined);
   assert.equal(archive.capabilities, undefined);
   assert.equal(archive.permissions, undefined);
-  assert.equal(archive.window_policy, "single");
+  assert.equal(archive.window_policy, "hybrid", "each archive has a window of its own, as in 2.0.2");
   assert.deepEqual(archive.asks, [
     { resource: "localhost://object/archive_entries", actions: ["read"] },
     { resource: "localhost://object/archive_preview_entry", actions: ["read"] },
     { resource: "localhost://object/archive_extract_entries", actions: ["write"] },
+    { resource: "elastos://home/library", actions: ["read", "write"] },
   ]);
   assert(!existsSync(resolve(root, "capsules/archive-manager/browser")), "the web version is gone");
+  const pins = { "elastos:core@0.1": "core-0.1", "elastos:ui@0.3": "ui-0.3" };
+  assert.deepEqual(Object.keys(archive.wit_interfaces), Object.keys(pins));
+  for (const [pin, folder] of Object.entries(pins)) {
+    const digest = createHash("sha256").update(read(`elastos/wit/packages/${folder}/package.wit`)).digest("hex");
+    assert.equal(archive.wit_interfaces[pin], digest, `${pin} is the interface of this source`);
+  }
+  for (const folder of [...Object.values(pins), "modules-0.1"]) {
+    assert.deepEqual(read(`capsules/archive-manager/wit/${folder}/package.wit`),
+      read(`elastos/wit/packages/${folder}/package.wit`), `its copy of ${folder} is the one of this source`);
+  }
+});
+
+test("WalletConnect keeps its connector contract in a sealed screen", () => {
+  const name = "wallet-walletconnect";
+  assert.equal(capsuleManifestPath("capsules", name), sealedConnector);
+  const app = manifests[name];
+  const old = json(`capsules/${name}/capsule.json`);
+  assert.equal(old.execution, "web-projection");
+  assert.equal(old.entrypoint, "browser/index.html");
+  assert.equal(app.runtime_abi, "elastos.component/v1");
+  for (const field of ["name", "role", "window_policy", "interfaces"])
+    assert.deepEqual(app[field], old[field], field);
+  assert.equal(app.execution, "component");
+  assert.equal(app.entrypoint, name + ".component.wasm");
+  assert.equal(app.projections, undefined);
+  assert.deepEqual(app.asks, [{ resource: "elastos://home/wallet", actions: ["read", "write"] }]);
+  assert.deepEqual(app.wit_interfaces, json("capsules/_next/wallet/capsule.json").wit_interfaces);
+  assert.equal(components.capsules[name], undefined, "the release records no WalletConnect page");
+  assert.equal(components.external[name].install_path, "capsules/" + name);
+});
+
+test("the sealed WalletConnect manifest gets the full contract checks", (t) => {
+  const fixture = dataFixture();
+  t.after(() => rmSync(fixture, { recursive: true, force: true }));
+  const app = json(sealedConnector);
+  app.asks[0].resource = "elastos://object/read";
+  writeFileSync(resolve(fixture, sealedConnector), JSON.stringify(app));
+  assert.throws(() => checkProductData(fixture), /wallet-walletconnect: use localhost:\/\/ for elastos:\/\/object/);
+});
+
+test("the successor of Wallet has its name and interfaces, the larger screen, and only Home's own wallet to ask", () => {
+  const read = (path) => readFileSync(resolve(root, path));
+  const next = JSON.parse(read("capsules/_next/wallet/capsule.json"));
+  validateCapsule(next);
+  for (const same of ["name", "role", "type", "window_policy", "interfaces"]) {
+    assert.deepEqual(next[same], manifests.wallet[same], same);
+  }
+  assert.deepEqual(next.asks, [{ resource: "elastos://home/wallet", actions: ["read", "write"] }]);
+  const pins = { "elastos:core@0.1": "core-0.1", "elastos:ui@0.3": "ui-0.3" };
+  assert.deepEqual(Object.keys(next.wit_interfaces), Object.keys(pins));
+  for (const [pin, folder] of Object.entries(pins)) {
+    const digest = createHash("sha256").update(read(`elastos/wit/packages/${folder}/package.wit`)).digest("hex");
+    assert.equal(next.wit_interfaces[pin], digest, `${pin} is the interface of this source`);
+  }
 });
 
 test("shipped execution enums stay readable by released Runtimes", () => {
@@ -346,8 +636,41 @@ test("shipped execution enums stay readable by released Runtimes", () => {
   }
 });
 
+test("an app that declares an agent is marked for the release's key, and no other is", () => {
+  assert.equal(components.external["agent-host"].agent_app, true);
+  for (const [name, mark] of [["agent-host", undefined], ["agent-host", "yes"], ["documents", true], ["documents", false]]) {
+    const value = clone(components);
+    if (mark === undefined) delete value.external[name].agent_app;
+    else value.external[name].agent_app = mark;
+    assert.throws(() => validateComponents(value, manifests), new RegExp(`${name}: agent_app must be true exactly`));
+  }
+  const value = clone(components);
+  delete value.external["agent-host"];
+  value.profiles.home.components = value.profiles.home.components.filter((name) => name !== "agent-host");
+  assert.throws(() => validateComponents(value, manifests), /agent-host: an agent app is a component of the release/);
+});
+
+test("Nonogram requires exactly the installed GBA Emulator", () => {
+  for (const requires of [[], [{ name: "other", kind: "capsule" }]]) {
+    const changed = clone(manifests);
+    changed["gba-nonogram"].requires = requires;
+    assert.throws(() => validateContracts(changed), /Nonogram player/);
+  }
+});
+
+for (const name of ["media-viewer", "gba-emulator", "gba-nonogram"]) {
+  test(`Home requires exactly one ${name}`, () => {
+    for (const copies of [0, 2]) {
+      const value = clone(components);
+      const home = value.profiles.home;
+      home.components = home.components.filter(id => id !== name).concat(Array(copies).fill(name));
+      assert.throws(() => validateComponents(value, manifests), /Home|home/);
+    }
+  });
+}
+
 test("descriptive types require their execution metadata in both directions", () => {
-  for (const [name, message] of [["gba-emulator", /projection execution/], ["chain-provider", /native provider execution/], ["shell", /native host execution/]]) {
+  for (const [name, message] of [["elacity-player", /projection execution/], ["chain-provider", /native provider execution/], ["shell", /native host execution/]]) {
     const value = clone(manifests[name]);
     value.type = name === "chain-provider" ? "native-provider" : name === "shell" ? "native-host" : "web-projection";
     for (const field of ["execution", "runtime_abi", "bus_contract"]) delete value[field];
@@ -355,7 +678,7 @@ test("descriptive types require their execution metadata in both directions", ()
   }
 });
 
-for (const name of ["home", "system", "services", "people", "documents", "library", "marketplace", "archive-manager", "inbox"]) {
+for (const name of ["home", "system", "assistant", "people", "documents", "library", "marketplace", "archive-manager", "file-viewer", "media-viewer", "gba-emulator", "gba-nonogram", "inbox"]) {
   for (const platform of ["linux-amd64", "linux-arm64"]) {
     test(`${name} refuses missing ${platform} extraction metadata for a changed archive format`, () => {
       const value = clone(components);
@@ -390,6 +713,10 @@ for (const [name, mutate, message] of [
   ["generic DID signing", (value) => value["did-provider"].authority.capabilities[0].operations.push("sign"), /typed signing intents/],
   ["shell authority mismatch", (value) => value["home-cli"].interfaces[0].methods.find((entry) => entry.id === "shell.switch").approval = "runtime_policy", /common authority/],
   ["a page for Terminal", (value) => Object.assign(value["home-cli"], { execution: "web-projection" }), /Terminal: execution/],
+  ["a page for the desktop", (value) => Object.assign(value["home-desk"], { execution: "web-projection" }), /Desktop: execution/],
+  ["a right for the desktop", (value) => value["home-desk"].asks = [{ resource: "localhost://home/facts", actions: ["read"] }], /Desktop: asks would be a right/],
+  ["one more interface for Terminal", (value) => value["home-cli"].wit_interfaces["elastos:modules@0.1"] = "0".repeat(64), /Terminal: interfaces/],
+  ["one more interface for the desktop", (value) => value["home-desk"].wit_interfaces["elastos:messaging@0.1"] = "0".repeat(64), /home-desk: interfaces/],
   ["a right for Terminal", (value) => value["home-cli"].asks = [{ resource: "localhost://home/facts", actions: ["read"] }], /asks would be a right/],
   ["an app that asks under an old name", (value) => value["archive-manager"].asks[0].resource = "elastos://object/archive_entries", /archive-manager: use localhost:\/\/ for elastos:\/\/object\/archive_entries/],
   ["a new app that asks under an old name", (value) => value.notes = { name: "notes", asks: [{ resource: "elastos://did/*", actions: ["read"] }] }, /notes: use localhost:\/\/ for elastos:\/\/did/],
@@ -411,7 +738,7 @@ for (const [name, mutate, message] of [
   ["hidden component no longer published", (value) => delete value.external["content-block-graph-provider"], /stays published for --with/],
   ["default public edge service", (value) => value.profiles.home.components.push("tunnel-provider"), /developer --with component/],
   ["custody in default Home", (value) => value.profiles.home.components.push("custody-provider"), /developer --with component/],
-  ["second setup profile", (value) => value.profiles.demo = { components: ["shell"] }, /Setup installs one Home/],
+  ["second setup profile", (value) => value.profiles.demo = { components: ["home"] }, /Setup installs one Home/],
   ["helper set as a second user profile", (value) => { value.profiles.demo = value.profiles["browser-host"]; delete value.profiles["browser-host"]; }, /Setup installs one Home/],
   ["missing release path", (value) => delete value.external["chain-provider"].platforms["linux-amd64"].release_path, /release path/],
   ["missing archive extraction path", (value) => delete value.external.browser.platforms["*"].extract_path, /archive extraction/],
@@ -435,7 +762,7 @@ function dataFixture() {
   const fixture = mkdtempSync(join(tmpdir(), "product-data-fixture-"));
   try {
     // Copy only the declared small assets; fixture writes and icon paths stay isolated.
-    for (const path of paths) {
+    for (const path of [...paths, "capsules/wallet-walletconnect/capsule.json"]) {
       const value = json(path);
       const directory = resolve(fixture, dirname(path));
       mkdirSync(directory, { recursive: true });
@@ -454,7 +781,7 @@ function dataFixture() {
       mkdirSync(dirname(resolve(fixture, path)), { recursive: true });
       copyFileSync(resolve(root, path), resolve(fixture, path));
     }
-    for (const name of ['_shared', 'wallet-metamask/browser', 'wallet-unisat/browser', 'wallet-walletconnect/browser', 'home/browser']) {
+    for (const name of ['_shared', 'wallet-walletconnect/browser', 'home/browser']) {
       for (const asset of walletViewAssets) {
         if (name === 'home/browser' && ['wallet-connection-view.css','wallet-connection-loading.mjs'].includes(asset)) continue;
         const path = `capsules/${name}/${asset}`;
@@ -474,13 +801,13 @@ test("CLI exits unsuccessfully on a broken manifest and missing declared icon fi
   try {
     const lint = resolve(root, "scripts/check-product-data.mjs");
     assert.equal(JSON.parse(execFileSync(process.execPath, [lint, fixture], { encoding: "utf8" })).ok, true);
-    const path = resolve(fixture, "capsules/assistant/capsule.json");
-    const value = json("capsules/assistant/capsule.json");
+    const path = resolve(fixture, "capsules/assistant/sealed/capsule.json");
+    const value = json("capsules/assistant/sealed/capsule.json");
     value.role = "root";
     writeFileSync(path, JSON.stringify(value));
     let result = spawnSync(process.execPath, [lint, fixture], { encoding: "utf8" });
     assert.equal(result.status, 1);
-    assert.match(result.stderr, /capsules\/assistant\/capsule.json: unknown role/);
+    assert.match(result.stderr, /capsules\/assistant\/sealed\/capsule.json: unknown role/);
     value.role = "app";
     value.icon = "missing-icons";
     writeFileSync(path, JSON.stringify(value));
@@ -493,7 +820,7 @@ test("CLI exits unsuccessfully on a broken manifest and missing declared icon fi
 });
 
 for (const [name, mutate, message] of [
-  ["duplicate release support entry", (source) => source.replace("SUPPORT_BINARY_ASSETS=(", "SUPPORT_BINARY_ASSETS=(\n    shell"), /shell exactly once/],
+  ["duplicate release support entry", (source) => source.replace("SUPPORT_BINARY_ASSETS=(", "SUPPORT_BINARY_ASSETS=(\n    elastos-component-worker"), /elastos-component-worker exactly once/],
   ["duplicate release provider on a shared line with a comment", (source) => source.replace("SUPPORT_BINARY_ASSETS=(", 'SUPPORT_BINARY_ASSETS=(\n    "media-provider" media-provider # duplicate'), /media-provider exactly once/],
   ...["custody-provider", "media-provider", "protected-content-protect-provider", "protected-content-decrypt-provider"].map((provider) =>
     [`missing required release provider ${provider}`, (source) => source.replace(`\n    ${provider}\n`, "\n"), new RegExp(`${provider} exactly once`)]),
@@ -557,7 +884,7 @@ test("product data accepts a symlink alias for its repository root", () => {
 
 for (const asset of ['wallet-connection-view.mjs','wallet-connection-loading.mjs']) for (const kind of ['missing', 'drift', 'escaping symlink']) test(`product data refuses shared wallet view ${asset} ${kind}`, () => {
   const fixture = dataFixture();
-  const path = resolve(fixture, 'capsules/wallet-unisat/browser', asset);
+  const path = resolve(fixture, 'capsules/wallet-walletconnect/browser', asset);
   try {
     if (kind === 'drift') writeFileSync(path, '// changed copy');
     else {
@@ -569,8 +896,8 @@ for (const asset of ['wallet-connection-view.mjs','wallet-connection-loading.mjs
 });
 
 for (const [name, path, type, message] of [
-  ["capsule icon directory", "capsules/assistant/browser/icons", "dir", /icon stays in its capsule/],
-  ["capsule icon file", "capsules/assistant/browser/icons/icon-32.png", "file", /icon stays in its capsule/],
+  ["capsule icon directory", "capsules/assistant/sealed/icons", "dir", /icon stays in its capsule/],
+  ["capsule icon file", "capsules/assistant/sealed/icons/icon-32.png", "file", /icon stays in its capsule/],
   ["Home PWA icon file", "capsules/home/browser/elastos-home-icon-192.png", "file", /Home PWA icon stays in its capsule/],
 ]) {
   test(`product data refuses escaping ${name} symlink`, () => {
@@ -590,8 +917,8 @@ test('Home, System and connector text stays visible', () => validateConnectionDi
 test('connection disclosure guard rejects markup, generated elements and custom toggles', () => {
   const dir = mkdtempSync(join(tmpdir(),'connection-text-'));
   try {
-    for (const name of ['home','system','wallet','wallet-metamask','wallet-unisat','wallet-walletconnect']) mkdirSync(join(dir,'capsules',name,'browser'),{recursive:true});
-    for (const name of ['home','system','wallet','wallet-metamask','wallet-unisat','wallet-walletconnect']) {
+    for (const name of ['home','system','wallet','wallet-walletconnect']) mkdirSync(join(dir,'capsules',name,'browser'),{recursive:true});
+    for (const name of ['home','system','wallet','wallet-walletconnect']) {
       const folder=join(dir,'capsules',name,'browser');mkdirSync(folder,{recursive:true});
       const path=join(folder,'view.mjs');
       for (const source of ['<details>','<summary>','document.createElement("details")',"node('summary')",'Message details','<button aria-expanded="false">Show details</button>','<button data-toggle="details">More</button>']) {
@@ -600,4 +927,12 @@ test('connection disclosure guard rejects markup, generated elements and custom 
       writeFileSync(path,'<p>Request for Home</p>');validateConnectionDisclosures(dir);
     }
   } finally { rmSync(dir,{recursive:true,force:true}); }
+});
+
+// Whoever adds the whole tree to a new repository must not lose a file of it.
+test("no ignore rule hits a file that belongs to the tree", () => {
+  const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+  const hit = execFileSync("git", ["ls-files", "-z", "-i", "-c", "--exclude-standard"], { cwd: root, encoding: "utf8" });
+  // The notes of whoever works in this copy. They are no part of the program.
+  assert.deepEqual(hit.split("\0").filter((path) => path && path !== "CLAUDE.md" && !path.startsWith(".audit/")), []);
 });

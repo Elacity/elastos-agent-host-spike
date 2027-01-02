@@ -544,7 +544,7 @@ PY
 }
 
 source_home_helper_binary_names() {
-    printf '%s\n' "browser-local-exit" "elastos-component-worker"
+    printf '%s\n' "browser-local-exit" "elastos-component-worker" "elastos-home-icon"
 }
 
 source_home_binary_names() {
@@ -556,14 +556,14 @@ SOURCE_HOME_BINARY_NAMES_JSON="$(source_home_binary_names | python3 -c 'import j
 
 APP_CAPSULES=(
     home-cli
-    home-gui
+    home-desk
     home
     system
-    services
     people
     browser
     documents
     helper
+    agent-host
     library
     creator
     custody
@@ -571,14 +571,13 @@ APP_CAPSULES=(
     elacity-reader
     marketplace
     archive-manager
+    file-viewer
     inbox
     assistant
     wallet
-    wallet-metamask
-    wallet-unisat
     wallet-walletconnect
+    media-viewer
     gba-emulator
-    gba-ucity
     gba-nonogram
     chat-room
 )
@@ -591,6 +590,9 @@ RETIRED_SOURCE_HOME_CAPSULES=(
     chat-wasm
     gba-engine-provider
     home-agent
+    home-gui
+    wallet-metamask
+    wallet-unisat
 )
 
 RETIRED_SOURCE_HOME_PROVIDER_BINARIES=(
@@ -759,6 +761,29 @@ ensure_rust_target_installed() {
     fi
 }
 
+# The folder an app is built and installed from.
+app_source_dir() {
+    local today="${ROOT}/capsules/$1" place sealed
+    case "$1" in
+        chat-room) printf '%s\n' "${today}/app"; return ;;
+        inbox|library|marketplace|assistant|wallet-walletconnect) printf '%s\n' "${today}/sealed"; return ;;
+        people) printf '%s\n' "${ROOT}/capsules/_next/people"; return ;;
+    esac
+    sealed="ELASTOS_SEALED_$(printf '%s' "$1" | tr 'a-z-' 'A-Z_')"
+    if [[ "$1" != wallet && "$1" != browser && " ${ELASTOS_LARGER_SCREEN_APPS:-} " != *" $1 "* && "${!sealed:-}" != 1 ]]; then
+        printf '%s\n' "$today"
+        return
+    fi
+    for place in "${ROOT}/capsules/_next/$1" "${today}/sealed"; do
+        if [[ -f "${place}/capsule.json" ]]; then
+            printf '%s\n' "$place"
+            return
+        fi
+    done
+    echo "$1 has no app for the larger screen beside the one of today" >&2
+    return 1
+}
+
 build_component_capsule() {
     local src="$1"
 
@@ -788,11 +813,11 @@ copy_capsule_tree() {
 
     mkdir -p "$(dirname "$dest")"
     if command -v rsync >/dev/null 2>&1; then
-        rsync -a --delete --exclude target "$src/" "$dest/"
+        rsync -a --delete --exclude target --exclude /sealed --exclude /wit "$src/" "$dest/"
     else
         rm -rf "$dest"
         mkdir -p "$dest"
-        (cd "$src" && tar --exclude './target' -cf - .) | (cd "$dest" && tar -xf -)
+        (cd "$src" && tar --exclude './target' --exclude './sealed' --exclude './wit' -cf - .) | (cd "$dest" && tar -xf -)
     fi
     # Both keep the modes of the checkout, which umask 0002 (Ubuntu) leaves writable
     # for the group. An installed app is written by its owner alone.
@@ -805,7 +830,7 @@ copy_capsule_tree() {
 # everybody can write may already be changed by somebody else, so it stays refused.
 close_checkout_to_the_group() {
     local path
-    local paths=("$ROOT" "${ROOT}/capsules/home/browser/index.html" "${ROOT}/capsules/system/browser/index.html")
+    local paths=("$ROOT" "${ROOT}/capsules/home/browser/index.html" "${ROOT}/capsules/home/browser/settings/index.html")
     for path in "${paths[@]}"; do
         if [[ -n "$(find -H "$path" -maxdepth 0 -perm -002)" ]]; then
             printf 'This checkout is writable for everybody: %s\nLook at its files, then run: chmod o-w %q\n' "$path" "$path" >&2
@@ -825,7 +850,7 @@ install_app_capsules() {
 
     mkdir -p "${DATA_DIR}/capsules"
     for capsule in "${APP_CAPSULES[@]}"; do
-        src="${ROOT}/capsules/${capsule}"
+        src="$(app_source_dir "$capsule")" || exit 1
         dest="${DATA_DIR}/capsules/${capsule}"
         entrypoint="$(capsule_entrypoint "${src}/capsule.json")"
         runtime_abi="$(capsule_runtime_abi "${src}/capsule.json")"
@@ -1262,10 +1287,7 @@ platform = os.environ["SETUP_PLATFORM"]
 
 manifest = json.loads(components_src.read_text())
 previous = json.loads(components_dest.read_text()) if components_dest.is_file() else {}
-host_components = [
-    "shell",
-    *json.loads(os.environ["SOURCE_HOME_BINARY_NAMES_JSON"]),
-]
+host_components = json.loads(os.environ["SOURCE_HOME_BINARY_NAMES_JSON"])
 source_home_components = list(
     dict.fromkeys([*host_components, *json.loads(os.environ["APP_CAPSULES_JSON"])])
 )
@@ -1507,7 +1529,7 @@ PY
 }
 
 stamp_source_home_capsule_artifacts_manifest() {
-    local args=()
+    local args=("${app_sources[@]}")
     local capsule
     for capsule in "${APP_CAPSULES[@]}"; do
         args+=(--capsule "$capsule")
@@ -1615,7 +1637,7 @@ source_home_binary_manifest_path() {
         "${ROOT}/elastos/capsules/${name}/Cargo.toml"
         "${ROOT}/elastos/tools/${name}/Cargo.toml"
     )
-    if [[ "$name" == elastos-component-worker ]]; then
+    if [[ "$name" == elastos-component-worker || "$name" == elastos-home-icon ]]; then
         candidates=("${ROOT}/elastos/crates/${name}/Cargo.toml")
     fi
     for candidate in "${candidates[@]}"; do
@@ -1687,7 +1709,6 @@ if [[ "$PLATFORM" == "darwin-arm64" || "$PLATFORM" == "linux-arm64" ]]; then
 fi
 
 echo "[setup-source-home] build native provider binaries"
-"$CARGO_BIN" build --locked --manifest-path "${ROOT}/elastos/capsules/shell/Cargo.toml" --release
 source_home_binary_names | while IFS= read -r provider; do
     if [[ "$provider" == "ipfs-provider" && -n "${SETUP_SOURCE_HOME_IPFS_PROVIDER_BIN:-}" ]]; then
         echo "[setup-source-home] using receipt-bound ipfs-provider binary"
@@ -1702,19 +1723,24 @@ echo "[setup-source-home] build Home CLI native renderer"
 "$CARGO_BIN" build --locked --manifest-path "${ROOT}/capsules/home-cli/Cargo.toml" --release --bin home-cli
 
 echo "[setup-source-home] build app WASM capsules"
+app_sources=()
 for capsule in "${APP_CAPSULES[@]}"; do
-    entrypoint="$(capsule_entrypoint "${ROOT}/capsules/${capsule}/capsule.json")"
-    runtime_abi="$(capsule_runtime_abi "${ROOT}/capsules/${capsule}/capsule.json")"
+    src="$(app_source_dir "$capsule")" || exit 1
+    if [[ "$src" != "${ROOT}/capsules/${capsule}" ]]; then
+        app_sources+=(--app-source "$capsule" "$src")
+    fi
+    entrypoint="$(capsule_entrypoint "${src}/capsule.json")"
+    runtime_abi="$(capsule_runtime_abi "${src}/capsule.json")"
     if [[ "$runtime_abi" == "elastos.component/v1" ]]; then
-        build_component_capsule "${ROOT}/capsules/${capsule}"
+        build_component_capsule "${src}"
     elif is_runtime_projection_capsule "$runtime_abi"; then
-        test -f "${ROOT}/capsules/${capsule}/${entrypoint}" || {
-            echo "${capsule} projection entrypoint missing: ${ROOT}/capsules/${capsule}/${entrypoint}" >&2
+        test -f "${src}/${entrypoint}" || {
+            echo "${capsule} projection entrypoint missing: ${src}/${entrypoint}" >&2
             exit 1
         }
-    elif [[ "$(is_content_data_capsule "${ROOT}/capsules/${capsule}/capsule.json")" == "yes" ]]; then
-        test -f "${ROOT}/capsules/${capsule}/${entrypoint}" || {
-            echo "${capsule} content entrypoint missing: ${ROOT}/capsules/${capsule}/${entrypoint}" >&2
+    elif [[ "$(is_content_data_capsule "${src}/capsule.json")" == "yes" ]]; then
+        test -f "${src}/${entrypoint}" || {
+            echo "${capsule} content entrypoint missing: ${src}/${entrypoint}" >&2
             exit 1
         }
     else
@@ -1727,7 +1753,6 @@ prepare_media_provider_prerequisite
 
 echo "[setup-source-home] install native providers and stamp manifest"
 mkdir -p "${DATA_DIR}/bin"
-install -m 755 "$(cargo_built_binary_path "${ROOT}/elastos/Cargo.toml" release shell)" "${DATA_DIR}/bin/shell"
 source_home_binary_names | while IFS= read -r provider; do
     install_source_home_binary "$provider"
 done
@@ -1759,7 +1784,8 @@ python3 "${ROOT}/scripts/components-release-integrity-check.py" \
     --platform "${PLATFORM}" \
     --profile source-home \
     --source-root "${ROOT}" \
-    --source-home-data-dir "${DATA_DIR}"
+    --source-home-data-dir "${DATA_DIR}" \
+    "${app_sources[@]}"
 if [[ -n "${ELASTOS_BROWSER_VM_CONTROL_SOCKET:-}" || -n "${ELASTOS_BROWSER_VM_CONTROL_LAUNCHER:-}" ]]; then
     start_browser_runtime_turn
     install_browser_source_home_config
@@ -1780,6 +1806,11 @@ built_runtime="$(source_home_runtime_bin)"
         --built-runtime "${runtime_stage_dir}/elastos" \
         --platform "${PLATFORM}"
 )
+
+echo "[setup-source-home] write down the installed apps, which Home starts only as they were installed"
+"$CARGO_BIN" build --locked --manifest-path "${ROOT}/elastos/Cargo.toml" --release -p elastos-bundle-identity --bin bundle-cid
+python3 -I "${ROOT}/scripts/record-installed-apps.py" "${DATA_DIR}" \
+    "$(cargo_built_binary_path "${ROOT}/elastos/Cargo.toml" release bundle-cid)"
 
 cat <<EOF
 [setup-source-home] artifacts installed; offline principal-root upgrade and restart are required before readiness

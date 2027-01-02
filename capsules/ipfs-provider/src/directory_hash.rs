@@ -1350,6 +1350,7 @@ mod tests {
             &child_data,
             &crate::CoordFile {
                 kubo_pid: daemon.0.id(),
+                kubo_birth: crate::kubo_birth(daemon.0.id()),
                 api_port: port,
                 gateway_port: 0,
                 started_at: 1,
@@ -1521,6 +1522,7 @@ mod tests {
             fixture.root.path(),
             &crate::CoordFile {
                 kubo_pid: daemon.0.id(),
+                kubo_birth: crate::kubo_birth(daemon.0.id()),
                 api_port: port,
                 gateway_port: 0,
                 started_at: 1,
@@ -1910,11 +1912,18 @@ mod tests {
         listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
         let mut provider = ready_provider(root.path(), port);
-        let mut kubo = Command::new("sleep").arg("60").spawn().unwrap();
+        // The borrowed process owns the same lock the watcher checks.
+        provider.repo_dir = root.path().join("ipfs-repo");
+        fs::create_dir(&provider.repo_dir).unwrap();
+        let mut holder = OwnedChild(crate::tests::hold_repo_lock_in_another_process(
+            &provider.repo_dir.join("repo.lock"),
+        ));
+        let kubo = &mut holder.0;
         crate::write_coord_file(
             root.path(),
             &crate::CoordFile {
                 kubo_pid: kubo.id(),
+                kubo_birth: crate::kubo_birth(kubo.id()),
                 api_port: port,
                 gateway_port: 0,
                 started_at: 1,

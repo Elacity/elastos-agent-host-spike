@@ -2,8 +2,9 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
+import { spoken } from "../../../scripts/words.mjs";
 
-const source = readFileSync(new URL("./home-shell-host.js", import.meta.url), "utf8");
+const source = spoken(readFileSync(new URL("./home-shell-host.js", import.meta.url), "utf8"));
 const exportSource = source
   .slice(
     source.indexOf("export function passkeyStepUpResultErrorPayload"),
@@ -37,4 +38,29 @@ test("passkey step-up error replies keep the three-key contract", () => {
   ]) {
     assert.deepEqual(Object.keys(payload).sort(), ["error"]);
   }
+});
+
+test("onPainted posts shownHomeV2App to /api/apps/home/frame/shown", () => {
+  const start = source.indexOf("onPainted:");
+  const end = source.indexOf("...frameTimers", start);
+  assert.ok(start > 0 && end > start, "found onPainted handler in home-shell-host.js");
+  const calls = [];
+  const { onPainted } = vm.runInContext(
+    `({ ${source.slice(start, end)} })`,
+    vm.createContext({
+      shownHomeV2App: () => "opening-1",
+      homeAuthorityToken: "token-1",
+      JSON,
+      fetch: (url, init) => {
+        calls.push({ url, init });
+        return Promise.resolve();
+      },
+    }),
+  );
+  onPainted('["documents","opening-1","1"]');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, "/api/apps/home/frame/shown");
+  assert.equal(calls[0].init.method, "POST");
+  assert.equal(calls[0].init.headers["x-elastos-home-token"], "token-1");
+  assert.deepEqual(JSON.parse(calls[0].init.body), { app: "opening-1" });
 });

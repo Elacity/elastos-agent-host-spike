@@ -3,10 +3,18 @@
 //! It hands in a plan and waits. Home shows the plan to the owner, does the
 //! steps that the owner approves, and passes what one step finds to the next.
 //! So this program reads no file, asks no model and writes nothing itself.
-wit_bindgen::generate!({ path: "../../elastos/wit-bus-v2", world: "product-capsule-v2" });
+wit_bindgen::generate!({
+    path: ["../../elastos/wit/packages/core-0.1"],
+    inline: "package elastos:helper-app; world app { include elastos:core/core@0.1.0; }",
+    world: "elastos:helper-app/app",
+    generate_all,
+});
 
-use elastos::bus::types::{BusError, Event, InvokeRequest};
-use elastos::bus::{capabilities, providers, random};
+use elastos::core::handles::{self, Grant};
+use elastos::core::providers::InvokeRequest;
+use elastos::core::types::BusError;
+use elastos::core::{providers, random};
+use exports::elastos::core::lifecycle::Event;
 use serde_json::{json, Value};
 
 const PLANS: &str = "localhost://inspect/submit_agent_plan";
@@ -49,11 +57,11 @@ fn step_worked(answer: &Value) -> Option<bool> {
     (answer["status"] != "pending").then(|| answer["data"]["status"] == "completed")
 }
 
-async fn call(grant: &str, params: &Value) -> Result<Value, BusError> {
+async fn call(grant: &Grant, params: &Value) -> Result<Value, BusError> {
     let request = InvokeRequest {
         resource: PLANS.into(),
         operation: "submit_agent_plan".into(),
-        grant: Some(grant.into()),
+        on: grant,
         params: params.to_string().into_bytes(),
     };
     let (_, mut stream, ending) = providers::invoke(request, None).await?;
@@ -76,17 +84,17 @@ async fn call(grant: &str, params: &Value) -> Result<Value, BusError> {
     serde_json::from_slice(&bytes).map_err(|_| BusError::Invalid("the answer is not JSON".into()))
 }
 
-impl exports::elastos::bus::lifecycle::Guest for Program {
+impl exports::elastos::core::lifecycle::Guest for Program {
     async fn run(_events: wit_bindgen::StreamReader<Event>) -> Result<(), BusError> {
         let why = "show you a plan before it does anything".to_string();
-        let grant = capabilities::request(PLANS.into(), vec!["write".into()], why).await?;
+        let grant = handles::request(PLANS.into(), vec!["write".into()], why).await?;
         let draft = draft_name(&random::fill(8));
-        let answer = call(&grant.id, &plan(&draft)).await?;
+        let answer = call(&grant, &plan(&draft)).await?;
         // Home holds each question until the step has ended or half a minute
         // is over. Home also ends a step that nobody answers.
         for id in step_ids(&answer) {
             loop {
-                let step = call(&grant.id, &json!({ "request_id": id })).await?;
+                let step = call(&grant, &json!({ "request_id": id })).await?;
                 match step_worked(&step) {
                     None => {}
                     Some(true) => break,

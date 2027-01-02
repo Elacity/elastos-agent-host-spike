@@ -25,8 +25,11 @@ const modes = process.env.ASSISTANT_FOLLOW_MODES
   : native ? ["", "fallback", "swallow"] : ["", "fallback"];
 assert.ok(modes.every(mode => ["", "fallback", "swallow"].includes(mode)), "known settlement modes");
 const binary = resolve(output, "webkit");
-const sourcePath = "capsules/assistant/browser/agent-stream.js";
-const source = ref ? execFileSync("git", ["show", `${ref}:${sourcePath}`], { cwd: root }) : await readFile(resolve(root, sourcePath));
+const sourcePath = "scripts/fixtures/former-pages/assistant/browser/agent-stream.js";
+const previousPath = "capsules/assistant/browser/agent-stream.js";
+const atRef = ref && execFileSync("git", ["ls-tree", "--name-only", ref, previousPath], { cwd: root }).length
+  ? previousPath : sourcePath;
+const source = ref ? execFileSync("git", ["show", `${ref}:${atRef}`], { cwd: root }) : await readFile(resolve(root, sourcePath));
 const sourceSha256 = createHash("sha256").update(source).digest("hex");
 const reports = [];
 const record = report => {
@@ -39,7 +42,7 @@ const server = createServer(async (req, res) => {
     const path = new URL(req.url, "http://fixture").pathname;
     if (path === "/favicon.ico") { res.writeHead(204); res.end(); return; }
     const relative = path === "/" ? "scripts/fixtures/assistant-follow-input.html" : path.slice(1);
-    assert.ok(relative.startsWith("capsules/assistant/browser/") || relative === "scripts/fixtures/assistant-follow-input.html");
+    assert.ok(relative.startsWith("scripts/fixtures/former-pages/assistant/browser/") || relative === "scripts/fixtures/assistant-follow-input.html");
     const file = resolve(root, relative);
     assert.ok(file.startsWith(root));
     const body = relative === sourcePath ? source : await readFile(file);

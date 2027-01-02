@@ -63,32 +63,53 @@ pub(in crate::api::gateway) async fn wallet_app_view_save(
     Json(change): Json<WalletViewChange>,
 ) -> Response {
     let home = &state.data_dir;
-    let saved = require_wallet_app_launch_authority(home, &headers).and_then(|authority| {
-        let context = authority.home_launch_context();
-        let _one = VIEW_SAVE
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // Nothing is lost with a choice that nobody can read any more. What is
-        // not named here stays on the hidden side.
-        let mut view = wallet_view(home, &context).unwrap_or(WalletView {
-            currency: Currency::Usd,
-            hidden: true,
-        });
-        view.currency = change.currency.unwrap_or(view.currency);
-        view.hidden = change.hidden.unwrap_or(view.hidden);
-        let (uri, path) = view_object(home, &context)?;
-        let bytes = serde_json::to_vec(&view)?;
-        crate::auth::write_principal_root_object_resolved(
-            home,
-            context.root(),
-            &uri,
-            &path,
-            &bytes,
-        )?;
-        Ok(view)
-    });
+    let saved = require_wallet_app_launch_authority(home, &headers)
+        .and_then(|authority| save_view(home, &authority.home_launch_context(), change));
     match saved {
         Ok(view) => Json(view).into_response(),
         Err(error) => system_error_response(error),
     }
+}
+
+/// Keeps what the person just changed. The page and the sealed app write the
+/// same file, so a choice holds in both.
+pub(in crate::api::gateway) fn save_view(
+    home: &FsPath,
+    context: &HomeLaunchTokenContext,
+    change: WalletViewChange,
+) -> anyhow::Result<WalletView> {
+    let _one = VIEW_SAVE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut view = kept_view(home, context);
+    view.currency = change.currency.unwrap_or(view.currency);
+    view.hidden = change.hidden.unwrap_or(view.hidden);
+    let (uri, path) = view_object(home, context)?;
+    let bytes = serde_json::to_vec(&view)?;
+    crate::auth::write_principal_root_object_resolved(home, context.root(), &uri, &path, &bytes)?;
+    Ok(view)
+}
+
+/// What the page of Wallet would show.
+#[cfg(all(test, unix))]
+pub(in crate::api::gateway) fn wallet_view_for_test(
+    home: &FsPath,
+    context: &HomeLaunchTokenContext,
+) -> serde_json::Value {
+    serde_json::json!(wallet_view(home, context).unwrap())
+}
+
+/// Nothing is lost with a choice that nobody can read any more. The amounts
+/// then stay on the hidden side: whoever hid them does not find them shown.
+pub(in crate::api::gateway) fn kept_view(
+    home: &FsPath,
+    context: &HomeLaunchTokenContext,
+) -> WalletView {
+    wallet_view(home, context).unwrap_or_else(|error| {
+        tracing::warn!(%error, "the view of Wallet could not be read");
+        WalletView {
+            currency: Currency::Usd,
+            hidden: true,
+        }
+    })
 }

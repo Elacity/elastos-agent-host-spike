@@ -63,20 +63,6 @@ const HOME_CLIPBOARD_TARGET_PURPOSE_POLICY = Object.freeze({
       maxUtf8Bytes: MAX_HOME_CLIPBOARD_TEXT_UTF8_BYTES,
     }),
   }),
-  "wallet-metamask": Object.freeze({
-    "wallet.address": Object.freeze({
-      operations: Object.freeze(["write"]),
-      maxUtf8Bytes: 256,
-      kind: "address",
-    }),
-  }),
-  "wallet-unisat": Object.freeze({
-    "wallet.address": Object.freeze({
-      operations: Object.freeze(["write"]),
-      maxUtf8Bytes: 256,
-      kind: "address",
-    }),
-  }),
   "wallet-walletconnect": Object.freeze({
     "wallet.connection-link": Object.freeze({
       operations: Object.freeze(["write"]),
@@ -113,6 +99,12 @@ const HOME_CLIPBOARD_TARGET_PURPOSE_POLICY = Object.freeze({
   }),
   system: Object.freeze({
     "identity.did": Object.freeze({
+      operations: Object.freeze(["write"]),
+      maxUtf8Bytes: MAX_HOME_CLIPBOARD_IDENTIFIER_UTF8_BYTES,
+      kind: "resource-identifier",
+    }),
+    // What one owner gives another so that their two Homes find each other.
+    "connection.address": Object.freeze({
       operations: Object.freeze(["write"]),
       maxUtf8Bytes: MAX_HOME_CLIPBOARD_IDENTIFIER_UTF8_BYTES,
       kind: "resource-identifier",

@@ -127,9 +127,9 @@ echo "[local-carrier-setup] test root: ${TEST_ROOT}"
 echo "[local-carrier-setup] building current binary and first-party Home core assets"
 
 (cd "${ELASTOS_ROOT}" && cargo build --locked --release -p elastos-server)
-(cd "${REPO_ROOT}/elastos" && cargo build --locked --release -p elastos-component-worker)
+(cd "${REPO_ROOT}/elastos" && cargo build --locked --release -p elastos-component-worker -p elastos-home-icon)
 export COMPONENT_WORKER_BIN="$(cargo_release_binary elastos elastos-component-worker)"
-(cd "${REPO_ROOT}/elastos/capsules/shell" && cargo build --release)
+export HOME_ICON_BIN="$(cargo_release_binary elastos elastos-home-icon)"
 (cd "${REPO_ROOT}/elastos/capsules/localhost-provider" && cargo build --release)
 (cd "${REPO_ROOT}/capsules/did-provider" && cargo build --release)
 (cd "${REPO_ROOT}/capsules/chain-provider" && cargo build --release)
@@ -165,29 +165,18 @@ MEDIA_TOOLS_ARCHIVE=$(
 )
 export MEDIA_TOOLS_ARCHIVE
 rustup target add wasm32-unknown-unknown
-for sealed in documents helper services people archive-manager home-cli; do
+for sealed in documents helper _next/people archive-manager media-viewer gba-emulator home-cli home-desk agent-host system chat-room/app inbox/sealed library/sealed marketplace/sealed assistant/sealed browser/sealed _next/wallet wallet-walletconnect/sealed; do
     "${REPO_ROOT}/scripts/build-component-capsule.sh" "${REPO_ROOT}/capsules/${sealed}"
     test ! -e "${REPO_ROOT}/capsules/${sealed}/browser"
 done
 
 for capsule in \
     home \
-    home-gui \
-    assistant \
-    browser \
-    system \
     creator \
     custody \
     elacity-player \
     elacity-reader \
-    chat-room \
-    inbox \
-    library \
-    marketplace \
-    wallet \
-    wallet-metamask \
-    wallet-unisat \
-    wallet-walletconnect
+    file-viewer
 do
     test -f "${REPO_ROOT}/capsules/${capsule}/browser/index.html"
 done
@@ -212,7 +201,6 @@ COMPONENTS_DEST="${DATA_DIR}/components.json" \
 DATA_DIR="${DATA_DIR}" \
 PUBLISHER_ROOT="${PUBLISHER_ROOT}" \
 SETUP_PLATFORM="${SETUP_PLATFORM}" \
-SHELL_BIN="$(cargo_release_binary elastos shell)" \
 LOCALHOST_PROVIDER_BIN="$(cargo_release_binary elastos localhost-provider)" \
 DID_PROVIDER_BIN="$(cargo_release_binary capsules/did-provider did-provider)" \
 CHAIN_PROVIDER_BIN="$(cargo_release_binary capsules/chain-provider chain-provider)" \
@@ -231,26 +219,23 @@ OBJECT_PROVIDER_BIN="$(cargo_release_binary capsules/object-provider object-prov
 CONTENT_BLOCK_GRAPH_PROVIDER_BIN="$(cargo_release_binary capsules/content-block-graph-provider content-block-graph-provider)" \
 HOME_CLI_DIR="${REPO_ROOT}/capsules/home-cli" \
 HOME_CAPSULE_DIR="${REPO_ROOT}/capsules/home" \
-HOME_GUI_CAPSULE_DIR="${REPO_ROOT}/capsules/home-gui" \
 SYSTEM_CAPSULE_DIR="${REPO_ROOT}/capsules/system" \
-SERVICES_CAPSULE_DIR="${REPO_ROOT}/capsules/services" \
-PEOPLE_CAPSULE_DIR="${REPO_ROOT}/capsules/people" \
-BROWSER_CAPSULE_DIR="${REPO_ROOT}/capsules/browser" \
+PEOPLE_CAPSULE_DIR="${REPO_ROOT}/capsules/_next/people" \
+BROWSER_CAPSULE_DIR="${REPO_ROOT}/capsules/browser/sealed" \
 DOCUMENTS_CAPSULE_DIR="${REPO_ROOT}/capsules/documents" \
-LIBRARY_CAPSULE_DIR="${REPO_ROOT}/capsules/library" \
+LIBRARY_CAPSULE_DIR="${REPO_ROOT}/capsules/library/sealed" \
 CREATOR_CAPSULE_DIR="${REPO_ROOT}/capsules/creator" \
 CUSTODY_CAPSULE_DIR="${REPO_ROOT}/capsules/custody" \
-MARKETPLACE_CAPSULE_DIR="${REPO_ROOT}/capsules/marketplace" \
+MARKETPLACE_CAPSULE_DIR="${REPO_ROOT}/capsules/marketplace/sealed" \
 ARCHIVE_MANAGER_CAPSULE_DIR="${REPO_ROOT}/capsules/archive-manager" \
-ASSISTANT_CAPSULE_DIR="${REPO_ROOT}/capsules/assistant" \
+ASSISTANT_CAPSULE_DIR="${REPO_ROOT}/capsules/assistant/sealed" \
 ELACITY_PLAYER_CAPSULE_DIR="${REPO_ROOT}/capsules/elacity-player" \
 ELACITY_READER_CAPSULE_DIR="${REPO_ROOT}/capsules/elacity-reader" \
-CHAT_ROOM_CAPSULE_DIR="${REPO_ROOT}/capsules/chat-room" \
-INBOX_CAPSULE_DIR="${REPO_ROOT}/capsules/inbox" \
-WALLET_CAPSULE_DIR="${REPO_ROOT}/capsules/wallet" \
-WALLET_METAMASK_CAPSULE_DIR="${REPO_ROOT}/capsules/wallet-metamask" \
-WALLET_UNISAT_CAPSULE_DIR="${REPO_ROOT}/capsules/wallet-unisat" \
-WALLET_WALLETCONNECT_CAPSULE_DIR="${REPO_ROOT}/capsules/wallet-walletconnect" \
+FILE_VIEWER_CAPSULE_DIR="${REPO_ROOT}/capsules/file-viewer" \
+CHAT_ROOM_CAPSULE_DIR="${REPO_ROOT}/capsules/chat-room/app" \
+INBOX_CAPSULE_DIR="${REPO_ROOT}/capsules/inbox/sealed" \
+WALLET_CAPSULE_DIR="${REPO_ROOT}/capsules/_next/wallet" \
+WALLET_WALLETCONNECT_CAPSULE_DIR="${REPO_ROOT}/capsules/wallet-walletconnect/sealed" \
 python3 - <<'PY'
 import hashlib
 import importlib.util
@@ -285,7 +270,7 @@ def platform_info(name):
 
 mapping = {
     "elastos-component-worker": pathlib.Path(os.environ["COMPONENT_WORKER_BIN"]),
-    "shell": pathlib.Path(os.environ["SHELL_BIN"]),
+    "elastos-home-icon": pathlib.Path(os.environ["HOME_ICON_BIN"]),
     "localhost-provider": pathlib.Path(os.environ["LOCALHOST_PROVIDER_BIN"]),
     "did-provider": pathlib.Path(os.environ["DID_PROVIDER_BIN"]),
     "chain-provider": pathlib.Path(os.environ["CHAIN_PROVIDER_BIN"]),
@@ -373,12 +358,19 @@ def write_capsule_archive(name, capsule_dir):
     with tarfile.open(archive, "w:gz") as tar:
         tar.add(capsule_dir / "capsule.json", arcname=f"{name}/capsule.json")
         tar.add(entrypoint_path, arcname=f"{name}/{entrypoint}")
+        if capsule_manifest.get("icon") == "icons":
+            tar.add(capsule_dir / "icons", arcname=f"{name}/icons")
+        if name == "gba-nonogram":
+            for notice in ("LICENSE", "ATTRIBUTION.md"):
+                tar.add(capsule_dir / notice, arcname=f"{name}/{notice}")
+        if name == "gba-emulator":
+            for notice in ("UPSTREAM.md", "MPL-2.0.txt"):
+                tar.add(capsule_dir / "engine" / notice, arcname=f"{name}/{notice}")
+        if name == "chat-room":
+            tar.add(capsule_dir / "guest", arcname=f"{name}/guest")
         browser_dir = capsule_dir / "browser"
         if browser_dir.is_dir():
             tar.add(browser_dir, arcname=f"{name}/browser")
-        if name == "wallet-walletconnect":
-            # Match the release capsule: its pinned SDK lives beside browser/.
-            tar.add(capsule_dir / "vendor", arcname=f"{name}/vendor")
         if name == "home-cli":
             renderer = pathlib.Path(os.environ["HOME_CLI_RENDERER"])
             if not renderer.is_file() or renderer.is_symlink() or not os.access(renderer, os.X_OK):
@@ -392,9 +384,7 @@ write_capsule_archive("home-cli", pathlib.Path(os.environ["HOME_CLI_DIR"]))
 
 browser_capsules = {
     "home": pathlib.Path(os.environ["HOME_CAPSULE_DIR"]),
-    "home-gui": pathlib.Path(os.environ["HOME_GUI_CAPSULE_DIR"]),
     "system": pathlib.Path(os.environ["SYSTEM_CAPSULE_DIR"]),
-    "services": pathlib.Path(os.environ["SERVICES_CAPSULE_DIR"]),
     "people": pathlib.Path(os.environ["PEOPLE_CAPSULE_DIR"]),
     "browser": pathlib.Path(os.environ["BROWSER_CAPSULE_DIR"]),
     "documents": pathlib.Path(os.environ["DOCUMENTS_CAPSULE_DIR"]),
@@ -406,12 +396,16 @@ browser_capsules = {
     "archive-manager": pathlib.Path(os.environ["ARCHIVE_MANAGER_CAPSULE_DIR"]),
     "assistant": pathlib.Path(os.environ["ASSISTANT_CAPSULE_DIR"]),
     "helper": components_src.parent / "capsules/helper",
+    "media-viewer": components_src.parent / "capsules/media-viewer",
+    "gba-emulator": components_src.parent / "capsules/gba-emulator",
+    "gba-nonogram": components_src.parent / "capsules/gba-nonogram",
+    "home-desk": components_src.parent / "capsules/home-desk",
+    "agent-host": components_src.parent / "capsules/agent-host",
     "elacity-player": pathlib.Path(os.environ["ELACITY_PLAYER_CAPSULE_DIR"]),
     "elacity-reader": pathlib.Path(os.environ["ELACITY_READER_CAPSULE_DIR"]),
+    "file-viewer": pathlib.Path(os.environ["FILE_VIEWER_CAPSULE_DIR"]),
     "chat-room": pathlib.Path(os.environ["CHAT_ROOM_CAPSULE_DIR"]),
     "wallet": pathlib.Path(os.environ["WALLET_CAPSULE_DIR"]),
-    "wallet-metamask": pathlib.Path(os.environ["WALLET_METAMASK_CAPSULE_DIR"]),
-    "wallet-unisat": pathlib.Path(os.environ["WALLET_UNISAT_CAPSULE_DIR"]),
     "wallet-walletconnect": pathlib.Path(os.environ["WALLET_WALLETCONNECT_CAPSULE_DIR"]),
 }
 for name, capsule_dir in browser_capsules.items():
@@ -635,13 +629,26 @@ stop_source_runtime
 python3 "${REPO_ROOT}/scripts/holder-canary-fixture.py" sign-install \
     "${TEST_ROOT}" "${DATA_DIR}" "${ELASTOS_BIN}" --preserve-source
 
+test ! -e "${DATA_DIR}/bin/shell"
 test -x "${DATA_DIR}/bin/elastos-component-worker"
 cmp "$COMPONENT_WORKER_BIN" "${DATA_DIR}/bin/elastos-component-worker"
+test ! -e "${DATA_DIR}/capsules/services"
+test ! -e "${DATA_DIR}/capsules/gba-ucity"
+for app in library marketplace assistant browser wallet wallet-walletconnect; do
+    installed="${DATA_DIR}/capsules/$app"
+    sealed="$REPO_ROOT/capsules/$app/sealed"
+    [[ "$app" != wallet ]] || sealed="$REPO_ROOT/capsules/_next/wallet"
+    test ! -e "$installed/browser"
+    cmp "$sealed/$app.component.wasm" "$installed/$app.component.wasm"
+    cmp "$sealed/capsule.json" "$installed/capsule.json"
+    for size in 32 64 128 256; do
+        cmp "$sealed/icons/icon-$size.png" "$installed/icons/icon-$size.png"
+    done
+done
 for installed in \
     "${DATA_DIR}/bin/kubo" \
     "${DATA_DIR}/capsules/kubo/capsule.json" \
     "${DATA_DIR}/capsules/kubo/LICENSE" \
-    "${DATA_DIR}/bin/shell" \
     "${DATA_DIR}/bin/localhost-provider" \
     "${DATA_DIR}/bin/did-provider" \
     "${DATA_DIR}/bin/chain-provider" \
@@ -660,32 +667,25 @@ for installed in \
     "${DATA_DIR}/capsules/home-cli/capsule.json" \
     "${DATA_DIR}/capsules/home/browser/index.html" \
     "${DATA_DIR}/capsules/home-cli/home-cli.component.wasm" \
-    "${DATA_DIR}/capsules/home-gui/browser/home-gui.js" \
-    "${DATA_DIR}/capsules/home-gui/browser/home-gui-template.html" \
-    "${DATA_DIR}/capsules/home-gui/browser/style.css" \
-    "${DATA_DIR}/capsules/system/browser/index.html" \
+    "${DATA_DIR}/capsules/home/browser/gui/desk/here.js" \
+    "${DATA_DIR}/capsules/home/browser/gui/desk/markup.js" \
+    "${DATA_DIR}/capsules/home/browser/gui/style.css" \
+    "${DATA_DIR}/capsules/home/browser/settings/index.html" \
     "${DATA_DIR}/capsules/people/people.component.wasm" \
-    "${DATA_DIR}/capsules/browser/browser/index.html" \
     "${DATA_DIR}/capsules/documents/documents.component.wasm" \
     "${DATA_DIR}/capsules/helper/helper.component.wasm" \
-    "${DATA_DIR}/capsules/services/services.component.wasm" \
-    "${DATA_DIR}/capsules/inbox/browser/index.html" \
-    "${DATA_DIR}/capsules/chat-room/browser/index.html" \
-    "${DATA_DIR}/capsules/chat-room/browser/chat_room_ui_bg.wasm" \
-    "${DATA_DIR}/capsules/library/browser/index.html" \
-    "${DATA_DIR}/capsules/library/browser/library.css" \
-    "${DATA_DIR}/capsules/library/browser/src/app.js" \
-    "${DATA_DIR}/capsules/library/browser/icons/folder.svg" \
+    "${DATA_DIR}/capsules/agent-host/agent-host.component.wasm" \
+    "${DATA_DIR}/capsules/system/system.component.wasm" \
+    "${DATA_DIR}/capsules/inbox/inbox.component.wasm" \
+    "${DATA_DIR}/capsules/chat-room/guest/index.html" \
+    "${DATA_DIR}/capsules/chat-room/chat-room.component.wasm" \
     "${DATA_DIR}/capsules/elacity-player/browser/index.html" \
-    "${DATA_DIR}/capsules/marketplace/browser/index.html" \
-    "${DATA_DIR}/capsules/marketplace/browser/marketplace.css" \
-    "${DATA_DIR}/capsules/marketplace/browser/marketplace.js" \
     "${DATA_DIR}/capsules/archive-manager/archive-manager.component.wasm" \
-    "${DATA_DIR}/capsules/assistant/browser/index.html" \
-    "${DATA_DIR}/capsules/wallet/browser/index.html" \
-    "${DATA_DIR}/capsules/wallet-metamask/browser/index.html" \
-    "${DATA_DIR}/capsules/wallet-walletconnect/browser/index.html" \
-    "${DATA_DIR}/capsules/wallet-unisat/browser/index.html"
+    "${DATA_DIR}/capsules/media-viewer/media-viewer.component.wasm" \
+    "${DATA_DIR}/capsules/gba-emulator/gba-emulator.component.wasm" \
+    "${DATA_DIR}/capsules/gba-emulator/MPL-2.0.txt" \
+    "${DATA_DIR}/capsules/gba-nonogram/nonogram.gba" \
+    "${DATA_DIR}/capsules/gba-nonogram/LICENSE"
 do
     if [[ ! -f "${installed}" ]]; then
         echo "expected installed file missing: ${installed}" >&2
@@ -694,6 +694,7 @@ do
 done
 # Optional components are installed through `setup --with`.
 for absent in \
+    "${DATA_DIR}/capsules/gba-ucity" \
     "${DATA_DIR}/bin/content-block-graph-provider"
 do
     if [[ -e "${absent}" ]]; then

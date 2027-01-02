@@ -18,9 +18,9 @@ use elastos_common::AuthorityBound;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::provider_resource::folds_to_segment;
+use crate::provider_resource::{folded, folds_to_segment};
 
-pub(crate) const NOT_ITS_FOLDER: &str = "This folder belongs to another app";
+pub(crate) const NOT_ITS_FOLDER: &str = say!("server.this_folder_belongs_to_another_app");
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct AppData {
@@ -44,6 +44,12 @@ impl AppData {
             name: name.into(),
             folder: format!("{}.{}", name.to_ascii_lowercase(), &key[..32]),
         }
+    }
+
+    /// The name of the folder under `.AppData`.
+    #[cfg(unix)]
+    pub(crate) fn folder(&self) -> &str {
+        &self.folder
     }
 
     /// The address as the app wrote it, led to its own folder. An address that
@@ -138,6 +144,28 @@ impl AppData {
         Ok(())
     }
 
+    /// Whether the address is this app's own folder, or a place in it.
+    pub(crate) fn holds(&self, address: &str) -> bool {
+        let inside = under_app_data(address).and_then(|(_, inside)| inside);
+        inside.is_some_and(|inside| {
+            let rest = inside.strip_prefix(self.folder.as_str());
+            rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        })
+    }
+
+    /// The place in the words of a card in Inbox, empty for a place that is not the
+    /// app's. Home leads what an app asks for to the folder of its publisher. So a
+    /// request for a folder with only its name is Home's own question, about the
+    /// files that 2.0.2 kept there.
+    pub(crate) fn place_of(&self, resource: &str) -> String {
+        if let Some((_, Some(inside))) = under_app_data(resource) {
+            if inside == format!("{}/*", self.name) {
+                return crate::old_app_files::PLACE.into();
+            }
+        }
+        self.own_place(resource).unwrap_or_default()
+    }
+
     /// The place inside this app's own folder, in words a person can read. The
     /// app chose the rest of the path, so it stands in quotes.
     pub(crate) fn own_place(&self, address: &str) -> Option<String> {
@@ -196,6 +224,11 @@ fn under_app_data(address: &str) -> Option<(String, Option<String>)> {
     Some((format!("localhost://{area}/{person}"), inside))
 }
 
+/// Whether an address is a folder that some app keeps, or a place inside it.
+pub(crate) fn is_kept_by_an_app(address: &str) -> bool {
+    under_app_data(address).is_some_and(|(_, inside)| inside.is_some())
+}
+
 /// Whether an address leads into the folder of an app from a signed bundle,
 /// whoever asks and however it is spelled. `path` is where it leads. Only a
 /// name that `AppData::new` can make counts, and an owner's own file with such
@@ -208,7 +241,7 @@ pub(crate) fn in_an_apps_folder(address: &str, path: &std::path::Path) -> bool {
         return false;
     };
     // The disk may take several spellings for one name.
-    let folder = folder.trim().to_uppercase().to_lowercase();
+    let folder = folded(folder.trim());
     let made_here = folder.rsplit_once('.').is_some_and(|(name, key)| {
         crate::bundle_admission::plain_app_name(name)
             && key.len() == 32
@@ -263,6 +296,20 @@ pub(crate) mod tests {
             .replacen('k', "\u{212a}", 1)
             .replacen('s', "\u{17f}", 1);
         assert!(holds(&format!("Users/self/.AppData/{odd}/a")), "{odd}");
+        // So are both sharp letters "ss". Where this disk finds the folder by such
+        // a name, the rule has to know it.
+        let chess = AppData::new("did:key:zA", "chess").folder;
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir(home.path().join(&chess)).unwrap();
+        for sharp in ["\u{df}", "\u{1e9e}", "\u{17f}\u{17f}", "S\u{17f}", "SS"] {
+            let odd = chess.replacen("ss", sharp, 1);
+            let known = holds(&format!("Users/self/.AppData/{odd}/a"));
+            assert!(
+                known,
+                "{odd}, on this disk: {}",
+                home.path().join(&odd).exists()
+            );
+        }
         let key = "0123456789abcdef0123456789abcdef";
         for place in [
             "ElastOS/Profile/x.json",

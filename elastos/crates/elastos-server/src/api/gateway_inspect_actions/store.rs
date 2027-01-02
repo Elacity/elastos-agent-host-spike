@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
 use super::binding::inspect_action_request_binding;
+use super::plan_steps::plan_files;
 use crate::auth::reads::AuditChainView;
 use crate::esp_binding::EspRequestBinding;
 
@@ -85,6 +86,9 @@ pub(super) struct InspectActionRequestRecord {
     /// The model that this step asks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) model: Option<super::plan_steps::ChosenModel>,
+    /// On every step of a plan that names a file of the owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) owner_files: Option<plan_files::OwnerFiles>,
 }
 
 pub(super) fn pending_inspect_action_requests(
@@ -263,6 +267,22 @@ pub(super) fn claim_pending_agent_plan_for_owner(
         write_inspect_action_record_unlocked(data_dir, &record)?;
         return Ok(record);
     }
+    plan_files::check_before_yes(data_dir, &record)?;
+    if let Some(part) = record
+        .part
+        .as_ref()
+        .filter(|_| plan_files::keeps_private(&record))
+    {
+        for step in load_inspect_action_records(data_dir)? {
+            let same = step
+                .part
+                .as_ref()
+                .is_some_and(|other| other.plan_id == part.plan_id);
+            if same && step.status == "pending" {
+                plan_files::check_before_yes(data_dir, &step)?;
+            }
+        }
+    }
     let mut approved = record.clone();
     approved.status = "approved".to_string();
     approved.updated_at = updated_at;
@@ -351,7 +371,8 @@ fn read_inspect_action_record_unlocked(
 ) -> anyhow::Result<InspectActionRequestRecord> {
     let path = inspect_action_path(data_dir, request_id)?;
     let data = std::fs::read_to_string(path)?;
-    let record: InspectActionRequestRecord = serde_json::from_str(&data)?;
+    let mut record: InspectActionRequestRecord = serde_json::from_str(&data)?;
+    plan_files::keep_private(&mut record);
     Ok(record)
 }
 
@@ -378,7 +399,7 @@ fn write_inspect_action_record_unlocked(
     std::fs::create_dir_all(&root)?;
     let path = inspect_action_path(data_dir, &record.request_id)?;
     ended_records().remove(&path);
-    let data = serde_json::to_vec_pretty(record)?;
+    let data = plan_files::record_bytes(record)?;
     let mut pending = tempfile::NamedTempFile::new_in(&root)?;
     std::io::Write::write_all(&mut pending, &data)?;
     pending.as_file().sync_all()?;
@@ -428,6 +449,14 @@ fn scan_inspect_action_records(
     data_dir: &Path,
     pass_by: &HashSet<PathBuf>,
 ) -> anyhow::Result<Vec<(PathBuf, InspectActionRequestRecord)>> {
+    scan_records(data_dir, pass_by, false)
+}
+
+fn scan_records(
+    data_dir: &Path,
+    pass_by: &HashSet<PathBuf>,
+    keep_as_stored: bool,
+) -> anyhow::Result<Vec<(PathBuf, InspectActionRequestRecord)>> {
     let root = inspect_actions_root(data_dir);
     let Ok(entries) = std::fs::read_dir(root) else {
         return Ok(Vec::new());
@@ -460,10 +489,13 @@ fn scan_inspect_action_records(
             );
             continue;
         };
-        let Ok(record) = serde_json::from_str::<InspectActionRequestRecord>(&data) else {
+        let Ok(mut record) = serde_json::from_str::<InspectActionRequestRecord>(&data) else {
             eprintln!("[gateway] skipped corrupt JSON {}", path.display());
             continue;
         };
+        if !keep_as_stored {
+            plan_files::keep_private(&mut record);
+        }
         records.push((path, record));
     }
     let ended = records.iter().filter(|(_, record)| has_ended(record));
@@ -644,7 +676,7 @@ fn write_inspect_action_at_path(
     let parent = path.parent().filter(|dir| dir.is_dir()).ok_or_else(|| {
         anyhow::anyhow!("inspect action record {} has no directory", path.display())
     })?;
-    let data = serde_json::to_vec_pretty(record)?;
+    let data = plan_files::record_bytes(record)?;
     let mut pending = tempfile::NamedTempFile::new_in(parent)?;
     std::io::Write::write_all(&mut pending, &data)?;
     pending.as_file().sync_all()?;
@@ -664,7 +696,16 @@ pub(super) fn settle_agent_plans_lost_before_start(
     let _guard = store_lock
         .lock()
         .map_err(|_| anyhow::anyhow!("Inspector action store lock is poisoned"))?;
-    let records = load_inspect_action_records_skipping_unreadable(data_dir)?;
+    let mut records = scan_records(data_dir, &HashSet::new(), true)?;
+    for at in plan_files::mark_older(&mut records) {
+        let (path, record) = &records[at];
+        if let Err(error) = write_inspect_action_at_path(path, record) {
+            eprintln!(
+                "[gateway] skipped inspect action record {}: {error}",
+                path.display()
+            );
+        }
+    }
     settle_records_in_place(data_dir, records, updated_at)?;
     Ok(())
 }
@@ -674,7 +715,7 @@ fn settle_records_in_place(
     records: Vec<(PathBuf, InspectActionRequestRecord)>,
     updated_at: u64,
 ) -> anyhow::Result<()> {
-    let reason = "a dispatch cannot survive a restart";
+    let reason = plan_files::LOST_IN_RESTART;
     for (path, mut record) in records {
         if record.kind == AGENT_PLAN_KIND
             && record.status == "pending"
@@ -889,6 +930,7 @@ mod tests {
             agent_envelope: None,
             part: None,
             model: None,
+            owner_files: None,
         }
     }
 
@@ -1107,6 +1149,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn a_record_that_cannot_be_written_back_is_skipped() {
+        use elastos_common::test_process::TestCommand as _;
         let dir = tempfile::tempdir().unwrap();
         let mut good = pending_record("agent-plan-good");
         good.kind = AGENT_PLAN_KIND.to_string();
@@ -1123,7 +1166,7 @@ mod tests {
         let status = std::process::Command::new("chflags")
             .arg("uchg")
             .arg(&stuck_path)
-            .status()
+            .test_status()
             .expect("chflags");
         assert!(status.success(), "chflags uchg failed: {status}");
         let _clear = ClearImmutable(stuck_path.clone());
@@ -1152,10 +1195,11 @@ mod tests {
     #[cfg(target_os = "macos")]
     impl Drop for ClearImmutable {
         fn drop(&mut self) {
+            use elastos_common::test_process::TestCommand as _;
             let _ = std::process::Command::new("chflags")
                 .arg("nouchg")
                 .arg(&self.0)
-                .status();
+                .test_status();
         }
     }
 

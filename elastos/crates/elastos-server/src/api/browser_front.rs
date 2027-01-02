@@ -22,6 +22,7 @@ use std::os::unix::net::{
 };
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context as _};
@@ -39,12 +40,19 @@ use tokio::net::UnixStream;
 use tokio::sync::watch;
 use tokio_tungstenite::tungstenite::{self, protocol::CloseFrame as HomesCloseFrame};
 
+use super::browser_door::{BrowserDoor, SignedIn};
+
 /// The hidden first argument of the front. It is no command: `main` looks for
 /// it before it reads the command line or starts a thread.
 pub const FRONT: &str = "__browser-front";
 /// Who the browser is, in the front's word. A browser cannot send it: the
 /// front removes what arrived under this name.
 const PEER: HeaderName = HeaderName::from_static("x-elastos-browser-peer");
+/// The front's own question: whose sign-in do these headers carry? Only a
+/// message without [`PEER`] is one, so a browser cannot ask it.
+const WHO: HeaderName = HeaderName::from_static("x-elastos-browser-who");
+/// Home's answer decides only who goes first when there are too many.
+const WHO_WAIT: Duration = Duration::from_secs(2);
 /// A front starts in well under a second; a busy computer may take longer.
 const READY: Duration = Duration::from_secs(30);
 /// How long running answers may still take when Home stops, as before.
@@ -156,6 +164,10 @@ pub(crate) fn this_program() -> anyhow::Result<PathBuf> {
     Ok(std::env::current_exe()?.canonicalize()?)
 }
 
+/// Home's look at the sign-in that a request carries. An error means that Home
+/// could not look.
+pub type LookForSignIn = dyn Fn(&HeaderMap) -> anyhow::Result<Option<SignedIn>> + Send + Sync;
+
 /// Home's end: starts the front and answers it until Home stops.
 pub struct FrontOffice {
     program: PathBuf,
@@ -163,6 +175,7 @@ pub struct FrontOffice {
     doors: Vec<StdTcpListener>,
     front: Front,
     stop: watch::Receiver<bool>,
+    look: Arc<LookForSignIn>,
 }
 
 impl FrontOffice {
@@ -173,6 +186,7 @@ impl FrontOffice {
         program: PathBuf,
         listeners: Vec<tokio::net::TcpListener>,
         stop: watch::Receiver<bool>,
+        look: Arc<LookForSignIn>,
     ) -> anyhow::Result<Self> {
         let doors = listeners
             .into_iter()
@@ -186,6 +200,7 @@ impl FrontOffice {
             doors,
             front,
             stop,
+            look,
         })
     }
 
@@ -197,8 +212,9 @@ impl FrontOffice {
             doors,
             mut front,
             mut stop,
+            look,
         } = self;
-        let app = app.layer(axum::middleware::from_fn(name_the_browser));
+        let app = app.layer(axum::middleware::from_fn_with_state(look, name_the_browser));
         let mut short_lives = 0;
         loop {
             let Front {
@@ -269,7 +285,23 @@ impl<S> axum_server::accept::Accept<UnixStream, S> for OnlyTheFront {
 
 /// Handlers ask who the browser is with `ConnectInfo`, as on a direct
 /// connection.
-async fn name_the_browser(mut request: Request, next: Next) -> Response {
+async fn name_the_browser(
+    State(look): State<Arc<LookForSignIn>>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    if !request.headers().contains_key(PEER) && request.headers().contains_key(WHO) {
+        let headers = std::mem::take(request.headers_mut());
+        let answer = tokio::task::spawn_blocking(move || look(&headers)).await;
+        return match answer {
+            Ok(Ok(None)) => [(WHO, "nobody".to_owned())].into_response(),
+            Ok(Ok(Some(SignedIn { owner, name }))) => {
+                let rank = if owner { "owner" } else { "person" };
+                [(WHO, format!("{rank} {name}"))].into_response()
+            }
+            _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        };
+    }
     let peer = request
         .headers_mut()
         .remove(PEER)
@@ -303,7 +335,8 @@ fn be_the_front(mut arguments: impl Iterator<Item = OsString>) -> anyhow::Result
         // SAFETY: Home opened these numbers for this process alone.
         doors.push(unsafe { StdTcpListener::from_raw_fd(door) });
     }
-    close_all_but(&doors)?;
+    let kept: Vec<RawFd> = doors.iter().map(AsRawFd::as_raw_fd).collect();
+    close_all_but(&kept)?;
     // SAFETY: as above; Home gives the lifeline as standard input.
     let lifeline = unsafe { StdUnixStream::from_raw_fd(0) };
     lifeline.set_nonblocking(true)?;
@@ -312,6 +345,8 @@ fn be_the_front(mut arguments: impl Iterator<Item = OsString>) -> anyhow::Result
         // SAFETY: ignoring a signal installs no handler.
         unsafe { libc::signal(signal, libc::SIG_IGN) };
     }
+    // This looks at a limit of the program, which the front cannot do later.
+    let door = BrowserDoor::new();
     confine(&socket)?;
     // At the address of a door somebody listens, so only the limits refuse it.
     let refused = doors.iter().all(|door| {
@@ -325,17 +360,17 @@ fn be_the_front(mut arguments: impl Iterator<Item = OsString>) -> anyhow::Result
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
-        .block_on(run_front(doors, lifeline))
+        .block_on(run_front(doors, lifeline, door))
 }
 
 /// Home may itself have been started with files that stay open in its children.
-/// The front keeps its doors and the three standard descriptors.
-fn close_all_but(doors: &[StdTcpListener]) -> anyhow::Result<()> {
+/// A process of Home keeps what Home gave it and the three standard descriptors.
+pub(crate) fn close_all_but(kept: &[RawFd]) -> anyhow::Result<()> {
     let open: Vec<RawFd> = std::fs::read_dir("/dev/fd")?
         .map(|entry| Ok(entry?.file_name().to_str().context("no number")?.parse()?))
         .collect::<anyhow::Result<_>>()?;
     for number in open {
-        if number > 2 && doors.iter().all(|door| door.as_raw_fd() != number) {
+        if number > 2 && !kept.contains(&number) {
             // SAFETY: nothing in this process owns the number. The one that
             // listed the folder is closed by now, so its close only fails.
             unsafe { libc::close(number) };
@@ -347,15 +382,38 @@ fn close_all_but(doors: &[StdTcpListener]) -> anyhow::Result<()> {
 #[derive(Clone)]
 struct Desk {
     home: reqwest::Client,
+    door: BrowserDoor,
 }
 
-async fn run_front(doors: Vec<StdTcpListener>, lifeline: StdUnixStream) -> anyhow::Result<()> {
+impl Desk {
+    async fn who(&self, headers: &HeaderMap) -> anyhow::Result<Option<SignedIn>> {
+        let mut ask = self.home.get("http://home/").timeout(WHO_WAIT);
+        for name in ["x-elastos-home-token", "cookie", "host"] {
+            for value in headers.get_all(name) {
+                ask = ask.header(name, value);
+            }
+        }
+        let answer = ask.header(WHO, "?").send().await?.error_for_status()?;
+        let word = answer.headers().get(WHO).context("no answer")?.to_str()?;
+        Ok(word.split_once(' ').map(|(rank, name)| SignedIn {
+            owner: rank == "owner",
+            name: name.to_owned(),
+        }))
+    }
+}
+
+async fn run_front(
+    doors: Vec<StdTcpListener>,
+    lifeline: StdUnixStream,
+    browsers: BrowserDoor,
+) -> anyhow::Result<()> {
     let mut lifeline = UnixStream::from_std(lifeline)?;
     let desk = Desk {
         home: crate::tls_provider::reqwest_loopback_client_builder()
             .unix_socket(SOCKET)
             .http1_only()
             .build()?,
+        door: browsers.clone(),
     };
     let connections = Handle::new();
     let service = Router::new()
@@ -364,13 +422,10 @@ async fn run_front(doors: Vec<StdTcpListener>, lifeline: StdUnixStream) -> anyho
         .into_make_service_with_connect_info::<SocketAddr>();
     let mut serving = Vec::new();
     for door in doors {
-        serving.push(
-            axum_server::Server::<SocketAddr>::from_listener(tokio::net::TcpListener::from_std(
-                door,
-            )?)
-            .handle(connections.clone())
-            .serve(service.clone()),
-        );
+        let door = tokio::net::TcpListener::from_std(door)?;
+        let server = axum_server::Server::<SocketAddr>::from_listener(door);
+        let server = browsers.before(server).handle(connections.clone());
+        serving.push(server.serve(service.clone()));
     }
     let serving = futures_util::future::try_join_all(serving);
     tokio::pin!(serving);
@@ -442,12 +497,21 @@ async fn pass_on(
         .map(|target| target.as_str().to_owned())
         .filter(|target| target.starts_with('/'))
     else {
-        return refuse(StatusCode::BAD_REQUEST, "This is not a page of Home.");
+        return refuse(
+            StatusCode::BAD_REQUEST,
+            say!("server.this_is_not_a_page_of_home"),
+        );
     };
     // Home tells its pages and its apps apart by this name.
     if parts.headers.get_all(header::HOST).iter().count() != 1 {
-        return refuse(StatusCode::BAD_REQUEST, "The request names no Home.");
+        return refuse(
+            StatusCode::BAD_REQUEST,
+            say!("server.the_request_names_no_home"),
+        );
     }
+    desk.door
+        .request(browser, &parts.headers, || desk.who(&parts.headers))
+        .await;
     let socket = WebSocketUpgrade::from_request_parts(&mut parts, &())
         .await
         .ok();
@@ -499,7 +563,7 @@ fn no_answer(error: &(dyn std::error::Error + 'static)) -> Response {
     }
     refuse(
         StatusCode::BAD_GATEWAY,
-        "Home did not answer. Load the page again.",
+        say!("server.home_did_not_answer_load_the_page_again"),
     )
 }
 

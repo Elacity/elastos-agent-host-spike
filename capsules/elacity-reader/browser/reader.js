@@ -7,6 +7,7 @@
 // and the fail-closed check at the top: a session that is not a file session
 // is refused outright rather than read with the wrong idea of its shape.
 
+import "./words.js";
 import { describeKind, kindFor, rendererFor } from "./render.js";
 
 const VIEWER_OPEN_SCHEMA = "elastos.library.runtime-custody-viewer/v1";
@@ -55,15 +56,15 @@ const PART_RESPONSE_KEYS = [
 const FORBIDDEN_FIELDS = new Set(["cek", "content_key", "iv", "share"]);
 const MAX_SCAN_NODES = 10000;
 
-const FILE_UNAVAILABLE = "Could not open this item right now. Try again shortly.";
-const PART_UNAVAILABLE = "Part of this file is unavailable.";
-const HOST_RETRY_COPY = "Reconnecting to another custody Home...";
+const FILE_UNAVAILABLE = say("elacity-reader.could_not_open_this_item_right_now_try_again");
+const PART_UNAVAILABLE = say("elacity-reader.part_of_this_file_is_unavailable");
+const HOST_RETRY_COPY = say("elacity-reader.reconnecting_to_another_custody_home");
 const BUYER_INTERNAL_MESSAGE = /\b(runtime|custody|pool|decrypt server|eligible storage|add the pool)\b/i;
-const SESSION_UNAVAILABLE = "This file could not be closed.";
-const WRONG_KIND = "This file plays in Elacity Player.";
-const TOO_LARGE = "This file is too large for this reader to open.";
-const NOTHING_CHOSEN = "Open a file from your Library to read it here.";
-const RETRY_LABEL = "Try again";
+const SESSION_UNAVAILABLE = say("elacity-reader.this_file_could_not_be_closed");
+const WRONG_KIND = say("elacity-reader.this_file_plays_in_elacity_player");
+const TOO_LARGE = say("elacity-reader.this_file_is_too_large_for_this_reader_to");
+const NOTHING_CHOSEN = say("elacity-reader.open_a_file_from_your_library_to_read_it_here");
+const RETRY_LABEL = say("elacity-reader.try_again");
 // C3: once the local clock says the rights expired, a stalled read is woken
 // at most this many times on its own; then only Retry asks again.
 const LATE_READ_RETRIES = 3;
@@ -215,7 +216,7 @@ export function readOpenProgress(payload) {
 /** Terminal open copy for stages this reader does not resume. */
 export function terminalOpenDetail(progress) {
   if (progress?.stage === "pool_home_update_required") {
-    return "This pool's Home needs an update.";
+    return say("elacity-reader.this_pools_home_needs_an_update");
   }
   return null;
 }
@@ -230,22 +231,22 @@ export function terminalOpenDetail(progress) {
 export function waitingMessage(progress, now = Math.floor(Date.now() / 1000)) {
   if (progress?.stage === "finalizing") {
     const minutes = Math.ceil((progress.readyAt - now) / 60);
-    const when = progress.readyAt && minutes > 0 ? `in about ${minutes} min` : "any moment now";
-    return `Your file is confirmed. It opens on its own when it is ready, ${when}.`;
+    const when = progress.readyAt && minutes > 0 ? say("elacity-reader.in_about_minutes_min", { minutes }) : say("elacity-reader.any_moment_now");
+    return say("elacity-reader.your_file_is_confirmed_it_opens_on_its_own", { when });
   }
   if (progress?.stage !== "rights_approval") {
-    return "This file is not ready yet. Trying again...";
+    return say("elacity-reader.this_file_is_not_ready_yet_trying_again");
   }
   return approvalMessage(progress);
 }
 
 function approvalMessage(progress) {
   if (!progress.awaitsPerson) {
-    return "Your wallet is approving this file. It opens on its own.";
+    return say("elacity-reader.your_wallet_is_approving_this_file_it_opens");
   }
   return progress.connectorId
-    ? `Approve opening this file in ${progress.connectorId}. It opens on its own once you do.`
-    : "Approve opening this file in your wallet. It opens on its own once you do.";
+    ? say("elacity-reader.approve_opening_this_file_in_connector_id_it", { connectorId: progress.connectorId })
+    : say("elacity-reader.approve_opening_this_file_in_your_wallet_it");
 }
 
 /**
@@ -530,6 +531,7 @@ export function createReaderController({
   documentObject = document,
   windowObject = window,
   locationObject = window.location,
+  tab = null,
   fetchImpl = fetch,
   urlObject = URL,
   render = rendererFor,
@@ -550,7 +552,8 @@ export function createReaderController({
   const nextButton = documentObject.getElementById("reader-next");
   const position = documentObject.getElementById("reader-position");
   const pageField = documentObject.getElementById("reader-page");
-  const { mintId, homeToken: launchHomeToken } = readLaunchContext(locationObject);
+  const { mintId, homeToken: launchHomeToken } = tab || readLaunchContext(locationObject);
+  const library = tab && documentObject.getElementById("reader-library");
   // Home renews this frame's launch authority before it expires; every
   // request reads the current token.
   let homeToken = launchHomeToken;
@@ -578,7 +581,7 @@ export function createReaderController({
   let reopenWake = null;
 
   function setStatus(message, state = "info") {
-    status.textContent = message;
+    status.textContent = say.again(message);
     status.dataset.state = state;
     status.hidden = message === "";
   }
@@ -591,6 +594,51 @@ export function createReaderController({
     pager = null;
     problem = null;
     controls.hidden = true;
+    if (tab && disposed) stage.replaceChildren();
+  }
+
+  // The same scroll offset points to different words after the lines reflow.
+  // Keep the top paragraph of this chapter, even on phones without scroll anchoring.
+  function keepBookPosition(frame) {
+    const sheet = frame.querySelector(".book-sheet");
+    let anchor;
+    let offset;
+    let width = frame.clientWidth;
+    frame.addEventListener("scroll", () => {
+      // A scroll reset can arrive before the observer restores the saved paragraph.
+      if (!anchor) width ||= frame.clientWidth;
+      if (!width || width !== frame.clientWidth) return;
+      const top = frame.getBoundingClientRect().top;
+      // In a margin the next block is the first one still on screen. Search
+      // within each section without measuring the whole chapter on every scroll.
+      let block = sheet;
+      while (block.children.length) {
+        const children = block.children;
+        let low = 0;
+        let high = children.length;
+        while (low < high) {
+          const middle = (low + high) >> 1;
+          if (children[middle].getBoundingClientRect().bottom > top) high = middle;
+          else low = middle + 1;
+        }
+        const child = children[low];
+        if (!child || windowObject.getComputedStyle(child).display === "inline") break;
+        block = child;
+      }
+      anchor = block === sheet ? null : block;
+      if (anchor) offset = anchor.getBoundingClientRect().top - top;
+    }, { signal: tab.signal });
+    // Home reveals a suspended tab only after its status check has finished.
+    // Record zero width so even a return at the same width restores the paragraph.
+    const observer = new windowObject.ResizeObserver(() => {
+      if (width === frame.clientWidth) return;
+      width = frame.clientWidth;
+      if (width && anchor && frame.contains(anchor)) {
+        frame.scrollTop += anchor.getBoundingClientRect().top - frame.getBoundingClientRect().top - offset;
+      }
+    });
+    observer.observe(frame);
+    tab.signal.addEventListener("abort", () => observer.disconnect(), { once: true });
   }
 
   /** Stops the waiting. Called wherever the reader stops caring about it. */
@@ -617,9 +665,21 @@ export function createReaderController({
     } catch {}
   }
 
-  openLibraryButton?.addEventListener("click", () => {
-    requestOpenLibrary({ windowObject, locationObject, homeToken });
-  });
+  if (!tab) {
+    openLibraryButton?.addEventListener("click", () => {
+      requestOpenLibrary({ windowObject, locationObject, homeToken });
+    });
+  }
+
+  function addRetry(panel, run) {
+    const button = documentObject.createElement("button");
+    button.type = "button";
+    button.className = "reader-action";
+    button.textContent = RETRY_LABEL;
+    button.addEventListener("click", run);
+    panel.appendChild(button);
+    retryButton = button;
+  }
 
   function showEmpty(message, action = null) {
     hideDirectLaunch();
@@ -629,17 +689,10 @@ export function createReaderController({
     const panel = documentObject.createElement("div");
     panel.className = "view view-empty";
     const line = documentObject.createElement("p");
-    line.textContent = message;
+    line.textContent = say.again(message);
     panel.appendChild(line);
-    if (action) {
-      const button = documentObject.createElement("button");
-      button.type = "button";
-      button.className = "reader-action";
-      button.textContent = action.label;
-      button.addEventListener("click", action.run);
-      panel.appendChild(button);
-      retryButton = button;
-    }
+    if (action) addRetry(panel, action);
+    if (library) library.hidden = !action && !failed;
     stage.appendChild(panel);
     // Focus follows the state that changed, so a person reading by keyboard
     // reaches the one control this panel offers without hunting for it.
@@ -649,13 +702,13 @@ export function createReaderController({
   }
 
   function paintPosition() {
-    position.textContent = `${pager.unit} ${index + 1} of ${pager.count}`;
+    position.textContent = say("elacity-reader.unit_index_of_count", { unit: pager.unit, index: index + 1, count: pager.count });
     previousButton.disabled = index === 0;
     nextButton.disabled = index + 1 >= pager.count;
     pageField.hidden = pager.count < 2;
     pageField.max = String(pager.count);
     pageField.value = String(index + 1);
-    pageField.ariaLabel = `Go to ${pager.unit.toLowerCase()}`;
+    pageField.ariaLabel = say("elacity-reader.go_to_unit", { unit: pager.unit.toLowerCase() });
   }
 
   function clearProblem() {
@@ -670,7 +723,7 @@ export function createReaderController({
     if (sheet) sheet.hidden = true;
     const panel = documentObject.createElement("div");
     panel.className = "view view-empty";
-    for (const text of [message, `This ${pager.unit.toLowerCase()} cannot be shown. The others are still here.`]) {
+    for (const text of [message, say("elacity-reader.this_unit_cannot_be_shown_the_others_are", { unit: pager.unit.toLowerCase() })]) {
       const line = documentObject.createElement("p");
       line.textContent = text;
       panel.appendChild(line);
@@ -734,6 +787,8 @@ export function createReaderController({
         "x-elastos-home-token": homeToken,
       },
       body: JSON.stringify(body),
+      // A late open still needs its handle returned. Only interrupt part reads.
+      ...(tab && op === "read_viewer" ? { signal: tab.signal } : {}),
       ...(options.keepalive ? { keepalive: true } : {}),
     });
     return readProviderEnvelope(response, responseFallback(op));
@@ -773,7 +828,7 @@ export function createReaderController({
     if (failed) return;
     failed = true;
     cancelResume();
-    showEmpty(message, retry ? { label: RETRY_LABEL, run: () => void restart() } : null);
+    showEmpty(message, retry ? restart : null);
     setStatus(message, "error");
     await closeViewer({ quiet: true });
   }
@@ -784,6 +839,10 @@ export function createReaderController({
     if (disposed || restartInFlight) return;
     restartInFlight = true;
     failed = false;
+    if (tab) {
+      showEmpty(say("elacity-reader.opening_the_file"));
+      await closePromise;
+    }
     closed = false;
     closePromise = null;
     opened = null;
@@ -961,7 +1020,7 @@ export function createReaderController({
       if (view) {
         setStatus(message, "error");
       } else {
-        showEmpty(message, { label: RETRY_LABEL, run: wakeReopen });
+        showEmpty(message, wakeReopen);
         setStatus(message, "error");
       }
     });
@@ -981,6 +1040,7 @@ export function createReaderController({
           viewer_session_handle: current.viewerSessionHandle,
           chunk_index: chunkIndex,
         });
+        if (disposed) throw stopped();
         const part = parseViewerPartData(data, {
           mintId: current.mintId,
           viewerSessionHandle: current.viewerSessionHandle,
@@ -988,7 +1048,7 @@ export function createReaderController({
           chunkBytes: chunkByteLength(current, chunkIndex),
         });
         if (stalled) {
-          const progress = `Reading part ${chunkIndex + 1} of ${session.chunkCount}...`;
+          const progress = say("elacity-reader.reading_part_chunk_index_of_chunk_count", { chunkIndex: chunkIndex + 1, chunkCount: session.chunkCount });
           setStatus(progress);
           if (!view) showEmpty(progress);
         }
@@ -1025,7 +1085,7 @@ export function createReaderController({
         await stallRead(error, wakeInMs, { hostRetryActive });
         cancelResume();
         if (disposed || closed || failed) throw stopped();
-        const progress = `Reading part ${chunkIndex + 1} of ${session.chunkCount}...`;
+        const progress = say("elacity-reader.reading_part_chunk_index_of_chunk_count", { chunkIndex: chunkIndex + 1, chunkCount: session.chunkCount });
         setStatus(progress);
         if (!view) showEmpty(progress);
       }
@@ -1037,7 +1097,7 @@ export function createReaderController({
     const parts = [];
     let at = 0;
     for (let chunkIndex = 0; chunkIndex < session.chunkCount; chunkIndex += 1) {
-      setStatus(`Reading part ${chunkIndex + 1} of ${session.chunkCount}...`);
+      setStatus(say("elacity-reader.reading_part_chunk_index_of_chunk_count", { chunkIndex: chunkIndex + 1, chunkCount: session.chunkCount }));
       const part = await readChunk(chunkIndex);
       parts.push(part);
       at += part.length;
@@ -1079,7 +1139,7 @@ export function createReaderController({
 
   async function attemptOpen() {
     if (disposed) return;
-    setStatus("Opening the file...");
+    setStatus(say("elacity-reader.opening_the_file"));
     try {
       const reply = await postProvider("open_viewer", { mint_id: mintId });
       // Noted before the reply is judged: a refusal below still closes the
@@ -1098,10 +1158,11 @@ export function createReaderController({
       session = parseViewerOpenData(reply, mintId);
       const kind = kindFor(session.contentType);
       kindLabel.textContent = describeKind(kind);
-      setStatus("Downloading your file...");
-      showEmpty("Downloading your file...");
+      setStatus(say("elacity-reader.downloading_your_file"));
+      showEmpty(say("elacity-reader.downloading_your_file"));
       const bytes = await assembleBytes(await readAllBlob());
-      setStatus("Preparing the view...");
+      if (disposed) return;
+      setStatus(say("elacity-reader.preparing_the_view"));
       view = await render(session.contentType)({
         stage,
         bytes,
@@ -1109,6 +1170,16 @@ export function createReaderController({
         urlObject,
         setStatus: (message) => setStatus(message),
       });
+      if (disposed) {
+        releaseView();
+        return;
+      }
+      if (!kind && library) {
+        // Keep the renderer's explanation, including the file type and ownership.
+        library.hidden = false;
+        addRetry(stage.firstChild, restart);
+        void closeViewer({ keepalive: true, quiet: true });
+      }
       if (view.pager) {
         pager = view.pager;
         index = 0;
@@ -1117,12 +1188,13 @@ export function createReaderController({
         // sides so Next always points the way the book goes on.
         controls.dir = pager.rightToLeft ? "rtl" : "ltr";
         await turnTo(0);
+        if (tab && kind === "book" && !disposed) keepBookPosition(stage.firstChild);
       } else {
         setStatus("");
       }
     } catch (error) {
       // The page went away or closed during a reopen: nothing to show.
-      if (error?.stopped) return;
+      if (disposed || error?.stopped) return;
       const progress = error?.openProgress ?? null;
       // A stage the reader knows how to wait through is waited through. Only
       // when the waiting itself is over does this become a failure, and then
@@ -1174,7 +1246,8 @@ export function createReaderController({
     if (event.key === back) void goTo(index - 1);
     else if (event.key === on) void goTo(index + 1);
   });
-  windowObject.addEventListener("pagehide", dispose, { once: true });
+  // The shared client distinguishes a suspended tab from a closed one.
+  if (!tab) windowObject.addEventListener("pagehide", dispose, { once: true });
 
   return {
     open,
@@ -1245,7 +1318,33 @@ function connectHomeNavigation(controller, locationLike) {
     });
 }
 
+async function startTab(opening) {
+  const { createTabClient } = await import("/apps/home/tab-client.js");
+  let controller;
+  const client = createTabClient({
+    target: "elacity-reader",
+    stop: () => controller?.dispose(),
+    // The page that the person reads stays when a second tab opens the same book.
+    keeps: () => Boolean(controller),
+  });
+  const ready = await client.open((start, signal) => {
+    if (!hasExactKeys(start, ["mint_id"]) || typeof start.mint_id !== "string" || !MINT_ID_HEX_RE.test(start.mint_id)) {
+      throw new Error(FILE_UNAVAILABLE);
+    }
+    controller = createReaderController({ tab: { mintId: start.mint_id, homeToken: opening, signal } });
+  });
+  if (!ready) return;
+  const back = document.getElementById("reader-back");
+  back.hidden = false;
+  back.onclick = () => client.done();
+  document.getElementById("reader-library").onclick = () => client.done({ target: "library" });
+  void controller.open();
+  return controller;
+}
+
 export function bootstrapReader() {
+  const opening = new URLSearchParams(window.location.hash.slice(1)).get("opening");
+  if (window.top === window && opening !== null) return startTab(opening);
   const controller = createReaderController();
   void connectHomeNavigation(controller, window.location);
   void controller.open();

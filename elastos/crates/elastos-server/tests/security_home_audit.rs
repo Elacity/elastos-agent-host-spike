@@ -88,7 +88,8 @@ impl Home {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        self.command(args).output().unwrap()
+        use elastos_common::test_process::TestCommand as _;
+        self.command(args).test_output().unwrap()
     }
 
     fn accepted(&self) -> String {

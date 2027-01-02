@@ -4,7 +4,7 @@
 >
 > Current behavior has a first `content` provider seam that delegates to
 > `ipfs-provider` for local CID creation/pinning, blocks normal capsule
-> capability requests to `elastos://ipfs/*`, and records signed local
+> capability requests to `localhost://ipfs/*`, and records signed local
 > availability receipts with peer-selection/quota/repair-worker metadata. A
 > second, public IPFS store holds only the public metadata of minted assets
 > (see [Public Metadata Store](#public-metadata-store)). This
@@ -80,7 +80,7 @@ provider responsibilities.
 
 ## Capsule-Facing Contract
 
-Normal app, viewer, and content capsules should not call `elastos://ipfs/*`.
+Normal app, viewer, and content capsules should not call `localhost://ipfs/*`.
 
 They should call the higher-level content plane:
 
@@ -106,7 +106,7 @@ bootstrap source while replication matures without changing the CID or creating
 an HTTP fallback identity. See
 [Content capsule distribution](CONTENT_CAPSULE_DISTRIBUTION.md).
 
-`elastos://ipfs/*` remains only because current code already uses it as the
+`localhost://ipfs/*` remains only because current code already uses it as the
 low-level provider/backend surface for system services and explicit operator
 tooling. The IPFS backend is now system-only for ordinary capsule capability
 requests and should continue moving behind the content provider wherever a path
@@ -609,7 +609,12 @@ active records alone at start. A pin is only local storage (published files,
 files received in Chat, models and earlier withdrawn publications use it), so
 pinned alone is never served. A Library publication is served only to a peer
 whose authenticated Carrier device belongs to an accepted contact of the
-person who published it; a protected listing's sealed payload is served to
+person who published it. A share with one person is a record of its own
+(`elastos.library.person-share/v1`, one file version and one Profile) with a
+stored copy of its own, kept in the `people` part of the same index; it is
+served only to that contact's device, and every other peer gets the answer for
+content that is not here. An earlier Runtime does not read that part and
+serves none of it. A protected listing's sealed payload is served to
 any peer, since opening it needs a purchase's key release. Unpublish withdraws
 the record, and new transfers of that file stop at once, unless another file
 still shared on this Home (by the same or another person) has the same
@@ -623,7 +628,10 @@ availability wait; Publish pins first and records second, so an interrupted
 publish leaves a pinned CID that is not served. A note names that copy until
 the record does, and the next start releases it. The same holds for a rename
 or move that stops between the file's old record and its new one: the file is
-no longer shared, and the next start releases its copy. No peer is served from
+no longer shared, and the next start releases its copy. A share with one person
+leaves the same notes, also when it ends while the file store does not answer.
+A note takes no copy from a share that is still active, and none that a share
+kept because its file was gone. No peer is served from
 before the file moves until its new record is there. Home serves a Library
 publication only while its file is in its place, and looks each time a peer
 asks: while the file is gone, or Home cannot look into its folder, the peer is
@@ -638,7 +646,10 @@ requested `whole_max_bytes` answers the fixed token `content_too_large`, and
 the requester bounds the answer line to that size. Over HTTP, an ordinary
 Home's `/content/<cid>`, `/ipfs/<cid>` and `/s/<cid>` routes answer only its
 own Home and app sessions, published or not; a seed keeps its public CID
-gateway, and published sites keep their own route.
+gateway, and published sites keep their own route. On a Home with several
+people the `kept_for` part of the index names who shared or got a file, and the
+three routes, Library and Chat's look at a link answer everybody else there as
+for a file that is not here.
 
 Internal `content-provider` calls use the Runtime provider-to-provider
 invocation envelope for IPFS and availability effects. The envelope validates
@@ -910,7 +921,7 @@ deterministic `_elastos_object.json` manifests into directory publishes,
 materializes data-capsule opens from that manifest through the content provider
 with size/hash checks, routes `run --cid` and `serve --cid` materialization
 through content availability, validates content status CIDs, keeps
-`elastos://ipfs/*` system-only at the capsule capability request surface, routes
+`localhost://ipfs/*` system-only at the capsule capability request surface, routes
 supervisor artifact downloads through `elastos://content/fetch` instead of
 direct `ipfs` sub-provider calls, and emits release-object manifests for public
 release/head/installer objects while preserving raw release CIDs for update

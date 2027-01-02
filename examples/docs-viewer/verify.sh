@@ -4,7 +4,7 @@ set -euo pipefail
 VIEWER_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${VIEWER_DIR}/../.." && pwd)"
 MANIFEST="${VIEWER_DIR}/capsule.json"
-WIT="${REPO_ROOT}/elastos/wit/elastos-bus-v1.wit"
+WIT="${REPO_ROOT}/elastos/wit/packages-earlier"
 export RUST_TEST_THREADS="${RUST_TEST_THREADS:-2}"
 if [[ $# -gt 0 && ( $# -ne 1 || "$1" != "--recorded-hash-only" ) ]]; then
     echo "usage: $0 [--recorded-hash-only]" >&2

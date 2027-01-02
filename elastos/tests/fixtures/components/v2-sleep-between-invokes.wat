@@ -1,10 +1,10 @@
 ;; Four invokes. A 40 ms burn, then the invoke, then a real 1 s sleep.
 ;; The events read stays pending for the whole run.
 (component
-  (import "elastos:bus/clock@2.0.0" (instance $clock
+  (import "elastos:core/clock@0.1.0" (instance $clock
     (export "now-ms" (func (result u64)))
     (export "sleep-until-ms" (func async (param "deadline" u64)))))
-  (import "elastos:bus/types@2.0.0" (instance $types
+  (import "elastos:core/types@0.1.0" (instance $types
     (type $request (record (field "resource" string) (field "operation" string)
       (field "grant" (option string)) (field "params" (list u8))))
     (export "invoke-request" (type (eq $request)))
@@ -35,7 +35,7 @@
   (type $trailer (future $unit-result))
   (type $invoke-result (result (tuple $status $body $trailer) (error $error)))
   (type $invoke (func async (param "request" $request) (param "body" (option $body)) (result $invoke-result)))
-  (import "elastos:bus/providers@2.0.0" (instance $providers
+  (import "elastos:core/providers@0.1.0" (instance $providers
     (export "invoke-request" (type (eq $request)))
     (export "invoke-status" (type (eq $status)))
     (export "bus-error" (type (eq $error)))
@@ -210,4 +210,4 @@
   (alias core export $guest-i "callback" (core func $guest-callback))
   (func $run (type $run) (canon lift (core func $guest-run) (memory $memory) async (callback $guest-callback)))
   (instance $lifecycle (export "run" (func $run)))
-  (export "elastos:bus/lifecycle@2.0.0" (instance $lifecycle)))
+  (export "elastos:core/lifecycle@0.1.0" (instance $lifecycle)))

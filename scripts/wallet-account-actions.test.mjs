@@ -154,9 +154,170 @@ test("a new or imported address asks for a new Recovery Kit until the person clo
     await submit();
     assert.equal(open[0]?.title, "Save a new Recovery Kit");
     assert.ok(open[0].detail.startsWith(`A Recovery Kit you saved before ${holds} this address.`), open[0].detail);
-    assert.match(open[0].detail, /Open System and download the kit now\.$/);
+    assert.match(open[0].detail, /Open This Home and download the kit now\.$/);
     assert.deepEqual(open[0].actions.map(({ label }) => label), ["Done"]);
     open[0].actions[0].action();
     assert.equal(open.length, 0);
+  }
+});
+
+function visibleButton() {
+  return { disabled: false };
+}
+
+test("Save on a flipped address sheet ignores a second press while Home answers", async () => {
+  const account = {
+    account_id: "acct",
+    chain_namespace: "eip155:20",
+    address: "0x1234",
+    name: "Savings",
+    network: "This Home",
+  };
+  const hidden = { querySelector: () => null };
+  const save = visibleButton();
+  const host = {
+    querySelector: (selector) => selector.includes("wallet-button-danger") ? null : save,
+  };
+  let opened;
+  let puts = 0;
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  const statuses = [];
+  const savedDocument = globalThis.document;
+  const savedFormData = globalThis.FormData;
+  globalThis.document = {
+    createElement(tag) {
+      return {
+        tag,
+        className: "",
+        name: "",
+        value: "",
+        children: [],
+        append(...nodes) { this.children.push(...nodes); },
+        addEventListener(_type, submit) { this.submit = submit; },
+        focus() {},
+        select() {},
+      };
+    },
+    createTextNode: (text) => ({ text }),
+  };
+  globalThis.FormData = class {
+    get() { return "Holiday"; }
+  };
+  try {
+    const actions = createWalletAccountActions({
+      buildViewAccounts: () => [account],
+      getSelectedAccountId: () => "acct",
+      flowRow: (title, detail, action) => ({ title, detail, action }),
+      openFlowModal: (title, _detail, nodes, buttons) => { opened = { title, nodes, buttons }; },
+      modalButton: (label, action) => ({ label, action }),
+      modalNode: hidden,
+      flowHost: () => host,
+      currentSheet: () => ({ live: () => true }),
+      fetchJson: async () => {
+        puts += 1;
+        await held;
+        return {};
+      },
+      shellHeaders: (headers) => headers,
+      closeModal() {},
+      showStatus: (message, kind) => { statuses.push({ message, kind }); },
+      refreshWalletState: async () => {},
+    });
+    await actions.onAccountClick({
+      target: { closest: () => ({ dataset: { walletAccountMenu: "acct" } }) },
+      stopPropagation() {},
+    });
+    await opened.nodes.find((row) => row.title === "Rename").action();
+    const form = opened.nodes[0];
+    form.submit({ preventDefault() {} });
+    form.submit({ preventDefault() {} });
+    await Promise.resolve();
+    assert.equal(save.disabled, true, "Save is disabled on the visible sheet");
+    release();
+    for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(puts, 1, "a second Save does not send another rename");
+  } finally {
+    globalThis.document = savedDocument;
+    globalThis.FormData = savedFormData;
+  }
+});
+
+test("Delete on a flipped address sheet keeps the success after a second press", async () => {
+  const account = {
+    account_id: "acct",
+    chain_namespace: "eip155:20",
+    address: "0x1234",
+    name: "Savings",
+    network: "This Home",
+  };
+  const hidden = { querySelector: () => null };
+  const remove = visibleButton();
+  const host = {
+    querySelector: (selector) => selector.includes("wallet-button-danger") ? remove : null,
+  };
+  let opened;
+  let deletes = 0;
+  let live = true;
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  const statuses = [];
+  const savedDocument = globalThis.document;
+  globalThis.document = {
+    createElement(tag) {
+      return {
+        tag,
+        className: "",
+        style: {},
+        textContent: "",
+        children: [],
+        attributes: new Map(),
+        setAttribute(name, value) { this.attributes.set(name, String(value)); },
+        append(...nodes) { this.children.push(...nodes); },
+      };
+    },
+  };
+  try {
+    const actions = createWalletAccountActions({
+      buildViewAccounts: () => [account],
+      getSelectedAccountId: () => "acct",
+      flowRow: (title, detail, action) => ({ title, detail, action }),
+      openFlowModal: (title, _detail, nodes, buttons) => { opened = { title, nodes, buttons }; },
+      modalButton: (label, action) => ({ label, action }),
+      modalNode: hidden,
+      flowHost: () => host,
+      currentSheet: () => ({ live: () => live }),
+      requestPasskeyStepUp: async () => {
+        await held;
+        return "step-up";
+      },
+      fetchJson: async () => {
+        deletes += 1;
+        return {};
+      },
+      shellHeaders: (headers) => headers,
+      closeModal() { live = false; },
+      clearAccountSelection() {},
+      notifyHomeSummaryChanged() {},
+      showStatus: (message, kind) => { statuses.push({ message, kind }); },
+      refreshWalletState: async () => {},
+    });
+    await actions.onAccountClick({
+      target: { closest: () => ({ dataset: { walletAccountMenu: "acct" } }) },
+      stopPropagation() {},
+    });
+    await opened.nodes.find((row) => row.title === "Delete address").action();
+    const press = opened.buttons.find((button) => button.label === "Delete").action;
+    const first = press();
+    const second = press();
+    await Promise.resolve();
+    assert.equal(remove.disabled, true, "Delete is disabled on the visible sheet");
+    release();
+    await Promise.all([first, second]);
+    assert.equal(deletes, 1, "a second Delete does not send another delete");
+    assert.equal(statuses.at(-1).message, "Savings deleted.");
+    assert.notEqual(statuses.at(-1).message, "Nothing was deleted.");
+  } finally {
+    globalThis.document = savedDocument;
   }
 });

@@ -7,9 +7,10 @@ use std::path::Path;
 /// runs its own program, and Linux starts no program that is open for writing.
 /// Here only the short-lived `cp` has it open.
 pub fn copy_program(from: &Path, to: &Path, mode: u32) {
+    use elastos_common::test_process::TestCommand as _;
     let copied = std::process::Command::new("/bin/cp")
         .args([from, to])
-        .status();
+        .test_status();
     assert!(copied.unwrap().success());
     std::fs::set_permissions(to, std::fs::Permissions::from_mode(mode)).unwrap();
     // A test may end this program and remove its folder right after the start.

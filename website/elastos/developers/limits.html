@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src &#x27;none&#x27;; style-src &#x27;self&#x27;; font-src &#x27;self&#x27;; img-src &#x27;self&#x27;; base-uri &#x27;none&#x27;; form-action &#x27;none&#x27;">
+  <meta name="referrer" content="no-referrer">
+  <title>Limits | ElastOS for developers</title>
+  <link rel="icon" href="../assets/elastos-mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="developers.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header><a href="index.html"><img src="../assets/elastos-mark.svg" width="28" height="28" alt="">ElastOS for developers</a></header>
+  <div class="sides">
+    <nav class="menu" aria-label="Pages">
+<h2>Begin</h2><ul><li><a href="index.html">Make an app for ElastOS</a></li><li><a href="start.html">Your first app</a></li><li><a href="app.html">How an app works</a></li><li><a href="files.html">Files and saved data</a></li><li><a href="test.html">Test an app</a></li></ul>
+<h2>The interface</h2><ul><li><a href="interfaces.html">Overview</a></li><li><a href="interface-core.html">Core</a></li><li><a href="interface-ui.html">Screen</a></li><li><a href="interface-modules.html">Parts</a></li><li><a href="interface-messaging.html">Messages</a></li><li><a href="interface-access.html">Proof of a paid item</a></li></ul>
+<h2>Rules</h2><ul><li><a href="permissions.html">Asking for permissions</a></li><li><a href="manifest.html">capsule.json</a></li><li><a href="limits.html" aria-current="page">Limits</a></li></ul>
+<h2>Give it to people</h2><ul><li><a href="publish.html">Publish an app</a></li><li><a href="updates.html">Bring out an update</a></li><li><a href="withdraw.html">Withdraw an app</a></li><li><a href="paid.html">Sell an app</a></li></ul>
+<h2>Look up</h2><ul><li><a href="commands.html">The commands</a></li><li><a href="bus-v1.html">From Bus v1</a></li><li><a href="refusals.html">Every refusal</a></li><li><a href="examples.html">Examples</a></li></ul>
+    </nav>
+    <main id="main">
+      <h1>Limits</h1>
+<nav class="here" aria-label="On this page"><ul><li><a href="#a-screen">A screen</a></li><li><a href="#a-running-app">A running app</a></li><li><a href="#the-app-as-a-file">The app as a file</a></li><li><a href="#messages">Messages</a></li><li><a href="#a-publisher">A publisher</a></li></ul></nav>
+<p>Home holds every app to the same numbers, so one app cannot take the computer away from the others. The library checks the ones for a screen before Home sees it.</p>
+<h2 id="a-screen"><a href="#a-screen">A screen</a></h2>
+<div class="table" tabindex="0"><table><thead><tr><th scope="col">What</th><th scope="col">At most</th></tr></thead><tbody>
+<tr><td>Blocks</td><td>32</td></tr>
+<tr><td>Controls</td><td>8</td></tr>
+<tr><td>Pieces of text</td><td>64</td></tr>
+<tr><td>Lines of lists, and tabs</td><td>32</td></tr>
+<tr><td>One text, also what a person sends</td><td>1,000 bytes</td></tr>
+<tr><td>All text together</td><td>16 KiB</td></tr>
+<tr><td>The name of an action</td><td>64 signs</td></tr>
+<tr><td>Table</td><td>8 columns, 32 rows</td></tr>
+<tr><td>Options of a choice</td><td>16</td></tr>
+<tr><td>Blocks inside blocks</td><td>2 levels</td></tr>
+<tr><td>Picture</td><td>one, 12 KiB, 2,048 by 2,048 points</td></tr>
+</tbody></table></div>
+<h2 id="a-running-app"><a href="#a-running-app">A running app</a></h2>
+<div class="table" tabindex="0"><table><thead><tr><th scope="col">What</th><th scope="col">At most</th></tr></thead><tbody>
+<tr><td>Memory</td><td>128 MiB</td></tr>
+<tr><td>Apps that run at the same time in one Home</td><td>16</td></tr>
+<tr><td><code>params</code> or body of one call</td><td>1 MiB</td></tr>
+<tr><td>One read</td><td>16 MiB</td></tr>
+<tr><td>Answer to a call</td><td>after 2 seconds the call ends with <code>timeout</code></td></tr>
+<tr><td>One wait for the answer of a person</td><td>30 seconds, and the question stays</td></tr>
+<tr><td>Questions of one app that wait for an answer</td><td>32</td></tr>
+<tr><td>Random bytes in one call</td><td>64 KiB</td></tr>
+<tr><td>Computing time</td><td>it fills up while the app waits; an app that computes for long without a pause ends</td></tr>
+</tbody></table></div>
+<h2 id="the-app-as-a-file"><a href="#the-app-as-a-file">The app as a file</a></h2>
+<div class="table" tabindex="0"><table><thead><tr><th scope="col">What</th><th scope="col">At most</th></tr></thead><tbody>
+<tr><td>All files in the finished app at build time</td><td>2 MiB</td></tr>
+<tr><td>The program Home loads</td><td>8 MiB</td></tr>
+<tr><td>All files in a bundle that Home reads</td><td>64 MiB</td></tr>
+<tr><td>One part, all parts, their number</td><td>2 MiB, 8 MiB, 32</td></tr>
+</tbody></table></div>
+<p>The builder adds the sizes of <code>capsule.json</code>, the program, all parts and all icons. If the total exceeds the build limit, <a href="refusals.html#the-app-is-too-large">the error message</a> lists the largest files.</p>
+<h2 id="messages"><a href="#messages">Messages</a></h2>
+<div class="table" tabindex="0"><table><thead><tr><th scope="col">What</th><th scope="col">At most</th></tr></thead><tbody>
+<tr><td>The text</td><td>32 KiB</td></tr>
+<tr><td>Attachments</td><td>16, each named in 512 bytes</td></tr>
+<tr><td>Answer to a sent message</td><td>10 seconds, then the app hears later</td></tr>
+<tr><td>Wait for the next one</td><td>30 seconds, then ask again</td></tr>
+<tr><td>Messages in one minute</td><td>60 from one app, 120 from all apps of a person</td></tr>
+</tbody></table></div>
+<h2 id="a-publisher"><a href="#a-publisher">A publisher</a></h2>
+<div class="table" tabindex="0"><table><thead><tr><th scope="col">What</th><th scope="col">At most</th></tr></thead><tbody>
+<tr><td>Apps in your list</td><td>48</td></tr>
+<tr><td>Withdrawals in your list</td><td>64</td></tr>
+<tr><td>The signed list</td><td>64 KiB</td></tr>
+<tr><td>Apps from other people in one Home</td><td>128</td></tr>
+</tbody></table></div>
+      <nav class="turn" aria-label="Pages before and after"><a class="before" href="manifest.html">capsule.json</a><a class="next" href="publish.html">Publish an app</a></nav>
+    </main>
+  </div>
+  <footer>Built from the ElastOS source. These pages load nothing from other places and count nobody.</footer>
+</body>
+</html>

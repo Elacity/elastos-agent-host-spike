@@ -252,6 +252,8 @@ pub fn acquire_host_process_lock(
     if !child {
         recover_managed_child_enclaves(data_dir, role, addr);
     }
+    #[cfg(target_os = "macos")]
+    crate::setup::verified_executable::reap_left_exec_copies();
     Ok(lock)
 }
 
@@ -542,19 +544,20 @@ fn host_lock_conflict_message(lock_path: &Path, meta: &HostProcessMeta) -> Strin
     );
     let recovery = match (status.pid_state, status.addr_health) {
         (HostPidState::NotRunning, _) => {
-            "The recorded pid is not running, but another process still holds host-process.lock for this data root. Stop any stray elastos host for this home before starting another.".to_string()
+            say!("server.the_recorded_pid_is_not_running_but_another").to_string()
         }
         (HostPidState::RecycledOrUnverified, _) => {
-            "The recorded pid could not be verified as the same process generation holding host-process.lock (the pid may have been recycled or belong to another user). Do not kill that pid blindly; check `ps` or your service manager. Where this home runs in a terminal, Ctrl+C there stops it.".to_string()
+            say!("server.the_recorded_pid_could_not_be_verified_as_the").to_string()
         }
         (HostPidState::SameProcessAlive, HostAddrHealth::Unreachable) => {
             format!(
-                "Pid {} still holds host-process.lock while addr {} is not currently accepting TCP on loopback (it may still be starting up or be unresponsive). Wait briefly if it just started, or press Ctrl+C in the terminal where it runs (stop pid {} only after confirming it is hung).",
-                status.pid, status.addr, status.pid
+                say!("server.pid_pid_still_holds_host_process_lock_while"),
+                pid = status.pid,
+                addr = status.addr
             )
         }
         (HostPidState::SameProcessAlive, _) => {
-            "Stop it before starting a second live host with the same runtime identity. Use exactly one live host for this home, typically `elastos serve` or `elastos gateway`.".to_string()
+            say!("server.stop_it_before_starting_a_second_live_host").to_string()
         }
     };
     format!(
@@ -639,7 +642,11 @@ pub fn spawn_installed_binary_supersession_watch(data_dir: &Path, role: &str) {
                 || crate::running_executable::RunningExecutable::current()
                     .is_ok_and(|image| image.is_held_copy())
             {
-                eprintln!("[{role}] {err:#}. Exiting stale host.");
+                tell_error!(
+                    "server.role_err_exiting_stale_host",
+                    role = role,
+                    err = format_args!("{:#}", err)
+                );
                 std::process::exit(75);
             }
             let _ = err;
@@ -797,7 +804,7 @@ fn sha256_file_streaming(path: &Path) -> anyhow::Result<BinarySnapshot> {
     let stamp = metadata_stamp_from_file(&file)?;
     Ok(BinarySnapshot {
         stamp,
-        sha256: crate::running_executable::sha256_of_all(&mut file)?,
+        sha256: crate::running_executable::sha256_of_file(&mut file)?,
     })
 }
 
@@ -1370,6 +1377,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn sealed_running_image_admits_against_the_signed_install() {
+        use elastos_common::test_process::TestCommand as _;
         use std::os::fd::{AsRawFd as _, FromRawFd as _};
         use std::process::Command;
 
@@ -1414,7 +1422,7 @@ mod tests {
         let output = Command::new(format!("/proc/self/fd/{}", file.as_raw_fd()))
             .args(["--exact", TEST, "--nocapture"])
             .env(DATA, &fixture.data)
-            .output()
+            .test_output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
         assert!(

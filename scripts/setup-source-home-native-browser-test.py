@@ -32,9 +32,9 @@ PLATFORM = {
     ("Linux", "arm64"): "linux-arm64",
     ("Linux", "x86_64"): "linux-amd64",
 }[(platform.system(), platform.machine())]
-APPS = ("home-cli home-gui home system services people browser documents helper library "
-        "creator custody elacity-player elacity-reader marketplace archive-manager inbox assistant wallet wallet-metamask "
-        "wallet-unisat wallet-walletconnect gba-emulator gba-ucity gba-nonogram chat-room").split()
+APPS = ("home-cli home-desk home system services people browser documents helper library "
+        "creator custody elacity-player elacity-reader marketplace archive-manager file-viewer inbox assistant wallet "
+        "wallet-walletconnect media-viewer gba-emulator gba-nonogram chat-room agent-host").split()
 SUPPORT = (
     "setup-source-home.sh", "browser-source-home-config.mjs", "browser-runtime-turn.mjs",
     "browser-selkies-control-service.mjs", "browser-vm-engine-supervisor.mjs",
@@ -43,7 +43,7 @@ SUPPORT = (
     "browser-vm-engine-preflight.sh", "browser-vm-artifact-preflight.sh", "browser-python.mjs",
     "browser-vm-target-preflight.sh", "setup-source-home-browser-artifacts.sh",
     "stamp-source-home-capsule-metadata.py", "components-release-integrity-check.py",
-    "install-source-home-runtime.py", "release-platforms.json", "lib/owned_removal.py",
+    "install-source-home-runtime.py", "record-installed-apps.py", "release-platforms.json", "lib/owned_removal.py",
 )
 CARGO = r'''import json, os, pathlib, sys
 args = sys.argv[1:]
@@ -52,7 +52,7 @@ manifest = pathlib.Path(args[args.index('--manifest-path') + 1])
 name = args[args.index('--bin') + 1] if '--bin' in args else manifest.parent.name
 out = pathlib.Path(os.environ['CARGO_TARGET_DIR']) / 'release' / name
 out.parent.mkdir(parents=True, exist_ok=True)
-out.write_text('inert native artifact: ' + name)
+out.write_text('inert native artifact: ' + name if name != 'bundle-cid' else '#!/bin/sh\necho bafybei' + 'a' * 52 + '\n')
 out.chmod(0o700)
 with open(os.environ['FIXTURE_EVENTS'], 'a') as log:
     log.write(json.dumps({'phase': 'build', 'name': name, 'args': args}) + '\n')
@@ -132,17 +132,37 @@ class NativeSourceHomeTest(unittest.TestCase):
         external = {}
         for name in APPS:
             capsule = self.repo / 'capsules' / name
-            write(capsule / 'browser/index.html', 'fixture ' + name)
-            write(capsule / 'capsule.json', json.dumps({
-                'name': name, 'type': 'web-projection', 'runtime_abi': 'elastos.runtime-projection/v1',
-                'execution': 'web-projection', 'entrypoint': 'browser/index.html'}))
+            if name in ('media-viewer', 'gba-emulator', 'gba-nonogram'):
+                source = ROOT / 'capsules' / name
+                write(capsule / 'capsule.json', (source / 'capsule.json').read_text())
+                shutil.copytree(source / 'icons', capsule / 'icons')
+                if name == 'gba-nonogram':
+                    write(capsule / 'nonogram.gba', 'fixture game')
+                    for notice in ('LICENSE', 'ATTRIBUTION.md'):
+                        shutil.copyfile(source / notice, capsule / notice)
+            else:
+                write(capsule / 'browser/index.html', 'fixture ' + name)
+                write(capsule / 'capsule.json', json.dumps({
+                    'name': name, 'type': 'web-projection', 'runtime_abi': 'elastos.runtime-projection/v1',
+                    'execution': 'web-projection', 'entrypoint': 'browser/index.html'}))
+            if name in ('wallet', 'browser'):
+                sealed = Path('capsules/_next/wallet' if name == 'wallet' else 'capsules/browser/sealed')
+                write(self.repo / sealed / 'capsule.json', (ROOT / sealed / 'capsule.json').read_text())
+            if name == 'home':
+                write(capsule / 'browser/settings/index.html', "fixture of Home's own page of System")
             external[name] = {'install_path': 'capsules/' + name,
                               'platforms': {PLATFORM: {'strategy': 'source-build'}}}
-        for manifest in ('elastos/Cargo.toml', 'elastos/capsules/shell/Cargo.toml',
+        for name in ('inbox', 'library', 'marketplace', 'assistant', 'chat-room', 'wallet-walletconnect', 'people'):
+            app = Path('capsules') / name / ('app' if name == 'chat-room' else 'sealed')
+            if name == 'people':
+                app = Path('capsules/_next/people')
+            write(self.repo / app / 'capsule.json', (ROOT / app / 'capsule.json').read_text())
+        for manifest in ('elastos/Cargo.toml',
                          'elastos/crates/elastos-component-worker/Cargo.toml',
+                         'elastos/crates/elastos-home-icon/Cargo.toml',
                          'capsules/browser-local-exit/Cargo.toml', 'capsules/home-cli/Cargo.toml'):
             write(self.repo / manifest, '[package]\n')
-        for name in ('shell', 'browser-local-exit', 'elastos-component-worker'):
+        for name in ('browser-local-exit', 'elastos-component-worker', 'elastos-home-icon'):
             external[name] = {'install_path': 'bin/' + name,
                               'platforms': {PLATFORM: {'strategy': 'source-build'}}}
         for name in ('operator-drive-adapter', 'drm-provider', 'rights-provider', 'key-provider', 'decrypt-provider'):
@@ -155,6 +175,11 @@ class NativeSourceHomeTest(unittest.TestCase):
         self.save_manifest()
         write(self.repo / 'model-catalog.json', '{"catalog":"fixture"}\n')
         write(self.runtime, '#!' + sys.executable + '\n' + RUNTIME, 0o700)
+        write(self.commands / 'rustup', '#!/bin/sh\necho wasm32-unknown-unknown\n', 0o700)
+        write(self.repo / 'scripts/build-component-capsule.sh', '#!' + sys.executable + '\n' +
+              'import json, pathlib, sys\nroot = pathlib.Path(sys.argv[1])\n'
+              'entry = json.loads((root / "capsule.json").read_text())["entrypoint"]\n'
+              '(root / entry).write_bytes(b"inert component")\n', 0o700)
         write(self.commands / 'cargo', '#!' + sys.executable + '\n' + CARGO, 0o700)
         write(self.commands / 'rustc', '#!/bin/sh\necho rustc 1.95.0\n', 0o700)
         write(self.commands / 'uname', '#!/bin/sh\ncase "$1" in -s) echo Linux;; -m) echo "${FIXTURE_ARCH:-aarch64}";; *) exit 99;; esac\n', 0o700)
@@ -223,6 +248,21 @@ class NativeSourceHomeTest(unittest.TestCase):
                     self.assertFalse((data / 'runtime-turn/turn-credentials.env').exists())
         self.assertFalse(self.events.exists(), 'config-only must not reach a build or Runtime setup')
 
+    def test_walletconnect_takes_the_place_of_its_earlier_page(self):
+        name = 'wallet-walletconnect'
+        installed = self.data / 'capsules' / name
+        sdk = 'vendor/reown-appkit.js'
+        write(self.repo / 'capsules' / name / sdk, 'fixture adapter')
+        write(installed / sdk, 'fixture adapter')
+        write(installed / 'browser/index.html', 'earlier page')
+        self.assert_ok(self.run_setup({'ELASTOS_SEALED_WALLET_WALLETCONNECT': '0'}))
+        entry = json.loads((self.data / 'components.json').read_text())['capsules'][name]
+        self.assertEqual(entry['execution'], 'component')
+        self.assertEqual(entry['entrypoint'], f'{name}.component.wasm')
+        self.assertEqual((installed / entry['entrypoint']).read_text(), 'inert component')
+        self.assertFalse((installed / 'browser').exists())
+        self.assertFalse((installed / sdk).exists())
+
     def test_full_setup_installs_native_owner_and_publishes_exact_receipt(self):
         self.assert_ok(self.run_setup())
         installed = self.data / 'bin/browser-vz-engine-supervisor'
@@ -235,6 +275,22 @@ class NativeSourceHomeTest(unittest.TestCase):
         self.assertEqual(receipt['runtime']['installed_sha256'], 'sha256:' + hashlib.sha256(self.runtime.read_bytes()).hexdigest())
         # Runtime setup admits only prepared Browser host rows (browser_config::host_rows).
         stamped = json.loads((self.data / 'components.json').read_text())
+        self.assertEqual(stamped['capsules']['inbox']['entrypoint'], 'inbox.component.wasm')
+        for name in ('wallet', 'browser'):
+            self.assertEqual(stamped['capsules'][name]['entrypoint'], name + '.component.wasm')
+        game = stamped['capsules']['gba-nonogram']
+        self.assertEqual((game['role'], game['type'], game['viewer']), ('content', 'data', 'gba-emulator'))
+        self.assertEqual(game['entrypoint'], 'nonogram.gba')
+        self.assertEqual(game['entrypoint_sha256'], 'sha256:' + hashlib.sha256(b'fixture game').hexdigest())
+        self.assertFalse((self.data / 'capsules/gba-ucity').exists())
+        for name in ('library', 'marketplace', 'assistant', 'chat-room', 'wallet-walletconnect',
+                     'media-viewer', 'gba-emulator'):
+            installed_app = self.data / 'capsules' / name
+            entry = stamped['capsules'][name]
+            self.assertEqual(entry['execution'], 'component')
+            self.assertEqual(entry['entrypoint'], f'{name}.component.wasm')
+            self.assertEqual((installed_app / entry['entrypoint']).read_text(), 'inert component')
+            self.assertFalse((installed_app / 'browser').exists())
         for name in stamped['profiles']['browser-host']['components']:
             info = stamped['external'][name]['platforms'].get(PLATFORM)
             if info is not None and name in stamped['profiles']['source-home']['components']:
@@ -242,7 +298,9 @@ class NativeSourceHomeTest(unittest.TestCase):
         events = self.recorded_events()
         expected_builds = (['browser-vz-engine-supervisor'] if PLATFORM == 'linux-arm64' else [])
         self.assertEqual([event['name'] for event in events if event['phase'] == 'build'],
-                         expected_builds + ['shell', 'browser-local-exit', 'elastos-component-worker', 'home-cli'])
+                         expected_builds + ['browser-local-exit', 'elastos-component-worker', 'elastos-home-icon', 'home-cli', 'bundle-cid'])
+        self.assertNotIn('shell', stamped['external'])
+        self.assertFalse((self.data / 'bin/shell').exists())
         worker = 'elastos-component-worker'
         self.assertIn(worker, stamped['profiles']['source-home']['components'])
         built = (self.root / 'built/release' / worker).read_bytes()
@@ -251,9 +309,10 @@ class NativeSourceHomeTest(unittest.TestCase):
                          'sha256:' + hashlib.sha256(built).hexdigest())
         self.assertEqual([event['args'][:3] for event in events if event['phase'] == 'runtime'],
                          [['setup', '--with', 'media-provider'], ['setup', '--profile', 'source-home']])
-        self.assertEqual(receipt['components_sha256'], events[-1]['components_sha'])
-        self.assertFalse(events[-1]['runtime_installed'], 'canonical setup precedes Runtime publication')
-        self.assertFalse(Path(events[-1]['stage']).exists())
+        setup = [event for event in events if event['phase'] == 'runtime'][-1]
+        self.assertEqual(receipt['components_sha256'], setup['components_sha'])
+        self.assertFalse(setup['runtime_installed'], 'canonical setup precedes Runtime publication')
+        self.assertFalse(Path(setup['stage']).exists())
         self.assertFalse((self.data / 'bin/browser-vm-local-crosvm-launcher').exists())
         self.assertFalse((self.data / 'scripts/browser-vm-prepare-rootfs-pool.mjs').exists())
 
@@ -272,6 +331,11 @@ class NativeSourceHomeTest(unittest.TestCase):
                 self.clone_for_the_group()
                 self.assert_ok(self.run_setup(umask=umask))
                 self.assertTrue((self.data / 'receipts/source-home-installation.json').is_file())
+                # Home starts a sealed app only when an installation wrote down what lies in its folder.
+                programs = {str(card.parent) for card in (self.data / 'capsules').glob('*/capsule.json')
+                            if json.loads(card.read_text()).get('runtime_abi') == 'elastos.component/v1'}
+                self.assertTrue(programs)
+                self.assertEqual(set(json.loads((self.data / 'capsules/install-cids.json').read_text())), programs)
                 self.assertEqual(self.repo.stat().st_mode & 0o777, 0o755)
                 writable = [str(path.relative_to(self.data)) for path in (self.data, *self.data.rglob('*'))
                             if not path.is_symlink() and path.stat().st_mode & 0o022]
@@ -281,7 +345,7 @@ class NativeSourceHomeTest(unittest.TestCase):
                     f'{name}_{side}_index_sha256' for name in ('home', 'system') for side in ('source', 'installed')})
 
     def test_a_checkout_that_everybody_can_write_is_refused_before_the_build(self):
-        for name in ('', 'capsules/home/browser/index.html', 'capsules/system/browser/index.html'):
+        for name in ('', 'capsules/home/browser/index.html', 'capsules/home/browser/settings/index.html'):
             with self.subTest(path=name):
                 self.clone_for_the_group()
                 path = self.repo / name
@@ -299,7 +363,7 @@ class NativeSourceHomeTest(unittest.TestCase):
                 with self.subTest(replacement=replacement, status=status):
                     result = self.run_setup({'STAGE_REPLACEMENT': replacement, 'SETUP_RESULT': str(status)})
                     self.assertEqual(result.returncode, status or (1 if replacement else 0), result.stderr + result.stdout)
-                    event = self.recorded_events()[-1]
+                    event = [event for event in self.recorded_events() if event['phase'] == 'runtime'][-1]
                     stage = Path(event['stage'])
                     if replacement:
                         self.assertIn('stage cleanup failed', result.stderr)

@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { productSmokeLaunchOptions, requireProductSmokePlaywright } from "./product-smoke-browser.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
-const pages = join(root, "capsules/marketplace/browser");
+const pages = join(root, "scripts/fixtures/former-pages/marketplace/browser");
 const shots = process.env.SMOKE_SCREENSHOTS || "";
 const types = { ".css": "text/css", ".html": "text/html", ".js": "text/javascript", ".png": "image/png", ".woff2": "font/woff2" };
 const API = "/api/apps/marketplace/capsules";
@@ -19,8 +19,13 @@ const terms = (price) => ({ seller: "0x4444444444444444444444444444444444444444"
   payment_processor: null, currency: { symbol: "ETH", decimals: 18 } });
 const forSale = (price = "0x2386f26fc10000") => ({ state: "offered", chain: "Base", offers: [terms(price)] });
 
+const sale = { app_name: "a-second-app-with-a-long-name-of-its-own", price: "0x2386f26fc10000", pay_token: COIN, currency: { symbol: "ETH", decimals: 18 },
+  copies: 100, channel: `0x${"c7".repeat(20)}`, mine: true, state: "on_sale",
+  item: { chain: "base-mainnet", contract: `0x${"c7".repeat(20)}`, item_id: "1234567890".repeat(7) } };
+
 const home = {};
-const fresh = () => Object.assign(home, { trusted: true, asked: false, installed: false, pass: forSale(), buy: [], calls: [], lost: 0, ended: false, late: null });
+const fresh = () => Object.assign(home, { trusted: true, asked: false, installed: false, pass: forSale(), buy: [], calls: [], lost: 0, ended: false, late: null,
+  sales: { on: true, currencies: [{ symbol: "ETH", address: COIN, decimals: 18 }], passes: [sale], unread: 0 } });
 const announcement = { payload: { name: "pro-notes" }, signature: "s" };
 const offer = () => ({
   bundle_cid: "bafypro", name: "pro-notes", version: "0.1.0", description: "Notes for work.",
@@ -40,6 +45,7 @@ function answer(path, body) {
   if (path === "/api/capsules/catalog") return [200, { capsules: home.installed ? [installedApp] : [] }];
   if (path === "/api/capsules/interfaces") return [200, { interfaces: [] }];
   if (path === API) return [200, { capsules: home.ended ? [] : [offer()] }];
+  if (path === "/api/apps/marketplace/passes") return [200, home.sales];
   if (path === `${API}/pass`) return [200, home.pass];
   if (path === `${API}/buy`) {
     if (!home.trusted) {
@@ -80,8 +86,8 @@ const server = createServer(async (request, response) => {
     if (url.pathname === API) await home.late;
     return send(status, "application/json", JSON.stringify(value));
   }
-  const file = url.pathname === "/apps/home/home-navigation-client.js"
-    ? join(root, "capsules/home/browser/home-navigation-client.js")
+  const file = ["/apps/home/home-navigation-client.js", "/apps/home/words-client.js"].includes(url.pathname)
+    ? join(root, "capsules/home/browser", url.pathname.split("/").at(-1))
     : join(pages, normalize(url.pathname.replace("/apps/marketplace/", "/")).replace(/\/$/, "/index.html"));
   try {
     return send(200, types[extname(file)] || "application/octet-stream", await readFile(file));
@@ -110,6 +116,8 @@ try {
     const open = async () => {
       const page = await browser.newPage({ viewport });
       page.on("pageerror", (error) => errors.push(String(error)));
+      // The browser says so when the page asks for a focus that it does not get in Home's frame.
+      page.on("console", (said) => { if (/autofocus/i.test(said.text())) errors.push(said.text()); });
       await page.goto(`http://127.0.0.1:${server.address().port}/`);
       const app = page.frameLocator("#app");
       const row = app.locator("#found-apps .store-row");
@@ -148,7 +156,7 @@ try {
     await page.waitForFunction(() => window.asked.some((m) => m?.type === "home:open-target" && m.target === "wallet" && !("query" in m)));
     await shot(page, "2-wallet");
     home.buy = [waiting("access_evidence")];
-    await price.getByText("The chain has not confirmed it yet.").waitFor({ timeout: 10000 });
+    await price.getByText("Your payment is confirmed. Home is checking for your pass.").waitFor({ timeout: 10000 });
     await shot(page, "3-sent");
     // The page asks again, and a screen reader hears the same words only once.
     await price.evaluate((box) => { window.said = 0; new MutationObserver(() => { window.said += 1; }).observe(box, { childList: true }); });
@@ -158,8 +166,10 @@ try {
     home.pass = { state: "held" };
     home.buy = [{ state: "held" }];
     await app.getByText("You have the pass. pro-notes is installed.").waitFor({ timeout: 10000 });
-    for (const sent of bought()) {
-      assert.deepEqual(sent, { announcement, agreed: { seller: terms().seller, price: "0x2386f26fc10000", pay_token: COIN } });
+    // Home has recorded it after the first answer. From then on the page only goes on with that one.
+    for (const [place, sent] of bought().entries()) {
+      assert.deepEqual(sent, { announcement, agreed: { seller: terms().seller, price: "0x2386f26fc10000", pay_token: COIN },
+        ...(place ? { go_on: true } : {}) });
     }
     const mine = app.locator(".store-row[data-app^='installed:']").first();
     await mine.getByRole("button", { name: "Open" }).click();
@@ -203,12 +213,31 @@ try {
     assert.equal(await price.getByRole("button", { name: /^Buy/ }).count(), 0, "a second purchase is offered");
     await shot(page, "5-again");
     await price.getByRole("button", { name: "Continue" }).click();
-    await price.getByText("Your payment is sent.").waitFor();
+    await price.getByText("Your payment is confirmed. Home is checking for your pass.").waitFor();
     assert.equal(bought()[0].agreed.price, "0x2386f26fc10000");
     // The chain is silent for a while. Nobody is told that nothing was paid.
     home.buy = [refused("unavailable", { started: true })];
     await price.getByText("There is no answer yet.").waitFor({ timeout: 10000 });
     assert.doesNotMatch(await detail.innerText(), /Nothing was paid/);
+    await page.close();
+
+    // A missing currency leaves the saved terms intact. Only Continue resumes the purchase.
+    fresh();
+    const token = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913";
+    const saved = { ...terms("0x4c4b40"), pay_token: token, currency: null };
+    home.pass = { state: "buying", mine: true, paid: false, chain: "Base", offer: saved };
+    home.buy = [waiting("purchase_approval")];
+    ({ page, app, row, detail, price } = await open());
+    await row.locator(".store-row-title").click();
+    await price.getByText("Home could not load the price.").waitFor();
+    assert.equal(await price.getByRole("button", { name: /^(Buy|Continue)/ }).count(), 0);
+    saved.currency = { symbol: "USDC", decimals: 6 };
+    await price.getByRole("button", { name: "Look again" }).click();
+    await price.getByText("You started to buy this pass for 5 USDC.").waitFor();
+    assert.equal(bought().length, 0);
+    await price.getByRole("button", { name: "Continue" }).click();
+    await price.getByText("Wallet waits for your answer.").waitFor();
+    assert.deepEqual(bought(), [{ announcement, agreed: { seller: saved.seller, price: saved.price, pay_token: token }, go_on: true }]);
     await page.close();
 
     // The offer ends while its details stand open: no button is left that does nothing. A purchase that runs goes on,
@@ -220,11 +249,11 @@ try {
     await row.locator(".store-row-title").click();
     home.buy = [waiting("access_evidence")];
     await price.getByRole("button", { name: /^Buy/ }).click();
-    await price.getByText("The chain has not confirmed it yet.").waitFor({ timeout: 10000 });
+    await price.getByText("Your payment is confirmed. Home is checking for your pass.").waitFor({ timeout: 10000 });
     home.ended = true;
     await again();
     await row.waitFor({ state: "detached" });
-    await price.getByText("The chain has not confirmed it yet.").waitFor();
+    await price.getByText("Your payment is confirmed. Home is checking for your pass.").waitFor();
     assert.equal(await detail.getByText("This offer changed or ended.").count(), 0, `${name}: a purchase that runs is not over`);
     home.pass = { state: "held" };
     home.buy = [{ state: "held" }];
@@ -240,7 +269,7 @@ try {
     await row.locator(".store-row-title").click();
     home.buy = [waiting("access_evidence")];
     await price.getByRole("button", { name: /^Buy/ }).click();
-    await price.getByText("The chain has not confirmed it yet.").waitFor({ timeout: 10000 });
+    await price.getByText("Your payment is confirmed. Home is checking for your pass.").waitFor({ timeout: 10000 });
     home.ended = true;
     await again();
     await row.waitFor({ state: "detached" });
@@ -311,6 +340,42 @@ try {
     await app.getByText("Home asks if you trust this publisher.").waitFor();
     home.trusted = true;
     await price.getByText("Wallet waits for your answer.").waitFor({ timeout: 10000 });
+    await page.close();
+
+    // The sheet where a maker sells a pass: it fits, a finger finds each field, and a phone does not zoom into one.
+    fresh();
+    ({ page, app } = await open());
+    if (name === "phone") await app.locator("html").evaluate((html) => html.setAttribute("data-el-form-factor", "phone"));
+    await app.locator("#open-paid-apps").evaluate((entry) => entry.click());
+    const sheet = app.locator("#paid-apps-dialog");
+    await sheet.getByText("a-second-app-with-a-long-name-of-its-own: On sale").waitFor();
+    assert.equal(await sheet.evaluate((dialog) => dialog.ownerDocument.activeElement.id), "paid-apps-title", `${name}: the sheet starts at its top`);
+    const beyond = await sheet.evaluate((dialog) => [...dialog.querySelectorAll("*")]
+      .filter((part) => part.getBoundingClientRect().right > dialog.getBoundingClientRect().right + 1).map((part) => part.outerHTML.slice(0, 80)));
+    assert.deepEqual(beyond, [], `${name}: the sheet for paid apps does not fit`);
+    const controls = await sheet.locator("input, select, button").evaluateAll((all) => all.filter((one) => one.offsetParent)
+      .map((one) => ({ what: one.id || one.textContent || one.value, height: Math.round(one.getBoundingClientRect().height), font: parseFloat(getComputedStyle(one).fontSize), field: !one.matches("button") })));
+    assert.equal(controls.filter((one) => one.field).length, 6, `${name}: the command and the five fields stand there`);
+    if (name === "phone") {
+      assert.deepEqual(controls.filter((one) => one.height < 44 || (one.field && one.font < 16)), [], "a phone needs 44 px, and 16 px letters in a field");
+    }
+    // Closed and opened again, with a new answer of Home: what was typed is still there.
+    await sheet.locator("#paid-app-name").fill("pro-notes");
+    await sheet.locator("#paid-app-price").fill("4.50");
+    await shot(page, "6-sheet");
+    home.sales.passes = [{ ...sale, state: "sold_out" }];
+    await sheet.getByRole("button", { name: "Look again", exact: true }).click();
+    await sheet.getByText(`${sale.app_name}: Sold out`).waitFor();
+    assert.equal(await sheet.getByRole("button", { name: "Continue" }).count(), 0);
+    home.sales.passes = [sale];
+    await sheet.getByRole("button", { name: "Look again", exact: true }).click();
+    await sheet.getByText(`${sale.app_name}: On sale`).waitFor();
+    await sheet.getByText("Sold out").waitFor({ state: "detached" });
+    await sheet.getByRole("button", { name: "Close" }).click();
+    home.sales = { ...home.sales, passes: [] };
+    await app.locator("#open-paid-apps").evaluate((entry) => entry.click());
+    await sheet.getByText("On sale").waitFor({ state: "detached" });
+    assert.deepEqual([await sheet.locator("#paid-app-name").inputValue(), await sheet.locator("#paid-app-price").inputValue()], ["pro-notes", "4.50"]);
     await page.close();
 
     assert.deepEqual(errors, []);

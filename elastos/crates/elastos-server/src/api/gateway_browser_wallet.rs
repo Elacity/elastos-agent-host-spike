@@ -6,14 +6,14 @@ mod gateway_browser_wallet_bridge;
 #[path = "gateway_browser_wallet_reads.rs"]
 mod gateway_browser_wallet_reads;
 
+pub(in crate::api::gateway) use gateway_browser_wallet_bridge::{
+    account_access_grant_holds, browser_chain_namespace_network, browser_wallet_bridge_payload,
+    browser_wallet_home_port, is_browser_wallet_intent, site_request_sentence, wallet_request_asks,
+};
 use gateway_browser_wallet_bridge::{
     browser_account_access_account, browser_account_access_request_uses_supported_signer,
     browser_transaction_reason, browser_wallet_account_is_signable_evm,
-    BROWSER_SUPPORTED_EVM_CHAIN_NAMESPACES,
-};
-pub(in crate::api::gateway) use gateway_browser_wallet_bridge::{
-    browser_chain_namespace_network, browser_wallet_bridge_payload, browser_wallet_home_port,
-    is_browser_wallet_intent, site_request_sentence, wallet_request_asks,
+    BROWSER_ACCOUNT_ACCESS_TTL_SECS, BROWSER_SUPPORTED_EVM_CHAIN_NAMESPACES,
 };
 use gateway_browser_wallet_reads::browser_wallet_read;
 
@@ -169,8 +169,6 @@ pub(in crate::api::gateway) struct BrowserWalletApprovalStatusQuery {
     #[serde(default)]
     pub(in crate::api::gateway) origin: Option<String>,
 }
-
-const BROWSER_ACCOUNT_ACCESS_TTL_SECS: u64 = 12 * 60 * 60;
 
 fn validate_browser_wallet_page_origin(
     page_url: &str,
@@ -830,7 +828,7 @@ async fn create_browser_wallet_signature_request(
         (
             "browser_typed_data_sign",
             "browser_typed_data_sign",
-            "Browser asks you to sign the displayed data.".to_string(),
+            say!("server.browser_asks_you_to_sign_the_displayed_data").to_string(),
             serde_json::json!([requested_address.clone(), canonical.clone()]),
             None,
             Some(typed_data),
@@ -861,7 +859,7 @@ async fn create_browser_wallet_signature_request(
         (
             "browser_personal_sign",
             "browser_personal_sign",
-            "Browser asks you to sign a message.".to_string(),
+            say!("server.browser_asks_you_to_sign_a_message").to_string(),
             serde_json::json!([message, requested_address.clone()]),
             Some(message.to_string()),
             None,
@@ -1198,9 +1196,7 @@ fn browser_account_access_request_payload<'a>(
     if !payload
         .get("grant_expires_at")
         .and_then(|value| value.as_u64())
-        .is_some_and(|expires_at| {
-            expires_at > now && expires_at <= now.saturating_add(BROWSER_ACCOUNT_ACCESS_TTL_SECS)
-        })
+        .is_some_and(|expires_at| account_access_grant_holds(request, expires_at, now))
     {
         return Err(completed_browser_wallet_result_error(
             "has an invalid or expired account-access grant",
@@ -1324,6 +1320,8 @@ fn validate_completed_browser_account_access_result(
         "requested_chain_namespace": completed_browser_wallet_result_string(result, "requested_chain_namespace")?,
         "chain_namespaces": result_namespaces,
         "address": completed_browser_wallet_result_string(result, "address")?,
+        // Browser's Engine counts the length of the grant from here too.
+        "asked_at": request["created_at"],
         "grant_expires_at": grant_expires_at,
     }))
 }

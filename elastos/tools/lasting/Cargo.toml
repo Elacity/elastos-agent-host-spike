@@ -1,0 +1,24 @@
+[package]
+name = "elastos-lasting"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Plays the frozen apps of an earlier release on this one and compares every byte. A tool for developers: no part of Home depends on it"
+
+[dependencies]
+ed25519-dalek = { version = "3.0.0", default-features = false }
+elastos-bundle-identity = { path = "../../crates/elastos-bundle-identity" }
+elastos-common = { path = "../../crates/elastos-common" }
+elastos-compute = { path = "../../crates/elastos-compute", features = ["test-release-limits"] }
+elastos-frame-rules = { path = "../../crates/elastos-frame-rules" }
+elastos-module-record = { path = "../../crates/elastos-module-record" }
+hex = "0.4"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+wasmparser = "=0.254.2"
+
+[dev-dependencies]
+tempfile = "3.10"
+# The release that elastos-common's tests use. It reads the interface files.
+wit-parser = "=0.247.0"

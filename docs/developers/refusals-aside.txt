@@ -1,0 +1,251 @@
+# Texts of the source files that are no refusal for a developer, sorted by the reason why. refusals.py holds this list to
+# the source too. `names` holds single words. A line that ends with ` …` stands for every text that begins like it.
+
+== The names of fields, files, operations and facts
+names not_sent bytes_written from_steps
+names standard_app_package_mib
+names buy_offer
+names all_sessions_live auth_attempt capability_grant capability_requested capability_revoke capability_use
+names capsule_launch capsule_stop config_change content_fetch conversation_id epoch_advance expires_at
+names policy_decision_made policy_divergence policy_proposal runtime_start runtime_stop security_warning
+names session_created session_destroyed access_proof add_bytes add_directory add_path app_name approved_at
+names archive_entries archive_extract_entries archive_preview_entry attach_stream block_number broadcast_transaction
+names build_dependencies builder_image builder_source_sha256 bundle_cid bus_contract capability_token cat_to_path
+names chat_completions check_revision close_page close_stream close_viewer contract_call count_use crate_types
+names create_only creator_did csrf_token delete_permanently destination_uri dev_dependencies
+names discover_remote_carrier_exits download_directory download_owned_copy empty_trash ensure_started
+names erc1271_is_valid_signature estimate_gas expires_at_ms export_graph fee_history fetch_content gas_price get_bytes
+names get_did get_fuel get_nickname get_node_id get_persona_did get_runtime_info gossip_join gossip_join_peers
+names gossip_leave gossip_recv gossip_send grant_capability http_fetch human_asks if_revision import_graph
+names import_runtime_custody inline_output_bytes_limit input_bytes_limit install_number install_state launch_capsule
+names list_backends list_capsules list_models list_peers list_runtime_custody list_topic_peers list_topics
+names loader_sha256 loader_verified manifest_path max_bytes max_output_tokens max_uses message_id metadata_index
+names module_sha256 next_event node_lifecycle offer_id offer_revisions offers_list open_stream open_viewer page_status
+names prepare_transaction principal_id provider_call publisher_did read_bytes read_viewer receive_messages
+names request_capability request_id resource_invoke resource_result revoke_capability run_id runs_cancel runs_create
+names runs_events runs_get runtime_abi runtime_binding rust_channel send_message set_fuel set_nickname
+names sign_chat_message signer_did status_badge stop_capsule storage_read storage_write submit_agent_plan sync_health
+names transaction_count trust_state trusted_publishers use_grant verify_did_recovery wasm_std_tree_sha256
+names request_ids access_change access_link add_contact cancel_invite file_look file_part file_post file_read file_send file_start
+names may_change person_id refuse_guest remove_guest shared_get shared_look show_me web_door delete_message file_keep friend_file keep_text mark_unread quiet_hours
+names sign_in elastos_main c_apps
+names webrtc_signal window_policy wit_bindgen wit_interfaces wit_world_sha256 write_bytes x86_64
+text a requirement object
+text a file in a folder
+text a known package
+text LLVM version: 22.1.2
+text getelementptr inbounds nuw
+text restoring …: …
+text JSON with no key written twice in one object
+text Its part "…" is from another maker (key …).
+text does not carry the signature of the maker that the app names
+text part_makers
+text interface … method … input
+text interface … method … output
+text model_tokens exceeds …
+text manifest bytes or entries
+text signed archive CID
+text cid is not text
+text a library provider
+text model run_id hash
+text … … owner=…
+text its own folder
+text … in its own folder
+
+== What a person signs in their wallet for a paid app with witnesses, and the switch for a witness
+names paid_witness
+text Open the paid item … in the Home … until …. This moves no money and gives nothing away. The nodes that this app names see this wallet and when the app is opened.
+
+== Codes that stand beside a sentence which is on the page
+names model_changed
+text this app sells nothing
+names invalid_cid agent_inactive agent_plan_result_refused agent_record_unavailable app_update_pending
+names append_not_allowed assistant_workspace_migration_conflict assistant_workspace_revision_conflict auto_denied
+names bundle_pin_form_invalid capsule_request_refused generic_wallet_denied hosted_agent_run_refused
+names incomplete_request invalid_action invalid_app invalid_content invalid_localhost_path invalid_name
+names invalid_resource_invoke invalid_workspace manifest_capability_denied missing_token needs_admin_grant
+names no_capability operation_not_allowed output_too_large payload_too_large plan_wait_full principal_context_required
+names principal_root_protection_invalid principal_root_protection_required protected_record_kept_elsewhere
+names provider_error read_failed request_timeout request_too_large response_too_large revision_conflict
+names revision_required stale_revision submit_agent_plan_refused unsupported_resource workspace_unavailable
+names write_failed
+text this Home has no rights check for chain
+text announcement_manifest_mismatch resident_name_reserved installed_from_another_publisher …
+text … in …
+text …: requirement …
+
+== What a command says when it worked, or before it asks
+text ask apps of your contacts for “…” as you
+text answer when apps of your contacts ask for “…”
+text This app opens only for a person who holds its pass, so it needs a pass before …
+text Install … ….
+text from the publisher with the key …
+text Remove … and keep its saved data.
+text Selected in the Home file picker
+text You offer no app now.
+text You offer now:…
+text Withdrawn: … … …
+text Marketplace does not show this app yet. To offer it there: elastos publish … --bundle
+text Run with, on a Home without a passphrase: elastos run --cid …
+text Remove the service … and keep its saved data.
+text The service is removed. Its saved data stays on this computer.
+text This version asks for something new …
+text You allowed it before …
+text Publisher: … Bundle: …
+text cd -- …
+text The service "…" is removed.
+text These apps are removed with it: …. Their saved data stays on this computer.
+text A copy of an app may still run. Home stops it when it starts next.
+text The files of the service are deleted.
+text Home could not delete all the files of this service.
+text The files of the service stay on this computer. Installing it again brings them back.
+text No other app uses the service … now. You can remove it in Marketplace.
+text asks for no permissions.
+text may ask you for these permissions:
+text This is the app library of the version above. To replace it with the one of your elastos: …
+text This app uses the app library of …; yours is elastos …. To renew the app's copy: elastos capsule renew
+text elastos capsule build elastos capsule sign elastos capsule dev build makes the app, sign …
+text Your publisher key stays in your ElastOS folder.
+text Your Recovery Kit does not contain your publisher key. Without this key you can never …
+text Sign the bundle's name, not its files.
+text Generated publisher key: …
+text publisher key: … DID: … fingerprint: … … …
+text This app already carries its signed record inside, so no record.json was added.
+text Trust follows the fingerprint you approved.
+text An admin of this Home can allow Browser web access from its request in Inbox.
+
+== Files and settings that a command writes
+text //! The one part of Home's own crate of this name that an app needs: …
+text [package] name = "elastos-common" version = "0.1.0" edition = "2021" license = "MIT" …
+text [package] name = "elastos-pass" version = "0.1.0" edition = "2021" license = "MIT" …
+text elastos-capsule-os = …
+text …elastos-pass = { path = "lib/elastos-pass" }
+text package elastos:app; world app …
+text package elastos:host; world pinned …
+text console=ttyS0 reboot=k panic=1 init=/init
+text [package] name = "elastos-capsule-os" version = "0.1.0" edition = "2021" license = "MIT" …
+text [package] name = "elastos-frame-rules" version = "0.1.0" edition = "2021" license = "MIT" …
+text # This file is automatically @generated by Cargo. # It is not intended for manual …
+text [package] name = "…" version = "0.1.0" edition = "2021" [workspace] [lib] crate-type = …
+text [dependencies] # The app library, a copy that elastos wrote. lib/VERSION says which …
+text name = "elastos-bus-v2-conformance"
+text version = "0.1.0" dependencies = [ "wit-bindgen", ]
+text version = "0.1.0" dependencies = [ "elastos-capsule-os", "wit-bindgen", ] [[package]] …
+text name = "…"
+text version = "
+text wit_bindgen::generate!(…); struct Capsule; impl exports::elastos::bus::lifecycle::Guest …
+text # … Welcome to your ElastOS content capsule. Add `.md` files to this directory, then …
+text [net] offline = true [source.crates-io] replace-with = "vendored-sources" …
+
+== The checks of Home's own release and its services, which no other publisher's app meets
+names bundle_release_bytes bundle_release_member archive_launch_not_release_member
+text this change is not complete
+text the person did not choose this file
+text Too many changes in one minute. Wait a moment.
+text Too many files at once. Wait a moment.
+text too many changes in one minute
+text System asked Home too often. Try again in a minute.
+text People is not available on this Home.
+text Chat is not available on this Home.
+text Home is not ready. Try again.
+text Home cannot answer apps on this system
+text Home gave no answer in time. Try again.
+text Home gave no answer in time. Look at the list to see whether it changed.
+text Home gave no answer in time. Look again to see whether it changed.
+text Home is still working on this archive.
+text The question about this archive is not complete.
+text Archives are not available on this system.
+text Guests cannot save on this Home.
+text protected localhost roots require owner-only Windows ACL support
+text provider start is refused: … could not be created: …
+text documents launch requires a selected document
+text a trusted key is not valid
+text managed Home child lost its projected release
+text Invalid hex key: …
+text Key must be 32 bytes
+text Invalid public key: …
+text Home trust directory unavailable
+text bundle_platform_unsupported: signed folder admission is unavailable on this platform
+text Invalid release folder name
+text Admitted bundle has no publisher
+text Signed WASM folder admission belongs to a different Runtime
+text --dev-unsigned-component requires a source Home with dev_mode = true; installed releases refuse it
+text --dev-unsigned-component requires a Component manifest
+text --dev-unsigned-component accepts only unsigned Components; stage a signed bundle
+text invalid launch selector
+text document launch requires the Documents Bus v2 capsule
+text launch grant mismatch
+text Signed capsule launch verification is unavailable on this platform
+text Guest storage requires a component capsule.
+text dev_unsigned_component_refused: '…' starts unchecked only with dev_mode = true
+text the viewer pins …, not a program
+text the viewer pins … bundles, not its one program
+text no program was found under the viewer
+text not the active version
+text publisher not approved
+text frame answer is over the bound
+text Request not found: …
+text Cannot access another session's request
+text Request … is not pending
+text grant can no longer validate
+text unknown capability list scope: …
+text This endpoint requires shell privileges
+text requests need a session
+text Capability request not found: …
+text Capability … was not granted
+text Revoked all by user
+text The capability store is busy. Try revoking all grants again.
+text This platform cannot safely save a revocation epoch.
+text Cannot revoke all grants. ….
+text Home could not save the revocation epoch. Check the capability store and retry.
+text the signed row names no destination
+text standalone admission requires a folder
+text installed folder differs from the signed capsule record bundle CID for …: record …, … …
+text folder is outside its signed destination
+text capsule '…' closure cannot be verified; open Home to repair signed archives
+text a release admission does not take a supplied stage
+text a stored stage supplies one signed bundle
+text signed capsule has no archive CID
+text installed folder differs from the signed capsule record bundle CID for …: record …, folder …
+text the explicit CID … differs from the signed release CID …
+text not in the signed release
+text … is pinned where … must be
+text … is not started by its own CID
+text an external row cannot satisfy a page or core edge
+text Failed to bind microVM resource bridge socket
+text microVM resource bridge is unsupported on Windows
+
+== the rest of the message about a field of a signed app: the commands and where more is written
+text More is in docs/CAPSULE_AUTHORING.md. Then, in your app's folder, run:
+text … … "asks": [{"resource": "localhost://Users/self/.AppData/<name>/*", "actions": ["read", "write"]}] … elastos capsule build --replace elastos capsule sign elastos capsule dev
+
+== What the owner of a Home reads in Marketplace about a WebSpace that they end
+text The stay of … is over. What people put in is still in their own Documents.
+text This WebSpace changed since you looked. Look at it again.
+== the words of Home's own bridge for a call, which no person reads
+names choose_person person_again look_up
+
+== What the owner of a Home reads about the files of an agent's plan
+text … in the agent's own folder
+text … in your folder
+text This file was replaced or changed after the plan was made. Ask the agent for a new plan.
+text Home could not look at this file when the plan was made. Ask the agent for a new plan.
+text This plan was made before Home could hold to this file. Ask the agent for a new plan.
+text The file is not there.
+text This is a folder. A plan opens only files.
+text This file or its folder is no longer in its place.
+text the file or its folder is no longer in its place
+text This file is too long for a plan.
+text the file was replaced or changed after the plan was made
+text Home could not look at the file when the plan was made
+text the plan was made before Home could hold to this file
+text the file is not there
+text this is a folder, and a plan opens only files
+text the file is too long for a plan
+
+== What Home finds inside a step of an agent's plan, and answers with a code
+text the owner has no folder of a person
+text not an owner file
+text principal-root object path rejects symlink components
+text the file could not be read
+text the file could not be written

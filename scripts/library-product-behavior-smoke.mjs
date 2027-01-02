@@ -93,7 +93,7 @@ async function flushMicrotasks() {
 }
 
 async function assertDialogCopyFeedbackBehavior() {
-  const dialogModuleUrl = `${pathToFileURL(path.resolve("capsules/library/browser/src/dialog.js")).href}?library-smoke=${Date.now()}`;
+  const dialogModuleUrl = `${pathToFileURL(path.resolve("scripts/fixtures/former-pages/library/browser/src/dialog.js")).href}?library-smoke=${Date.now()}`;
   const { createLibraryDialog } = await import(dialogModuleUrl);
   const realSetTimeout = globalThis.setTimeout;
   const realClearTimeout = globalThis.clearTimeout;
@@ -183,7 +183,7 @@ const SMOKE_ROOTS = [
 ];
 
 async function renderProperties(object) {
-  const dialogModuleUrl = `${pathToFileURL(path.resolve("capsules/library/browser/src/dialog.js")).href}?library-smoke-properties=${Date.now()}`;
+  const dialogModuleUrl = `${pathToFileURL(path.resolve("scripts/fixtures/former-pages/library/browser/src/dialog.js")).href}?library-smoke-properties=${Date.now()}`;
   const { createLibraryDialog } = await import(dialogModuleUrl);
   const dialog = createFakeDialog();
   createLibraryDialog({
@@ -258,11 +258,11 @@ async function assertPropertiesShowNoLinks() {
 }
 
 async function run() {
-  const index = await read("capsules/library/browser/index.html");
-  const app = await read("capsules/library/browser/src/app.js");
-  const css = await read("capsules/library/browser/library.css");
-  const dialog = await read("capsules/library/browser/src/dialog.js");
-  const state = await read("capsules/library/browser/src/state.js");
+  const index = await read("scripts/fixtures/former-pages/library/browser/index.html");
+  const app = await read("scripts/fixtures/former-pages/library/browser/src/app.js");
+  const css = await read("scripts/fixtures/former-pages/library/browser/library.css");
+  const dialog = await read("scripts/fixtures/former-pages/library/browser/src/dialog.js");
+  const state = await read("scripts/fixtures/former-pages/library/browser/src/state.js");
 
   assert(
     index.includes('<script src="./elastos-theme.js"></script>') &&

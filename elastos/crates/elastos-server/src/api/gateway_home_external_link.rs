@@ -40,7 +40,14 @@ pub(super) async fn home_external_link(
         let data = state.data_dir.clone();
         let headers = headers.clone();
         let token = input.app_token.clone();
-        blocking_capsule_inventory(move || home_external_link_app(&data, &headers, &token)).await
+        let url = input.url.clone();
+        blocking_capsule_inventory(move || {
+            // The page of a tab is not here. It asked Home for exactly this link.
+            let home = require_home_token_context(&data, &headers)?;
+            let of_tab = gateway_home_tab::token_for_link(&data, &home, &token, &url);
+            home_external_link_app(&data, &headers, &of_tab.unwrap_or(token))
+        })
+        .await
     };
     let app = match app {
         Ok(app) => app,
@@ -82,10 +89,16 @@ pub(super) fn home_external_link_app(
     if app.launch_context.authority_actor != HOME_CAPSULE_ID || app.context != home {
         anyhow::bail!("Home and app launch authority mismatch");
     }
+    // The launch of Viewer names the file it was opened for, not the app.
+    let selected = if app.launch_context.executable_actor == crate::file_viewer::FILE_VIEWER_APP {
+        &app.launch_context.executable_actor
+    } else {
+        &app.launch_context.selected_resource
+    };
     let target = targets
         .into_iter()
         .find(|target| {
-            target.target == app.launch_context.selected_resource
+            &target.target == selected
                 && target.viewer.as_deref().unwrap_or(&target.target)
                     == app.launch_context.executable_actor
         })

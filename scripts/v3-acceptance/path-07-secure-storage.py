@@ -7,17 +7,19 @@ import os
 import re
 import shutil
 import signal
-import subprocess
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from app_interfaces import whole_interface
+import release_apps
+from app_interfaces import CORE_AND_SCREEN
 from app_workers import lasting
+from chat_app import Chat
+from library_app import Library
 from locked_memory import MAC, PAGE, copies, held, locked, opens
-from on_disk import Disk, holds, windows
-from v3home import ROOT, Case, NoResult, edit_manifest
+from on_disk import Disk, below, holds, windows
+from v3home import Case, NoResult, edit_manifest
 
 APP, TITLE = "visitor-notes", "Visitor notes"
 MARK = "zq7kw2vx"  # no form of writing text changes these letters by themselves
@@ -26,22 +28,23 @@ COPIES = 400  # about 14 KB
 
 # The app writes one file, reads it back and compares. Then it takes an address its user types, and tries to read and
 # to write there. The file's name and text are in the source backwards, so wherever they turn up on the disk, the running app put them there.
-CODE = '''wit_bindgen::generate!({ path: "wit", world: "product-capsule-v2" });
-use elastos::bus::types::{BusError, Event, InvokeRequest};
-use elastos::bus::ui::{Block, Button, Span};
+CODE = CORE_AND_SCREEN + '''use elastos::core::providers::InvokeRequest;
+use elastos::core::types::BusError;
+use elastos::ui::ui::{Block, Button, Span};
+use exports::elastos::core::lifecycle::{Deed, Event, Input};
 struct Capsule;
 const READ: &str = "{\\"max_bytes\\":65536}";
 async fn show(text: String) -> Result<(), BusError> {
     let ask = Button { action: "try".to_string(), label: vec![Span::Plain("Try".to_string())], grant: None };
-    elastos::bus::ui::present(vec![Block::Paragraph(vec![Span::Plain(text)]), Block::Composer(ask)]).await
+    elastos::ui::ui::present(vec![Block::Paragraph(vec![Span::Plain(text)]), Block::Composer(ask)]).await.map(|_| ())
 }
 async fn call(place: &str, operation: &str, params: &str) -> Result<Vec<u8>, BusError> {
     let resource = format!("localhost://{place}");
-    let grant = elastos::bus::capabilities::request(
+    let grant = elastos::core::handles::request(
         resource.clone(), vec![operation.to_string()], "keep your notes".to_string()).await?;
     let request = InvokeRequest {
-        resource, operation: operation.to_string(), grant: Some(grant.id), params: params.as_bytes().to_vec() };
-    let (status, body, trailer) = elastos::bus::providers::invoke(request, None).await?;
+        on: &grant, resource, operation: operation.to_string(), params: params.as_bytes().to_vec() };
+    let (status, body, trailer) = elastos::core::providers::invoke(request, None).await?;
     let body = body.collect().await;
     trailer.await?;
     if status.status != "ok" {
@@ -61,7 +64,7 @@ fn verdict(answer: Result<Vec<u8>, BusError>) -> String {
         Err(error) => format!("{error:?}").chars().take(160).collect(),
     }
 }
-impl exports::elastos::bus::lifecycle::Guest for Capsule {
+impl exports::elastos::core::lifecycle::Guest for Capsule {
     async fn run(mut events: wit_bindgen::StreamReader<Event>) -> Result<(), BusError> {
         show("asking".to_string()).await?;
         let own = format!("Local/{}", "NAME".chars().rev().collect::<String>());
@@ -80,7 +83,7 @@ impl exports::elastos::bus::lifecycle::Guest for Capsule {
         while let Some(event) = events.next().await {
             match event {
                 Event::StopRequested => break,
-                Event::TextSubmitted((_, place)) => {
+                Event::Input(Input { deed: Deed::Text(place), .. }) => {
                     let read = verdict(call(&place, "read", READ).await);
                     let write = verdict(call(&place, "write", "{\\"content\\":[120],\\"append\\":false}").await);
                     show(format!("{place}: read {read}, write {write}.")).await?;
@@ -99,7 +102,6 @@ def ship_app(home):
     """Build the app with the installed program and put it in the release this Home's publisher signs."""
     home.run("capsule", "init", APP)
     project = home.folder / APP
-    whole_interface(project)
     (project / "src/lib.rs").write_text(CODE.replace("NAME", NAME[::-1]).replace("SECRET", SECRET[::-1])
                                         .replace("COPIES", str(COPIES)))
     edit_manifest(project, window_policy="single", asks=[
@@ -115,22 +117,15 @@ def ship_app(home):
     manifest["external"][APP] = {"install_path": place, "platforms": {"*": {
         "cid": "", "checksum": "", "size": 0, "release_path": f"{APP}.tar.gz", "extract_path": APP,
         "install_path": place}}}
-    for name in ("library", "chat-room"):  # Home's own apps that a guest saves with
-        shutil.copytree(ROOT / "capsules" / name, home.data / "capsules" / name,
-                        ignore=shutil.ignore_patterns("*.test.mjs", "node_modules", "target"))
-        manifest["external"][name] = json.loads((ROOT / "components.json").read_text())["external"][name]
     path.write_text(json.dumps(manifest, sort_keys=True) + "\n")
+    release_apps.install(home, ("library", "chat-room"))  # Home's own apps that a guest saves with, as a release packs them
 
 
 def record_install(home):
     """Write the record `elastos setup` writes when it has downloaded an app: this folder has this content.
     The files of this Home were copied into place, so nothing downloaded them and nobody wrote it."""
-    folder = (home.data / "capsules" / APP).resolve()
-    named = subprocess.run([str(Path(os.environ["V3_BIN"]) / "bundle-cid"), str(folder)],
-                           capture_output=True, text=True, timeout=600, check=True).stdout.split()[-1]
-    ledger = home.data / "capsules/install-cids.json"
-    ledger.write_text(json.dumps({str(folder): named}))
-    ledger.chmod(0o600)
+    release_apps.record(home)
+    (home.data / "capsules/install-cids.json").chmod(0o600)
     return home
 
 
@@ -157,7 +152,7 @@ def fail(error):
 
 def areas(home):
     """Everything in the secure storage of this Home, its managed Runtimes included: folders and locks too."""
-    return [path for area in home.data.rglob("enclaves") for path in area.rglob("*")]
+    return [path for path in below(home.data) if "enclaves" in path.relative_to(home.data).parts[:-1]]
 
 
 def kept_files(home):
@@ -241,55 +236,37 @@ def end(home, action, seconds):
 
 
 def saves_in_home_apps(home):
-    """Save in Home, Library and Chat as their pages do, and read each thing back."""
+    """Save in Home, and in Library and Chat as their screens offer it, and read each thing back."""
     save(home, "a guest's note")
-    library = home.open_app("library")
-
-    def call(operation, body):
-        reply = home.app(f"/api/provider/object/{operation}", body, token=library)
-        assert reply.status == 200 and reply.json.get("status") != "error", f"Library's {operation} answered {reply}"
-        return reply.json.get("data", reply.json)
-
-    def reads_back(uri, content):
-        assert base64.b64decode(call("read", {"uri": uri})["data"]) == content, f"Library lost {uri}"
-
-    own = home.ok("/api/apps/home/state")["localhost_root"]
-    written, uploaded = (f"{own}/guest-{word}.txt" for word in ("written", "uploaded"))
-    call("write", {"uri": written, "data": base64.b64encode(b"written by a guest").decode(), "mime": "text/plain"})
-    reads_back(written, b"written by a guest")
-
-    def put(address, content, **headers):
-        request = urllib.request.Request(home.origin + address, method="PUT", data=content, headers={
-            "Origin": "null", "Sec-Fetch-Site": "cross-site", "x-elastos-home-token": library, **headers})
-        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=60) as reply:
-            assert json.load(reply).get("status") != "error", f"Library did not take the upload at {address}"
-
-    put(f"/api/provider/object/upload?uri={urllib.parse.quote(uploaded, safe='')}", b"uploaded by a guest",
-        **{"content-type": "text/plain"})
-    reads_back(uploaded, b"uploaded by a guest")
-    # Library sends a file over 512 KiB in parts.
-    parts, large = (b"a" * 524288, b"the last part"), f"{own}/guest-large.txt"
-    upload = call("upload/start", {"uri": large, "mime": "text/plain", "size_bytes": sum(map(len, parts))})
-    sent = 0
-    for part in parts:
-        put(f"/api/provider/object/upload/{upload['upload_id']}/chunk", part,
-            **{"content-type": "application/octet-stream", "x-elastos-upload-offset": str(sent)})
-        sent += len(part)
-    call(f"upload/{upload['upload_id']}/finish", {})
-    reads_back(large, b"".join(parts))
-    chat, words = home.open_app("chat-room"), "a guest says hello"
-    for step, body in (("session/start", {}), ("objects/send", {
-            "request_id": f"chat-message:{os.urandom(16).hex()}", "body": words}), ("poll", {"since": 0})):
-        reply = home.app(f"/api/apps/chat-room/{step}", body, token=chat)
-        assert reply.status == 200, f"Chat's {step} answered {reply}"
-    assert words in [row.get("body") for row in reply.json["objects"]], f"Chat lost the message: {reply}"
+    library = Library(home)
+    # Home's page sends a file over 1 MiB in parts.
+    files = {"guest-small.txt": b"uploaded by a guest", "guest-large.txt": b"a" * (1024 * 1024) + b"the last part"}
+    library.upload(*files.items())
+    library.told("Uploaded 2 files.")
+    for name, content in files.items():
+        library.wait(lambda: name in library.names(), name)
+        library.act("i-download", name)
+        assert library.downloaded(name) == content, f"Library lost {name}"
+    words = "a guest says hello"
+    Chat(home).into("Chat").has("write").send(words)
+    Chat(home).into("Chat").see(words)
 
 
 def home_apps_refuse(home, owners_root):
-    """A visitor opens Library and Chat, and saves there as their pages do. Every way is refused in Home's own words, and
-    nothing of it is on the disk. The same calls save on an ordinary Home: saves_in_home_apps() does that."""
-    library, own = home.open_app("library"), home.ok("/api/apps/home/state")["localhost_root"]
-    left = "left by a visitor"
+    """A visitor opens Library and Chat. They look around in Library, which offers nothing that saves, and Chat says that
+    it is not for them. Then they send what would save, past the screens and with the tokens of both apps. Every way is
+    refused in Home's own words, and nothing of it is on the disk. The screens save on an ordinary Home:
+    saves_in_home_apps() does that."""
+    screen, own = Library(home), home.ok("/api/apps/home/state")["localhost_root"]
+    left, library = "left by a visitor", screen.token
+    screen.go("Trash")  # a press of a visitor counts
+    screen.go("Documents")
+    offered = {"upload", "new", "empty"} & set(screen.windows[0]["elements"])
+    assert not offered, f"Library offers a visitor what they cannot do: {offered}"
+    file = {"window": 0, "id": "upload", "name": NAME, "media_type": "text/plain", "size": len(left)}
+    given = screen.ask("upload", file)
+    assert given.status == 403 and given.json["message"] == "Guests cannot save on this Home.", \
+        f"a file of a visitor's device for Library answered {given}"
     data = base64.b64encode(left.encode()).decode()
     asked = []
     for root in (own, owners_root):
@@ -313,7 +290,9 @@ def home_apps_refuse(home, owners_root):
         except urllib.error.HTTPError as error:
             status, words = error.code, error.read().decode(errors="replace")
         assert status == 403 and "Guests cannot save on this Home." in words, f"Library's upload answered {status} {words}"
-    chat = home.open_app("chat-room")
+    talk = Chat(home).see("Visitors cannot use Chat on this Home.")
+    assert "write" not in talk.elements, "Chat shows a visitor a field to write in"
+    chat = talk.token
     for step, body in (("session/start", {}), ("objects/send", {
             "request_id": f"chat-message:{os.urandom(16).hex()}", "body": left})):
         reply = home.app(f"/api/apps/chat-room/{step}", body, token=chat)

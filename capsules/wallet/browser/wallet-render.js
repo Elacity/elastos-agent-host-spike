@@ -1,3 +1,4 @@
+import "./words.js";
 import {
   HIDDEN_AMOUNT,
   accountDisplayBalance,
@@ -75,21 +76,21 @@ const NOT_FOR_PEOPLE = /\b(schema|projection|provider|adapter|capability|afforda
 
 /** What Home answers to a payment that it refuses, word for word. */
 export const SAFE_RUNTIME_WALLET_HTTP_ERRORS = new Set([
-  "Not enough funds to cover this amount and its fee.",
-  "Home could not work out the fee. Try a smaller amount or try again.",
-  "A pending transaction is already in progress. Wait a moment and try again.",
-  "Wallet send currently supports EVM accounts on ESC and Base.",
-  "Enter a valid destination address.",
-  "Amount is too large.",
-  "Amount supports at most 18 decimal places.",
-  "Enter a valid amount greater than zero.",
-  "Selected wallet address is not linked on this Home.",
-  "This address requires passkey signing on this device.",
-  "Home cannot reach the chain right now. Try again in a moment.",
-  "Wallet action could not be completed.",
+  say("wallet.not_enough_funds_to_cover_this_amount_and_its"),
+  say("wallet.home_could_not_work_out_the_fee_try_a_smaller"),
+  say("wallet.a_pending_transaction_is_already_in_progress"),
+  say("wallet.wallet_send_currently_supports_evm_accounts"),
+  say("wallet.enter_a_valid_destination_address"),
+  say("wallet.amount_is_too_large"),
+  say("wallet.amount_supports_at_most_18_decimal_places"),
+  say("wallet.enter_a_valid_amount_greater_than_zero"),
+  say("wallet.selected_wallet_address_is_not_linked_on_this"),
+  say("wallet.this_address_requires_passkey_signing_on_this"),
+  say("wallet.home_cannot_reach_the_chain_right_now_try"),
+  say("wallet.wallet_action_could_not_be_completed"),
 ]);
 
-export function publicWalletText(value, fallback = "Wallet action could not be completed.") {
+export function publicWalletText(value, fallback = say("wallet.wallet_action_could_not_be_completed")) {
   const input = String(value || "").trim();
   const httpMatch = input.match(/^request failed:\s*\d{3}(?:\s+([\s\S]*))?$/i);
   const raw = httpMatch ? String(httpMatch[1] || "").trim() : input;
@@ -97,35 +98,35 @@ export function publicWalletText(value, fallback = "Wallet action could not be c
     return fallback;
   }
   if (SAFE_RUNTIME_WALLET_HTTP_ERRORS.has(raw)) {
-    return raw;
+    return say.again(raw);
   }
   if (/\b(?:out ?of ?funds|insufficient funds|insufficient balance|exceeds balance)\b/i.test(raw)) {
-    return "Not enough funds to cover this amount and its fee.";
+    return say("wallet.not_enough_funds_to_cover_this_amount_and_its");
   }
   if (/\bamount is too large\b/i.test(raw)) {
-    return "Amount is too large.";
+    return say("wallet.amount_is_too_large");
   }
   if (/\b(?:amount must be greater than zero|amount must be a positive decimal|invalid decimal|invalid native amount|too many decimal|amount supports at most)\b/i.test(raw)) {
-    return "Enter a valid amount greater than zero.";
+    return say("wallet.enter_a_valid_amount_greater_than_zero");
   }
   if (/\b(?:address must start with 0x|20-byte EVM address)\b/i.test(raw)) {
-    return "Enter a valid destination address.";
+    return say("wallet.enter_a_valid_destination_address");
   }
   if (/\b(?:gas required exceeds allowance|transaction underpriced|replacement transaction underpriced|max fee per gas less than block base fee)\b/i.test(raw)) {
-    return "Home could not work out the fee. Try a smaller amount or try again.";
+    return say("wallet.home_could_not_work_out_the_fee_try_a_smaller");
   }
   if (/\b(?:nonce too low|replacement underpriced|already known)\b/i.test(raw)) {
-    return "A pending transaction is already in progress. Wait a moment and try again.";
+    return say("wallet.a_pending_transaction_is_already_in_progress");
   }
   if (/\bpasskey verification timed out\b/i.test(raw)) {
-    return "Passkey verification timed out.";
+    return say("wallet.passkey_verification_timed_out");
   }
   // What Home did before the cancelled passkey stays, when the sentence begins with it.
   if (/\b(?:user rejected|user denied|notallowederror)\b/i.test(raw) || /^[^.]*\bpasskey\b[^.]*\b(?:cancelled|canceled)\b/i.test(raw)) {
-    return "Passkey confirmation was cancelled.";
+    return say("wallet.passkey_confirmation_was_cancelled");
   }
   // After a status only the sentences above are for the person.
-  return httpMatch || NOT_FOR_PEOPLE.test(raw) ? fallback : raw;
+  return httpMatch || NOT_FOR_PEOPLE.test(raw) ? fallback : say.again(raw);
 }
 
 export function textNode(tag, text, className = "") {
@@ -143,6 +144,8 @@ export function accountCard(account, displayedAccountId = "", { privacyMode, pri
   card.classList.toggle("is-selected", account.account_id === displayedAccountId);
   card.tabIndex = 0;
   card.dataset.walletAccountDetail = account.account_id;
+  card.setAttribute("aria-label", `${accountDisplayName(account)}, ${shortAddress(account.address)}`);
+  card.setAttribute("aria-description", say("wallet.enter_shows_more"));
 
   const top = document.createElement("div");
   top.className = "wallet-account-top";
@@ -182,7 +185,7 @@ export function accountCard(account, displayedAccountId = "", { privacyMode, pri
   more.type = "button";
   more.textContent = "⋯";
   more.dataset.walletAccountMenu = account.account_id;
-  more.setAttribute("aria-label", `Address actions for ${accountDisplayName(account)}`);
+  more.setAttribute("aria-label", say("wallet.address_actions_for_account_display_name", { accountDisplayName: accountDisplayName(account) }));
 
   top.append(identity, balance, more);
 
@@ -275,7 +278,7 @@ export function emptyHero() {
   const empty = document.createElement("div");
   empty.className = "wallet-empty";
   empty.innerHTML = `
-    <p class="wallet-state">This Home account has no wallet yet. Select Create address, or connect MetaMask / UniSat below.</p>
+    <p class="wallet-state">${say("wallet.this_home_account_has_no_wallet_yet_select")}</p>
   `;
   return empty;
 }
@@ -362,12 +365,12 @@ export function copyButton(value) {
   return button;
 }
 
-export function copyIconButton(address, ariaLabel = "Copy address") {
+export function copyIconButton(address, ariaLabel = say("wallet.copy_address")) {
   const copy = document.createElement("button");
   copy.className = "wallet-copy-icon";
   copy.type = "button";
   copy.setAttribute("aria-label", ariaLabel);
-  copy.title = "Copy address";
+  copy.title = say("wallet.copy_address");
   copy.dataset.walletCopyAddress = address;
   copy.innerHTML = COPY_ICON_SVG;
   return copy;
@@ -376,12 +379,12 @@ export function copyIconButton(address, ariaLabel = "Copy address") {
 export function pulseCopied(button) {
   button.classList.add("is-copied");
   if (button.classList.contains("wallet-copy-icon")) {
-    const previousLabel = button.getAttribute("aria-label") || "Copy address";
-    const previousTitle = button.title || "Copy address";
+    const previousLabel = button.getAttribute("aria-label") || say("wallet.copy_address");
+    const previousTitle = button.title || say("wallet.copy_address");
     const previousHtml = button.innerHTML;
     button.innerHTML = CHECK_ICON_SVG;
-    button.setAttribute("aria-label", "Copied");
-    button.title = "Copied";
+    button.setAttribute("aria-label", say("wallet.copied"));
+    button.title = say("wallet.copied");
     window.setTimeout(() => {
       button.classList.remove("is-copied");
       button.innerHTML = previousHtml || COPY_ICON_SVG;
@@ -391,7 +394,7 @@ export function pulseCopied(button) {
     return;
   }
   const previous = button.textContent;
-  button.textContent = "Copied";
+  button.textContent = say("wallet.copied");
   window.setTimeout(() => {
     button.textContent = previous;
     button.classList.remove("is-copied");

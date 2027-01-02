@@ -17,8 +17,8 @@ async function request(path, init = {}) {
   return bytes;
 }
 
-const rom = await request("/api/viewers/gba-emulator/content/gba-ucity");
-if (!rom.length) throw new Error("uCity returned no ROM bytes");
+const rom = await request("/api/viewers/gba-emulator/content/gba-nonogram");
+if (!rom.length) throw new Error("Nonogram returned no ROM bytes");
 
 const savePath = "/api/viewers/gba-emulator/storage/gba-emulator/save/live-smoke.sav";
 const expected = new TextEncoder().encode(`gba-live-${Date.now()}`);

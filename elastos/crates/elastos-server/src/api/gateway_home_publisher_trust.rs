@@ -64,12 +64,12 @@ pub(super) async fn uninstall(
     reply(
         tokio::spawn(async move {
             let cid = input.cid;
-            let change = AppChange::RemoveService { cid: cid.clone() };
+            let change = AppChange::RemoveServiceBundle { cid: cid.clone() };
             AppChange::owner(Some(&change), &state.data_dir, &headers)?;
             // Home's own page may also clear a request, or ask twice.
             let terminal = gateway_home_token::from_terminal(&headers);
             crate::provider_install::remove_service(&state.data_dir, &cid, terminal).await?;
-            let message = "The service is removed. Its saved data stays on this computer.";
+            let message = say!("server.the_service_is_removed_its_saved_data_stays");
             let message = terminal.then_some(message);
             Ok(json!({"uninstalled": cid, "message": message}))
         })
@@ -93,7 +93,7 @@ fn table(data_dir: &Path) -> anyhow::Result<HomeTable> {
 struct ConfigFailure;
 impl std::fmt::Display for ConfigFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Home could not read or save publisher approvals. Check config.toml and its lock, then try again.")
+        f.write_str(say!("server.home_could_not_read_or_save_publisher"))
     }
 }
 impl std::error::Error for ConfigFailure {}
@@ -102,9 +102,7 @@ impl std::error::Error for ConfigFailure {}
 struct UpdateNotFinished;
 impl std::fmt::Display for UpdateNotFinished {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(
-            "An update of Home has not finished yet. Trust this publisher when it has finished.",
-        )
+        f.write_str(say!("server.an_update_of_home_has_not_finished_yet_trust"))
     }
 }
 impl std::error::Error for UpdateNotFinished {}
@@ -113,7 +111,7 @@ impl std::error::Error for UpdateNotFinished {}
 struct NotEveryAppStopped;
 impl std::fmt::Display for NotEveryAppStopped {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("The publisher is no longer approved, but Home could not make sure that all its open apps have stopped. Restart Home.")
+        f.write_str(say!("server.the_publisher_is_no_longer_approved_but_home"))
     }
 }
 impl std::error::Error for NotEveryAppStopped {}
@@ -242,6 +240,56 @@ pub(super) fn waiting_publishers(data_dir: &Path) -> anyhow::Result<HashSet<Stri
         .map(|record| record.did.clone());
     Ok(dids.collect())
 }
+/// Counts the cards that somebody answered, so that whoever waits looks again.
+fn answered() -> &'static tokio::sync::watch::Sender<u64> {
+    static ANSWERED: OnceLock<tokio::sync::watch::Sender<u64>> = OnceLock::new();
+    ANSWERED.get_or_init(|| tokio::sync::watch::channel(0).0)
+}
+/// How the card of one publisher ends. Made before the card is, so no answer
+/// comes too early for it.
+pub(super) struct Decision<'a> {
+    data_dir: &'a Path,
+    did: &'a str,
+    answers: tokio::sync::watch::Receiver<u64>,
+}
+pub(super) fn decision<'a>(data_dir: &'a Path, did: &'a str) -> Decision<'a> {
+    let answers = answered().subscribe();
+    Decision {
+        data_dir,
+        did,
+        answers,
+    }
+}
+impl Decision<'_> {
+    fn card_ends(&self) -> anyhow::Result<Option<u64>> {
+        let home = table(self.data_dir)?;
+        let records = home
+            .lock()
+            .map_err(|_| anyhow::anyhow!("publisher request lock unavailable"))?;
+        let open = |record: &&PublisherRequest| {
+            record.did == self.did && record.state == "waiting" && record.expires_at > now_ts()
+        };
+        Ok(records.values().find(open).map(|record| record.expires_at))
+    }
+    /// Waits until the owner answered the card or its five minutes are over.
+    /// `true` when Home accepts the publisher after that.
+    pub(super) async fn approved(mut self) -> anyhow::Result<bool> {
+        while let Some(ends) = {
+            self.answers.borrow_and_update();
+            self.card_ends()?
+        } {
+            let left = std::time::Duration::from_secs(ends.saturating_sub(now_ts()).max(1));
+            let _ = tokio::time::timeout(left, self.answers.changed()).await;
+        }
+        let config = read_config(self.data_dir)?;
+        let rows = config
+            .get("trusted_publishers")
+            .and_then(toml::Value::as_array);
+        let named =
+            |row: &toml::Value| row.get("did").and_then(toml::Value::as_str) == Some(self.did);
+        Ok(rows.is_some_and(|rows| rows.iter().any(named)))
+    }
+}
 fn is_waiting(record: &PublisherRequest) -> bool {
     record.expires_at > now_ts() && record.state == "waiting"
 }
@@ -349,7 +397,10 @@ fn approve_request(
             &intent,
         )
     })?;
-    Ok(json!({"approved": true, "did": record.did}))
+    let did = record.did.clone();
+    drop(records);
+    answered().send_modify(|count| *count += 1);
+    Ok(json!({"approved": true, "did": did}))
 }
 /// Home has all that saving needs before it uses up the passkey approval, and
 /// keeps it until the publisher is saved. An update starts before or after that.
@@ -392,6 +443,8 @@ pub(super) async fn cancel(
             "publisher request is not waiting"
         );
         record.state = "cancelled".into();
+        drop(records);
+        answered().send_modify(|count| *count += 1);
         Ok(json!({"state": "cancelled"}))
     })
     .await
@@ -426,10 +479,9 @@ pub(super) async fn revoke(
             })
             .await?;
             let stopped = super::gateway_home_runtime::enforce_home_revocations(&state.data_dir);
-            let stopped = stopped.await;
-            #[cfg(unix)]
-            super::super::home_door::retire_ended(&state.data_dir);
-            stopped.map_err(|error| error.context(NotEveryAppStopped))?;
+            stopped
+                .await
+                .map_err(|error| error.context(NotEveryAppStopped))?;
             Ok(json!({"revoked": input.did}))
         })
         .await
@@ -501,6 +553,23 @@ fn write_trust(writer: crate::config_file::Writer, did: &str, approve: bool) -> 
     writer.change(change).map_err(|e| e.context(ConfigFailure))
 }
 
+/// The owner's answer to the open card of this publisher, without the passkey.
+#[cfg(all(test, unix))]
+pub(super) fn answer_for_test(data_dir: &Path, did: &str, approve: bool) {
+    let home = table(data_dir).unwrap();
+    let mut records = home.lock().unwrap();
+    let mut open = records.values_mut();
+    let record = open
+        .find(|record| record.did == did && record.state == "waiting")
+        .unwrap();
+    if approve {
+        let writer = crate::config_file::Writer::adding(data_dir).unwrap();
+        write_trust(writer, did, true).unwrap();
+    }
+    record.state = if approve { "approved" } else { "cancelled" }.into();
+    drop(records);
+    answered().send_modify(|count| *count += 1);
+}
 #[cfg(all(test, unix))]
 pub(super) fn expire_for_test(data_dir: &Path, request_id: &str) {
     table(data_dir)

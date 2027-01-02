@@ -43,7 +43,7 @@
     {
       "name": "system",
       "aliases": ["settings", "sys"],
-      "usage": "system [shell <home-gui>|updates|profile|diagnostics]",
+      "usage": "system [shell <home-desk>|updates|profile|diagnostics]",
       "summary": "System settings",
       "description": "Show Home view, update, profile, and device status. Technical details stay under debug topics.",
       "surface": ["home-cli"]

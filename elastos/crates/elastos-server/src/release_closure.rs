@@ -7,6 +7,11 @@ use elastos_bundle_identity::{
 };
 use std::path::{Path, PathBuf};
 
+#[cfg(unix)]
+mod signed_tree;
+#[cfg(unix)]
+pub(crate) use signed_tree::SignedTree;
+
 // Leave time for Home to answer a launch within the client's 30-second wait.
 #[cfg(any(unix, test))]
 pub(crate) const RUNTIME_PUBLICATION_TIMEOUT: std::time::Duration =
@@ -103,7 +108,7 @@ impl RestartArchives {
         use anyhow::Context as _;
         let data = std::fs::canonicalize(data)?;
         let pins = crate::setup::installed_launch_release_pins(&data)?
-            .context("Home restart requires a signed release")?;
+            .context(say!("cli.home_restart_requires_a_signed_release"))?;
         let capsules = data.join("capsules");
         anyhow::ensure!(
             std::fs::symlink_metadata(&capsules)?.is_dir(),
@@ -153,7 +158,7 @@ impl RestartArchives {
         let mut active = restart_archives();
         anyhow::ensure!(
             copies.keys().all(|path| !active.contains_key(path)),
-            "Home already has a restart archive owner"
+            say!("cli.home_already_has_a_restart_archive_owner")
         );
         let paths = copies.keys().cloned().collect();
         active.extend(copies);
@@ -281,7 +286,7 @@ impl RestartArchives {
             data,
             crate::setup::FirstPartyCarrierContext::Runtime,
         )?
-        .context("Home restart requires a signed release")?;
+        .context(say!("cli.home_restart_requires_a_signed_release"))?;
         let pins = release
             .admission
             .pins
@@ -325,6 +330,22 @@ impl RestartArchives {
 #[cfg(unix)]
 pub(crate) fn restart_copy(path: &Path) -> Option<std::sync::Arc<std::fs::File>> {
     restart_archives().get(path).map(|copy| copy.file.clone())
+}
+
+/// The same archive for Home's key keeper, which starts Wallet, the Library's files
+/// and the DID helper in a process of its own and never has the copies above. It
+/// reads what `prepare` wrote down. Meanwhile Home can have moved that to its place,
+/// so the place is looked at once more.
+#[cfg(unix)]
+fn copy_for_keeper(data: &Path, path: &Path) -> Option<std::sync::Arc<std::fs::File>> {
+    if !crate::key_keeper::keeping() {
+        return None;
+    }
+    let arrived = data.join(ARRIVED).join(path.file_name()?);
+    let file = open_archive_file(&arrived).or_else(|_| open_archive_file(path));
+    let file = file.ok()?;
+    let whole = file.metadata().is_ok_and(|about| about.is_file());
+    whole.then(|| std::sync::Arc::new(file))
 }
 
 pub(crate) struct Session<'a> {
@@ -416,26 +437,39 @@ impl<'a> Session<'a> {
                 true,
             )?;
         }
+        let manifest_fits = |manifest: &[u8]| {
+            anyhow::ensure!(
+                manifest.len() as u64 <= budget.max_total_bytes,
+                "bundle_walk_over_budget: {} manifest passes the total bytes limit",
+                row.name()
+            );
+            Ok(())
+        };
+        let installed = || {
+            let receipts = marker_receipts(row);
+            if let Some(walked) = walked {
+                return artifact_files_from_walk(walked, budget, &receipts);
+            }
+            let folder = self.data.join(row.info().install_path.as_ref().unwrap());
+            Ok(artifact_files(&folder, budget, Some(&receipts))?.0)
+        };
+        const DIFFERS: &str = "installed bytes differ from the signed release archive";
+        // Nothing is to be installed: the archive tells its files by itself.
+        #[cfg(unix)]
+        if self.fetch.is_none() {
+            if let Some(signed) = SignedTree::of(&bytes, row) {
+                manifest_fits(&signed.manifest)?;
+                let entries = signed.entries_within(budget)?;
+                anyhow::ensure!(signed.files == installed()?, DIFFERS);
+                return Ok((signed.manifest.clone(), entries));
+            }
+        }
         let (temp, folder) = unpack(&bytes, row)?;
         let manifest = elastos_common::capsule_manifest_file::read(&folder.join("capsule.json"))?;
-        anyhow::ensure!(
-            manifest.len() as u64 <= budget.max_total_bytes,
-            "bundle_walk_over_budget: {} manifest passes the total bytes limit",
-            row.name()
-        );
+        manifest_fits(&manifest)?;
         let (expected, entries) = artifact_files(&folder, budget, None)?;
         if self.fetch.is_none() {
-            let receipts = marker_receipts(row);
-            let actual = if let Some(walked) = walked {
-                artifact_files_from_walk(walked, budget, &receipts)?
-            } else {
-                let installed = self.data.join(row.info().install_path.as_ref().unwrap());
-                artifact_files(&installed, budget, Some(&receipts))?.0
-            };
-            anyhow::ensure!(
-                expected == actual,
-                "installed bytes differ from the signed release archive"
-            );
+            anyhow::ensure!(expected == installed()?, DIFFERS);
         } else {
             self.pending.push((row.clone(), bytes, temp, folder));
         }
@@ -463,7 +497,9 @@ impl<'a> Session<'a> {
                 #[cfg(unix)]
                 if self.fetch.is_none() {
                     use std::os::unix::fs::FileExt as _;
-                    let copy = restart_copy(&path).ok_or(error)?;
+                    let copy = restart_copy(&path)
+                        .or_else(|| copy_for_keeper(self.data, &path))
+                        .ok_or(error)?;
                     anyhow::ensure!(
                         copy.metadata()?.len() == size,
                         "restart archive size differs"
@@ -496,7 +532,7 @@ impl<'a> Session<'a> {
         row: &AdmittedRow,
         member: &Path,
     ) -> anyhow::Result<String> {
-        use sha2::Digest as _;
+        use crate::running_executable::Sha256Stream;
         use std::io::Read as _;
         const MAX_MEMBER_BYTES: u64 = 512 << 20;
         let bytes = self.read_archive(row).await?;
@@ -513,14 +549,14 @@ impl<'a> Session<'a> {
                 "signed archive names {} twice or not as a file",
                 member.display()
             );
-            let mut hasher = sha2::Sha256::new();
+            let mut hasher = Sha256Stream::new();
             let read = std::io::copy(&mut entry.take(MAX_MEMBER_BYTES + 1), &mut hasher)?;
             anyhow::ensure!(
                 read <= MAX_MEMBER_BYTES,
                 "{} is too large",
                 member.display()
             );
-            found = Some(hex::encode(hasher.finalize()));
+            found = Some(hex::encode(hasher.finish()));
         }
         found.ok_or_else(|| anyhow::anyhow!("signed archive lacks {}", member.display()))
     }
@@ -646,7 +682,7 @@ pub(crate) fn unpack(
         .info()
         .extract_path
         .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("Tarball component missing extract_path"))?;
+        .ok_or_else(|| anyhow::anyhow!(say!("cli.tarball_component_missing_extract_path")))?;
     anyhow::ensure!(
         !Path::new(relative).is_absolute()
             && Path::new(relative)
@@ -725,7 +761,7 @@ pub(crate) fn installed_archive_component_with_pins(
 #[cfg(unix)]
 struct ArchiveHashReader<R> {
     inner: R,
-    hash: sha2::Sha256,
+    hash: crate::running_executable::Sha256Stream,
     unixfs: Option<crate::content::FileCidReducer>,
 }
 
@@ -734,7 +770,7 @@ impl<R> ArchiveHashReader<R> {
     fn new(inner: R, cid: &cid::Cid) -> Self {
         Self {
             inner,
-            hash: sha2::Sha256::default(),
+            hash: crate::running_executable::Sha256Stream::new(),
             // Use the same Kubo importer as Carrier, with the leaf profile
             // selected by the requested CID. Raw CIDs use the archive SHA-256.
             unixfs: (cid.codec() == 0x70).then(|| crate::content::FileCidReducer::new(cid)),
@@ -745,7 +781,6 @@ impl<R> ArchiveHashReader<R> {
 #[cfg(unix)]
 impl<R: std::io::Read> std::io::Read for ArchiveHashReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        use sha2::Digest;
         let n = self.inner.read(buf)?;
         self.hash.update(&buf[..n]);
         if let Some(reducer) = &mut self.unixfs {
@@ -763,7 +798,6 @@ pub(crate) fn verify_installed_archive_component(
     record: &crate::capsule_record::CapsuleRecord,
 ) -> anyhow::Result<VerifiedArchiveComponent> {
     use anyhow::{ensure, Context};
-    use sha2::{Digest, Sha256};
     use std::io::{BufRead, BufReader, Read, Seek};
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
@@ -856,7 +890,7 @@ pub(crate) fn verify_installed_archive_component(
         compressed.fill_buf()?.is_empty() && reader.inner.limit() == 1,
         "archive_launch_size_invalid"
     );
-    let digest: [u8; 32] = reader.hash.finalize().into();
+    let digest = reader.hash.finish();
     ensure!(
         hex::encode(digest) == record.sha256,
         "archive_launch_digest_mismatch"
@@ -935,7 +969,7 @@ pub(crate) fn verify_installed_archive_component(
         let mut bytes = Vec::with_capacity(len as usize);
         (&mut decoded).take(len).read_to_end(&mut bytes)?;
         ensure!(
-            bytes.len() as u64 == len && <[u8; 32]>::from(Sha256::digest(&bytes)) == *hash,
+            bytes.len() as u64 == len && crate::running_executable::sha256_of(&bytes) == *hash,
             "archive_launch_entrypoint_mismatch"
         );
         at = offset + len;
@@ -1001,8 +1035,8 @@ fn scan_capsule_tar(
     tar: &mut tar::Archive<impl std::io::Read>,
     prefix: &Path,
 ) -> anyhow::Result<ScannedCapsule> {
+    use crate::running_executable::Sha256Stream;
     use anyhow::{ensure, Context};
-    use sha2::{Digest, Sha256};
     use std::io::Read;
 
     let budget = bundle_admission::BUNDLE_WALK_BUDGET;
@@ -1124,7 +1158,7 @@ fn scan_capsule_tar(
                 "archive manifest over budget"
             );
         }
-        let mut hash = Sha256::new();
+        let mut hash = Sha256Stream::new();
         let mut remaining = len;
         let mut captured = Vec::new();
         offsets.insert(relative.to_owned(), entry.raw_file_position());
@@ -1142,7 +1176,7 @@ fn scan_capsule_tar(
         }
         ensure!(
             files
-                .insert(relative.to_owned(), (len, hash.finalize().into()))
+                .insert(relative.to_owned(), (len, hash.finish()))
                 .is_none(),
             "archive path is both file and directory"
         );
@@ -1182,91 +1216,9 @@ fn marker_receipts(row: &AdmittedRow) -> MarkerReceipts {
     }
 }
 
-fn marker_name(relative: &str) -> bool {
-    matches!(
-        relative,
-        ".elastos-cid" | ".elastos-artifact-sha256" | ".elastos-executable-sha256"
-    )
-}
-
-fn read_bounded_marker(
-    path: &Path,
-    metadata: &std::fs::Metadata,
-    relative: &str,
-) -> anyhow::Result<Vec<u8>> {
-    use std::io::Read;
-    anyhow::ensure!(
-        metadata.is_file(),
-        "artifact marker is not a regular file: {relative}"
-    );
-    anyhow::ensure!(
-        metadata.len() <= MARKER_MAX_BYTES,
-        "artifact marker exceeds its bound: {relative}"
-    );
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let file = options.open(path)?;
-    anyhow::ensure!(
-        file.metadata()?.is_file(),
-        "artifact marker is not a regular file: {relative}"
-    );
-    let mut bytes = Vec::new();
-    file.take(MARKER_MAX_BYTES + 1).read_to_end(&mut bytes)?;
-    anyhow::ensure!(
-        bytes.len() as u64 == metadata.len(),
-        "artifact marker changed during verification: {relative}"
-    );
-    Ok(bytes)
-}
-
-fn require_marker(
-    found: &std::collections::BTreeMap<String, Vec<u8>>,
-    name: &str,
-    expected: &str,
-) -> anyhow::Result<()> {
-    if expected.is_empty() {
-        return Ok(());
-    }
-    let Some(bytes) = found.get(name) else {
-        anyhow::bail!("artifact marker {name} is missing");
-    };
-    anyhow::ensure!(
-        bytes.as_slice() == format!("{expected}\n").as_bytes(),
-        "artifact marker {name} differs from the signed record"
-    );
-    Ok(())
-}
-
-fn check_markers(
-    found: &std::collections::BTreeMap<String, Vec<u8>>,
-    receipts: &MarkerReceipts,
-    files: &ArtifactFiles,
-) -> anyhow::Result<()> {
-    // A receipt the record hashes and that is absent is not the signed folder.
-    // Repair treats that as a byte difference and writes the receipt again.
-    require_marker(found, ".elastos-cid", &receipts.cid)?;
-    require_marker(found, ".elastos-artifact-sha256", &receipts.sha256)?;
-    if let Some(bytes) = found.get(".elastos-executable-sha256") {
-        let hex_digit = |byte: u8| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase();
-        anyhow::ensure!(
-            bytes.len() == 65 && bytes[64] == b'\n' && bytes[..64].iter().copied().all(hex_digit),
-            "artifact marker .elastos-executable-sha256 is not a sha256 receipt"
-        );
-        let text = std::str::from_utf8(&bytes[..64]).unwrap_or("");
-        anyhow::ensure!(
-            files
-                .values()
-                .any(|&(len, digest)| len != u64::MAX && hex::encode(digest) == text),
-            "artifact marker .elastos-executable-sha256 does not name an installed file"
-        );
-    }
-    Ok(())
-}
+#[path = "release_closure_markers.rs"]
+mod markers;
+use markers::{check_markers, marker_name, read_bounded_marker};
 
 /// Reuse the installed tree already checked for its bundle CID.
 fn artifact_files_from_walk(
@@ -1274,8 +1226,6 @@ fn artifact_files_from_walk(
     budget: Budget,
     receipts: &MarkerReceipts,
 ) -> anyhow::Result<ArtifactFiles> {
-    use sha2::{Digest, Sha256};
-
     let reject_marker_directory = |path: &str| {
         anyhow::ensure!(
             !marker_name(path.split('/').next().unwrap_or(path)),
@@ -1303,7 +1253,7 @@ fn artifact_files_from_walk(
             payload_bytes = payload_bytes.saturating_add(len);
             files.insert(
                 entry.path.clone(),
-                (len, Sha256::digest(&entry.content).into()),
+                (len, crate::running_executable::sha256_of(&entry.content)),
             );
         }
     }
@@ -1338,7 +1288,7 @@ fn artifact_tree(
     receipts: Option<&MarkerReceipts>,
     include_directories: bool,
 ) -> anyhow::Result<(ArtifactFiles, elastos_bundle_identity::WalkReport)> {
-    use sha2::{Digest, Sha256};
+    use crate::running_executable::Sha256Stream;
     use std::io::Read;
     struct Usage {
         entries: usize,
@@ -1410,7 +1360,7 @@ fn artifact_tree(
                 "artifact entry is not a regular file: {relative}"
             );
             let before = file.metadata()?;
-            let mut digest = Sha256::new();
+            let mut digest = Sha256Stream::new();
             let mut length = 0u64;
             loop {
                 let read = file.read(buffer)?;
@@ -1431,7 +1381,7 @@ fn artifact_tree(
                     && before.modified()? == after.modified()?,
                 "artifact file changed during verification: {relative}"
             );
-            files.insert(relative.to_owned(), (length, digest.finalize().into()));
+            files.insert(relative.to_owned(), (length, digest.finish()));
         }
         Ok(())
     }

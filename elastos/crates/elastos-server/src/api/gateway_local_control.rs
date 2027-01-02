@@ -42,7 +42,7 @@ pub(crate) async fn start_gateway_local_control(
 pub(crate) async fn start_gateway_local_control_with_home_url(
     data_dir: &Path,
     registry: Arc<ProviderRegistry>,
-    contacts: Option<crate::collaboration_discovery_runtime::CollaborationDiscoveryService>,
+    gateway: Option<super::gateway::GatewayState>,
     home_url: String,
     carrier: Option<iroh::Endpoint>,
 ) -> anyhow::Result<GatewayLocalControl> {
@@ -61,9 +61,16 @@ pub(crate) async fn start_gateway_local_control_with_home_url(
     #[cfg(unix)]
     let rights = crate::home_access_router(registry.clone(), data_dir.into(), &attach_secret);
     #[cfg(unix)]
-    let home_door = super::home_door::host(data_dir, registry.clone()).with_contacts(contacts);
+    let home_door = {
+        let contacts = gateway
+            .as_ref()
+            .and_then(|state| state.collaboration_discovery_service.clone());
+        super::home_door::host(data_dir, registry.clone())
+            .with_contacts(contacts)
+            .with_gateway(gateway)
+    };
     #[cfg(not(unix))]
-    drop(contacts);
+    drop(gateway);
     let (app, key_tasks) = gateway_local_control_router(
         data_dir,
         registry,
@@ -212,12 +219,20 @@ fn gateway_local_control_router(
         .with_state(GatewayPeerControlState {
             registry: registry.clone(),
         });
+    let parts_registry = registry.clone();
     let (keys, key_tasks) = home_key_router(data_dir.to_owned(), Some(registry), true);
     let catalog = Router::new()
         .route(crate::app_catalog_sync::REFRESH_PATH, post(refresh_catalog))
         .layer(axum::extract::DefaultBodyLimit::max(4096))
         .with_state((data_dir.to_owned(), carrier));
-    let peer = peer.merge(keys).merge(catalog);
+    let peer = peer
+        .merge(keys)
+        .merge(catalog)
+        .merge(crate::speed::router(data_dir))
+        .merge(crate::abilities::local_route(
+            data_dir.into(),
+            parts_registry,
+        ));
     let peer = peer
         .layer(axum_middleware::from_fn(middleware::shell_only_middleware))
         .layer(axum_middleware::from_fn_with_state(
@@ -232,7 +247,7 @@ fn gateway_local_control_router(
     (app, key_tasks)
 }
 
-const OWNER_SIGNS: &str = "Approve this command with the owner's passkey in Home.";
+const OWNER_SIGNS: &str = say!("server.approve_this_command_with_the_owners_passkey");
 
 type HomeKeyRoute = (
     std::path::PathBuf,
@@ -250,11 +265,34 @@ pub(crate) fn home_key_router(
     owner_signs: bool,
 ) -> (Router, watch::Sender<()>) {
     let (tasks, active) = watch::channel(());
-    let router = Router::new()
-        .route("/api/security/:action", post(home_security))
+    let router = Router::new().route("/api/security/:action", post(home_security));
+    #[cfg(unix)]
+    let router = router.route(crate::home_secrets::PATH, post(signing_key));
+    let router = router
         .layer(axum::extract::DefaultBodyLimit::max(4096))
         .with_state((data_dir, registry, owner_signs, active));
     (router, tasks)
+}
+
+/// A command of this account opens or seals one signing key while Home is open.
+#[cfg(unix)]
+async fn signing_key(
+    State((dir, ..)): State<HomeKeyRoute>,
+    Json(request): Json<crate::home_secrets::Request>,
+) -> Result<Json<crate::home_secrets::Answer>, (StatusCode, String)> {
+    let answer = move || crate::home_secrets::answer_command(&dir, &request);
+    let refused = |error: anyhow::Error| {
+        let status = match error.is::<crate::home_key_custody::HomeLockedError>() {
+            true => StatusCode::LOCKED,
+            false => StatusCode::UNPROCESSABLE_ENTITY,
+        };
+        (status, error.to_string())
+    };
+    tokio::task::spawn_blocking(answer)
+        .await
+        .unwrap_or_else(|error| Err(error.into()))
+        .map(Json)
+        .map_err(refused)
 }
 
 #[cfg(test)]
@@ -304,7 +342,7 @@ async fn home_security(
         .map_err(|_| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "Home could not finish the security command.".to_string(),
+                say!("server.home_could_not_finish_the_security_command").to_string(),
             )
         })?
         .map(|open| {
@@ -373,8 +411,9 @@ fn change_home_and_wallet(
     };
     let open = home_security_command(dir.clone(), action, phrase, Some(cancel))?;
     if changes && open {
-        let delivered = wallet::deliver_under_gate(&dir, &auth, registry, accepted.is_some())
-            .and_then(|()| {
+        let (held, who) = (accepted.is_some(), "operator unlocked home");
+        let delivered =
+            wallet::deliver_under_gate(&dir, &auth, registry, held, who).and_then(|()| {
                 anyhow::ensure!(!cancel.is_cancelled(), "Home unlock was cancelled");
                 // The passphrase is set, but a key without it can still be on disk.
                 match wallet::closed_reason(&dir).filter(|_| wrap) {
@@ -408,7 +447,7 @@ pub(crate) fn home_security_command(
             let text = std::str::from_utf8(&phrase).map_err(|_| {
                 (
                     StatusCode::UNPROCESSABLE_ENTITY,
-                    "Home passphrase must be UTF-8".to_string(),
+                    say!("server.home_passphrase_must_be_utf_8").to_string(),
                 )
             })?;
             let parsed = HomePassphrase::from_exact(text)
@@ -440,7 +479,7 @@ pub(crate) fn home_security_command(
         _ => {
             return Err((
                 StatusCode::BAD_REQUEST,
-                "Unknown security command".to_string(),
+                say!("server.unknown_security_command").to_string(),
             ));
         }
     }
@@ -453,7 +492,7 @@ pub(crate) fn home_security_command(
             let _ = summary.path;
             Ok(false)
         }
-        Ok(HomeKeyState::NoPassphrase(_)) => Ok(true),
+        Ok(HomeKeyState::NoPassphrase(_) | HomeKeyState::Kept { .. }) => Ok(true),
         Ok(HomeKeyState::FreshUninitialized) => Ok(false),
         Err(error) if error.is::<crate::home_key_custody::HomeLockedError>() => Ok(false),
         Err(error) => Err((StatusCode::CONFLICT, error.to_string())),
@@ -566,6 +605,37 @@ mod tests {
             );
         }
         assert_eq!(home.path().read_dir().unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn only_the_owners_own_session_asks_another_home_about_parts() {
+        use axum::{body::Body, http::Request};
+        use elastos_runtime::session::SessionType;
+        use tower::ServiceExt;
+        let home = tempfile::tempdir().unwrap();
+        let sessions = Arc::new(SessionRegistry::new(Arc::new(AuditLog::new())));
+        let app = sessions.create_session(SessionType::Capsule, None).await;
+        let shell = sessions.create_session(SessionType::Shell, None).await;
+        let registry = Arc::new(ProviderRegistry::new());
+        let (router, _) =
+            gateway_local_control_router(home.path(), registry, sessions, "secret", None);
+        let asked = serde_json::json!({"home": "did:key:z", "question": {"op": "describe"}});
+        for (token, status) in [
+            (None, StatusCode::UNAUTHORIZED),
+            (Some("wrong".to_string()), StatusCode::UNAUTHORIZED),
+            (Some(app.token.to_string()), StatusCode::FORBIDDEN),
+            // The owner's session gets through, and the switch is off.
+            (Some(shell.token.to_string()), StatusCode::NOT_FOUND),
+        ] {
+            let mut request = Request::post("/api/abilities/elsewhere");
+            if let Some(token) = &token {
+                request = request.header("Authorization", format!("Bearer {token}"));
+            }
+            let request = request.header("content-type", "application/json");
+            let request = request.body(Body::from(asked.to_string())).unwrap();
+            let answer = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(answer.status(), status, "{token:?}");
+        }
     }
 
     #[test]
@@ -861,6 +931,90 @@ mod tests {
         control.shutdown().await.unwrap();
         assert!(!coordinate_path.exists());
     }
+    /// `keys publisher`, `capsule sign` and the like ask an open Home for the
+    /// key, and a program that runs an app asks every two seconds whether Home is
+    /// open. Home keeps every session that nobody ends.
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    #[tokio::test]
+    async fn a_command_that_asks_home_leaves_no_session() {
+        use crate::home_secrets::{ask_running_home, Request};
+        use crate::runtime_control as control;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        elastos_identity::load_or_create_did(&dir).unwrap();
+        let phrase = crate::HomePassphrase::from_exact("test Home passphrase").unwrap();
+        crate::HomeKeyVault::unlock_with_kek(&dir, phrase).unwrap();
+        let sessions = Arc::new(SessionRegistry::new(Arc::new(AuditLog::new())));
+        let (app, _tasks) = gateway_local_control_router(
+            &dir,
+            Arc::new(ProviderRegistry::new()),
+            sessions.clone(),
+            "attach-secret",
+            None,
+        );
+        // A Home that is ending can fail at the question itself, after it opened the session for it.
+        let failing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fails = failing.clone();
+        let app = app.layer(axum_middleware::from_fn(
+            move |request: axum::extract::Request, next: axum_middleware::Next| {
+                let asked = request.uri().path() == "/api/security/status";
+                let fail = asked && fails.load(std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    match fail {
+                        true => axum::response::IntoResponse::into_response(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                        ),
+                        false => next.run(request).await,
+                    }
+                }
+            },
+        ));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coords = crate::runtime_control::RuntimeCoords {
+            api_url: format!("http://{}", listener.local_addr().unwrap()),
+            attach_secret: "attach-secret".into(),
+            pid: std::process::id(),
+            runtime_kind: crate::runtime_control::RUNTIME_KIND_GATEWAY.into(),
+            binary_sha256: crate::running_executable::RunningExecutable::current()
+                .unwrap()
+                .sha256,
+            policy_sha256: String::new(),
+            dependency_sha256: String::new(),
+            generation: String::new(),
+            process_start: crate::update_controller::child::process_start(std::process::id())
+                .unwrap_or_default(),
+            home_url: String::new(),
+        };
+        let _coords = crate::runtime_control::publish_gateway_runtime_coords(&dir, coords).unwrap();
+        let home = tokio::spawn(async move { axum::serve(listener, app).await });
+        for _ in 0..2 {
+            let from = dir.clone();
+            let ask = move || ask_running_home(&from, &Request::default());
+            let answer = tokio::task::spawn_blocking(ask).await.unwrap().unwrap();
+            assert!(answer.is_some(), "Home is open and answers");
+            assert_eq!(sessions.session_count().await, 0, "after the signing key");
+            let coords = control::running_home(&dir).await.unwrap();
+            assert_eq!(sessions.session_count().await, 0, "after the look for Home");
+            assert!(control::ask_whether_home_is_open(&coords).await.unwrap());
+            assert_eq!(sessions.session_count().await, 0, "after the question");
+        }
+        crate::HomeKeyVault::lock(&dir);
+        let start = control::refuse_start_while_home_is_locked(&dir).await;
+        assert!(start.unwrap_err().to_string().starts_with("Home is locked"));
+        assert_eq!(sessions.session_count().await, 0, "after a refused start");
+        let app = std::future::pending::<()>();
+        let ended = control::until_home_locks_or_ends(&dir, app).await;
+        assert!(ended.unwrap_err().to_string().starts_with("Home is locked"));
+        assert_eq!(sessions.session_count().await, 0, "after an app ended");
+        failing.store(true, std::sync::atomic::Ordering::SeqCst);
+        let app = std::future::pending::<()>();
+        let ended = control::until_home_locks_or_ends(&dir, app).await;
+        let said = ended.unwrap_err().to_string();
+        assert!(said.starts_with("Home did not say"), "{said}");
+        let left = sessions.session_count().await;
+        assert_eq!(left, 0, "after two questions without an answer");
+        home.abort();
+    }
     #[cfg(unix)]
     #[tokio::test]
     async fn shutdown_does_not_remove_a_foreign_start_coordinate() {
@@ -1093,6 +1247,52 @@ mod tests {
         assert_eq!(std::fs::read(&archive).unwrap(), [7; 32]);
         assert_eq!(std::fs::read(&wallet).unwrap(), hex.as_bytes());
         assert!(!crate::wallet_key_custody::passphrase_set(&dir));
+    }
+
+    /// On a full disk the right passphrase opens Home from the terminal too. A
+    /// wrong one costs nothing of what Home keeps for that.
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_full_disk_lets_a_local_command_unlock() {
+        use crate::disk_reserve::tests::{full, kept};
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        elastos_identity::load_or_create_did(&dir).unwrap();
+        let right = "twelve chars";
+        crate::HomeKeyVault::unlock_with_kek(&dir, zeroize::Zeroizing::new(right.to_owned()))
+            .unwrap();
+        crate::HomeKeyVault::lock(&dir);
+        let reserve = kept(&dir);
+        // Work that waited for the unlock writes too, so it finds the room.
+        let had_room = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (looked, held) = (had_room.clone(), reserve.clone());
+        let waits = crate::home_key_custody::StartupTask::PublishedCids;
+        crate::HomeKeyVault::run_startup(&dir, waits, move |home| {
+            crate::HomeKeyVault::archive_key(home)?;
+            looked.lock().unwrap().push(!held.exists());
+            Ok(())
+        })
+        .unwrap();
+        for (phrase, opens) in [("twelve other chars", false), (right, true)] {
+            let home = dir.clone();
+            let opened = tokio::task::spawn_blocking(move || {
+                let _full = full(&home);
+                change_home_and_wallet(
+                    home,
+                    None,
+                    "unlock".into(),
+                    zeroize::Zeroizing::new(phrase.into()),
+                    &crate::home_key_custody::CancellationFlag::new(),
+                )
+            })
+            .await
+            .unwrap();
+            assert_eq!(opened.is_ok_and(|open| open), opens, "{phrase}");
+            assert_eq!(reserve.exists(), !opens, "{phrase}");
+        }
+        assert_eq!(*had_room.lock().unwrap(), [true]);
+        assert!(crate::HomeKeyVault::is_unlocked(&dir));
+        crate::HomeKeyVault::lock(&dir);
     }
 
     #[cfg(all(unix, feature = "passphrase-unlock"))]

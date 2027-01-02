@@ -191,8 +191,16 @@ impl ProviderCoordinator {
                     return Err(ProviderFault::invalid_request("invalid init request op"));
                 }
                 if let Some(provider) = self.provider.as_mut() {
-                    let execution_owned = provider.adapters().retains_execution().await;
                     let workers = provider.adapters().retained_worker_ids();
+                    if workers.is_empty() {
+                        let sockets = &init.config.extra["runtime_local_sockets"];
+                        provider
+                            .adapters()
+                            .local_llama
+                            .end_rest_for_new_model(sockets)
+                            .await;
+                    }
+                    let execution_owned = provider.adapters().retains_execution().await;
                     let refresh = provider.plan_refresh(init.config, execution_owned, &workers)?;
                     let runtime_sockets =
                         serde_json::from_value::<ProviderInitExtra>(refresh.config.extra.clone())
@@ -297,7 +305,9 @@ impl ProviderCoordinator {
                     .ok_or_else(ProviderFault::not_initialized)?;
                 let request = serde_json::from_value::<RunsGetRequest>(request.value)
                     .map_err(|_| ProviderFault::invalid_request("invalid runs_get request body"))?;
-                provider.handle_runs_get(request)
+                let view = provider.handle_runs_get(request)?;
+                provider.adapters().local_llama.looked_at(&view);
+                Ok(view)
             }
             ProviderOperation::RunsEvents => {
                 let provider = self
@@ -308,7 +318,11 @@ impl ProviderCoordinator {
                     serde_json::from_value::<RunsEventsRequest>(request.value).map_err(|_| {
                         ProviderFault::invalid_request("invalid runs_events request body")
                     })?;
-                provider.handle_runs_events(request)
+                let run_id = request.run_id.clone();
+                let mut page = provider.handle_runs_events(request)?;
+                provider.adapters().add_live_text(&run_id, &mut page);
+                provider.adapters().add_place_in_line(&run_id, &mut page);
+                Ok(page)
             }
             ProviderOperation::RunsCancel => {
                 let provider = self
@@ -387,9 +401,18 @@ impl ProviderCoordinator {
                     }
                     Ok(false) => {}
                 }
+                if matches!(&result, crate::adapters::ReconcileResult::Terminal { .. }) {
+                    if let Err(err) = provider.keep_live_text(&run_id) {
+                        err.log();
+                    }
+                }
+                let recorded = result.text_bytes();
                 let ack =
                     match provider.apply_worker_reconcile_result(run_id.as_str(), guard, result) {
-                        Ok(()) => WorkerApplyAck::Applied,
+                        Ok(()) => {
+                            provider.adapters().live_text_recorded(&run_id, recorded);
+                            WorkerApplyAck::Applied
+                        }
                         Err(err) => {
                             err.log();
                             WorkerApplyAck::Rejected
@@ -402,6 +425,15 @@ impl ProviderCoordinator {
                 generation,
                 timed_out,
             } => {
+                if !provider
+                    .adapters()
+                    .is_current_worker_generation(&run_id, generation)
+                {
+                    return;
+                }
+                if let Err(err) = provider.keep_live_text(&run_id) {
+                    err.log();
+                }
                 let Some(record) = provider
                     .adapters()
                     .remove_worker_if_current(run_id.as_str(), generation)
@@ -431,6 +463,9 @@ impl ProviderCoordinator {
         };
         let run_ids = provider.adapters().active_text_run_ids();
         for run_id in run_ids {
+            if let Err(err) = provider.keep_live_text(&run_id) {
+                err.log();
+            }
             if let Err(err) = provider.settle_local_text_run_unknown(run_id.as_str()) {
                 err.log();
             }
@@ -2612,7 +2647,7 @@ mod tests {
 
     #[test]
     fn artifact_status_terminal_output_is_durable_and_exact() {
-        // A model may name an object in either spelling. Its answer is kept as given.
+        // A model may name an object in either spelling. Keep one local name.
         for (uri, root_name) in [
             (
                 "elastos://object/object:artifact-output",
@@ -2647,12 +2682,16 @@ mod tests {
                 terminal["data"]["terminal"]["output"],
                 json!({
                     "schema": "elastos.model.output.object/v1",
-                    "uri": uri
+                    "uri": "localhost://object/object:artifact-output"
                 })
             );
             let run = load_run(&provider, &run_id);
             assert_eq!(run.status, crate::contract::RunStatus::Completed);
             assert_eq!(run.events.last().unwrap().kind, "output");
+            assert_eq!(
+                run.events.last().unwrap().data,
+                terminal["data"]["terminal"]["output"]
+            );
 
             provider.shutdown_on_eof();
         }
@@ -4540,7 +4579,22 @@ mod tests {
         let blocked_binding =
             create_binding("request:local-timeout-blocked", &offer, &blocked_input);
         let blocked = create_run(&provider, &offer, &blocked_binding, &blocked_input);
-        assert_eq!(blocked["data"]["terminal"]["error"]["code"], "model_busy");
+        let blocked_run_id = blocked["data"]["run_id"].as_str().unwrap();
+        let blocked_kinds = || {
+            events_page(
+                &provider,
+                blocked_run_id,
+                &access_binding(&blocked_binding),
+                0,
+            )["data"]["events"]
+                .to_string()
+        };
+        let guard = Instant::now() + FIXTURE_HANG_GUARD;
+        while !blocked_kinds().contains("waiting") {
+            assert!(Instant::now() < guard, "{}", blocked_kinds());
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!blocked_kinds().contains("started"), "{}", blocked_kinds());
 
         // The worker stops only once the engine that ignored termination exits.
         std::fs::write(events.with_extension("release"), b"release").unwrap();
@@ -4549,11 +4603,87 @@ mod tests {
                 ["terminal"]["error"]["code"],
             "backend_timeout"
         );
-        let next_input = text_input("next");
-        let next_binding = create_binding("request:local-timeout-next", &offer, &next_input);
-        let next = create_run(&provider, &offer, &next_binding, &next_input);
-        assert_eq!(next["data"]["status"], "running");
+        let guard = Instant::now() + FIXTURE_HANG_GUARD;
+        while !blocked_kinds().contains("started") {
+            assert!(Instant::now() < guard, "{}", blocked_kinds());
+            thread::sleep(Duration::from_millis(10));
+        }
 
+        provider.shutdown_on_eof();
+    }
+
+    /// One model gives one answer at a time. The questions to it wait in the
+    /// order in which they came, each knows how many are before it, and nobody
+    /// fills the line alone.
+    #[cfg(unix)]
+    #[test]
+    fn questions_to_one_local_model_are_answered_in_their_order() {
+        let root = temp_root("local-llama-line");
+        let (mut offer, events, root) = local_llama_offer(&root, "active_after_disconnect");
+        offer.policy.concurrency_limit = 1;
+        let mut provider = ProviderCoordinatorHandle::start();
+        init_provider(&provider, &root, vec![offer.clone()]);
+        let ask = |who: &str, words: &str| {
+            let input = text_input(words);
+            let mut binding = create_binding(&format!("request:line-{words}"), &offer, &input);
+            binding.principal_id = who.into();
+            let run = create_run(&provider, &offer, &binding, &input);
+            let id = run["data"]["run_id"].as_str().unwrap().to_string();
+            let refused = run["data"]["terminal"]["error"]["code"] == "model_busy";
+            (id, access_binding(&binding), refused)
+        };
+        let ahead = |run: &(String, RuntimeAccessBinding, bool)| {
+            events_page(&provider, &run.0, &run.1, 0)["data"]["ahead"].clone()
+        };
+        let person = "person:local:one";
+        let first = ask(person, "stall");
+        wait_for_fake_llama_event(&events, "request:stall");
+        let second = ask(person, "second");
+        let agent = ask("agent:one", "agent");
+        let third = ask(person, "third");
+        let fourth = ask(person, "fourth");
+        assert!(ask(person, "fifth").2, "one person's app fills the line");
+        assert!(![&first, &second, &agent, &third, &fourth]
+            .iter()
+            .any(|run| run.2));
+        assert_eq!(ahead(&first), Value::Null);
+        assert_eq!([ahead(&second), ahead(&agent), ahead(&third)], [1, 2, 3]);
+        assert_eq!(ahead(&fourth), 4);
+        // Who goes away leaves the place to those behind.
+        cancel_run(&provider, &third.0, &third.1);
+        wait_for_terminal(&provider, &third.0, &third.1);
+        let guard = Instant::now() + FIXTURE_HANG_GUARD;
+        while ahead(&fourth) != 3 {
+            assert!(Instant::now() < guard, "{}", ahead(&fourth));
+            thread::sleep(Duration::from_millis(10));
+        }
+        for number in 0..5 {
+            let other = ask(&format!("agent:more-{number}"), &format!("more{number}"));
+            assert!(!other.2, "{number}");
+        }
+        assert!(ask("agent:last", "last").2, "more than eight wait");
+
+        cancel_run(&provider, &first.0, &first.1);
+        for (run, words) in [(&second, "second"), (&agent, "agent"), (&fourth, "fourth")] {
+            let done = wait_for_terminal(&provider, &run.0, &run.1);
+            let text = &done["data"]["terminal"]["output"]["text"];
+            assert_eq!(*text, format!("reply:{words}"), "{done}");
+        }
+        let asked = fake_llama_events(&events);
+        let place = |words: &str| {
+            asked
+                .iter()
+                .position(|row| *row == format!("request:{words}"))
+        };
+        assert!(
+            place("second").unwrap() < place("agent").unwrap(),
+            "{asked:?}"
+        );
+        assert!(
+            place("agent").unwrap() < place("fourth").unwrap(),
+            "{asked:?}"
+        );
+        assert_eq!(place("third"), None, "{asked:?}");
         provider.shutdown_on_eof();
     }
 
@@ -4614,6 +4744,52 @@ mod tests {
         let place = |kind: &str| kinds.iter().position(|row| row == kind);
         assert!(place("waiting") < place("started"), "{kinds:?}");
         assert!(place("started") < place("text_delta"), "{kinds:?}");
+        provider.shutdown_on_eof();
+    }
+
+    /// Whoever is being answered, eight questions wait for a model and three of
+    /// one app. The one that is being answered is none of them.
+    #[cfg(unix)]
+    #[test]
+    fn the_line_is_as_long_whoever_is_answered_before_it() {
+        let root = temp_root("local-llama-line-length");
+        let (mut first, events, root) = local_llama_offer(&root, "active_after_disconnect");
+        first.policy.concurrency_limit = 1;
+        let mut second = first.clone();
+        second.id = "other-local-text".into();
+        let mut provider = ProviderCoordinatorHandle::start();
+        init_provider(&provider, &root, vec![first.clone(), second.clone()]);
+        let ask = |offer: &ConfiguredOffer, who: &str, words: &str| {
+            let input = text_input(words);
+            let mut binding = create_binding(&format!("request:length-{words}"), offer, &input);
+            binding.principal_id = who.into();
+            let run = create_run(&provider, offer, &binding, &input);
+            let id = run["data"]["run_id"].as_str().unwrap().to_string();
+            let waits = run["data"]["terminal"]["error"]["code"] != "model_busy";
+            (id, access_binding(&binding), waits)
+        };
+        let answered = ask(&first, "person:local:one", "stall");
+        wait_for_fake_llama_event(&events, "request:stall");
+        // Another person has the engine: three of this one wait, for either model.
+        let another = "person:local:two";
+        for offer in [&first, &second] {
+            let waits = |number| ask(offer, another, &format!("{}-{number}", offer.id)).2;
+            assert_eq!([0, 1, 2, 3].map(waits), [true, true, true, false]);
+        }
+        // Another model has the engine: eight wait for this one.
+        let waits = |number| {
+            ask(
+                &second,
+                &format!("agent:{number}"),
+                &format!("more-{number}"),
+            )
+            .2
+        };
+        assert_eq!(
+            [0, 1, 2, 3, 4, 5].map(waits),
+            [true, true, true, true, true, false]
+        );
+        cancel_run(&provider, &answered.0, &answered.1);
         provider.shutdown_on_eof();
     }
 
@@ -4881,6 +5057,134 @@ mod tests {
         );
         assert_eq!(events.last().unwrap()["backend_report"], unknown_report);
 
+        provider.shutdown_on_eof();
+    }
+
+    #[test]
+    fn interrupted_reply_records_its_last_words_once() {
+        for stop in [false, true] {
+            let text = "nearly there…";
+            let event = json!({"choices":[{"delta":{"content":text}}]}).to_string();
+            let mut response = sse_action(&[event], false);
+            if stop {
+                let (mut stalled, _, _) = stalled_sse_action();
+                let chunk = String::from_utf8(response.body).unwrap();
+                stalled.stalled_prefix =
+                    Some(format!("{:x}\r\n{chunk}\r\n", chunk.len()).into_bytes());
+                response = stalled;
+            }
+            let server = start_server(vec![response]);
+            let offer = local_text_offer(&server.base_url);
+            let root = temp_root("interrupted-words");
+            let mut provider = ProviderCoordinatorHandle::start();
+            init_provider(&provider, &root, vec![offer.clone()]);
+            let input = text_input("reply");
+            let binding = create_binding("request:interrupted-words", &offer, &input);
+            let created = create_run(&provider, &offer, &binding, &input);
+            let id = created["data"]["run_id"].as_str().unwrap();
+            let access = access_binding(&binding);
+            if stop {
+                let deadline = Instant::now() + FIXTURE_HANG_GUARD;
+                let mut cursor = 0;
+                loop {
+                    let page = events_page(&provider, id, &access, cursor);
+                    if page["data"]["live_text"] == text
+                        || page["data"]["events"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|e| e["data"]["text"] == text)
+                    {
+                        break;
+                    }
+                    cursor = page["data"]["next_cursor"].as_u64().unwrap();
+                    assert!(Instant::now() < deadline);
+                    thread::yield_now();
+                }
+                cancel_run(&provider, id, &access);
+            }
+            let terminal = wait_for_terminal(&provider, id, &access);
+            assert_eq!(
+                terminal["data"]["status"],
+                if stop { "settlement_unknown" } else { "failed" }
+            );
+            let run = load_run(&provider, id);
+            let words: Vec<_> = run
+                .events
+                .iter()
+                .filter(|e| e.kind == "text_delta")
+                .collect();
+            assert_eq!(words.len(), 1);
+            assert_eq!(words[0].data, json!({"text":text}));
+            assert!(run.events.last().unwrap().terminal);
+            assert!(run.output.is_none());
+            provider.shutdown_on_eof();
+        }
+    }
+
+    /// Between two records the words of an answer are there to be shown. They go
+    /// on exactly where the record ends, and the record repeats them in full.
+    #[test]
+    fn words_are_shown_before_they_are_on_record_and_none_twice() {
+        let words: Vec<String> = (0..60).map(|at| format!("wörd {at} ")).collect();
+        let whole = words.concat();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_request(&mut stream);
+            let head =
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+            stream.write_all(head.as_bytes()).unwrap();
+            for word in words {
+                let event = json!({"choices": [{"delta": {"content": word}}]});
+                stream
+                    .write_all(format!("data: {event}\n\n").as_bytes())
+                    .unwrap();
+                thread::sleep(Duration::from_millis(50));
+            }
+            stream.write_all(b"data: [DONE]\n\n").unwrap();
+        });
+        let offer = local_text_offer(&base_url);
+        let root = temp_root("live-words");
+        let mut provider = ProviderCoordinatorHandle::start();
+        init_provider(&provider, &root, vec![offer.clone()]);
+        let input = text_input("live words");
+        let binding = create_binding("request:live-words", &offer, &input);
+        let created = create_run(&provider, &offer, &binding, &input);
+        let run_id = created["data"]["run_id"].as_str().unwrap().to_string();
+
+        let deadline = Instant::now() + FIXTURE_HANG_GUARD;
+        let (mut cursor, mut recorded, mut shown) = (0, String::new(), String::new());
+        let mut shown_live = 0;
+        loop {
+            assert!(Instant::now() < deadline, "the answer did not end");
+            let page = events_page(&provider, &run_id, &access_binding(&binding), cursor);
+            cursor = page["data"]["next_cursor"].as_u64().unwrap();
+            let events = page["data"]["events"].as_array().unwrap();
+            for event in events.iter().filter(|event| event["kind"] == "text_delta") {
+                recorded.push_str(event["data"]["text"].as_str().unwrap());
+            }
+            let live = page["data"]["live_text"].as_str().unwrap_or_default();
+            assert!(live.is_empty() || events.is_empty());
+            let text = format!("{recorded}{live}");
+            assert!(
+                whole.starts_with(&text),
+                "{text:?} is not what the model wrote"
+            );
+            if text.len() > shown.len() {
+                shown_live += usize::from(!live.is_empty());
+                shown = text;
+            }
+            if events.iter().any(|event| event["terminal"] == true) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(recorded, whole);
+        // A second holds twenty words, and the record is written once a second.
+        assert!(shown_live >= 10, "live words were seen {shown_live} times");
+        server.join().unwrap();
         provider.shutdown_on_eof();
     }
 
@@ -6141,8 +6445,11 @@ mod tests {
             .iter()
             .map(|event| event.kind.as_str())
             .collect::<Vec<_>>();
-        assert_eq!(kinds, vec!["prepared", "dispatched", "failed"]);
-        assert!(!kinds.contains(&"text_delta"));
+        assert_eq!(
+            kinds,
+            vec!["prepared", "dispatched", "text_delta", "failed"]
+        );
+        assert_eq!(run.events[2].data, json!({"text":"ok"}));
         assert!(run.output.is_none());
 
         provider.shutdown_on_eof();

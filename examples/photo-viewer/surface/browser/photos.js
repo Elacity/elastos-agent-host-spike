@@ -5,7 +5,7 @@
 // for (viewer_gateway.rs, `viewer_launch_output` and `viewer_launch_content`):
 // the playlist the photo core wrote to the launch's output, and each picture
 // of the launched set by its path. A picture's path comes from its `uri`, and
-// only a plain path under `elastos://launch/content/` is ever asked for: any
+// only a plain path under `localhost://launch/content/` is ever asked for: any
 // other `uri` is listed as not in the set. The token reaches only that one
 // launch, so no path the page builds can name anything outside the set it was
 // opened with. Text from the playlist is shown with textContent only. No
@@ -26,7 +26,7 @@ export { TOKEN_HEADER, launchToken };
 
 export const PLAYLIST_ROUTE = "/api/viewers/image-viewer/launch/output/playlist.json";
 export const CONTENT_ROUTE = "/api/viewers/image-viewer/launch/content/";
-export const LAUNCH_CONTENT = "elastos://launch/content/";
+export const LAUNCH_CONTENT = "localhost://launch/content/";
 export const PLAYLIST_SCHEMA = "elastos.photo-viewer.playlist/v1";
 
 // The same bounds the photo-viewer core applies (examples/photo-viewer/src/lib.rs).
@@ -39,7 +39,7 @@ const MAX_MESSAGE_CHARS = 200;
 
 /**
  * The path of a picture in the launched set, from its `uri`: the plain path
- * after `elastos://launch/content/` (one or more parts, none empty, `.` or
+ * after `localhost://launch/content/` (one or more parts, none empty, `.` or
  * `..`, no backslash), or null for any other `uri`.
  */
 export function launchPath(uri) {

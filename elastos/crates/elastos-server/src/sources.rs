@@ -113,7 +113,10 @@ impl TrustedSource {
             return None;
         }
         let command = crate::update::install_command(self)?;
-        Some(format!("Home cannot look for a new version by itself. To get one, run this in a terminal on the computer that runs Home: {command}{}", self.install_place()))
+        Some(format!(
+            say!("cli.home_cannot_look_for_a_new_version_by_itself"),
+            command = format!("{command}{}", self.install_place())
+        ))
     }
 }
 
@@ -179,6 +182,24 @@ pub fn save_trusted_sources(
     write_trusted_sources(data_dir, config)
 }
 
+/// After a ticket lookup: reload under the writer, keep every other field, and
+/// write only the ticket when the named source still matches.
+pub fn save_source_ticket_if(
+    data_dir: &Path,
+    name: &str,
+    keep: impl Fn(&TrustedSource) -> bool,
+    ticket: &str,
+) -> anyhow::Result<()> {
+    let _writer = crate::install_transaction::acquire_installed_writer(data_dir)?;
+    let mut config = load_trusted_sources(data_dir)?;
+    let source = config
+        .source_named_mut(Some(name))
+        .ok_or_else(|| anyhow::anyhow!(say!("cli.trusted_source_not_found")))?;
+    anyhow::ensure!(keep(source), say!("cli.trusted_source_not_found"));
+    source.connect_ticket = ticket.to_string();
+    write_trusted_sources(data_dir, &config)
+}
+
 // Callers hold the installed writer for the complete read/change/save operation.
 fn write_trusted_sources(data_dir: &Path, config: &TrustedSourcesConfig) -> anyhow::Result<()> {
     std::fs::create_dir_all(data_dir)?;
@@ -211,8 +232,8 @@ fn explain_cut_sources(path: &Path, error: anyhow::Error) -> anyhow::Error {
         return error;
     }
     error.context(format!(
-        "The file {} was not saved completely, so Home cannot tell which version is installed. Your own files are not affected. Move the elastos program to another place, then run install.sh again.",
-        path.display()
+        say!("cli.the_file_path_was_not_saved_completely_so"),
+        path = path.display()
     ))
 }
 
@@ -297,9 +318,9 @@ fn validate_release_channel(channel: &str) -> anyhow::Result<()> {
         Ok(())
     } else {
         anyhow::bail!(
-            "Unsupported release channel '{}'. Allowed channels: {}",
-            channel,
-            ALLOWED_RELEASE_CHANNELS.join(", ")
+            say!("cli.unsupported_release_channel_channel_allowed"),
+            channel = channel,
+            allowed_release_channels = ALLOWED_RELEASE_CHANNELS.join(", ")
         );
     }
 }
@@ -307,7 +328,7 @@ fn validate_release_channel(channel: &str) -> anyhow::Result<()> {
 pub fn validate_update_channel(channel: &str) -> anyhow::Result<()> {
     anyhow::ensure!(
         matches!(channel, "stable" | "canary"),
-        "Unsupported update channel. Choose stable or canary."
+        say!("cli.unsupported_update_channel_choose_stable_or")
     );
     Ok(())
 }
@@ -325,7 +346,7 @@ pub fn switch_source_channel(
     let mut config = load_trusted_sources(data_dir)?;
     let source = config
         .source_named_mut(name)
-        .ok_or_else(|| anyhow::anyhow!("Trusted source not found"))?;
+        .ok_or_else(|| anyhow::anyhow!(say!("cli.trusted_source_not_found")))?;
     source.channel = channel.to_string();
     if source.discovery_uri.is_empty() || source.discovery_uri.starts_with("elastos://source/") {
         if let Some(publisher) = source.publisher_dids.first() {
@@ -338,7 +359,7 @@ pub fn switch_source_channel(
 }
 
 pub fn local_session_owner(data_dir: &std::path::Path) -> anyhow::Result<String> {
-    let (_signing_key, did) = elastos_identity::load_or_create_did(data_dir)?;
+    let did = elastos_identity::runtime_did(data_dir)?;
     Ok(did)
 }
 
@@ -379,22 +400,23 @@ fn confirm_signer_change_with_io(
     let publisher = &replacement.publisher_dids[0];
     writeln!(
         output,
-        "Replace the release signer for source '{}'.",
-        previous.name
+        say!("cli.replace_the_release_signer_for_source_name"),
+        name = previous.name
     )?;
     writeln!(
         output,
-        "Current signer: {}",
-        previous.publisher_dids.join(", ")
+        say!("cli.current_signer_publisher_dids"),
+        publisher_dids = previous.publisher_dids.join(", ")
     )?;
-    writeln!(output, "New signer: {}", publisher)?;
     writeln!(
         output,
-        "Compare the new key with the one that the publisher made known."
+        say!("cli.new_signer_publisher"),
+        publisher = publisher
     )?;
+    writeln!(output, say!("cli.compare_the_new_did_with_the_publishers"))?;
     write!(
         output,
-        "Type the complete new key to confirm, or press Enter to cancel: "
+        say!("cli.type_the_complete_new_key_to_confirm_or_press")
     )?;
     output.flush()?;
     let mut response = String::new();
@@ -412,7 +434,7 @@ fn run_source_command_with_confirmation(
 
     match cmd {
         SourceCommand::FetchFile { .. } => {
-            anyhow::bail!("This file fetch requires the asynchronous source handler")
+            anyhow::bail!(say!("cli.this_file_fetch_requires_the_asynchronous"))
         }
         SourceCommand::Add {
             name,
@@ -493,24 +515,30 @@ fn run_source_command_with_confirmation(
             if let Some(previous) = previous {
                 if previous.publisher_dids != source.publisher_dids && !confirm(previous, &source)?
                 {
-                    anyhow::bail!(
-                        "Release signer change cancelled; trusted source settings are unchanged"
-                    );
+                    anyhow::bail!(say!("cli.release_signer_change_cancelled_trusted"));
                 }
             }
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            let has_gateways = !source.gateways.is_empty();
             config.upsert_source(source);
             if config.default_source.is_empty() {
                 config.default_source = name.clone();
             }
-            save_trusted_sources(data_dir, &config)?;
+            let _writer = crate::install_transaction::acquire_installed_writer(data_dir)?;
+            // A new port on an approved host needs its own entry before the next read.
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            let _policy = has_gateways
+                .then(|| crate::carrier_www::sign_gateways(data_dir, Some(&config)))
+                .transpose()?;
+            write_trusted_sources(data_dir, &config)?;
 
-            println!("Trusted source '{}' saved.", name);
+            tell!("cli.trusted_source_name_saved", name = name);
         }
         SourceCommand::List => {
             if config.sources.is_empty() {
-                println!("No trusted sources configured.");
+                tell!("cli.no_trusted_sources_configured");
             } else {
-                println!("Trusted sources:");
+                tell!("cli.trusted_sources");
                 for source in &config.sources {
                     let marker = if config.default_source == source.name {
                         " [default]"
@@ -518,18 +546,18 @@ fn run_source_command_with_confirmation(
                         ""
                     };
                     let publisher = source.publisher_dids.first().cloned().unwrap_or_default();
-                    println!(
-                        "  - {}{}  publisher={}  channel={}  version={}",
-                        source.name,
-                        marker,
-                        publisher,
-                        if source.channel.is_empty() {
-                            "stable"
+                    tell!(
+                        "cli.name_marker_publisher_publisher_channel",
+                        name = source.name,
+                        marker = marker,
+                        publisher = publisher,
+                        channel = if source.channel.is_empty() {
+                            told!("cli.stable")
                         } else {
                             &source.channel
                         },
-                        if source.installed_version.is_empty() {
-                            "unknown"
+                        installed_version = if source.installed_version.is_empty() {
+                            told!("cli.unknown")
                         } else {
                             &source.installed_version
                         }
@@ -540,80 +568,83 @@ fn run_source_command_with_confirmation(
         SourceCommand::Show { name } => {
             let source = config
                 .source_named(name.as_deref())
-                .ok_or_else(|| anyhow::anyhow!("Trusted source not found"))?;
-            println!("Source:    {}", source.name);
-            println!(
-                "Publisher: {}",
-                source.publisher_dids.first().cloned().unwrap_or_default()
+                .ok_or_else(|| anyhow::anyhow!(say!("cli.trusted_source_not_found")))?;
+            tell!("cli.source_name", name = source.name);
+            tell!(
+                "cli.publisher_publisher_dids",
+                publisher_dids = source.publisher_dids.first().cloned().unwrap_or_default()
             );
-            println!(
-                "Channel:   {}",
-                if source.channel.is_empty() {
-                    "stable"
+            tell!(
+                "cli.channel_channel_7",
+                channel = if source.channel.is_empty() {
+                    told!("cli.stable")
                 } else {
                     &source.channel
                 }
             );
-            println!(
-                "Version:   {}",
-                if source.installed_version.is_empty() {
-                    "unknown"
+            tell!(
+                "cli.version_installed_version",
+                installed_version = if source.installed_version.is_empty() {
+                    told!("cli.unknown")
                 } else {
                     &source.installed_version
                 }
             );
-            println!(
-                "Discovery: {}",
-                if source.discovery_uri.is_empty() {
-                    "unknown"
+            tell!(
+                "cli.discovery_discovery_uri",
+                discovery_uri = if source.discovery_uri.is_empty() {
+                    told!("cli.unknown")
                 } else {
                     &source.discovery_uri
                 }
             );
-            println!(
-                "Bootstrap: {}",
-                if source.connect_ticket.is_empty() {
-                    "none"
+            tell!(
+                "cli.bootstrap_connect_ticket",
+                connect_ticket = if source.connect_ticket.is_empty() {
+                    told!("cli.none")
                 } else {
-                    "peer ticket configured"
+                    told!("cli.peer_ticket_configured")
                 }
             );
-            println!(
-                "Head CID:  {}",
-                if source.head_cid.is_empty() {
-                    "unknown"
+            tell!(
+                "cli.head_cid_head_cid",
+                head_cid = if source.head_cid.is_empty() {
+                    told!("cli.unknown")
                 } else {
                     &source.head_cid
                 }
             );
-            println!(
-                "Install:   {}",
-                if source.install_path.is_empty() {
-                    "unknown"
+            tell!(
+                "cli.install_install_path",
+                install_path = if source.install_path.is_empty() {
+                    told!("cli.unknown")
                 } else {
                     &source.install_path
                 }
             );
-            println!(
-                "Node ID:   {}",
-                if source.publisher_node_id.is_empty() {
-                    "none"
+            tell!(
+                "cli.node_id_publisher_node_id",
+                publisher_node_id = if source.publisher_node_id.is_empty() {
+                    told!("cli.none")
                 } else {
                     &source.publisher_node_id
                 }
             );
-            println!(
-                "IPNS:      {}",
-                if source.ipns_name.is_empty() {
-                    "none"
+            tell!(
+                "cli.ipns_ipns_name",
+                ipns_name = if source.ipns_name.is_empty() {
+                    told!("cli.none")
                 } else {
                     &source.ipns_name
                 }
             );
             if source.gateways.is_empty() {
-                println!("Gateways:  none");
+                tell!("cli.gateways_none");
             } else {
-                println!("Gateways:  {}", source.gateways.join(", "));
+                tell!(
+                    "cli.gateways_gateways",
+                    gateways = source.gateways.join(", ")
+                );
             }
         }
         SourceCommand::SwitchChannel { name, channel } => {
@@ -623,32 +654,32 @@ fn run_source_command_with_confirmation(
                 &channel,
                 source_discovery_uri_fn,
             )?;
-            println!(
-                "Trusted source '{}' now tracks channel '{}'.",
-                source.name, source.channel
+            tell!(
+                "cli.trusted_source_name_now_tracks_channel",
+                name = source.name,
+                channel = source.channel
             );
         }
         SourceCommand::Verify { name } => {
             let source = config
                 .source_named(name.as_deref())
-                .ok_or_else(|| anyhow::anyhow!("Trusted source not found"))?;
+                .ok_or_else(|| anyhow::anyhow!(say!("cli.trusted_source_not_found")))?;
             let binary = Path::new(&source.install_path);
-            let parent = std::fs::canonicalize(
-                binary
-                    .parent()
-                    .ok_or_else(|| anyhow::anyhow!("Installed binary parent is unavailable"))?,
-            )?;
-            let binary = parent.join(
-                binary
-                    .file_name()
-                    .ok_or_else(|| anyhow::anyhow!("Installed binary basename is unavailable"))?,
-            );
+            let parent = std::fs::canonicalize(binary.parent().ok_or_else(|| {
+                anyhow::anyhow!(say!("cli.installed_binary_parent_is_unavailable"))
+            })?)?;
+            let binary = parent.join(binary.file_name().ok_or_else(|| {
+                anyhow::anyhow!(say!("cli.installed_binary_basename_is_unavailable"))
+            })?);
             let guard = crate::install_transaction::InstallationGuard::acquire(&parent)?;
             let installed =
                 crate::installed_release::load_or_migrate(data_dir, &binary, source, &guard)?;
             let head_path = installation_release_head_path(data_dir);
             if !head_path.exists() {
-                anyhow::bail!("No local release head found at {}", head_path.display());
+                anyhow::bail!(
+                    say!("cli.no_local_release_head_found_at_head_path"),
+                    head_path = head_path.display()
+                );
             }
             let head_bytes = installed.head;
             let (head, signer) = crate::crypto::verify_release_envelope_against_dids(
@@ -657,19 +688,21 @@ fn run_source_command_with_confirmation(
                 &source.publisher_dids,
             )?;
             let payload = &head["payload"];
-            println!("Trusted source '{}' verified.", source.name);
-            println!("  Signer:   {}", signer);
-            println!(
-                "  Channel:  {}",
-                payload["channel"].as_str().unwrap_or("unknown")
+            tell!("cli.trusted_source_name_verified", name = source.name);
+            tell!("cli.signer_signer", signer = signer);
+            tell!(
+                "cli.channel_channel_8",
+                channel = payload["channel"].as_str().unwrap_or(told!("cli.unknown"))
             );
-            println!(
-                "  Version:  {}",
-                payload["version"].as_str().unwrap_or("unknown")
+            tell!(
+                "cli.version_version_4",
+                version = payload["version"].as_str().unwrap_or(told!("cli.unknown"))
             );
-            println!(
-                "  Release:  {}",
-                payload["latest_release_cid"].as_str().unwrap_or("unknown")
+            tell!(
+                "cli.release_latest_release_cid",
+                latest_release_cid = payload["latest_release_cid"]
+                    .as_str()
+                    .unwrap_or(told!("cli.unknown"))
             );
         }
     }
@@ -681,18 +714,18 @@ fn validate_file_pins(cid: &str, sha256: &str, size: u64) -> anyhow::Result<()> 
     let parsed: cid::Cid = cid.parse()?;
     anyhow::ensure!(
         parsed.to_string() == cid,
-        "Artifact CID must use its canonical spelling"
+        say!("cli.artifact_cid_must_use_its_canonical_spelling")
     );
     anyhow::ensure!(
         sha256.len() == 64
             && sha256
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
-        "Artifact SHA-256 must be lowercase hexadecimal"
+        say!("cli.artifact_sha_256_must_be_lowercase")
     );
     anyhow::ensure!(
         size > 0 && size <= 16 * 1024 * 1024 * 1024,
-        "Artifact size must be 1..16 GiB"
+        say!("cli.artifact_size_must_be_1_16_gib")
     );
     Ok(())
 }
@@ -706,7 +739,7 @@ async fn admit_file_download(
     use tokio::io::{AsyncReadExt, AsyncSeekExt};
     anyhow::ensure!(
         file.metadata().await?.len() == size,
-        "Artifact length differs from its pin"
+        say!("cli.artifact_length_differs_from_its_pin")
     );
     file.rewind().await?;
     let mut digest = Sha256::new();
@@ -720,7 +753,7 @@ async fn admit_file_download(
     }
     anyhow::ensure!(
         hex::encode(digest.finalize()) == sha256,
-        "Artifact checksum differs from its pin"
+        say!("cli.artifact_checksum_differs_from_its_pin")
     );
     file.sync_all().await?;
     Ok(())
@@ -742,15 +775,15 @@ pub async fn fetch_source_file(
         .sources
         .iter()
         .find(|source| source.name == name)
-        .ok_or_else(|| anyhow::anyhow!("Named artifact source is absent"))?;
+        .ok_or_else(|| anyhow::anyhow!(say!("cli.named_artifact_source_is_absent")))?;
     let peer: iroh::PublicKey = source.publisher_node_id.parse()?;
     anyhow::ensure!(
         peer.to_string() == source.publisher_node_id,
-        "Artifact source requires one canonical node ID of the publisher"
+        say!("cli.artifact_source_requires_one_canonical_node")
     );
     anyhow::ensure!(
         !output.exists() && output.symlink_metadata().is_err(),
-        "Artifact output already exists"
+        say!("cli.artifact_output_already_exists")
     );
     let parent = output
         .parent()
@@ -776,7 +809,11 @@ pub async fn fetch_source_file(
             || received == total
             || displayed.elapsed() >= std::time::Duration::from_secs(1)
         {
-            eprintln!("Artifact download: {received}/{total} bytes");
+            tell_error!(
+                "cli.artifact_download_received_total_bytes",
+                received = received,
+                total = total
+            );
             displayed = std::time::Instant::now();
         }
         Ok(())
@@ -801,11 +838,11 @@ pub async fn fetch_source_file(
 /// Kept here so that the handler can reference it directly.
 #[derive(clap::Subcommand)]
 pub enum SourceCommand {
-    /// Stream a pinned immutable artifact from an explicitly trusted Carrier source
+    #[command(about = say!("cli.stream_a_pinned_immutable_artifact_from_an"))]
     FetchFile {
         #[arg(long)]
         source: String,
-        /// Canonical CID, served as the publisher's immutable artifact filename
+        #[arg(help = say!("cli.canonical_cid_served_as_the_publishers"))]
         #[arg(long)]
         cid: String,
         #[arg(long)]
@@ -815,57 +852,57 @@ pub enum SourceCommand {
         #[arg(long)]
         output: PathBuf,
     },
-    /// Add or update a trusted release source
+    #[command(about = say!("cli.add_or_update_a_trusted_release_source"))]
     Add {
-        /// Source name (unique identifier)
+        #[arg(help = say!("cli.source_name_unique_identifier"))]
         #[arg(long, default_value = "default")]
         name: String,
-        /// Trusted publisher DID
+        #[arg(help = say!("cli.trusted_publisher_did"))]
         #[arg(long)]
         publisher: String,
-        /// Release channel (keeps the existing channel, or defaults to stable for a new source)
+        #[arg(help = say!("cli.release_channel_keeps_the_existing_channel_or"))]
         #[arg(long)]
         channel: Option<String>,
-        /// Explicit ElastOS discovery URI for this source
+        #[arg(help = say!("cli.explicit_elastos_discovery_uri_for_this"))]
         #[arg(long)]
         discovery_uri: Option<String>,
-        /// Peer ticket used to bootstrap directly to the publisher
+        #[arg(help = say!("cli.peer_ticket_used_to_bootstrap_directly_to_the"))]
         #[arg(long)]
         connect_ticket: Option<String>,
-        /// Preferred gateway URL (repeatable)
+        #[arg(help = say!("cli.preferred_gateway_url_repeatable"))]
         #[arg(long = "gateway")]
         gateways: Vec<String>,
-        /// Installed binary path for future updates
+        #[arg(help = say!("cli.installed_binary_path_for_future_updates"))]
         #[arg(long)]
         install_path: Option<PathBuf>,
-        /// Known HEAD CID for this source
+        #[arg(help = say!("cli.known_head_cid_for_this_source"))]
         #[arg(long)]
         head_cid: Option<String>,
-        /// Publisher's stable raw Iroh endpoint ID for durable P2P transport connections
+        #[arg(help = say!("cli.publishers_stable_raw_iroh_endpoint_id_for"))]
         #[arg(long)]
         publisher_node_id: Option<String>,
-        /// IPNS name for mutable release head pointer
+        #[arg(help = say!("cli.ipns_name_for_mutable_release_head_pointer"))]
         #[arg(long)]
         ipns_name: Option<String>,
     },
-    /// List trusted release sources
+    #[command(about = say!("cli.list_trusted_release_sources"))]
     List,
-    /// Show details for a trusted source
+    #[command(about = say!("cli.show_details_for_a_trusted_source"))]
     Show {
-        /// Source name (defaults to the current default source)
+        #[arg(help = say!("cli.source_name_defaults_to_the_current_default"))]
         name: Option<String>,
     },
-    /// Change the subscribed channel for a source
+    #[command(about = say!("cli.change_the_subscribed_channel_for_a_source"))]
     SwitchChannel {
-        /// Source name (defaults to the current default source)
+        #[arg(help = say!("cli.source_name_defaults_to_the_current_default"))]
         #[arg(long)]
         name: Option<String>,
-        /// New channel name
+        #[arg(help = say!("cli.new_channel_name"))]
         channel: String,
     },
-    /// Verify the locally saved release head against a trusted source
+    #[command(about = say!("cli.verify_the_locally_saved_release_head_against"))]
     Verify {
-        /// Source name (defaults to the current default source)
+        #[arg(help = say!("cli.source_name_defaults_to_the_current_default"))]
         name: Option<String>,
     },
 }
@@ -1038,6 +1075,108 @@ mod tests {
         config.upsert_source(other);
         config.default_source = "other".into();
         save_trusted_sources(data_dir, &config).unwrap();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn bus2_rejected_gateway_change_preserves_both_files() -> anyhow::Result<()> {
+        use crate::carrier::web_gateway_policy::{TooManyGateways, FILE};
+
+        let dir = tempfile::tempdir()?;
+        let home = dir.path();
+        elastos_identity::load_or_create_did(home)?;
+        let mut source = fixture_source();
+        source.publisher_node_id = crate::carrier::did_to_public_key(OLD_DID)
+            .unwrap()
+            .to_string();
+        source.gateways = (1..=16)
+            .map(|port| format!("https://fixture.invalid:{port}"))
+            .collect();
+        save_fixture(home, source.clone());
+        crate::carrier_www::set_policy(home, true, None)?;
+        let saved = || -> anyhow::Result<_> {
+            Ok((
+                std::fs::read(trusted_sources_path(home))?,
+                std::fs::read(home.join("carrier").join(FILE))?,
+            ))
+        };
+        let before = saved()?;
+        let change = |mut origins: Vec<String>| {
+            let mut add = source_add(NEW_DID);
+            let SourceCommand::Add { gateways, .. } = &mut add else {
+                unreachable!()
+            };
+            origins.push("https://fixture.invalid:8443".into());
+            *gateways = origins;
+            run_source_command_with_confirmation(add, discovery_uri, home, |_, _| Ok(true))
+        };
+        assert!(change(source.gateways).unwrap_err().is::<TooManyGateways>());
+        assert_eq!(saved()?, before);
+        crate::carrier_www::set_policy(home, true, None)?;
+        std::fs::write(home.join("carrier/www-policy.json"), "{")?;
+        assert!(change(Vec::new()).is_err());
+        assert_eq!(saved()?, before);
+        crate::carrier_www::set_policy(home, true, None)?;
+        std::fs::remove_file(home.join("identity/device.key"))?;
+        assert!(change(Vec::new()).is_err());
+        assert_eq!(saved()?, before);
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn bus2_web_access_holds_the_carrier_folder_during_approval() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path();
+        crate::carrier_www::set_policy(home, false, None)?;
+        let other = std::fs::File::open(home.join("carrier"))?;
+        crate::carrier_www::set_policy_if(home, true, None, || {
+            assert!(matches!(
+                other.try_lock(),
+                Err(std::fs::TryLockError::WouldBlock)
+            ));
+            Ok(true)
+        })?;
+        other.try_lock().unwrap();
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn bus2_gateway_port_changes_without_restarting_home() -> anyhow::Result<()> {
+        use crate::carrier::web_gateway_policy::{load_from_data_dir, with_trusted_gateways};
+
+        let dir = tempfile::tempdir()?;
+        let home = dir.path();
+        elastos_identity::load_or_create_did(home)?;
+        let mut source = fixture_source();
+        source.publisher_node_id = crate::carrier::did_to_public_key(OLD_DID)
+            .unwrap()
+            .to_string();
+        save_fixture(home, source);
+        let host = "fixture.invalid";
+        crate::carrier_www::set_policy(home, true, Some(vec![host.into()]))?;
+        let before = load_from_data_dir(home)?;
+        assert_eq!(before.len(), 1);
+        let pending =
+            || with_trusted_gateways(home, &load_trusted_sources(home)?, |name| name == host);
+        assert!(pending()?.is_none());
+
+        let mut add = source_add(OLD_DID);
+        let SourceCommand::Add { gateways, .. } = &mut add else {
+            unreachable!()
+        };
+        let new = "https://fixture.invalid:8443";
+        gateways.push(new.into());
+        run_source_command_with_confirmation(add, discovery_uri, home, |_, _| Ok(false))?;
+        let saved = load_trusted_sources(home)?;
+        assert_eq!(saved.source_named(Some("fixture")).unwrap().gateways, [new]);
+        assert_ne!(load_from_data_dir(home)?, before);
+        assert!(
+            pending()?.is_none(),
+            "the new port still needs to be signed"
+        );
+        Ok(())
     }
 
     #[test]

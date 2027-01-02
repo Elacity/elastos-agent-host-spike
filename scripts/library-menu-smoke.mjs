@@ -1,21 +1,17 @@
 #!/usr/bin/env node
+import { pageFolder } from "./lib/app-page-folder.mjs";
 import http from "node:http";
-import { createReadStream, existsSync, readFileSync } from "node:fs";
+import { createReadStream, readFileSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import path from "node:path";
 import { importProductSmokePlaywright, productSmokeLaunchOptions } from "./product-smoke-browser.mjs";
 import { afterBrowserSignal, closeSmokeServer } from "./lib/browser-smoke-ready.mjs";
+import { spoken } from "./words.mjs";
 
 const { chromium } = await importProductSmokePlaywright();
 const multiSelectModifier = process.platform === "darwin" ? "Meta" : "Control";
 
-function browserAssetRoot(capsuleName) {
-  const capsuleRoot = path.resolve("capsules", capsuleName);
-  const browserRoot = path.join(capsuleRoot, "browser");
-  return existsSync(browserRoot) ? browserRoot : capsuleRoot;
-}
-
-const capsuleRoot = browserAssetRoot("library");
+const capsuleRoot = path.resolve(pageFolder("library"));
 const homeNavigationClientPath = path.resolve("capsules/home/browser/home-navigation-client.js");
 const homeClipboardClientFixture = `
 export function createHomeClipboardClient({ targetId } = {}) {
@@ -61,7 +57,7 @@ export function createHomeClipboardClient({ targetId } = {}) {
 const token = "library-menu-smoke-token";
 const openerToken = `${token}-opener`;
 // Reuse Home's picker owner/delivery/ACK state machine, as in its Node smoke.
-const homeHostSource = readFileSync("capsules/home/browser/home-shell-host.js", "utf8");
+const homeHostSource = spoken(readFileSync("capsules/home/browser/home-shell-host.js", "utf8"));
 const homePickerFunctions = ["currentLibraryPicker", "settleLibraryPicker", "cancelLibraryPicker",
   "validPickerIdentity", "openLibraryPicker", "acceptLibraryPicker", "deliverMessageToHomeGuiTargetFrame"]
   .map(name => {
@@ -158,7 +154,7 @@ function objectVisibility(uri, kind, extra = {}) {
     share_policy: extra.shared ? "public_link" : "not_shared",
     public_folder_policy: "placement_only",
     publish_required_for_public_link: kind === "file" && !publishedCid,
-    note: "Public folder placement is a user-facing Library projection. Public network access requires an explicit content-provider publish receipt.",
+    note: "Public folder placement is a user-facing Library projection. Access from outside requires an explicit content-provider publish receipt.",
   };
 }
 
@@ -783,6 +779,11 @@ async function readRawBody(req) {
 
 async function serveStatic(req, res) {
   const url = new URL(req.url, "http://127.0.0.1");
+  if (url.pathname === "/apps/home/words-client.js") {
+    res.writeHead(200, { "content-type": "text/javascript; charset=utf-8" });
+    createReadStream("capsules/home/browser/words-client.js").pipe(res);
+    return;
+  }
   if (url.pathname === "/apps/home/home-navigation-client.js") {
     res.writeHead(200, { "content-type": "text/javascript; charset=utf-8" });
     createReadStream(homeNavigationClientPath).pipe(res);
@@ -1888,7 +1889,7 @@ async function run() {
     await assertSearchKeepsDeleteTargetsVisible(page);
     await reorderSidebarPlace(page, "Public", "Desktop", "before");
     assert(
-      (await sidebarLabels(page)).slice(0, 3).join("|") === "Home|Public|Desktop",
+      (await sidebarLabels(page)).slice(0, 4).join("|") === "Home|Photos|Public|Desktop",
       "Sidebar place drag must reorder roots visually",
     );
     assert((await page.locator("#status-text").textContent()).trim() === "Sidebar order changed in this window.",
@@ -1904,7 +1905,7 @@ async function run() {
     await page.reload();
     await page.locator(".item").filter({ hasText: "Readme.md" }).first().waitFor();
     assert(
-      (await sidebarLabels(page)).slice(0, 3).join("|") === "Home|Desktop|Documents",
+      (await sidebarLabels(page)).slice(0, 4).join("|") === "Home|Photos|Desktop|Documents",
       "Sidebar root order must return to the Runtime projection after reload",
     );
     await page.locator(".place").filter({ hasText: "Desktop" }).first().click();

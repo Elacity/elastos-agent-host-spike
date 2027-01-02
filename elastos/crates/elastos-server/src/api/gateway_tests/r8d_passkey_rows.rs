@@ -12,16 +12,16 @@
 //! - The parent's auth directory. A real child gets it from the process
 //!   environment variable `ELASTOS_HOME_LAUNCH_TRUSTED_AUTH_DATA_DIR`, which
 //!   the parent sets when it starts the child (runtime_control.rs:1336-1339)
-//!   and `home_launch_auth_data_dir` reads (gateway_home_token.rs:1253).
+//!   and `home_launch_auth_data_dir` reads (gateway_home_token.rs:2555).
 //!   Every thread of the child sees it. These rows set no process environment
 //!   variable. They use the test-only thread-local the same function checks
-//!   first (gateway_home_token.rs:1249-1252, set at 1288-1293), which only
+//!   first (gateway_home_token.rs:2551-2554, set at 2593-2594), which only
 //!   the thread that set it sees. Every call a row makes therefore stays on
 //!   the test thread: the async rows run on a current-thread runtime, and the
 //!   closing check asserts the function still answers the parent's directory.
 //! - The signer. A real child's routes verify a launch token against the
 //!   parent's DID, read from the process environment variable
-//!   `ELASTOS_HOME_LAUNCH_TRUSTED_SIGNER_DID` (gateway.rs:1363-1369, set at
+//!   `ELASTOS_HOME_LAUNCH_TRUSTED_SIGNER_DID` (gateway.rs:2684-2689, set at
 //!   runtime_control.rs:1332-1335). The fixture hands the parent's DID to the
 //!   same verifier through its test entry. The two rows that call a real
 //!   route handler cannot do that; see `route_headers`.
@@ -238,17 +238,6 @@ fn tree(dir: &std::path::Path) -> Vec<String> {
     out
 }
 
-/// What a child holds before any row touches it, each with its reason.
-const CHILD_OWN: &[&str] = &[
-    // The lock file a read of the child's auth state leaves. It holds no
-    // state: there is no `auth-state.json` beside it.
-    "ElastOS/System/Auth/audit-chain-required.json.lock",
-    // The child's own device key, made by `load_or_create_did`.
-    "identity/device.key",
-    // The identity store's lock file, made with the key.
-    "identity/identity.lock",
-];
-
 /// What the stand-in signature in `route_headers` adds to the child, and
 /// only once a row has called it. Since 2.0.2 the launch-token issuer
 /// prepares the principal-root lifecycle fence in the signing Runtime's own
@@ -259,7 +248,7 @@ const CHILD_OWN: &[&str] = &[
 const CHILD_SIGNED: &str = "ElastOS/System/Auth/principal-root-lifecycle.lock";
 
 impl PasskeyPerson {
-    /// The whole child data directory holds exactly `CHILD_OWN` plus `also`
+    /// The whole child data directory holds exactly its own files plus `also`
     /// (plus `CHILD_SIGNED` once `route_headers` has signed on the child),
     /// the parent data directory holds the same files it held when the row
     /// started, and the child's auth state holds no record, no protection and
@@ -271,14 +260,8 @@ impl PasskeyPerson {
             .signed_on_child
             .load(std::sync::atomic::Ordering::Relaxed)
             .then_some(CHILD_SIGNED);
-        let mut expected: Vec<String> = CHILD_OWN
-            .iter()
-            .chain(also)
-            .copied()
-            .chain(signed)
-            .map(|s| s.to_string())
-            .collect();
-        expected.sort();
+        let also: Vec<_> = also.iter().copied().chain(signed).collect();
+        let expected = super::cs_child_saves::files_of_child(&also);
         let state = crate::auth::load_auth_state(child).unwrap();
         let found = tree(child);
         if found != expected {

@@ -10,7 +10,7 @@ m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
 with tempfile.TemporaryDirectory() as tmp:
     root = pathlib.Path(tmp)
     inputs = {}
-    for name in ('runtime', 'provider', 'did', 'shell', 'wasm', 'model_provider'):
+    for name in ('runtime', 'provider', 'did', 'worker', 'wasm', 'model_provider'):
         inputs[name] = root / name
         inputs[name].write_bytes(name.encode())
     manifest = root / 'capsule.json'; manifest.write_text('{"resources":{"model_tokens":100352}}')
@@ -104,8 +104,8 @@ test('installed shell stages Assistant only for the A4-R model journey', async (
   const path = await import('node:path');
   const source = fs.readFileSync('scripts/a15r-installed-journey.sh', 'utf8');
   // Execute the production page-copy block against an isolated committed tree.
-  const start = source.includes('PAGES=(home system inbox home-gui)')
-    ? source.indexOf('PAGES=(home system inbox home-gui)') : source.indexOf('for name in home system inbox home-gui; do');
+  const start = source.includes('PAGES=(home system inbox)')
+    ? source.indexOf('PAGES=(home system inbox)') : source.indexOf('for name in home system inbox; do');
   assert.ok(start >= 0);
   const block = source.slice(start, source.indexOf('# Free loopback port.', start));
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'a4r-pages-'));
@@ -115,7 +115,7 @@ test('installed shell stages Assistant only for the A4-R model journey', async (
     assert.equal(r.status, 0, r.stderr || r.stdout);
   };
   try {
-    for (const app of ['home', 'system', 'inbox', 'home-gui', 'assistant']) {
+    for (const app of ['home', 'system', 'inbox', 'assistant']) {
       fs.mkdirSync(path.join(tmp, 'capsules', app), { recursive: true });
       fs.writeFileSync(path.join(tmp, 'capsules', app, 'capsule.json'), JSON.stringify({ id: app }));
     }
@@ -127,7 +127,7 @@ test('installed shell stages Assistant only for the A4-R model journey', async (
       run('bash', ['-euo', 'pipefail', '-c', 'fail() { echo "$*" >&2; exit 1; };\n' + block], {
         ROOT: tmp, DATA: data, ELASTOS_A4R_MODEL_URL: model,
       });
-      for (const app of ['home', 'system', 'inbox', 'home-gui', ...(model ? ['assistant'] : [])]) {
+      for (const app of ['home', 'system', 'inbox', ...(model ? ['assistant'] : [])]) {
         assert.deepEqual(JSON.parse(fs.readFileSync(path.join(data, 'capsules', app, 'capsule.json'))), { id: app });
       }
       assert.equal(fs.existsSync(path.join(data, 'capsules/assistant/capsule.json')), Boolean(model));
@@ -180,12 +180,12 @@ test('default model args expand under /bin/bash when the model URL is unset', as
     const data = path.join(tmp, 'data');
     fs.mkdirSync(binDir);
     fs.mkdirSync(path.join(cargoTarget, 'release'), { recursive: true });
-    fs.mkdirSync(path.join(root, 'examples', 'agent-host'), { recursive: true });
+    fs.mkdirSync(path.join(root, 'capsules', 'agent-host'), { recursive: true });
     fs.mkdirSync(out);
-    for (const name of ['elastos', 'localhost-provider', 'did-provider', 'shell']) {
+    for (const name of ['elastos', 'localhost-provider', 'did-provider', 'elastos-component-worker']) {
       fs.writeFileSync(path.join(cargoTarget, 'release', name), name);
     }
-    fs.writeFileSync(path.join(root, 'examples', 'agent-host', 'agent-host.component.wasm'), 'wasm');
+    fs.writeFileSync(path.join(root, 'capsules', 'agent-host', 'agent-host.component.wasm'), 'wasm');
     fs.writeFileSync(path.join(binDir, 'python3'), `#!${python.stdout.trim()}
 import json, os, sys
 with open(os.environ["A4R_ARGV"], "w") as handle:
@@ -213,6 +213,8 @@ with open(os.environ["A4R_ARGV"], "w") as handle:
       assert.equal(result.status, 0, `${version}\n${result.stderr || result.stdout}`);
       assert.equal((result.stderr || '').includes('unbound variable'), false, result.stderr);
       const argv = JSON.parse(fs.readFileSync(argvFile, 'utf8'));
+      assert.equal(argv[argv.indexOf('--manifest') + 1], path.join(root, 'capsules', 'agent-host', 'capsule.json'));
+      assert.equal(argv[argv.indexOf('--wasm') + 1], path.join(root, 'capsules', 'agent-host', 'agent-host.component.wasm'));
       const providerAt = argv.indexOf('--provider');
       assert.ok(providerAt > 0, argv.join('\n'));
       assert.equal(argv[providerAt + 1], provider);
@@ -240,7 +242,7 @@ with open(os.environ["A4R_ARGV"], "w") as handle:
     }
     assert.equal(empty.has('MODEL_ARGS'), true);
     assert.deepEqual(bare, ['PAGES']);
-    const pagesAssign = source.indexOf('PAGES=(home system inbox home-gui)');
+    const pagesAssign = source.indexOf('PAGES=(home system inbox)');
     const pagesUse = source.indexOf('"${PAGES[@]}"');
     assert.ok(pagesAssign >= 0 && pagesAssign < pagesUse);
   } finally {

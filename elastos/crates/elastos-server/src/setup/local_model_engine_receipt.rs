@@ -281,6 +281,7 @@ pub(super) fn write(
     serde_json::to_writer(&mut output, &payload)?;
     output.write_all(b"\n")?;
     fs::set_permissions(&receipt, fs::Permissions::from_mode(0o400))?;
+    output.sync_all()?;
     for (path, executable) in &inventory.files {
         fs::set_permissions(
             path,

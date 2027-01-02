@@ -49,8 +49,8 @@ GUEST = [
     (
         "provider error on a header read skipped instead of stopping",
         "src/lib.rs",
-        "let header = read_at(bus, uri, &item_grant, 0, HEADER_BYTES)?;",
-        "let header = read_at(bus, uri, &item_grant, 0, HEADER_BYTES).unwrap_or_default();",
+        "header => header?,",
+        "header => header.unwrap_or_default(),",
         ["a_provider_error_stops_the_run_and_is_not_skipped"],
     ),
     (

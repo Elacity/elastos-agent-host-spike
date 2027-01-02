@@ -1,26 +1,189 @@
 // The owner's Home paints one stored document. Each block is an element.
 // Text is textContent. An image is its name, unless the caller supplies a
 // read of a grant the presenting app holds, and that read is a blob: URL.
-// Media uses a Home-owned sandbox with an allow-listed data image.
+// Media is a picture of one of three kinds, at an address that Home makes.
 
 // What each panel last painted, its press revision, and its picture URLs.
+import "./words.js";
 const painted = new WeakMap();
 const unavailableFrame = { nodes: [] };
+// No app hears of this press.
+const OPEN_AGAIN = "home.open-again";
+// What a person typed into an app that this panel no longer shows, for each
+// panel by app. It waits for that app and for the sign-in it was typed in.
+const left = new WeakMap();
 let nextWidgetId = 0;
+
+// A panel that is one of several windows in Home's page has layers of its own
+// (drawing-layers.js). There a dialog covers this window and not all of Home,
+// and nothing takes the keyboard from another one.
+const layersOf = new WeakMap();
+
+function openDialog(root, dialog, first) {
+  const own = layersOf.get(root);
+  if (!own) {
+    dialog.showModal();
+    first.focus();
+    return;
+  }
+  own.over.append(dialog);
+  own.layers.open(dialog, { first: () => first });
+}
+
+function closeDialog(root, dialog, home) {
+  const own = layersOf.get(root);
+  if (!own) return dialog.close();
+  own.layers.close(dialog);
+  return home.append(dialog);
+}
+
+function giveKeyboard(root, node, how = () => node.focus({ preventScroll: true })) {
+  const own = layersOf.get(root);
+  if (own) own.layers.give(node, how);
+  else how();
+}
+
+// A window with a tree of its own knows there what has the keyboard.
+function activeIn(root) {
+  const doc = root.ownerDocument;
+  const tree = typeof root.getRootNode === "function" ? root.getRootNode() : doc;
+  return (tree && tree !== doc && "activeElement" in tree ? tree.activeElement : doc?.activeElement) || null;
+}
+
+// Home's own apps speak English. Home says their sentences in the language of
+// the person. They mark each name and each text that a person typed: that stays
+// as it is. An app of somebody else is shown as it is.
+const OWN_APPS = new Set(["people", "services"]);
+// The names that the Dock says for them.
+const OWN_NAMES = { people: () => say("home.people"), services: () => say("home.sharing"), documents: () => say("home.documents") };
+const READ_BY_A_PERSON = new Set(["text", "title", "label", "prompt", "body", "alt", "state", "headers", "rows", "paragraphs"]);
+// A field is the same one in every language, by the words of its app.
+const asItsAppSaid = new WeakMap();
+function inLanguageOfThePerson(app, nodes) {
+  if (app === "documents") {
+    // All of it is the person's document, except a paragraph that ends with an
+    // empty piece: that is a sentence of the app.
+    return nodes.map((block) => (block?.spans?.length > 1 && block.spans.at(-1).text === ""
+      ? { ...block, spans: block.spans.map((piece) => ({ ...piece, text: say.again(piece.text, app) })) }
+      : block));
+  }
+  if (!OWN_APPS.has(app)) return nodes;
+  // Pieces that look the same are one sentence, and a language puts its names
+  // where it needs them. Each name stays a piece of its own.
+  const together = (list) => {
+    if (elastosWords.language() === "en" || list.length < 2) return null;
+    const style = list[0]?.style;
+    if (style === "code" || !list.every((piece) => typeof piece?.text === "string" && piece.style === style)) return null;
+    const names = [];
+    const held = list.map((piece) => piece.text.replace(/[\ue000\ue001]/g, "")).join("")
+      .replace(/\u2068([^\u2069]*)\u2069?/g, (_, name) => `\ue000${names.push(name) - 1}\ue001`);
+    const said = say.marked(held, app);
+    if (said === held) return null;
+    return said.split(/(\ue000\d+\ue001)/).filter(Boolean).map((text, at) => {
+      const name = /^\ue000(\d+)\ue001$/.exec(text)?.[1];
+      const piece = { ...list[Math.min(at, list.length - 1)], text: name === undefined ? text : names[name] };
+      asItsAppSaid.set(piece, list[Math.min(at, list.length - 1)]);
+      return piece;
+    });
+  };
+  const again = (value, name) => {
+    if (typeof value === "string") return READ_BY_A_PERSON.has(name) ? say.marked(value, app) : value;
+    if (!value || typeof value !== "object" || value.style === "code" || value.kind === "code") return value;
+    const told = Array.isArray(value) ? ((name === "spans" || name === "prompt") && together(value)) || value.map((entry) => again(entry, name))
+      : Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, again(entry, key)]));
+    asItsAppSaid.set(told, value);
+    return told;
+  };
+  return nodes.map((block) => again(block, ""));
+}
+
+// Copy the single ID on a profile or connected friend's page. Invitations
+// and requests for confirmation have their own controls.
+export function peopleProfileId(nodes) {
+  if (!Array.isArray(nodes) || !nodes.some(node => node?.action === "view.contacts")
+    || nodes.some(node => node?.action === "add.wanted")) return "";
+  const text = nodes.find(node => node?.kind === "code")?.text;
+  return typeof text === "string" && /^did:key:z[A-Za-z0-9]+$/.test(text) ? text : "";
+}
+
+// By the name of the app that was opened: the next run of it goes on with them.
+function leaveDrafts(root, { owner, drafts, authorized }) {
+  const written = [...drafts].filter(([, draft]) => draft.text !== "" || draft.pending);
+  if (owner === "" || written.length === 0) return;
+  for (const [, draft] of written) forgetEditor(draft);
+  if (!left.has(root)) left.set(root, new Map());
+  left.get(root).set(owner, { drafts: new Map(written), authorized });
+}
+
+function returnDrafts(root, owner) {
+  const apps = left.get(root) ?? new Map();
+  for (const [other, { authorized }] of apps) {
+    if (typeof authorized === "function" && !authorized()) apps.delete(other);
+  }
+  const drafts = apps.get(owner)?.drafts ?? new Map();
+  apps.delete(owner);
+  return drafts;
+}
+
+/** What a person wrote in the panel `from` and did not send goes on in the panel
+    `to`, which shows the next run of the same app. */
+export function handOn(from, to) {
+  const last = painted.get(from);
+  if (left.has(from)) left.set(to, left.get(from));
+  if (last) leaveDrafts(to, last);
+}
+
+// A page can reuse another page's actions, even in an identical list.
+// The Contacts count changes on the same page. Other numbers can be names.
+function pageOf(title) {
+  if (Array.isArray(title) && title.length === 1 && /^Contacts \(\d+\)$/.test(title[0]?.text)) {
+    return JSON.stringify([{ ...title[0], text: "" }]);
+  }
+  return JSON.stringify(title ?? null);
+}
+
+// The field is gone from the page, and the text is not.
+function forgetEditor(draft) {
+  draft.editor = null;
+  draft.refresh = () => {};
+}
+
+// Whoever chooses another language sees it at once, and not with the app's next page.
+const repaints = new WeakMap();
+function repaintInEveryLanguage(root, repaint) {
+  if (!repaints.has(root)) {
+    const panel = new WeakRef(root);
+    const told = () => {
+      const shown = panel.deref();
+      if (shown) repaints.get(shown)();
+      else globalThis.removeEventListener("elastos:language", told);
+    };
+    globalThis.addEventListener?.("elastos:language", told);
+  }
+  repaints.set(root, repaint);
+}
 
 export function paintFrame(root, frame, readImage, press, authorized, submit, change, picker, copy, draw) {
   const doc = root.ownerDocument;
   const app = root.dataset && root.dataset.app ? String(root.dataset.app) : "";
-  const nodes = frame && Array.isArray(frame.nodes) ? frame.nodes : [];
+  const language = elastosWords.language();
+  repaintInEveryLanguage(root, () => {
+    if ((root.dataset?.app || "") === app) paintFrame(root, frame, readImage, press, authorized, submit, change, picker, copy, draw);
+  });
+  const name = root.dataset?.target || app;
+  const owner = String(root.dataset?.openedAs || app);
+  const nodes = inLanguageOfThePerson(name, frame && Array.isArray(frame.nodes) ? frame.nodes : []);
+  const profileId = name === "people" ? peopleProfileId(nodes) : "";
   const revision =
     frame && Number.isSafeInteger(frame.revision) && frame.revision >= 0
       ? frame.revision
       : 0;
-  // The same document from the same app is not painted again, so focus and
-  // a screen reader's place stay where they were. All controls use the
-  // current revision. Only the same app and sign-in can reuse a draft.
+  // The same document from the same app is not painted again, so focus and a
+  // screen reader's place stay. All controls use the current revision. Only the
+  // same app and sign-in can reuse a draft.
   const unavailable = frame === unavailableFrame;
   const seen = JSON.stringify([
+    language,
     app,
     nodes,
     unavailable,
@@ -52,6 +215,7 @@ export function paintFrame(root, frame, readImage, press, authorized, submit, ch
     }
     if (revisionChanged || changeChanged) refreshChoices(last.items);
     if (revisionChanged || submitChanged) {
+      handBack(last);
       for (const draft of last.drafts.values()) draft.refresh();
     }
     if (nodes.length === 0) root.setAttribute("hidden", "");
@@ -62,8 +226,10 @@ export function paintFrame(root, frame, readImage, press, authorized, submit, ch
   // replaces it, after the old opener is gone.
   const dismissedAction = last ? dismissModals(last, false) : null;
   if ((last && last.app !== app) || app === "") clearStatus(root, doc);
-  const activeEl = doc && doc.activeElement ? doc.activeElement : null;
-  const drafts = sameSession ? last.drafts : new Map();
+  const activeEl = activeIn(root);
+  if (last && last.app !== app) leaveDrafts(root, last);
+  const drafts = sameSession ? last.drafts : returnDrafts(root, owner);
+  const went = sameSession ? last.went : new Map();
   const focusedDraft = activeEl && Array.from(drafts.values()).find(draft => draft.editor === activeEl);
   const selection = focusedDraft && [activeEl.selectionStart, activeEl.selectionEnd];
   const activeClose = Boolean(
@@ -83,10 +249,11 @@ export function paintFrame(root, frame, readImage, press, authorized, submit, ch
       ? activeEl.dataset.action
       : null;
   if (app === "") root.removeAttribute("aria-labelledby");
-  const target = app === "" ? root : openRegion(root, doc, app);
+  const target = app === "" ? root : openRegion(root, doc, name);
   const canReuse = Boolean(
     sameSession &&
       last.target === target &&
+      last.language === language &&
       last.readImage === readImage &&
       last.copy === copy &&
       last.draw === draw &&
@@ -101,6 +268,8 @@ export function paintFrame(root, frame, readImage, press, authorized, submit, ch
   const previousTabs = sameSession && Array.isArray(last.tabGroups) ? last.tabGroups : [];
   // Inside a named region the app's headings start below Home's own h2.
   const shift = app === "" ? 0 : 2;
+  // By the app's own words, whatever language the page speaks.
+  const page = pageOf((Array.isArray(frame?.nodes) ? frame.nodes : []).find((block) => block?.kind === "heading")?.spans);
   const read = {
     readImage,
     app,
@@ -108,6 +277,7 @@ export function paintFrame(root, frame, readImage, press, authorized, submit, ch
     shift,
     root,
     drafts,
+    page,
     press: typeof press === "function" ? press : null,
     copy: typeof copy === "function" ? copy : null,
     draw: typeof draw === "function" ? draw : null,
@@ -120,9 +290,11 @@ export function paintFrame(root, frame, readImage, press, authorized, submit, ch
   };
   for (let i = 0; i < nodes.length; i += 1) {
     const block = nodes[i];
-    const key = JSON.stringify(block);
+    const copyId = Boolean(profileId && block?.kind === "code" && block.text === profileId);
+    const key = JSON.stringify([block, copyId]);
     const oldItem = canReuse && i < last.items.length ? last.items[i] : null;
-    if (oldItem && oldItem.key === key && target.children[i] === oldItem.el) {
+    const samePage = oldItem?.composerPage === undefined || oldItem.composerPage === page;
+    if (oldItem && oldItem.key === key && target.children[i] === oldItem.el && samePage) {
       reused.add(oldItem);
       nextItems.push(oldItem);
       for (const url of oldItem.urls) urls.push(url);
@@ -139,11 +311,13 @@ export function paintFrame(root, frame, readImage, press, authorized, submit, ch
       const blockUrls = [];
       read.urls = blockUrls;
       read.choices = [];
+      read.composerPage = undefined;
       const groupsBefore = tabGroups.length;
       const modalsBefore = modals.length;
       const controlsBefore = controls.length;
-      const el = paintBlock(doc, block, read);
+      const el = copyId ? paintCopy(doc, null, profileId, read) : paintBlock(doc, block, read);
       const item = { key, el, urls: blockUrls, choices: read.choices };
+      if (read.composerPage !== undefined) item.composerPage = read.composerPage;
       if (tabGroups.length > groupsBefore) item.tabGroups = tabGroups.slice(groupsBefore);
       if (modals.length > modalsBefore) item.modals = modals.slice(modalsBefore);
       if (controls.length > controlsBefore) item.controls = controls.slice(controlsBefore);
@@ -164,13 +338,17 @@ export function paintFrame(root, frame, readImage, press, authorized, submit, ch
   }
   const paint = {
     seen,
+    language,
     app,
+    owner,
     revision,
     press,
     submit,
     change,
     picker,
+    nodes,
     drafts,
+    went,
     authorized,
     readImage,
     copy,
@@ -214,13 +392,28 @@ export function paintFrame(root, frame, readImage, press, authorized, submit, ch
   }
   restoreFrameClose(target, chrome);
   refreshChoices(nextItems);
-  for (const [action, draft] of drafts) {
-    if (unavailable) {
-      // A failed read hides the panel but does not replace the app's document.
-      draft.editor = null;
-      draft.refresh = () => {};
-    } else if (!containsNode(target, draft.editor)) {
-      drafts.delete(action);
+  handBack(paint);
+  // Whoever sent something from a field goes on writing in the same field of the
+  // page that answers. A page that somebody else turned takes no keys.
+  const answered = focusedDraft && !containsNode(target, focusedDraft.editor) &&
+    (focusedDraft.pending || focusedDraft.sent === last.revision) &&
+    [...drafts.values()].find((draft) => draft.asks === focusedDraft.asks && containsNode(target, draft.editor));
+  if (answered) {
+    if (!focusedDraft.pending && !answered.text) {
+      answered.text = focusedDraft.text;
+      focusedDraft.text = "";
+    }
+    answered.refresh();
+    if (!answered.editor.disabled) {
+      answered.editor.focus({ preventScroll: true });
+      answered.editor.setSelectionRange(answered.text.length, answered.text.length);
+    }
+  }
+  for (const [field, draft] of drafts) {
+    if (!containsNode(target, draft.editor)) {
+      // Keep the text and pending send, but release the old page's controls.
+      if (draft.editor) forgetEditor(draft);
+      if (!draft.text && !draft.pending) drafts.delete(field);
     } else {
       draft.refresh();
       if (draft === focusedDraft && draft.editor !== activeEl && !draft.editor.disabled) {
@@ -233,9 +426,13 @@ export function paintFrame(root, frame, readImage, press, authorized, submit, ch
   else root.removeAttribute("hidden");
   // A button that brought another beginning, such as the next page of a text,
   // was at the end of the old one. The new one is read from its beginning.
-  if (canReuse && last.turned && nextItems[0]?.key !== last.items[0]?.key) root.scrollTop = 0;
+  if (canReuse && last.turned) {
+    const paging = (name === "people" && (last.turned === "more.people" || last.turned === "more.public"))
+      || (name === "documents" && /^(document|outline)\.\d+$/.test(last.turned));
+    if (paging || nextItems[0]?.key !== last.items[0]?.key) root.scrollTop = 0;
+  }
   if (activeAction !== null) {
-    const nowActive = doc && doc.activeElement ? doc.activeElement : null;
+    const nowActive = activeIn(root);
     const stillFocused =
       nowActive &&
       containsNode(root, nowActive) &&
@@ -245,14 +442,14 @@ export function paintFrame(root, frame, readImage, press, authorized, submit, ch
     if (!stillFocused) {
       const match = findActionButton(target, activeAction);
       if (match && match.disabled !== true && typeof match.focus === "function") {
-        match.focus({ preventScroll: true });
+        giveKeyboard(root, match);
       }
     }
   } else if (nodes.length > 0) {
     // An empty poll hides the frame, and the first region detaches Close.
     // Either drop happens before this paint; put Close back when it had the
     // frame, or when this is the first document and focus is still in it.
-    const nowActive = doc && doc.activeElement ? doc.activeElement : null;
+    const nowActive = activeIn(root);
     const focusStillHere =
       nowActive == null ||
       nowActive === doc.body ||
@@ -273,7 +470,7 @@ export function paintFrame(root, frame, readImage, press, authorized, submit, ch
   rearmControls(paint);
   if (sameSession && dismissedAction !== null) {
     const opener = modals.find((modal) => modal.action === dismissedAction)?.opener;
-    if (opener && !opener.disabled) opener.focus({ preventScroll: true });
+    if (opener && !opener.disabled) giveKeyboard(root, opener);
   }
 }
 
@@ -412,9 +609,9 @@ function openRegion(root, doc, app) {
     restoreFrameClose(root, chrome);
   }
   // A person reads the app's name. Its id is only for Home.
-  const title = (root.dataset && root.dataset.title) || app;
+  const title = (Object.hasOwn(OWN_NAMES, app) && root.dataset?.title && elastosWords.language() !== "en" ? OWN_NAMES[app]() : root.dataset?.title) || app;
   if (heading.textContent !== title) heading.textContent = title;
-  if (!heading.id) heading.id = (root.id || "home-v2-frame") + "-name";
+  if (!heading.id) heading.id = (root.id || `home-v2-frame-${++nextWidgetId}`) + "-name";
   root.setAttribute("aria-labelledby", heading.id);
   return body;
 }
@@ -441,7 +638,8 @@ function paintBlock(doc, block, read, depth = 1) {
     const code = box(doc.createElement("code"));
     code.textContent = String(block.text == null ? "" : block.text);
     pre.appendChild(code);
-    return read.copy ? paintCopy(doc, pre, code.textContent, read) : pre;
+    const invite = read.draw && code.textContent.includes("\n");
+    return read.copy && (invite || !read.root.dataset?.target) ? paintCopy(doc, pre, code.textContent, read) : pre;
   }
   if (kind === "quote") {
     const quote = box(doc.createElement("blockquote"));
@@ -480,7 +678,7 @@ function paintBlock(doc, block, read, depth = 1) {
       // A second click before the answer must not send another press.
       button.disabled = true;
       pressed = state.revision;
-      state.turned = true;
+      state.turned = button.dataset.action;
       if (button.pressStatus) button.pressStatus.textContent = "";
       try {
         const result = await state.press({
@@ -507,8 +705,8 @@ function paintBlock(doc, block, read, depth = 1) {
         button.disabled = !retry || button.dataset.blockDisabled === "true";
         const status = ensureButtonStatus(button, doc);
         status.textContent = retry
-          ? "Home could not confirm this action. Try again."
-          : "This action is no longer available.";
+          ? say("home.home_could_not_confirm_this_action_try_again")
+          : say("home.this_action_is_no_longer_available");
       }
     };
     if (typeof button.addEventListener === "function") {
@@ -529,26 +727,32 @@ function paintBlock(doc, block, read, depth = 1) {
 }
 
 // Home copies the text that it shows itself. The app neither asks for that nor
-// hears of it, so the button is not one of the app's controls. Home may draw
-// such a text itself; until it has, and when it cannot, the text stands there.
+// hears of it, so the button is none of the app's controls. Home may draw such a
+// text itself; until then, and when it cannot, the text stands there.
 function paintCopy(doc, shown, text, { copy, draw }) {
   const wrap = box(doc.createElement("div"));
   const button = box(doc.createElement("button"));
   const status = statusLine(doc);
   button.type = "button";
-  button.textContent = "Copy";
+  if (!copy) return wrap;
+  button.textContent = shown ? say("home.copy") : say("home.copy_id");
+  if (!shown) button.dataset.copyId = "";
+  // `false` when the person has to copy it by hand. Then it stands there.
   button.onclick = async () => {
     button.disabled = true;
-    try {
-      await copy(text);
-      status.textContent = "Copied.";
-    } catch {
-      status.textContent = "Could not be copied. Select it and copy it yourself.";
+    const copied = await (async () => copy(text))().then(() => true, () => false);
+    if (!copied && !shown) {
+      shown = box(doc.createElement("code"));
+      shown.textContent = text;
+      wrap.appendChild(shown);
     }
+    status.textContent = copied ? say("home.copied") : say("home.could_not_be_copied_select_it_and_copy_it");
     button.disabled = false;
+    return copied;
   };
-  for (const node of [shown, button, status]) wrap.appendChild(node);
-  if (draw) draw({ wrap, shown, button, status, text });
+  if (shown) wrap.appendChild(shown);
+  for (const node of [button, status]) wrap.appendChild(node);
+  if (shown && draw) draw({ wrap, shown, button, status, text });
   return wrap;
 }
 
@@ -625,8 +829,8 @@ function paintChoice(doc, block, { root, choices }) {
       sent = !retry;
       control.disabled = sent || typeof latest.change !== "function";
       status.textContent = retry
-        ? "Home could not confirm this change. Try again."
-        : "This control is no longer available.";
+        ? say("home.home_could_not_confirm_this_change_try_again")
+        : say("home.this_control_is_no_longer_available");
     }
   };
   return wrapper;
@@ -680,7 +884,7 @@ function pressControl(control, read, status) {
       if (!current()) return;
       locked = false;
       retryable = true;
-      status.textContent = "Home could not confirm this action. Try again.";
+      status.textContent = say("home.home_could_not_confirm_this_action_try_again");
     },
   };
   if (Array.isArray(read.controls)) read.controls.push(api);
@@ -697,7 +901,7 @@ function paintTabs(doc, block, read) {
   const wrap = box(doc.createElement("div"));
   const list = box(doc.createElement("div"));
   list.setAttribute("role", "tablist");
-  list.setAttribute("aria-label", "Tabs");
+  list.setAttribute("aria-label", say("home.tabs"));
   list.style.display = "flex";
   list.style.flexWrap = "wrap";
   list.style.gap = "0.25rem";
@@ -794,8 +998,8 @@ function paintConfirm(doc, block, read) {
   const confirm = box(doc.createElement("button"));
   cancel.type = "button";
   confirm.type = "button";
-  cancel.textContent = "Cancel";
-  confirm.textContent = "Confirm";
+  cancel.textContent = say("home.cancel");
+  confirm.textContent = say("home.confirm");
   content.appendChild(prompt);
   content.appendChild(cancel);
   content.appendChild(confirm);
@@ -805,8 +1009,8 @@ function paintConfirm(doc, block, read) {
   wrap.appendChild(status);
   const close = (restoreFocus = true) => {
     if (!dialog.open) return false;
-    dialog.close();
-    if (restoreFocus !== false && control.shown()) opener.focus();
+    closeDialog(read.root, dialog, wrap);
+    if (restoreFocus !== false && control.shown()) giveKeyboard(read.root, opener, () => opener.focus());
     return true;
   };
   read.modals.push({ action: block.action, opener, close });
@@ -814,8 +1018,7 @@ function paintConfirm(doc, block, read) {
   opener.onclick = () => {
     if (!control.shown() || control.locked || dialog.open) return;
     outside = false;
-    dialog.showModal();
-    cancel.focus();
+    openDialog(read.root, dialog, cancel);
   };
   cancel.onclick = close;
   dialog.oncancel = (event) => {
@@ -840,6 +1043,16 @@ function paintConfirm(doc, block, read) {
   return wrap;
 }
 
+// The app has not got the file, and another try or another file may work.
+export function refusal(error) {
+  if (error.status !== 409) return "";
+  if (error.message.endsWith("the capability store is full")) {
+    return say("home.home_has_reached_its_permission_limit_try");
+  }
+  return /app cannot read this file|selected file is not available|capability store is busy/.test(error.message)
+    ? say("home.home_could_not_share_this_file_choose_another") : "";
+}
+
 function paintPicker(doc, block, read) {
   const wrap = box(doc.createElement("div"));
   const opener = spans(doc.createElement("button"), block.spans, doc);
@@ -854,16 +1067,16 @@ function paintPicker(doc, block, read) {
     node.textContent = label;
     return node;
   };
-  const cancel = button("Cancel");
-  const back = button("Up one folder");
-  const retry = button("Reload folder");
-  const earlier = button("Previous files");
-  const more = button("More files");
+  const cancel = button(say("home.cancel"));
+  const back = button(say("home.up_one_folder"));
+  const retry = button(say("home.reload_folder"));
+  const earlier = button(say("home.previous_files"));
+  const more = button(say("home.more_files"));
   title.id = "home-frame-picker-" + ++nextWidgetId;
   dialog.setAttribute("aria-labelledby", title.id);
   dialog.style.maxWidth = "min(32rem, 90vw)";
   dialog.style.maxHeight = "85vh";
-  title.textContent = "Choose one file";
+  title.textContent = say("home.choose_one_file");
   opener.type = "button";
   opener.setAttribute("aria-haspopup", "dialog");
   for (const node of [title, cancel, back, retry, status, files, earlier, more]) dialog.appendChild(node);
@@ -879,14 +1092,27 @@ function paintPicker(doc, block, read) {
     if (typeof state.authorized === "function" && !state.authorized()) return null;
     return state;
   };
+  // Home's own window for choosing, while it is open. The preview of an app has
+  // none, and shows the list below.
+  let chooser = null;
   const close = (restoreFocus = true) => {
+    if (chooser) {
+      chooser.close();
+      return true;
+    }
     if (!dialog.open) return false;
     view += 1;
-    dialog.close();
-    if (restoreFocus && current()) opener.focus();
+    closeDialog(read.root, dialog, wrap);
+    if (restoreFocus && current()) giveKeyboard(read.root, opener, () => opener.focus());
     return true;
   };
-  const modal = { action: block.action, opener, close };
+  const modal = {
+    action: block.action, opener, close,
+    answered() {
+      answering = true;
+      opener.setAttribute("aria-disabled", "true");
+    },
+  };
   read.modals.push(modal);
   read.controls.push({
     rearm() {
@@ -897,12 +1123,45 @@ function paintPicker(doc, block, read) {
     },
   });
   const send = ({ app, revision, picker }, choice) => picker({ app, revision, action: block.action, choice });
+  const unconfirmed = () => {
+    opener.setAttribute("aria-disabled", "true");
+    feedback.textContent = say("home.home_could_not_confirm_your_choice_open_the");
+  };
+  function chooseInWindow(state) {
+    const ask = async (choice) => {
+      const now = current();
+      if (!now) throw new Error(say.english("home.the_app_shows_something_else_now"));
+      return send(now, choice);
+    };
+    chooser = state.picker.chooser({
+      document: doc,
+      app: read.root.dataset.title || state.app,
+      action: block.action,
+      browse: (folder, start) => ask({
+        kind: "browse", ...(folder ? { directory: folder } : {}), ...(start ? { start } : {}),
+      }),
+      async choose(uri) {
+        try {
+          await ask({ kind: "selected", uri });
+          opener.setAttribute("aria-disabled", "true");
+        } catch (error) {
+          if (refusal(error)) throw new Error(refusal(error));
+          unconfirmed();
+        }
+      },
+      cancel: () => { ask({ kind: "cancelled" }).catch(() => {}); },
+      closed() {
+        chooser = null;
+        if (current()) giveKeyboard(read.root, opener, () => opener.focus());
+      },
+    });
+  }
   async function answer(choice) {
     const state = current();
     if (answering || !dialog.open || !state) return;
     const turn = view;
     answering = true;
-    status.textContent = "Sending your choice…";
+    status.textContent = say("home.sending_your_choice");
     try {
       await send(state, choice);
       if (turn !== view || !current()) return;
@@ -910,15 +1169,11 @@ function paintPicker(doc, block, read) {
       close();
     } catch (error) {
       if (turn !== view || !current()) return;
-      if (error.status === 409 && error.message.endsWith("the capability store is full")) {
-        status.textContent = "Home has reached its permission limit. Try again later or cancel.";
-        answering = false;
-      } else if (error.status === 409 && /app cannot read this file|selected file is not available|capability store is busy/.test(error.message)) {
-        status.textContent = "Home could not share this file. Choose another file or cancel.";
+      if (refusal(error)) {
+        status.textContent = refusal(error);
         answering = false;
       } else {
-        opener.setAttribute("aria-disabled", "true");
-        feedback.textContent = "Home could not confirm your choice. Open the app again to retry.";
+        unconfirmed();
         close();
       }
     }
@@ -932,7 +1187,7 @@ function paintPicker(doc, block, read) {
     back.disabled = !directory;
     retry.hidden = earlier.hidden = more.hidden = true;
     files.replaceChildren();
-    status.textContent = "Loading files…";
+    status.textContent = say("home.loading_files");
     try {
       const choice = { kind: "browse" };
       if (directory) choice.directory = directory;
@@ -943,10 +1198,10 @@ function paintPicker(doc, block, read) {
       more.onclick = () => browse(directory, next);
       earlier.hidden = !Number.isSafeInteger(previous);
       earlier.onclick = () => browse(directory, previous);
-      status.textContent = entries.length ? "" : "This page has no files.";
+      status.textContent = entries.length ? "" : say("home.this_page_has_no_files");
       for (const entry of entries) {
         const row = doc.createElement("div");
-        const item = button(entry.directory ? "Open folder " + entry.name : entry.name);
+        const item = button(entry.directory ? say("home.open_folder_name", { name: entry.name }) : entry.name);
         item.onclick = () => turn === view && (entry.directory
           ? browse(entry.uri) : answer({ kind: "selected", uri: entry.uri }));
         row.appendChild(item);
@@ -954,22 +1209,23 @@ function paintPicker(doc, block, read) {
           item.disabled = true;
           const why = doc.createElement("span");
           why.textContent = /[#?*]/.test(entry.name)
-            ? " Home cannot share a name with #, ? or *. Rename it in Library first."
-            : " Home cannot share this name. Rename it in Library first.";
+            ? ` ${say("home.home_cannot_share_a_name_with_or_rename_it_in")}`
+            : ` ${say("home.home_cannot_share_this_name_rename_it_in")}`;
           row.appendChild(why);
         }
         files.appendChild(row);
       }
     } catch {
       if (turn !== view || !dialog.open || !current() || answering) return;
-      status.textContent = "Home could not load files in this folder.";
+      status.textContent = say("home.home_could_not_load_files_in_this_folder");
       retry.hidden = false;
     }
   }
   opener.onclick = () => {
-    if (!current() || opener.disabled || answering || dialog.open) return;
-    dialog.showModal();
-    cancel.focus();
+    const state = current();
+    if (!state || opener.disabled || answering || dialog.open || chooser) return;
+    if (typeof state.picker.chooser === "function") return chooseInWindow(state);
+    openDialog(read.root, dialog, cancel);
     return browse("");
   };
   back.onclick = () => browse(directory.split("/").slice(0, -1).join("/"));
@@ -984,10 +1240,33 @@ function paintPicker(doc, block, read) {
 
 const maxSubmitBytes = 1000;
 
-function paintComposer(doc, block, { root, drafts }) {
+/** What a field asks for, whichever page of a long text it stands on. */
+const asksOf = (block) => JSON.stringify([block.action, asItsAppSaid.get(block.spans) ?? block.spans]);
+
+// An app that cannot use what a person sent shows the text again right above its
+// field. Then it is back in the field, to be mended, once. The app has a sign of
+// its own for each letter that no screen of Home takes.
+const asShown = (text) => text.trim().replace(/\p{Cc}/gu, " ").replace(/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu, "\ufffd");
+function handBack({ nodes, drafts, went, revision }) {
+  nodes.forEach((block, at) => {
+    if (block?.kind !== "composer") return;
+    const above = nodes[at - 1], asks = asksOf(block), last = went.get(asks);
+    const draft = [...drafts.values()].find((one) => one.asks === asks && one.editor);
+    if (!draft || !last || draft.pending || draft.text || above?.kind !== "code") return;
+    if (revision <= last.revision || above.text !== asShown(last.text)) return;
+    draft.text = last.text;
+    went.delete(asks);
+  });
+}
+
+function paintComposer(doc, block, read) {
+  const { root, drafts, page } = read;
+  read.composerPage = page;
   const action = block.action;
-  const draft = drafts.get(action) ?? { text: "", pending: false };
-  drafts.set(action, draft);
+  const field = JSON.stringify([page, action, asItsAppSaid.get(block.spans) ?? block.spans]);
+  const draft = drafts.get(field) ?? { text: "", pending: false };
+  drafts.set(field, draft);
+  draft.asks = asksOf(block);
   const form = box(doc.createElement("form"));
   const label = spans(doc.createElement("label"), block.spans, doc);
   const editor = box(doc.createElement("textarea"));
@@ -997,14 +1276,14 @@ function paintComposer(doc, block, { root, drafts }) {
   form.appendChild(label);
   const button = box(doc.createElement("button"));
   button.type = "submit";
-  button.textContent = "Send";
+  button.textContent = say("home.send");
   form.appendChild(button);
   const status = doc.createElement("span");
   status.setAttribute("role", "status");
   form.appendChild(status);
   const current = () => {
     const state = painted.get(root);
-    return state && state.drafts.get(action) === draft && draft.editor === editor &&
+    return state && state.drafts.get(field) === draft && draft.editor === editor &&
       state.app && root.dataset.app === state.app && (!state.authorized || state.authorized())
       ? state : null;
   };
@@ -1016,16 +1295,31 @@ function paintComposer(doc, block, { root, drafts }) {
     editor.readOnly = draft.pending;
     button.disabled = !available || draft.pending || draft.sent === state.revision;
     if (editor.value !== draft.text) editor.value = draft.text;
-    status.textContent = draft.message || "";
+    status.textContent = say.again(draft.message || "");
   };
   draft.refresh = refresh;
   draft.editor = editor;
   editor.oninput = () => {
-    if (current() && !draft.pending) {
+    const state = current();
+    if (state && !draft.pending) {
+      state.went.delete(draft.asks);
       draft.text = editor.value;
       draft.message = "";
       status.textContent = "";
     }
+  };
+  const tooLong = (text) => {
+    if (new TextEncoder().encode(text).length <= maxSubmitBytes) return false;
+    draft.message = say("home.use_at_most_1_000_utf_8_bytes");
+    refresh();
+    return true;
+  };
+  // Check the whole paste before the field can cut off its end.
+  editor.onpaste = (event) => {
+    if (!event.clipboardData || draft.pending || !current()) return;
+    const paste = event.clipboardData.getData("text/plain").replace(/\r\n?/g, "\n");
+    const next = editor.value.slice(0, editor.selectionStart) + paste + editor.value.slice(editor.selectionEnd);
+    if (tooLong(next)) event.preventDefault();
   };
   form.onsubmit = async (event) => {
     event.preventDefault();
@@ -1033,11 +1327,9 @@ function paintComposer(doc, block, { root, drafts }) {
     if (button.disabled || !state) return;
     const { app, revision, submit } = state;
     const text = editor.value;
-    if (new TextEncoder().encode(text).length > maxSubmitBytes) {
-      draft.message = "Use at most 1,000 UTF-8 bytes.";
-      refresh();
-      return;
-    }
+    if (tooLong(text)) return;
+    const went = state.went;
+    went.set(draft.asks, { text, revision });
     draft.text = text;
     draft.pending = true;
     draft.message = "";
@@ -1047,16 +1339,20 @@ function paintComposer(doc, block, { root, drafts }) {
       draft.sent = revision;
       draft.text = "";
     } catch {
-      draft.message = "Home could not confirm the send. Your draft is still here.";
+      went.delete(draft.asks);
+      draft.message = say("home.home_could_not_confirm_the_send_your_draft_is");
     } finally {
       draft.pending = false;
+      // The next screen can be there before the answer to the send.
+      const now = painted.get(root);
+      if (now?.went === went) handBack(now);
       draft.refresh();
     }
   };
   editor.onkeydown = (event) => {
     if (event.key !== "Enter" || event.shiftKey || event.isComposing || event.keyCode === 229) return;
-    if (event.repeat) event.preventDefault();
-    else return form.onsubmit(event);
+    event.preventDefault();
+    if (!event.repeat) return button.click();
   };
   return form;
 }
@@ -1078,21 +1374,21 @@ function paintMedia(doc, block, read) {
     place.textContent = alt;
     return place;
   }
-  const surface = box(doc.createElement("iframe"));
-  surface.title = alt || "App media";
-  surface.setAttribute("sandbox", "");
-  surface.setAttribute("scrolling", "no");
-  // The place has the picture's own shape. It is never wider than the screen
-  // or the picture, nor higher than most of the screen, so nothing scrolls.
-  surface.style.width = `min(100%, ${width}px, calc(70vh * ${width} / ${height}))`;
-  surface.style.aspectRatio = `${width} / ${height}`;
-  // Only fixed MIME strings and base64 enter this Home-owned document. Home's
-  // rules for its pages allow no styles here, so the picture fills its place
-  // by plain attributes.
-  surface.srcdoc = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:">`
-    + `<body topmargin="0" leftmargin="0" marginwidth="0" marginheight="0">`
-    + `<img alt="" width="100%" align="top" src="data:${mime};base64,${bytes}">`;
-  return surface;
+  // A picture of Home's own page. Home makes its address, and the kind is one of
+  // the three above, so whoever opens it alone has a picture and no page either.
+  const picture = box(doc.createElement("img"));
+  const letters = Uint8Array.from(atob(bytes), (letter) => letter.charCodeAt(0));
+  const url = URL.createObjectURL(new Blob([letters], { type: mime }));
+  // Let go with the block: when the right to it ends, the picture is gone.
+  read.urls.push(url);
+  picture.setAttribute("data-frame-part", "media");
+  picture.alt = alt || say("home.app_media");
+  picture.src = url;
+  // The place has the picture's own shape. It is never wider than the window
+  // or the picture, nor higher than most of the window, so nothing scrolls.
+  picture.style.width = `min(100%, ${width}px, calc(70cqh * ${width} / ${height}))`;
+  picture.style.aspectRatio = `${width} / ${height}`;
+  return picture;
 }
 
 function displayLimits() {
@@ -1123,7 +1419,7 @@ function displayLimits() {
       if (!shortened) return element;
       if (container !== element) container.appendChild(element);
       const note = box(doc.createElement("p"));
-      note.textContent = "Some content was shortened.";
+      note.textContent = say("home.some_content_was_shortened");
       container.appendChild(note);
       return container;
     },
@@ -1164,7 +1460,7 @@ function paintTable(doc, block) {
   region.style.overflowX = "auto";
   region.setAttribute("tabindex", "0");
   region.setAttribute("role", "region");
-  region.setAttribute("aria-label", "Table (scroll if needed)");
+  region.setAttribute("aria-label", say("home.table_scroll_if_needed"));
   const table = box(doc.createElement("table"));
   table.style.maxWidth = "none";
   table.style.width = "100%";
@@ -1232,7 +1528,7 @@ function paintStatusBadge(doc, block) {
 function paintImage(doc, block, read) {
   const resource = String(block.resource == null ? "" : block.resource);
   const alt = String(block.alt == null ? "" : block.alt).trim();
-  const name = alt !== "" ? alt : "Picture"; // never where the file is
+  const name = alt !== "" ? alt : say("home.picture"); // never where the file is
   // No app means the read cannot be bound to that app's grant book.
   const shown =
     block.empty === true || read.app === "" || typeof read.readImage !== "function"
@@ -1271,11 +1567,15 @@ function box(el) {
   return el;
 }
 
+/** What a person wrote here and has not sent. */
+export const unsentIn = (root) => [...(painted.get(root)?.drafts.values() || [])].some((draft) => draft.text !== "");
+
 export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {}) {
   const schedulePoll = options.setInterval || setInterval;
   const scheduleDeadline = options.setTimeout || setTimeout;
   const clearDeadline = options.clearTimeout || clearTimeout;
   const deadlineMs = options.deadlineMs == null ? 1500 : options.deadlineMs;
+  if (options.layers) layersOf.set(root, options.layers);
   let failures = 0;
   let busy = false;
   let again = false;
@@ -1288,9 +1588,11 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
   let last = showing();
   // Each opening and each closing, also of the same running app.
   let changes = 0;
-  // While the tab is in the background Home may have ended this app. What was
-  // painted is covered until Home answers again: not seen, not read aloud, and
-  // it takes no key or click. Drafts stay, and the focus comes back.
+  // The opening for which the first painted frame was already reported to Home.
+  let reported = "";
+  // While the tab is in the background Home may have ended this app. The picture
+  // is covered until Home answers again: not seen, not read aloud, no key and no
+  // click. Drafts stay, and the focus comes back.
   let covered = false;
   let focused = null;
   const cover = (on) => {
@@ -1299,14 +1601,12 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
     const doc = root.ownerDocument;
     // An open confirmation is above the page and would not be covered.
     if (on) for (const modal of painted.get(root)?.modals || []) modal.close();
-    if (on) focused = doc && containsNode(root, doc.activeElement) ? doc.activeElement : null;
+    if (on) focused = containsNode(root, activeIn(root)) ? activeIn(root) : null;
     root.inert = on;
     if (root.style) root.style.opacity = on ? "0" : "";
     if (on || !focused) return;
-    const now = doc.activeElement;
-    if ((!now || now === doc.body || now === focused) && containsNode(root, focused)) {
-      focused.focus({ preventScroll: true });
-    }
+    const now = activeIn(root);
+    if ((!now || now === doc.body || now === focused) && containsNode(root, focused)) giveKeyboard(root, focused);
     focused = null;
   };
   // The read in flight, so a new opening does not wait behind it.
@@ -1331,6 +1631,7 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
     if (now === last) return;
     last = now;
     changes += 1;
+    reported = "";
     failures = 0;
     bare = null;
     watch = null;
@@ -1342,9 +1643,12 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
       typeof options.checkAuthority === "function" ? options.checkAuthority() : undefined;
     paintFrame(root, { revision: 0, nodes: [] }, options.readImage, handlePress, authorized, submit, change, picker);
   };
+  // Its window closed: no read, no timer and no picture is left.
+  let over = false;
   const repoll = () => {
+    if (over) return;
     settle();
-    if (hidden()) return;
+    if (hidden()) return conceal();
     if (busy) {
       again = true;
       return;
@@ -1363,7 +1667,9 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
           const [at, pressed] = [changes, showing()];
           const current = () => changes === at && showing() === pressed && (!isCurrent || isCurrent());
           try {
-            const answer = await Promise.resolve(options.press(payload));
+            // The button that Home itself put under the words of an ended app.
+            const answer = await (ended?.shown === pressed && payload.action === OPEN_AGAIN
+              ? options.openAgain() : options.press(payload));
             if (!current()) return handled;
             const status =
               answer && typeof answer.status === "number"
@@ -1387,20 +1693,21 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
             if (status === 409) {
               const lower = text.toLowerCase();
               if (lower.includes("revision")) {
-                setStatus("This document changed; it will refresh.");
+                const stillShown = () => painted.get(root)?.revision === payload.revision;
+                if (stillShown()) setStatus(say("home.this_document_changed_it_will_refresh"), stillShown);
                 repoll();
                 return handled;
               }
               if (lower.includes("already pressed")) {
-                setStatus("That button was already pressed.");
+                setStatus(say("home.that_button_was_already_pressed"));
                 return handled;
               }
             }
-            setStatus(text || "Could not complete that action. Try again.", isCurrent);
+            setStatus(text || say("home.could_not_complete_that_action_try_again"), isCurrent);
             return retry;
           } catch {
             if (!current()) return handled;
-            setStatus("Could not reach Home. Try again.", isCurrent);
+            setStatus(say("home.could_not_reach_home_try_again"), isCurrent);
             return retry;
           }
         }
@@ -1425,7 +1732,10 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
   const answerPicker = refreshing(options.picker);
   // Looking through folders is not an answer, so the app's screen stays.
   const picker = typeof options.picker === "function"
-    ? (payload) => (payload.choice?.kind === "browse" ? options.picker : answerPicker)(payload)
+    ? Object.assign(
+      (payload) => (payload.choice?.kind === "browse" ? options.picker : answerPicker)(payload),
+      { chooser: options.chooser },
+    )
     : options.picker;
   // A window that nobody sees holds no picture: it asks for it again when it
   // is shown, and Home then says whether the right to it still stands.
@@ -1441,14 +1751,15 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
     bare = null;
   };
   const tick = async () => {
+    if (over) return;
     if (hidden()) conceal();
     if (hidden() || busy) return;
     busy = true;
     const controller = typeof AbortController === "undefined" ? null : new AbortController();
     let timer = 0;
-    // The frame answers the app this tick asked about. A switch to another
-    // app while the read is in flight drops the late answer, so its blocks
-    // and its picture reads stay under the app that started them.
+    // The frame answers the app this tick asked about. A switch to another app
+    // meanwhile drops the late answer, so its blocks and picture reads stay
+    // under the app that started them.
     settle();
     const asked = last;
     const after = watching(asked) ? watch.revision : undefined;
@@ -1461,9 +1772,10 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
     const allowed = () => typeof authorized !== "function" || authorized();
     const copy = typeof options.copyFrom === "function" ? options.copyFrom(String(root.dataset?.app || "")) : undefined;
     const draw = typeof options.drawFrom === "function" ? options.drawFrom(String(root.dataset?.app || "")) : undefined;
-    const paint = (frame) => {
+    const paint = (frame, error) => {
       if (!hidden()) cover(false);
       paintFrame(root, frame, options.readImage, handlePress, authorized, submit, change, picker, copy, draw);
+      options.onAvailability?.(frame !== unavailableFrame, error);
     };
     try {
       let frame = await Promise.race([
@@ -1472,7 +1784,7 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
           reading = { drop() {
             dropped = true;
             if (controller) controller.abort();
-            reject(new Error("something else was opened"));
+            reject(new Error(say.english("home.something_else_was_opened")));
           } };
           timer = scheduleDeadline(() => {
             if (controller) controller.abort();
@@ -1488,11 +1800,15 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
         watch = null;
         return;
       }
-      if (frame?.ended) {
-        const spans = [{ style: "plain", text: String(frame.ended) }];
-        ended = { shown: asked, nodes: [{ kind: "paragraph", spans }] };
+      if (frame?.nodes?.length) ended = null;
+      // The first word stays: once Home has forgotten the run it no longer knows why.
+      else if (frame?.ended && ended?.shown !== asked) ended = { shown: asked, why: String(frame.ended) };
+      if (ended?.shown === asked) {
+        const words = (text) => [{ style: "plain", text }];
+        const nodes = [{ kind: "paragraph", spans: words(ended.why) }];
+        if (options.openAgain) nodes.push({ kind: "button", action: OPEN_AGAIN, spans: words(say("home.open_again")) });
+        frame = { revision: 0, nodes };
       }
-      if (ended?.shown === asked && !frame?.nodes?.length) frame = { revision: 0, nodes: ended.nodes };
       const picture = frame?.nodes?.some((node) => node?.kind === "media-surface" && node.bytes);
       const without = () => paint({ ...frame, nodes: frame.nodes.map((node) =>
         node?.kind === "media-surface" ? { ...node, mime: null, bytes: null, size: null } : node) });
@@ -1504,6 +1820,16 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
         again = true;
       } else {
         paint(frame);
+        if (typeof options.onPainted === "function" && frame?.nodes?.length && reported !== asked) {
+          reported = asked;
+          const paintedApp = String(root.dataset?.opening || root.dataset?.app || "");
+          const raf = typeof requestAnimationFrame === "function"
+            ? requestAnimationFrame
+            : (fn) => scheduleDeadline(fn, 0);
+          raf(() => raf(() => {
+            if (!over && showing() === asked) options.onPainted(paintedApp);
+          }));
+        }
       }
       bare = picture && !old ? () => { if (showing() === asked) without(); } : null;
       if (retryCurrent && !retryCurrent()) setStatus("");
@@ -1515,7 +1841,7 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
       const refused = error?.status === 401 || error?.status === 403;
       if (refused) ended = null;
       if ((refused || failures >= 2) && here()) {
-        paint(unavailableFrame);
+        paint(unavailableFrame, error);
         bare = null;
       } else if (after !== undefined) {
         // One lost answer does not take the app away, but a picture does not
@@ -1527,6 +1853,7 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
       clearDeadline(timer);
       busy = false;
       reading = null;
+      if (over) return;
       if (again && !hidden()) {
         again = false;
         tick();
@@ -1535,6 +1862,14 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
       }
     }
   };
+  // The desktop chooser sends its answer outside this panel. Keep focus on the
+  // button, but only a new revision can take another press, even with identical text.
+  options.onPickerAnswered?.((revision, action) => {
+    const state = painted.get(root);
+    if (!state || state.revision !== revision) return;
+    state.modals.find((modal) => modal.action === action)?.answered?.();
+    repoll();
+  });
   if (typeof options.onRefresh === "function") options.onRefresh(repoll);
   tick();
   const poll = schedulePoll(tick, intervalMs);
@@ -1544,7 +1879,16 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
       conceal();
       if (reading) reading.drop();
       cover(true);
-    });
+    }, { signal: options.signal });
   }
+  options.signal?.addEventListener("abort", () => {
+    over = true;
+    (options.clearInterval || clearInterval)(poll);
+    if (reading) reading.drop();
+    const last = painted.get(root);
+    if (last) dismissModals(last, false);
+    for (const url of last?.urls || []) forgetUrl(url);
+    painted.delete(root);
+  }, { once: true });
   return poll;
 }

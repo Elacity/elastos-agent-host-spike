@@ -10,7 +10,7 @@ pub enum ClaimOwner {
     Capsule { name: String, instance: String },
 }
 impl ClaimOwner {
-    fn key(&self) -> Result<String, ProviderError> {
+    pub(crate) fn key(&self) -> Result<String, ProviderError> {
         match self {
             Self::Builtin(name) => Ok(format!("builtin:{name}")),
             Self::Capsule { name, instance } if !name.trim().is_empty() && !name.contains(':') => {
@@ -166,6 +166,10 @@ mod tests {
         assert_eq!(
             actual,
             [
+                // The task of a browser's connection asks to be woken. No scheme.
+                ("browser_door.rs", "still_here", "register", 1),
+                // The register of a person's numbered copies. No scheme.
+                ("goods.rs", "copies", "register", 2),
                 ("ipfs.rs", "prepare_capsule_from_cid", "register", 2),
                 ("provider_claims.rs", "register_builtin", "register", 1),
                 ("provider_claims.rs", "register_capsule", "register", 1),
@@ -399,6 +403,7 @@ mod tests {
 
     #[test]
     fn claim_audit_records_grant_withdrawal_and_refusal() {
+        use elastos_common::test_process::TestCommand as _;
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -406,7 +411,7 @@ mod tests {
                 "--nocapture",
             ])
             .env("ELASTOS_CLAIM_AUDIT_FIXTURE", "1")
-            .output()
+            .test_output()
             .unwrap();
         assert!(output.status.success());
         let stderr = String::from_utf8(output.stderr).unwrap();

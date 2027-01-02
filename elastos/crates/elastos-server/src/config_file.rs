@@ -5,6 +5,8 @@ use std::path::Path;
 pub const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 
 pub fn read(data_dir: &Path) -> anyhow::Result<toml::Table> {
+    #[cfg(all(test, unix))]
+    crate::collaboration_direct_messages::numbers::tests::count_read(data_dir, "config");
     let file = match std::fs::File::open(data_dir.join("config.toml")) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(toml::Table::new()),
@@ -28,6 +30,64 @@ pub fn browser_exit_binding(data_dir: &Path) -> anyhow::Result<exit_provider::Ex
         .as_str()
         .ok_or_else(|| anyhow::anyhow!("browser_exit_number must be a string"))?;
     exit_provider::ExitBinding::numbered(number).map_err(anyhow::Error::msg)
+}
+
+/// The switch of the command set for people. A Home without this line, or with
+/// a file it cannot read, does not have the command set.
+pub const COMMAND_SET: &str = "command_set";
+/// Where Homes on one computer meet for it, when it is not the usual folder.
+pub const COMMAND_SET_FOLDER: &str = "command_set_folder";
+
+/// Reads that switch once, when a program of this Home starts. The process that
+/// runs apps asks the Home that started it. `docs/COMMAND_SET.md` says more.
+pub fn read_command_set_switch(data_dir: &Path) {
+    let home = crate::api::gateway::home_launch_auth_data_dir(data_dir);
+    let chosen = read(&home).is_ok_and(|config| {
+        let switch = config.get(COMMAND_SET);
+        switch.and_then(toml::Value::as_bool) == Some(true)
+    });
+    if chosen && cfg!(unix) {
+        elastos_common::command_set::turn_on();
+    }
+}
+
+/// The one switch for Elastos Numbers (`docs/ELASTOS_NUMBERS.md`). Without it
+/// Home knows no numbers.
+pub const NUMBERS_KEY: &str = "elastos_numbers";
+
+/// Who keeps the book of numbers that this Home asks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NumberKeeper {
+    ThisHome,
+    /// The Home with this device.
+    Home(String),
+    /// The connection module in use.
+    Connection,
+}
+
+impl NumberKeeper {
+    /// The value of the switch. `None` is off.
+    pub fn read(value: &str) -> anyhow::Result<Option<Self>> {
+        Ok(match value {
+            "off" => None,
+            "here" => Some(Self::ThisHome),
+            "connection" => Some(Self::Connection),
+            home => {
+                anyhow::ensure!(
+                    elastos_identity::decode_did_key(home).is_ok(),
+                    "{NUMBERS_KEY} is off, here, connection or the device ID of a Home"
+                );
+                Some(Self::Home(home.to_string()))
+            }
+        })
+    }
+}
+
+pub fn number_keeper(data_dir: &Path) -> anyhow::Result<Option<NumberKeeper>> {
+    match read(data_dir)?.get(NUMBERS_KEY) {
+        None => Ok(None),
+        Some(value) => NumberKeeper::read(value.as_str().unwrap_or_default()),
+    }
 }
 
 /// A busy writer fails before reading or changing settings. Callers can retry.
@@ -89,13 +149,20 @@ impl Writer {
         change: impl FnOnce(&mut toml::Table) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
         let mut config = read(&self.data_dir)?;
+        #[cfg(unix)]
+        let keeper = config.get(NUMBERS_KEY).cloned();
         change(&mut config)?;
         let text = toml::to_string(&config)?;
         anyhow::ensure!(
             text.len() as u64 <= MAX_CONFIG_BYTES,
             "config.toml exceeds size limit"
         );
-        crate::auth::atomic_write(&self.data_dir.join("config.toml"), text.as_bytes())
+        crate::auth::atomic_write(&self.data_dir.join("config.toml"), text.as_bytes())?;
+        #[cfg(unix)]
+        if config.get(NUMBERS_KEY) != keeper.as_ref() {
+            crate::connection_module::forget_number_book(&self.data_dir);
+        }
+        Ok(())
     }
 }
 

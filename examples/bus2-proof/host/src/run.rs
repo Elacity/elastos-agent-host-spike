@@ -21,7 +21,7 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use wasmtime::component::{Component, Destination, StreamProducer, StreamReader, StreamResult};
 use wasmtime::{Engine, Result, Store, StoreContextMut, UpdateDeadline};
 
-use crate::{linker, BusError, Event, HostState, ProductCapsuleV2};
+use crate::{linker, BusError, Event, HostState, Proof};
 
 /// Time and fuel a run may use.
 #[derive(Clone, Debug)]
@@ -312,7 +312,7 @@ pub async fn run_resident_watched(
     // `run_concurrent`, so a timer there would never fire.
     let ending = {
         let job = async {
-            let world = ProductCapsuleV2::instantiate_async(&mut store, component, &linker).await?;
+            let world = Proof::instantiate_async(&mut store, component, &linker).await?;
             // The run's budget, refilled at every tick from here on.
             store.set_fuel(limits.fuel_per_tick)?;
             running.store(true, Ordering::Relaxed);
@@ -320,7 +320,7 @@ pub async fn run_resident_watched(
             store
                 .run_concurrent(async move |accessor| {
                     world
-                        .elastos_bus_lifecycle()
+                        .elastos_core_lifecycle()
                         .call_run(accessor, events)
                         .await
                 })

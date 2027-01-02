@@ -1,3 +1,4 @@
+import { pageFile, pageFolder } from "./lib/app-page-folder.mjs";
 import assert from "node:assert/strict";
 import { readFileSync, mkdirSync } from "node:fs";
 import { createServer } from "node:http";
@@ -88,11 +89,12 @@ async function fixture(t, direct = false, { startFault = null, silent = false, c
       if (url.pathname.endsWith("/conversations")) { json(200, { conversations: direct ? [{ conversation_id: "direct:fixture", display_name: "Contact" }] : [], community_unread: false }); return; }
       json(200, {}); return;
     }
-    const relative = url.pathname.replace(/^\/apps\//, "capsules/").replace(/^(capsules\/[^/]+)\//, "$1/browser/");
-    const file = resolve(root, relative + (url.pathname.endsWith("/") ? "index.html" : ""));
-    if (!file.startsWith(`${root}/capsules/`)) { res.writeHead(404); res.end(); return; }
+    const [, app, name] = /^\/apps\/([a-z-]+)\/(.*)$/.exec(url.pathname) || [];
+    const folder = app && resolve(root, pageFolder(app));
+    const file = app && resolve(root, pageFile(app, name));
+    if (!file?.startsWith(`${folder}/`)) { res.writeHead(404); res.end(); return; }
     try {
-      res.writeHead(200, { "content-type": ({ ".js": "text/javascript", ".wasm": "application/wasm", ".html": "text/html", ".css": "text/css" })[extname(file)] || "application/octet-stream" });
+      res.writeHead(200, { "content-type": ({ ".js": "text/javascript", ".wasm": "application/wasm", ".html": "text/html", ".css": "text/css" })[extname(name || "index.html")] || "application/octet-stream" });
       res.end(readFileSync(file));
     } catch { res.end(); }
   });
@@ -245,7 +247,8 @@ for (const direct of [false, true]) {
     const { state, frame, tick } = await fixture(t, direct, { silent: true });
     // Each first read waits ten seconds for its answer.
     await tick(25);
-    assert.equal(await frame.locator("#error-text").textContent(), boundedStartFailure);
+    assert.equal(await frame.locator("#error-text").textContent(),
+      direct ? "Direct conversations are temporarily unavailable." : boundedStartFailure);
     assert.equal(await frame.locator("#reconnect-button").isVisible(), true);
     assert.equal(await frame.locator("#message-input").isDisabled(), true);
     state.silent = false;
@@ -259,7 +262,7 @@ for (const direct of [false, true]) {
   });
 }
 
-test("Community that opened because the list of chats did not come stays open after a lost session", { timeout: 30000 }, async t => {
+test("a chosen chat waits for the list of chats, opens by itself and stays open after a lost session", { timeout: 30000 }, async t => {
   const { state, page, frame, tick } = await fixture(t, true);
   state.tokenExpiry = state.roomExpiry = 1000;
   await page.route("**/direct/conversations?*", route => route.fulfill({ status: 503, json: {} }));
@@ -267,10 +270,15 @@ test("Community that opened because the list of chats did not come stays open af
   again.searchParams.set("again", "1");
   again.hash = "home_token=second-frame";
   await frame.goto(again.href);
-  await frame.waitForSelector('body[data-room-session-active="true"]', { state: "attached", timeout: 10000 });
   const title = () => frame.locator("#conversation-title").textContent();
-  assert.equal(await title(), "Community");
+  const active = () => frame.locator("body").getAttribute("data-room-session-active");
+  await frame.getByText("Direct conversations are temporarily unavailable.").first().waitFor({ timeout: 10000 });
+  assert.notEqual(await active(), "true", "Community does not open in its place");
   await page.unroute("**/direct/conversations?*");
+  await tick(35);
+  assert.equal(await active(), "true");
+  const chosen = await title();
+  assert.notEqual(chosen, "Community");
   const { faults, renewals } = state;
   state.fault = 401;
   while (state.faults === faults) await tick();
@@ -278,7 +286,7 @@ test("Community that opened because the list of chats did not come stays open af
   await tick(35);
   assert.ok(state.renewals > renewals, "Chat has its session again");
   assert.equal(await frame.locator("body").getAttribute("data-room-session-active"), "true");
-  assert.equal(await title(), "Community", "no other chat opens by itself");
+  assert.equal(await title(), chosen, "no other chat opens by itself");
   assert.deepEqual(state.errors, []);
 });
 

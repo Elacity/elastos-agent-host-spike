@@ -193,12 +193,13 @@ fn the_guest_imports_only_the_bus_v2_interfaces_it_uses() {
     println!("imports: {imports:?}");
     assert!(imports
         .iter()
-        .all(|name| name.starts_with("elastos:bus/") && name.ends_with("@2.0.0")));
-    for used in ["capabilities", "providers", "ui"] {
-        assert!(
-            imports.contains(&format!("elastos:bus/{used}@2.0.0")),
-            "{used}"
-        );
+        .all(|name| name.starts_with("elastos:core/") || name == "elastos:ui/ui@0.2.0"));
+    for used in [
+        "elastos:core/capabilities@0.1.0",
+        "elastos:core/providers@0.1.0",
+        "elastos:ui/ui@0.2.0",
+    ] {
+        assert!(imports.contains(&used.to_string()), "{used}");
     }
 }
 

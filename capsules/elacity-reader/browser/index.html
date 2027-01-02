@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'sha256-TjveGTlxVFTGeJb7FRPimOCdzEDxa2eVlMln+FIWZoM='; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; worker-src 'none'; child-src 'none'; media-src 'none'; object-src 'none'; base-uri 'none'; frame-src 'none'; form-action 'none'">
-  <title>Elacity Reader - ElastOS</title>
+  <title data-say="elacity-reader.elacity_reader_elastos">Elacity Reader - ElastOS</title>
+  <script type="module" src="./words.js"></script>
   <link rel="icon" href="icons/icon-64.png" type="image/png">
   <link rel="stylesheet" href="style.css?v=reader-20261203a">
   <script type="importmap">{"imports":{"three":"./vendor/three/three.module.js?v=three-0.160.0"}}</script>
@@ -12,22 +12,24 @@
 <body>
   <main class="reader-shell">
     <header class="reader-bar">
-      <p id="reader-kind" class="reader-kind">Protected file</p>
+      <button id="reader-back" class="reader-step" type="button" hidden data-say="home.back">Back</button>
+      <p id="reader-kind" class="reader-kind" data-say="elacity-reader.protected_file">Protected file</p>
+      <button id="reader-library" class="reader-step" type="button" hidden data-say="elacity-reader.open_library">Open Library</button>
       <div id="reader-controls" class="reader-controls" hidden>
-        <button id="reader-previous" class="reader-step" type="button">Previous</button>
+        <button id="reader-previous" class="reader-step" type="button" data-say="elacity-reader.previous">Previous</button>
         <p id="reader-position" class="reader-position" aria-live="polite"></p>
-        <input id="reader-page" class="reader-page" type="number" inputmode="numeric" min="1" title="Go to" aria-label="Go to page" hidden>
-        <button id="reader-next" class="reader-step" type="button">Next</button>
+        <input id="reader-page" class="reader-page" type="number" inputmode="numeric" min="1" title="Go to" aria-label="Go to page" hidden data-say-title="elacity-reader.go_to" data-say-aria-label="elacity-reader.go_to_page">
+        <button id="reader-next" class="reader-step" type="button" data-say="elacity-reader.next">Next</button>
       </div>
     </header>
     <div id="reader-direct-launch" class="view view-empty reader-direct-launch" hidden>
-      <p id="reader-direct-launch-copy">Open a file from your Library to read it here.</p>
-      <button id="reader-open-library" class="reader-action" type="button">Open Library</button>
+      <p id="reader-direct-launch-copy" data-say="elacity-reader.open_a_file_from_your_library_to_read_it_here">Open a file from your Library to read it here.</p>
+      <button id="reader-open-library" class="reader-action" type="button" data-say="elacity-reader.open_library">Open Library</button>
     </div>
     <div id="reader-stage" class="reader-stage"></div>
-    <p id="reader-status" class="reader-status" role="status" aria-live="polite">Opening the file...</p>
+    <p id="reader-status" class="reader-status" role="status" aria-live="polite" data-say="elacity-reader.opening_the_file">Opening the file...</p>
   </main>
 
-  <script type="module" src="reader.js?v=reader-20261203a"></script>
+  <script type="module" src="reader.js?v=reader-tab-1"></script>
 </body>
 </html>

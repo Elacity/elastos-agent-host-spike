@@ -4,14 +4,15 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import vm from "node:vm";
+import { spoken } from "./words.mjs";
 
 const repoRoot = resolve(new URL("..", import.meta.url).pathname);
-const chatIndexPath = resolve(repoRoot, "capsules/chat-room/browser/index.html");
-const source = readFileSync(chatIndexPath, "utf8");
+const chatIndexPath = resolve(repoRoot, "scripts/fixtures/former-pages/chat-room/browser/index.html");
+const source = spoken(readFileSync(chatIndexPath, "utf8"));
 
 function extractScript(needle) {
-  const scripts = [...source.matchAll(/<script src="\.\/([^"?]+)(?:\?[^"]*)?"><\/script>/g)]
-    .map((entry) => readFileSync(resolve(repoRoot, "capsules/chat-room/browser", entry[1]), "utf8"));
+  const scripts = [...source.matchAll(/<script (?:defer )?src="\.\/([^"?]+)(?:\?[^"]*)?"><\/script>/g)]
+    .map((entry) => spoken(readFileSync(resolve(repoRoot, "scripts/fixtures/former-pages/chat-room/browser", entry[1]), "utf8")));
   const script = scripts.find((entry) => entry.includes(needle));
   assert(script, `missing script for ${needle}`);
   return script;
@@ -199,12 +200,12 @@ function plainJson(value) {
 }
 
 function checkChatStartup() {
-  const startup = readFileSync(resolve(repoRoot, "capsules/chat-room/browser/chat-room.js"), "utf8")
+  const startup = spoken(readFileSync(resolve(repoRoot, "scripts/fixtures/former-pages/chat-room/browser/chat-room.js"), "utf8"))
     .replace(/^[ \t]*import\b[\s\S]*?;/gm, "")
     .replaceAll("import.meta.url", JSON.stringify("http://home.example/apps/chat-room/chat-room.js"));
   // The cache version changes with every rebuilt bundle; both asset URLs must
   // carry the same one.
-  const startupSource = readFileSync(resolve(repoRoot, "capsules/chat-room/browser/chat-room.js"), "utf8");
+  const startupSource = spoken(readFileSync(resolve(repoRoot, "scripts/fixtures/former-pages/chat-room/browser/chat-room.js"), "utf8"));
   const assetVersions = [...startupSource.matchAll(/\?v=(chat-room-ui-[0-9a-z]+)/g)].map(match => match[1]);
   assert.equal(assetVersions.length, 2, "Chat startup must version both browser assets");
   assert.equal(assetVersions[0], assetVersions[1], "Chat startup assets must share one cache version");
@@ -371,7 +372,7 @@ function main() {
   const inviteCard = source.slice(source.lastIndexOf("<section", inviteIndex), inviteIndex);
   assert.match(inviteCard, /^<section class="join-link-card" hidden>/, "Chat must not offer a join link that it cannot make");
 
-  console.log("PASS Chat Home recovery, signed startup, Home menu, whole list, and multiline composer behavior");
+  console.log("PASS the former page of Chat: recovery, signed startup, Home menu, whole list, multiline composer. No release packs it: the tests of the app are in capsules/chat-room/app.");
 }
 
 main();

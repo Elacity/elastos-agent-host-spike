@@ -11,7 +11,7 @@ const playwright=requireProductSmokePlaywright();
 import {windowTestOptions} from './lib/walletconnect-window-resources.mjs';
 import {fixtureArguments,states} from './wallet-connection-view-fixtures.mjs';
 import {windowPresentation,walletConnectView} from '../capsules/wallet-walletconnect/browser/walletconnect-window-state.mjs';
-import {fixture as extensionFixture} from './lib/wallet-extension-window-fixture.mjs';
+import {fixture as extensionFixture} from './lib/wallet-home-question-fixture.mjs';
 import {runtimeView} from './lib/wallet-runtime-browser.mjs';
 import {viewText} from '../capsules/_shared/wallet-connection-view.mjs';
 const pictures=process.env.WALLET_ROUND6_PICTURES;
@@ -69,21 +69,26 @@ for(const engine of ['chromium','webkit'])for(const width of [1280,390])test(`ro
 });
 
 for(const engine of ['chromium','webkit'])for(const kind of ['metamask','unisat'])test(`round6 ${kind} refusal records a bound wallet outcome in ${engine}`,windowTestOptions(engine,20000),async()=>{
- const browser=await playwright[engine].launch({headless:true});const f=await extensionFixture(browser,kind,{saved:true,requests:true});
- try{await f.state('request-waiting');await f.top.evaluate(()=>testState.mode='decline');await f.action('send-request').click();await f.state('request-declined');
-  assert.equal(await f.top.evaluate(()=>testState.requests[0].status),'rejected');assert.equal(await f.top.evaluate(()=>testState.declines.length),1);assert.equal(await f.top.evaluate(()=>testState.receipts.length),0);
-  const body=await f.top.evaluate(()=>testState.declines[0]);assert.equal(body.declined,true);assert.match(body.payload_hash,/^0x[0-9a-f]{64}$/);assert.equal(body.signature,undefined);
- }finally{await f.close();await browser.close();}
+ const browser=await playwright[engine].launch({headless:true});
+ try{
+  const f=await extensionFixture(browser,kind,{requests:true});
+  try{await f.top.evaluate(()=>testState.mode='decline');await f.press();assert.equal((await f.ended()).unsure,false);
+   assert.equal(await f.top.evaluate(()=>testState.requests[0].status),'rejected');assert.equal(await f.top.evaluate(()=>testState.declines.length),1);assert.equal(await f.top.evaluate(()=>testState.receipts.length),0);
+   const body=await f.top.evaluate(()=>testState.declines[0]);assert.equal(body.declined,true);assert.match(body.payload_hash,/^0x[0-9a-f]{64}$/);assert.equal(body.signature,undefined);
+  }finally{await f.close();}
+ }finally{await browser.close();}
 });
 
 for(const engine of ['chromium','webkit'])test(`round6 MetaMask adds then selects a network before one zero-value payment in ${engine}`,windowTestOptions(engine,20000),async()=>{
  const browser=await playwright[engine].launch({headless:true});
- const hostSource=process.env.WALLET_ROUND6_BASELINE?historicalTestSource('72af9c4ff:capsules/home/browser/home-wallet-connector-host.js'):undefined;
- const f=await extensionFixture(browser,'metamask',{saved:true,requests:'transaction',hostSource});
- try{await f.state('transaction-waiting');await f.top.evaluate(()=>{testState.addSelectsChain=false;testState.transactionValue='0x0';});await f.action('send-request').click();await f.state('transaction-done');
-  const calls=await f.top.evaluate(()=>testState.calls);assert.deepEqual(calls.filter(c=>['wallet_switchEthereumChain','wallet_addEthereumChain','eth_sendTransaction'].includes(c.method)).map(c=>c.method),['wallet_switchEthereumChain','wallet_addEthereumChain','wallet_switchEthereumChain','eth_sendTransaction']);assert.equal(await f.top.evaluate(()=>testState.receipts.length),1);
-  const send=calls.find(c=>c.method==='eth_sendTransaction');assert.equal(send.chain,'0x14');assert.equal(send.params[0].value,'0x0');for(const width of [1280,390]){await f.top.setViewportSize({width,height:900});await f.top.locator('iframe').evaluate((frame,width)=>frame.style.width=Math.min(width,480)+'px',width);await shot(f.top,`metamask-payment-network-${engine}-${width}`);}
- }finally{await f.close();await browser.close();}
+ try{
+  const hostSource=process.env.WALLET_ROUND6_BASELINE?historicalTestSource('72af9c4ff:capsules/home/browser/home-wallet-connector-host.js'):undefined;
+  const f=await extensionFixture(browser,'metamask',{requests:'transaction',hostSource});
+  try{await f.top.evaluate(()=>{testState.addSelectsChain=false;testState.transactionValue='0x0';});await f.press();assert.deepEqual(await f.ended(),{done:true});
+   const calls=await f.top.evaluate(()=>testState.calls);assert.deepEqual(calls.filter(c=>['wallet_switchEthereumChain','wallet_addEthereumChain','eth_sendTransaction'].includes(c.method)).map(c=>c.method),['wallet_switchEthereumChain','wallet_addEthereumChain','wallet_switchEthereumChain','eth_sendTransaction']);assert.equal(await f.top.evaluate(()=>testState.receipts.length),1);
+   const send=calls.find(c=>c.method==='eth_sendTransaction');assert.equal(send.chain,'0x14');assert.equal(send.params[0].value,'0x0');
+  }finally{await f.close();}
+ }finally{await browser.close();}
 });
 
 for(const width of [1280,390])test(`round6 Wallet Activity names the recorded wallet refusal at ${width}`,{timeout:20000},async t=>{

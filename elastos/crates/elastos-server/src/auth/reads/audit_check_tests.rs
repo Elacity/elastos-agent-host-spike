@@ -146,3 +146,35 @@ fn another_reason_keeps_its_own_words() -> anyhow::Result<()> {
     assert_eq!(start_refusal(&empty.path().canonicalize()?), None);
     Ok(())
 }
+
+#[test]
+fn a_look_makes_nothing_and_takes_a_link_for_no_new_home() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    assert!(load_auth_state(home.path())?.audit.is_empty());
+    assert_eq!(std::fs::read_dir(home.path())?.count(), 0);
+
+    // A Home whose folder is away is not a new one.
+    let away = home.path().join("away");
+    assert!(load_auth_state(&away).is_err());
+    assert!(crate::shared_files::home_is_locked(&away));
+    assert!(!away.exists());
+
+    // A folder of somebody else, or one that is not there, under Home's name.
+    for place in ["", "nowhere"] {
+        let elsewhere = tempfile::tempdir()?;
+        let link = home.path().join("ElastOS");
+        std::os::unix::fs::symlink(elsewhere.path().join(place), &link)?;
+        assert!(load_auth_state(home.path()).is_err(), "{place}");
+        assert!(
+            verify_auth_audit_chain_ready(home.path()).is_err(),
+            "{place}"
+        );
+        std::fs::remove_file(&link)?;
+        assert_eq!(std::fs::read_dir(elsewhere.path())?.count(), 0);
+    }
+
+    // A start makes the folder, before any helper gets its fence.
+    verify_auth_audit_chain_ready(home.path())?;
+    assert!(home.path().join("ElastOS/System/Auth").is_dir());
+    Ok(())
+}

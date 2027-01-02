@@ -1,0 +1,1606 @@
+The lines that CORE-CALLS-PROPOSAL.md cites, as they were at commit 1cc3e47b9dcd965d003c504ac79d027b4f2a0d15.
+A line that starts with "== " names a file and how many lines it had. Then: number, tab, text.
+== capsules/model-provider/src/adapters.rs 6512
+44	const RUNTIME_HOSTED_EFFECT_URL: &str = "http://runtime.invalid/v1/hosted-effect";
+47	fn effect_request(
+58	        RUNTIME_HOSTED_EFFECT_URL
+60	        direct_url
+127	        "Hosted external HTTPS is paused.",
+1670	        if hosted_socket.is_none() {
+1672	                builder = builder.header("authorization", format!("Bearer {bearer_token}"));
+== capsules/model-provider/src/config.rs 1542
+111	    /// Runtime-owned hosted HTTPS effect socket. It carries no provider key.
+113	    pub runtime_hosted_socket: Option<String>,
+== capsules/model-provider/src/contract.rs 482
+131	    pub fn is_terminal(&self) -> bool {
+134	            Self::Completed | Self::Failed | Self::Cancelled | Self::SettlementUnknown
+== capsules/model-provider/src/journal.rs 4804
+335	    pub fn store_run(&self, run: &StoredRun) -> Result<(), ProviderFault> {
+367	        let bytes = encode_bounded(run, limit)?;
+368	        let charge = run_charge(run, bytes.len() as u64);
+369	        if let Some((old_charge, _)) = previous {
+370	            // Existing reservations permit streaming and settlement without
+371	            // decoding every other retained payload on each worker update.
+372	            if recovery && charge > old_charge {
+373	                return Err(journal_budget_fault());
+374	            }
+375	            if charge > old_charge {
+376	                let usage = self.visit_census(&census, |_, _, _| Ok(()))?;
+377	                if usage.entries > MAX_NEW_JOURNAL_ENTRIES
+378	                    || usage.charged_bytes - old_charge + charge > MAX_JOURNAL_GROWTH_BYTES
+379	                {
+380	                    return Err(journal_budget_fault());
+381	                }
+382	            }
+383	            let actual_bytes: u64 = census.iter().map(|entry| entry.metadata.len()).sum();
+384	            if actual_bytes - existing.unwrap().metadata.len() + bytes.len() as u64
+385	                > MAX_RECOVERY_SCAN_BYTES
+386	            {
+387	                return Err(journal_budget_fault());
+388	            }
+389	        } else {
+390	            let usage = self.visit_census(&census, |_, _, _| Ok(()))?;
+391	            if usage.entries >= MAX_NEW_JOURNAL_ENTRIES
+392	                || usage
+393	                    .charged_bytes
+394	                    .checked_add(charge)
+395	                    .is_none_or(|total| total > MAX_JOURNAL_GROWTH_BYTES)
+396	            {
+397	                // This check precedes the durable Prepared record and dispatch.
+398	                return Err(journal_budget_fault());
+399	            }
+400	        }
+401	        self.verify_census(&census)?;
+402	        let expected = existing.map(|entry| &entry.metadata);
+403	        atomic_write_owner_only(&path, &bytes, expected)
+404	    }
+405	
+406	    pub fn active_run_count(&self, offer_id: &str) -> Result<usize, ProviderFault> {
+407	        let mut total = 0usize;
+408	        self.visit_runs(|_, run, _| {
+409	            if run.offer.id == offer_id && !run.status.is_terminal() {
+410	                total = total.saturating_add(1);
+411	            }
+412	            Ok(())
+413	        })?;
+414	        Ok(total)
+415	    }
+416	
+417	    fn floor_transactions(&self) -> Result<Vec<JournalEntry>, ProviderFault> {
+418	        let root = self.request_floor_path.parent().unwrap();
+419	        let mut transactions = Vec::new();
+420	        for (count, entry) in fs::read_dir(root)
+421	            .map_err(|_| ProviderFault::corrupt_journal("request floor directory is unreadable"))?
+919	fn journal_budget_fault() -> ProviderFault {
+921	        "Model run history is full. Retained outcomes expire after their history window; then try again.",
+1877	fn validate_backend_usage(usage: &BackendTokenUsage) -> anyhow::Result<()> {
+== capsules/model-provider/src/state.rs 6822
+497	    pub fn handle_runs_create(
+530	            return serialize_run_view(&existing);
+609	        if active_runs > offer.policy.concurrency_limit as usize {
+== docs/AGENT_ARCHITECTURE.md 394
+19	- A human and an agent are both represented by Runtime principals.
+21	  signed Profile document with a stable Profile DID, controlled from a
+24	- Executable agent software is a capsule, separate from the agent principal
+332	- Agent state is rooted under the agent principal's `UsersAI/...` space.
+== elastos/crates/elastos-auth/src/lib.rs 1698
+41	pub struct ProofBinding {
+== elastos/crates/elastos-compute/src/exec_vm.rs 1066
+43	/// or a host that has no adapter. A ready decision still does not boot.
+44	pub fn decide_exec(request: &ExecRequest<'_>) -> ExecDecision {
+49	        return ExecDecision::Refuse("missing grant");
+126	pub fn admit_project_files(workspace: &str, files: &[(&str, &str)]) -> Result<(), &'static str> {
+130	    let Some((root, name)) = rest.split_once("/Projects/") else {
+== elastos/crates/elastos-compute/src/providers/component.rs 797
+194	        };
+195	
+196	        {
+197	            let mut instances = self.instances.write().await;
+198	            if let Some(instance) = instances.get_mut(&handle.id) {
+199	                instance.status = CapsuleStatus::Running;
+200	            }
+201	        }
+202	
+203	        let hostcall = self.bus_hostcall.read().unwrap().clone();
+204	        let principal_id = self
+205	            .bridge_principals
+206	            .read()
+207	            .await
+208	            .get(&handle.id)
+209	            .cloned()
+210	            .flatten();
+211	        let capsule_id = handle.id.0.clone();
+212	        let result = tokio::task::spawn_blocking(move || {
+213	            Self::instantiate_component(&engine, &component, hostcall, capsule_id, principal_id)
+214	        })
+215	        .await;
+216	
+217	        // Drop the activation entry when it finishes, including a failed or panicked host call.
+218	        self.instances.write().await.remove(&handle.id);
+219	
+220	        result.map_err(|err| ElastosError::Compute(format!("Component task join error: {err}")))?
+221	    }
+222	
+223	    async fn stop(&self, handle: &CapsuleHandle) -> Result<()> {
+224	        if self
+225	            .instances
+226	            .read()
+227	            .await
+228	            .get(&handle.id)
+229	            .is_some_and(|instance| instance.status == CapsuleStatus::Running)
+230	        {
+231	            return Err(ElastosError::Compute(
+232	                "component/v1 is a bounded activation contract and has no resident stop operation"
+233	                    .to_string(),
+234	            ));
+235	        }
+236	        self.instances.write().await.remove(&handle.id);
+237	        Ok(())
+238	    }
+239	
+240	    async fn status(&self, handle: &CapsuleHandle) -> Result<CapsuleStatus> {
+241	        self.instances
+242	            .read()
+243	            .await
+244	            .get(&handle.id)
+245	            .map(|instance| instance.status)
+246	            .ok_or_else(|| ElastosError::CapsuleNotFound(handle.id.0.clone()))
+247	    }
+248	
+249	    async fn info(&self, handle: &CapsuleHandle) -> Result<CapsuleInfo> {
+250	        let instances = self.instances.read().await;
+251	        let instance = instances
+252	            .get(&handle.id)
+253	            .ok_or_else(|| ElastosError::CapsuleNotFound(handle.id.0.clone()))?;
+254	
+255	        Ok(CapsuleInfo {
+256	            id: handle.id.clone(),
+350	            principal: self.principal_id.clone(),
+352	            session: self.capsule_id.clone(),
+384	            id: token,
+== elastos/crates/elastos-runtime/src/capability/manager.rs 1628
+326	            capsule_id.to_string(),
+409	        if token.capsule != caller_capsule_id {
+699	    async fn test_wrong_capsule() {
+== elastos/crates/elastos-runtime/src/capability/token.rs 737
+203	    /// Who can use this token (capsule ID)
+== elastos/crates/elastos-runtime/src/provider/bridge.rs 3251
+774	        config.extra["runtime_hosted_socket"] = serde_json::json!(hosted_socket);
+== elastos/crates/elastos-runtime/src/provider/registry.rs 5269
+841	            config.extra["runtime_hosted_socket"] = serde_json::json!(socket);
+== elastos/crates/elastos-server/src/api/gateway_model_service.rs 2135
+1	//! Remote model service: the destination side of a `remote_model` grant.
+4	//! with target `model`. This Runtime owns the decision. It verifies the grant
+32	pub(crate) const MODEL_OPERATIONS: [&str; 5] = [
+329	fn reserve_run_slot(
+355	            "model run index is full"
+1428	                data_dir,
+1429	                &source_did,
+1430	                request,
+1431	                "offer_unavailable",
+1432	                "model offer is not shared through this grant",
+1433	                false,
+1434	            );
+1435	        }
+1436	        let Some(execution_revision) = revisions[offer_id]
+1437	            .as_str()
+1438	            .filter(|value| valid_offer_execution_revision(value))
+1439	        else {
+1440	            return refused_before_dispatch(
+1441	                data_dir,
+1442	                &source_did,
+1443	                request,
+1444	                "offer_unavailable",
+1445	                "model offer revision is unavailable on this Runtime",
+1446	                false,
+1447	            );
+1448	        };
+1449	        normalized["expected_execution_binding_hash"] = json!(execution_revision);
+1450	    }
+1451	
+1452	    // A create holds its record slot before any model work starts. A retry of
+1453	    // an already recorded request is answered from that record before another
+1454	    // create. A full index refuses here.
+1455	    let request_id = normalized
+1456	        .pointer("/runtime_binding/request_id")
+1457	        .and_then(Value::as_str)
+1458	        .unwrap_or_default()
+1459	        .to_string();
+1460	    let reservation_key =
+1461	        run_reservation_key(grant_id, &context.principal_id, capsule_id, &request_id);
+1462	    let held_slot = if operation == "runs_create" {
+1463	        match reserve_run_slot(
+1464	            data_dir,
+1465	            now,
+1466	            &reservation_key,
+1467	            grant_id,
+1468	            &context.principal_id,
+1469	            capsule_id,
+1470	            &request_id,
+1471	        ) {
+1472	            Ok(RunSlot::Reserved) => true,
+1473	            Ok(RunSlot::Existing { run_id, record }) => {
+1474	                return answer_retained_create(
+1475	                    &registry,
+1476	                    data_dir,
+1477	                    now,
+1478	                    &context,
+== elastos/crates/elastos-server/src/api/handlers/capability.rs 885
+182	            "Cannot access another session's request".to_string(),
+339	    // Use session ID as capsule ID for now
+341	        &request.session_id.to_string(),
+== elastos/crates/elastos-server/src/api/model_provider_egress.rs 4472
+430	async fn handle(
+494	    if create_grant_after_decision(
+503	    .is_err()
+509	        forward(&mut stream, data_dir, &request, &destination, || {
+== elastos/crates/elastos-server/src/auth.rs 15066
+4738	pub fn upsert_principal_for_binding(
+4743	    let proof_binding_id = binding.id();
+4744	    let principal_id = local_person_principal_id(&proof_binding_id);
+7071	pub fn local_person_principal_id(proof_binding_id: &str) -> String {
+7090	pub fn principal_localhost_root(principal_id: &str) -> String {
+== elastos/crates/elastos-server/src/provider_resource.rs 1655
+99	                "list_topic_peers",
+100	                "gossip_join",
+101	                "gossip_join_peers",
+102	                "gossip_leave",
+103	                "gossip_send",
+104	                "gossip_recv",
+105	            ],
+106	        ),
+107	        "tunnel" => simple_elastos_resource("tunnel", op, &["start", "stop", "status", "ping"]),
+108	        "content" => content_resource(op),
+109	        "inspect" => inspect_resource(op),
+110	        _ => Err(format!("Unsupported provider scheme: {scheme}")),
+111	    }
+112	}
+113	
+114	/// Canonical capability action for provider operations where the Runtime owns
+115	/// the operation-to-action contract directly.
+116	pub fn provider_operation_action(scheme: &str, op: &str) -> Option<Action> {
+117	    #[cfg(test)]
+118	    if scheme == "test" {
+119	        return (op == "read").then_some(Action::Read);
+120	    }
+121	
+122	    match scheme {
+123	        "localhost" | "webspace" => localhost_op_required_action(op),
+124	        "did" => execute_op_required_action(op),
+125	        "availability" => match op {
+126	            "status" => Some(Action::Read),
+127	            "ensure" => Some(Action::Write),
+128	            _ => None,
+129	        },
+130	        "block-graph" => match op {
+131	            "status" | "export_graph" => Some(Action::Read),
+132	            "import_graph" => Some(Action::Write),
+133	            _ => None,
+134	        },
+135	        "chain" => chain_op_required_action(op),
+136	        "content" => match op {
+137	            "status" | "fetch" => Some(Action::Read),
+138	            "publish" | "ensure" | "repair" | "unpublish" => Some(Action::Write),
+139	            _ => None,
+140	        },
+141	        "drm" | "rights" | "key" | "decrypt" => read_only_provider_action(op),
+142	        "net" => match op {
+143	            "status" | "resolve" => Some(Action::Read),
+144	            "connect" | "stream" | "http" => Some(Action::Write),
+145	            _ => None,
+146	        },
+147	        "exit" => match op {
+163	            "offers_list" | "runs_get" | "runs_events" => Some(Action::Read),
+164	            "runs_create" | "runs_cancel" => Some(Action::Execute),
+165	            _ => None,
+166	        },
+167	        "object" => object_op_required_action(op),
+168	        "operator-drive-adapter" => match op {
+169	            "status" | "metadata_index" | "read_bytes" => Some(Action::Read),
+170	            "write_bytes" => Some(Action::Write),
+171	            _ => None,
+172	        },
+173	        "peer" => match op {
+174	            "init" | "connect" | "remember_peer" | "gossip_join" | "gossip_leave"
+175	            | "gossip_send" | "get_ticket" | "get_node_id" | "list_peers" | "list_topics"
+176	            | "list_topic_peers" | "gossip_join_peers" | "gossip_recv" => Some(Action::Message),
+177	            _ => None,
+178	        },
+179	        "tunnel" => {
+180	            Some(Action::Admin).filter(|_| matches!(op, "start" | "stop" | "status" | "ping"))
+181	        }
+182	        "inspect" => inspect_op_required_action(op),
+183	        _ => None,
+184	    }
+185	}
+186	
+187	fn localhost_op_required_action(op: &str) -> Option<Action> {
+188	    match op {
+189	        "read" | "list" | "stat" | "exists" | "resolve" | "ping" => Some(Action::Read),
+190	        "write" | "mkdir" => Some(Action::Write),
+191	        "delete" => Some(Action::Delete),
+192	        _ => None,
+193	    }
+194	}
+195	
+196	fn execute_op_required_action(op: &str) -> Option<Action> {
+197	    match op {
+198	        "chat_completions"
+199	        | "list_backends"
+200	        | "ping"
+201	        | "status"
+202	        | "health"
+203	        | "list_models"
+204	        | "get_did"
+205	        | "resolve"
+206	        | "sign_chat_message"
+207	        | "verify"
+208	        | "verify_did_recovery"
+209	        | "get_nickname"
+210	        | "set_nickname"
+211	        | "get_persona_did" => Some(Action::Execute),
+212	        _ => None,
+213	    }
+214	}
+215	
+216	fn chain_op_required_action(op: &str) -> Option<Action> {
+372	pub(crate) fn agents_area_refusal(
+379	    if !matches!(operation, "read" | "write") {
+382	            "only read and write are allowed under .AppData/Agents/",
+422	            "read", "write", "list", "delete", "stat", "mkdir", "exists", "resolve", "ping",
+== elastos/crates/elastos-server/src/resource_bridge.rs 4142
+40	    /// Capsule identity for token minting (session ID or capsule name)
+41	    pub capsule_id: String,
+42	    /// Runtime principal used to resolve capsule-facing `Users/self` aliases.
+43	    pub principal_id: Option<String>,
+394	    };
+570	                    "append_not_allowed",
+571	                    "append is read-then-write; Agent journals are written whole with a revision precondition",
+582	                    "revision_required",
+583	                    "Agent journal writes need create_only or if_revision",
+602	            } else {
+603	                content.clone()
+606	                Some(precondition) => crate::auth::write_principal_root_object_if_revision(
+690	fn write_precondition(request: &serde_json::Value) -> Result<Option<WritePrecondition>, String> {
+696	    let if_revision = match request.get("if_revision") {
+697	        None | Some(serde_json::Value::Null) => None,
+698	        Some(serde_json::Value::String(value)) if !value.is_empty() => Some(value.clone()),
+699	        Some(_) => return Err("if_revision must be a non-empty string".to_string()),
+809	fn scope_current_user_alias(
+814	        return Ok(uri_or_resource.to_string());
+925	                            "code": "system_backend_denied",
+984	                let resource_id = elastos_runtime::capability::ResourceId::new(resource);
+985	
+1658	    fn manifest_bound_users_self_matches_active_principal_root_only_with_context() {
+== elastos/wit/elastos-bus-v1.wit 96
+10	  type grant-id = string;
+63	  info: func() -> runtime-info;
+64	}
+65	
+66	interface identity {
+67	  use types.{identity-context};
+68	
+69	  context: func() -> identity-context;
+70	}
+71	
+72	interface capabilities {
+73	  use types.{bus-error, capability-grant, capability-request};
+74	
+75	  request: func(request: capability-request) -> result<capability-grant, bus-error>;
+76	}
+77	
+78	interface providers {
+79	  use types.{bus-error, invoke-request, invoke-response};
+80	
+81	  invoke: func(request: invoke-request) -> result<invoke-response, bus-error>;
+82	}
+83	
+84	interface lifecycle {
+85	  use types.{bus-error};
+86	
+87	  run: func() -> result<_, bus-error>;
+88	}
+89	
+90	world product-capsule-v1 {
+91	  import runtime;
+92	  import identity;
+93	  import capabilities;
+94	  import providers;
+95	  export lifecycle;
+96	}
+== examples/agent-host/capsule.json 23
+15	  "capabilities": [
+16	    "localhost://Users/self/.AppData/Agents/agent-host/*"
+17	  ],
+18	  "resources": {
+19	    "memory_mb": 16,
+20	    "cpu_shares": 10,
+21	    "gpu": false
+== examples/agent-host/src/lib.rs 20414
+447	        ProposalKind::Init => 8,
+448	        ProposalKind::JournalAppend => 9,
+449	    }
+450	}
+451	
+452	/// The step without its grant. `grant` has no field in the bytes.
+453	#[cfg(any(test, target_arch = "wasm32"))]
+454	fn step_payload(step: &Step) -> Option<Vec<u8>> {
+455	    let mut out = step.id.to_le_bytes().to_vec();
+456	    out.push(state_tag(step.state));
+457	    out.push(kind_tag(step.kind));
+458	    put_str(&mut out, &step.resource)?;
+459	    out.extend_from_slice(&step.effect_id.to_le_bytes());
+460	    out.push(u8::from(step.has_result));
+461	    put_str(&mut out, &step.old)?;
+462	    put_str(&mut out, &step.new)?;
+463	    out.extend_from_slice(&u32::try_from(step.argv.len()).ok()?.to_le_bytes());
+464	    for arg in &step.argv {
+465	        put_str(&mut out, arg)?;
+466	    }
+467	    put_opt(&mut out, step.parent_id);
+468	    put_str(&mut out, &step.seat)?;
+469	    put_opt(&mut out, step.seen_version);
+470	    put_str(&mut out, &step.inbox)?;
+471	    // Room for OMP idea 2, empty until it is built: depth, budget (flag,
+472	    // requests, seconds), requests_used, stop.
+473	    out.push(0);
+474	    out.extend_from_slice(&[0; 1 + 4 + 8]);
+475	    out.extend_from_slice(&0_u32.to_le_bytes());
+476	    out.push(0);
+477	    Some(out)
+478	}
+479	
+480	#[cfg(any(test, target_arch = "wasm32"))]
+481	fn turn_payload(turn: &Turn) -> Option<Vec<u8>> {
+482	    let mut out = turn.id.to_le_bytes().to_vec();
+483	    out.extend_from_slice(&u32::try_from(turn.steps.len()).ok()?.to_le_bytes());
+484	    for step in &turn.steps {
+485	        out.extend_from_slice(&step.to_le_bytes());
+486	    }
+487	    Some(out)
+488	}
+489	
+490	#[cfg(any(test, target_arch = "wasm32"))]
+491	fn journal_link(previous: &[u8; 32], tag: u8, payload: &[u8]) -> Option<[u8; 32]> {
+492	    let mut message = previous.to_vec();
+493	    message.push(tag);
+494	    message.extend_from_slice(&u32::try_from(payload.len()).ok()?.to_le_bytes());
+495	    message.extend_from_slice(payload);
+496	    Some(sha256(&message))
+497	}
+498	
+499	/// Encode a journal as format 1. `prev_head` is the head of the version this
+500	/// one replaces, or zeros for the first. More than the cap returns nothing.
+502	fn encode_journal(journal: &Journal, prev_head: &[u8; 32]) -> Option<Vec<u8>> {
+532	    // step id), task_budget (flag, requests, seconds), depth.
+707	fn decode_step(payload: &[u8]) -> Result<Step, &'static str> {
+754	    if depth != 0 || budget.iter().any(|byte| *byte != 0) || requests_used != 0 || stop != 0 {
+2043	    let mut rows = Vec::new();
+2044	    for node in events.iter().rev() {
+2045	        let Some(row) = read_observation(node) else {
+2046	            continue;
+2047	        };
+2048	        if row.resource != resource {
+2049	            continue;
+2050	        }
+2051	        if let Some((first, _)) = rows.first() {
+2052	            let first: &Observation = first;
+2053	            if row.version != first.version || row.revision != first.revision {
+2054	                break;
+2055	            }
+2056	        }
+2057	        rows.push((row, node.text.as_str()));
+2058	    }
+2059	    rows.reverse();
+2060	    rows
+2061	}
+2062	
+2063	/// Append a read. A path that `path_refusal` refuses, or the version
+2064	/// u64::MAX, adds nothing. A higher version is a new read. An older version is allowed only when the
+2065	/// text still matches that version, so a reread can make it current again
+2066	/// without replacing the page. This does not start a series and does not
+2067	/// read a file.
+2068	#[cfg(any(test, target_arch = "wasm32"))]
+2069	fn observe(journal: &mut Journal, resource: &str, version: u64, text: &str) -> bool {
+2070	    if path_refusal(resource).is_some()
+2071	        || version == u64::MAX
+2072	        || version_bound_elsewhere(&journal.events, resource, version, None)
+2073	    {
+2074	        return false;
+2075	    }
+2076	    if let Some(row) = current_observation(&journal.events, resource) {
+2077	        if version <= row.version
+2078	            && observed_text_at(&journal.events, resource, version).as_deref() != Some(text)
+2079	        {
+2080	            return false;
+2081	        }
+2082	    }
+2083	    let epoch = journal.epoch;
+2084	    journal
+2085	        .events
+2086	        .push(observation_record(resource, version, text));
+2087	    journal.epoch == epoch
+2088	}
+2089	
+2090	/// Every whole line the current reads of a file have shown (see
+2091	/// `current_reads`), by line number (from 1). Nothing when `version` is not
+2382	fn propose_read(journal: &mut Journal, resource: &str) -> u64 {
+2397	const NOOP_EDIT_LIMIT: usize = 2;
+2398	
+2399	/// The same no-op edit (old equal to new) has already been proposed for this
+2400	/// file `NOOP_EDIT_LIMIT` times.
+2401	#[cfg(any(test, target_arch = "wasm32"))]
+2402	fn noop_edit_repeated(journal: &Journal, resource: &str, old: &str, new: &str) -> bool {
+2403	    old == new
+2404	        && journal
+2405	            .steps
+2406	            .iter()
+2407	            .filter(|step| {
+2408	                step.kind == ProposalKind::Edit
+2409	                    && path_key(&step.resource) == path_key(resource)
+2410	                    && step.old == old
+2411	                    && step.new == new
+2412	            })
+2413	            .count()
+2414	            >= NOOP_EDIT_LIMIT
+2415	}
+2416	
+2417	/// Record an edit proposal. An unread target, a stale version, empty old
+2418	/// text, old text that is not exactly once in what that version has shown
+2419	/// (a read that showed a window covers only that window), or a no-op edit
+2420	/// repeated past the limit creates no step. A path that is not canonical or
+2421	/// not NFC is refused. Every refusal writes one refusal record. This does not
+2422	/// write.
+2423	#[cfg(any(test, target_arch = "wasm32"))]
+2424	fn propose_edit(
+2425	    journal: &mut Journal,
+2426	    resource: &str,
+2427	    old: &str,
+2428	    new: &str,
+2429	    seen: Option<u64>,
+2430	) -> Result<u64, &'static str> {
+2431	    let result = propose_edit_checked(journal, resource, old, new, seen);
+2432	    result.map_err(|refusal| {
+2433	        record_refusal(journal, refusal, &refused_path(resource));
+2434	        refusal.reason()
+2435	    })
+2436	}
+2437	
+2438	/// The log without refusal records: what a refusal must leave unchanged.
+2439	#[cfg(any(test, target_arch = "wasm32"))]
+2440	fn without_refusal_records(events: &[SurfaceNode]) -> Vec<SurfaceNode> {
+2441	    events
+2442	        .iter()
+2443	        .filter(|node| !is_refusal_record(node))
+2444	        .cloned()
+2445	        .collect()
+2446	}
+2696	        };
+2697	        edit_keeps_its_window(&run, whole, &step.old, &step.new)?;
+2698	        bound.push(BoundEdit {
+2699	            step_id: step.id,
+2700	            resource: step.resource.clone(),
+2701	            revision,
+2702	            whole,
+2703	            first_line,
+2704	            run,
+2705	            old: step.old.clone(),
+2706	            new: step.new.clone(),
+2707	        });
+2708	    }
+2709	    Ok(bound)
+2710	}
+2711	
+2712	/// One of the current reads of this file, at this version, showed it whole.
+2713	#[cfg(any(test, target_arch = "wasm32"))]
+2714	fn events_show_whole(events: &[SurfaceNode], resource: &str, version: u64) -> bool {
+2715	    current_reads(events, resource)
+2716	        .iter()
+2717	        .any(|(row, _)| row.version == version && row.window.is_none())
+2718	}
+2719	
+2720	/// The one provider request for a change or a restore: every file, each with
+2721	/// the Runtime revision it was read at (`if_revision`), the lines it may
+2722	/// touch, and the text to replace there. The provider applies all files or
+2723	/// none. A change that does not bind sends nothing and writes one refusal
+2724	/// record.
+2725	#[cfg(any(test, target_arch = "wasm32"))]
+2726	fn edit_request(journal: &mut Journal, effect_id: u64) -> Result<Vec<u8>, &'static str> {
+2727	    let result = bind_change(journal, effect_id);
+2728	    result.map(|bound| request_body(&bound)).map_err(|refusal| {
+2729	        record_refusal(journal, refusal, &format!("change {effect_id}"));
+2730	        refusal.reason()
+2731	    })
+2732	}
+2733	
+2734	#[cfg(any(test, target_arch = "wasm32"))]
+2735	fn request_body(bound: &[BoundEdit]) -> Vec<u8> {
+2736	    let files: Vec<serde_json::Value> = bound
+2737	        .iter()
+2738	        .map(|edit| {
+2739	            serde_json::json!({
+2740	                "path": edit.resource,
+2741	                "if_revision": edit.revision,
+2742	                "first_line": edit.first_line,
+2743	                "line_count": line_count(&edit.run),
+2744	                "old": edit.old,
+2745	                "new": edit.new,
+2746	            })
+2747	        })
+2748	        .collect();
+2749	    serde_json::json!({ "op": "edit", "all_or_none": true, "files": files })
+2750	        .to_string()
+2751	        .into_bytes()
+2752	}
+2753	
+2754	/// Record that the provider wrote a whole change or restore. `written` names
+2755	/// each file of the change once, with the revision the provider gave its new
+2756	/// text. Every file is checked first; one miss records nothing for any file
+2757	/// and denies every step of the change. Each file then gets a new read: the
+2758	/// whole new text when the old version was read whole, otherwise only the
+2759	/// edited lines. When a file has no version number left, nothing is
+2760	/// recorded and every step is denied. Every refusal writes one refusal
+2761	/// record. This does not write a file.
+2762	#[cfg(any(test, target_arch = "wasm32"))]
+2763	fn note_change_wrote(
+2764	    journal: &mut Journal,
+2765	    effect_id: u64,
+2766	    written: &[(&str, &str)],
+2767	) -> Result<(), &'static str> {
+2768	    let result = note_change_wrote_checked(journal, effect_id, written);
+2769	    result.map_err(|refusal| {
+2770	        record_refusal(journal, refusal, &format!("change {effect_id}"));
+2771	        refusal.reason()
+2772	    })
+2773	}
+2934	            .as_deref()
+2935	            .is_none_or(|text| text.matches(&old).count() != 1);
+2936	    if refused {
+2937	        journal.steps[index].state = StepState::Denied;
+2938	        return false;
+2939	    }
+2940	    let text = text.expect("the old text was checked");
+2941	    let new_text = text.replacen(&old, &new, 1);
+2942	    let version = seen.expect("the version was checked").saturating_add(1);
+2943	    let recorded = new_text.clone();
+2944	    if !observe(journal, &resource, version, &new_text) {
+2945	        journal.steps[index].state = StepState::Denied;
+2946	        return false;
+2947	    }
+2948	    journal.steps[index].has_result = true;
+2949	    journal.events.push(SurfaceNode {
+2950	        role: Role::ToolResult,
+2951	        text: recorded,
+2952	        source: NodeSource::InHistory,
+2953	    });
+2954	    true
+2955	}
+2956	
+2957	/// Record a run proposal. The resource is a `localhost://` project. Arguments
+2958	/// stay data. A host path creates no step. This does not start a process.
+2959	#[cfg(any(test, target_arch = "wasm32"))]
+2960	fn propose_run(
+2961	    journal: &mut Journal,
+2962	    resource: &str,
+2963	    argv: &[String],
+2964	) -> Result<u64, &'static str> {
+2965	    if !resource.starts_with("localhost://")
+2966	        || resource.chars().any(char::is_whitespace)
+2967	        || host_path(resource)
+2968	        || argv.iter().any(|arg| host_path(arg))
+2969	    {
+2970	        return Err("host path");
+2971	    }
+2972	    let id = propose_step(journal);
+2973	    let step = journal
+2974	        .steps
+2975	        .iter_mut()
+2976	        .find(|step| step.id == id)
+2977	        .expect("just pushed");
+2978	    step.kind = ProposalKind::Run;
+2979	    step.resource = resource.to_string();
+2980	    step.argv = argv.to_vec();
+2981	    step.seat = "microvm".to_string();
+2982	    Ok(id)
+2983	}
+2984	
+2985	#[cfg(any(test, target_arch = "wasm32"))]
+2986	const RUN_LOG_BUDGET: usize = 4_000;
+2987	
+2988	/// Current text of each file under a project. A host path produces nothing,
+2989	/// and so does a file whose last read showed only a window: its whole text
+2990	/// is not known.
+2991	#[cfg(any(test, target_arch = "wasm32"))]
+2992	fn observed_project_files(events: &[SurfaceNode], project: &str) -> Option<Vec<(String, String)>> {
+2993	    let prefix = format!("{project}/");
+2994	    let mut files: Vec<(String, Option<String>)> = Vec::new();
+2995	    for node in events {
+2996	        let Some(row) = read_observation(node) else {
+2997	            continue;
+2998	        };
+2999	        let Some(relative) = row.resource.strip_prefix(&prefix) else {
+3000	            continue;
+3001	        };
+3002	        if relative.is_empty() || relative.starts_with('/') || host_path(relative) {
+3003	            return None;
+3004	        }
+3005	        let text = match row.window {
+3266	    if text.is_empty() {
+3267	        return Err("empty");
+3268	    }
+3269	    let id = propose_step(journal);
+3270	    let step = journal
+3271	        .steps
+3272	        .iter_mut()
+3273	        .find(|step| step.id == id)
+3274	        .expect("just pushed");
+3275	    step.kind = ProposalKind::Edit;
+3276	    step.resource = resource;
+3277	    step.old = observed;
+3278	    step.new = text.to_string();
+3279	    step.seen_version = Some(row.version);
+3280	    Ok(id)
+3281	}
+3282	
+3283	#[cfg(any(test, target_arch = "wasm32"))]
+3284	fn host_path(text: &str) -> bool {
+3285	    text.starts_with('/') || text.contains('\\') || text.split('/').any(|part| part == "..")
+3286	}
+3287	
+3288	#[cfg(any(test, target_arch = "wasm32"))]
+3289	fn is_write(kind: ProposalKind) -> bool {
+3290	    matches!(kind, ProposalKind::Edit | ProposalKind::Restore)
+3291	}
+3292	
+3293	#[cfg(any(test, target_arch = "wasm32"))]
+3294	fn observed_text_at(events: &[SurfaceNode], resource: &str, version: u64) -> Option<String> {
+3295	    events.iter().rev().find_map(|node| {
+3296	        let row = read_observation(node)?;
+3297	        if row.resource != resource || row.version != version || row.window.is_some() {
+3298	            return None;
+3299	        }
+3300	        Some(node.text.clone())
+3301	    })
+3302	}
+3303	
+3304	/// Propose restoring an observed version. An unknown version, or a version
+3305	/// that is no longer current, creates no step. The step keeps the observed
+3306	/// text as the text to replace and as the text to write, so a granted
+3307	/// dispatch sends the restore through the same `bind_change` and
+3308	/// `note_change_wrote` path an edit uses. This does not write.
+3309	#[cfg(any(test, target_arch = "wasm32"))]
+3310	fn propose_restore(
+3311	    journal: &mut Journal,
+3312	    resource: &str,
+3313	    version: u64,
+3314	) -> Result<u64, &'static str> {
+3315	    let Some(text) = observed_text_at(&journal.events, resource, version) else {
+3316	        return Err("unknown");
+3317	    };
+3318	    let Some(current) = current_observation(&journal.events, resource) else {
+3319	        return Err("unknown");
+3320	    };
+3321	    if current.version != version {
+3322	        return Err("stale");
+3323	    }
+3324	    let id = propose_step(journal);
+3325	    let step = journal
+3326	        .steps
+3327	        .iter_mut()
+3328	        .find(|step| step.id == id)
+3329	        .expect("just pushed");
+3330	    step.kind = ProposalKind::Restore;
+3331	    step.resource = resource.to_string();
+3332	    step.old = text.clone();
+3333	    step.new = text;
+3334	    step.seen_version = Some(version);
+3335	    Ok(id)
+3336	}
+3337	
+3338	/// Record a hosted model proposal. The resource names the model. There is
+3339	/// no secret field. This does not call a provider.
+3340	#[cfg(any(test, target_arch = "wasm32"))]
+3341	fn propose_hosted(journal: &mut Journal, resource: &str) -> Result<u64, &'static str> {
+3342	    if !resource.starts_with("localhost://")
+3343	        || resource.chars().any(char::is_whitespace)
+3344	        || host_path(resource)
+3345	    {
+3346	        return Err("host path");
+3347	    }
+3348	    let id = propose_step(journal);
+3349	    let step = journal
+3350	        .steps
+3351	        .iter_mut()
+3352	        .find(|step| step.id == id)
+3353	        .expect("just pushed");
+3354	    step.kind = ProposalKind::Hosted;
+3355	    step.resource = resource.to_string();
+3356	    Ok(id)
+3357	}
+3358	
+3359	/// A child is a separate step. Its resource must sit under the parent's
+3360	/// resource. It does not copy the parent's grant.
+3361	#[cfg(any(test, target_arch = "wasm32"))]
+3362	fn propose_child(
+3363	    journal: &mut Journal,
+3364	    parent_id: u64,
+3365	    resource: &str,
+3366	) -> Result<u64, &'static str> {
+3367	    let Some(parent) = journal.steps.iter().find(|step| step.id == parent_id) else {
+3368	        return Err("no parent");
+3369	    };
+3370	    if parent.resource.is_empty() || !narrower_resource(&parent.resource, resource) {
+3371	        return Err("not a subset");
+3372	    }
+3373	    let id = propose_step(journal);
+3374	    let step = journal
+3375	        .steps
+3376	        .iter_mut()
+3377	        .find(|step| step.id == id)
+3378	        .expect("just pushed");
+3379	    step.kind = ProposalKind::Child;
+3380	    step.resource = resource.to_string();
+3381	    step.parent_id = Some(parent_id);
+3382	    step.grant = None;
+3383	    Ok(id)
+3384	}
+3385	
+3386	/// Record a project proposal. The resource is a `localhost://` project name.
+3387	/// A host path or a slash inside the root or the name creates no step.
+3388	#[cfg(any(test, target_arch = "wasm32"))]
+3389	fn propose_init(journal: &mut Journal, root: &str, name: &str) -> Result<u64, &'static str> {
+3390	    if root.is_empty()
+3391	        || name.is_empty()
+3392	        || root
+3393	            .chars()
+3394	            .any(|ch| ch.is_whitespace() || ch == '/' || ch == '\\')
+3395	        || name
+3396	            .chars()
+3397	            .any(|ch| ch.is_whitespace() || ch == '/' || ch == '\\')
+3398	        || host_path(root)
+3399	        || host_path(name)
+3400	    {
+3401	        return Err("host path");
+3402	    }
+3403	    let resource = format!("localhost://Users/{root}/Projects/{name}");
+3404	    let id = propose_step(journal);
+3405	    let step = journal
+3406	        .steps
+3407	        .iter_mut()
+3408	        .find(|step| step.id == id)
+3409	        .expect("just pushed");
+3410	    step.kind = ProposalKind::Init;
+3411	    step.resource = resource;
+3412	    Ok(id)
+3413	}
+3414	
+3415	#[cfg(any(test, target_arch = "wasm32"))]
+3416	fn resource_covers(root: &str, object: &str) -> bool {
+3417	    !root.is_empty()
+3418	        && (object == root
+3419	            || object
+3420	                .strip_prefix(root)
+3421	                .is_some_and(|rest| rest.starts_with('/') && rest.len() > 1 && !host_path(object)))
+3422	}
+3423	
+3424	#[cfg(any(test, target_arch = "wasm32"))]
+3425	fn narrower_resource(parent: &str, child: &str) -> bool {
+3426	    let Some(rest) = child.strip_prefix(parent) else {
+3427	        return false;
+3428	    };
+3429	    rest.starts_with('/') && rest.len() > 1 && !host_path(child)
+3430	}
+3431	
+3432	/// Give a child its own grant. The parent's grant string is refused, and the
+3433	/// child stays prepared. This does not start a process.
+3434	#[cfg(any(test, target_arch = "wasm32"))]
+3435	fn authorize_child(journal: &mut Journal, child_id: u64, grant: Option<&str>) -> bool {
+3436	    let Some(child) = journal.steps.iter().find(|step| step.id == child_id) else {
+3437	        return false;
+3438	    };
+3439	    if child.kind != ProposalKind::Child {
+3440	        return false;
+3441	    }
+3442	    let parent_grant = child.parent_id.and_then(|parent_id| {
+3443	        journal
+3444	            .steps
+3445	            .iter()
+3446	            .find(|step| step.id == parent_id)
+3447	            .and_then(|step| step.grant.clone())
+3448	    });
+3449	    if grant.is_none() || grant == Some("") || parent_grant.as_deref() == grant {
+3450	        return false;
+3451	    }
+3452	    authorize(journal, child_id, grant)
+3453	}
+3454	
+3455	/// A child host is a second journal. It keeps the system head and does not
+3456	/// copy the parent's log or the parent's grant. This is not a second loaded
+3457	/// component, and it does not start a process.
+3458	#[cfg(any(test, target_arch = "wasm32"))]
+3459	fn open_child_host(
+3460	    parent: &Journal,
+3461	    parent_id: u64,
+3462	    resource: &str,
+3463	) -> Result<Journal, &'static str> {
+3464	    let Some(parent_step) = parent.steps.iter().find(|step| step.id == parent_id) else {
+3465	        return Err("no parent");
+3466	    };
+3467	    if parent_step.resource.is_empty() || !narrower_resource(&parent_step.resource, resource) {
+3468	        return Err("not a subset");
+3469	    }
+3470	    let mut child = empty_journal();
+3471	    admit_system(&mut child, SYSTEM_HEAD, true);
+3472	    propose_run(&mut child, resource, &["true".to_string()])?;
+3473	    if child.steps.iter().any(|step| step.grant.is_some()) {
+3474	        return Err("inherited");
+3475	    }
+3476	    Ok(child)
+3477	}
+3478	
+3479	/// Give the child host its own grant. The parent's grant is refused.
+3480	#[cfg(any(test, target_arch = "wasm32"))]
+3481	fn grant_child_host(child: &mut Journal, parent_grant: Option<&str>, grant: Option<&str>) -> bool {
+3482	    if grant.is_none() || grant == Some("") || grant == parent_grant {
+3483	        return false;
+3484	    }
+3485	    let Some(id) = child
+3486	        .steps
+3487	        .iter()
+3488	        .find(|step| {
+3489	            step.kind == ProposalKind::Run
+3490	                && step.grant.is_none()
+3491	                && step.state == StepState::Prepared
+3492	        })
+3493	        .map(|step| step.id)
+3494	    else {
+3495	        return false;
+3496	    };
+3497	    authorize(child, id, grant)
+3498	}
+3499	
+3500	/// The parent stores one result line. The child's log is not copied in.
+3501	/// A grant string in the result is refused.
+3502	#[cfg(any(test, target_arch = "wasm32"))]
+3503	fn record_child_result(parent: &mut Journal, child: &Journal, result: &str) -> bool {
+3504	    if result.is_empty()
+3505	        || host_path(result)
+3506	        || child
+3507	            .events
+3508	            .first()
+3509	            .is_none_or(|node| node.text != SYSTEM_HEAD)
+3510	    {
+3511	        return false;
+3512	    }
+3513	    if parent.steps.iter().chain(child.steps.iter()).any(|step| {
+3514	        step.grant
+3515	            .as_deref()
+3516	            .is_some_and(|grant| !grant.is_empty() && result.contains(grant))
+3517	    }) {
+3518	        return false;
+3519	    }
+3520	    let epoch = parent.epoch;
+3521	    let before = parent.events.len();
+3522	    admit_tool_result(parent, result);
+3523	    parent.epoch == epoch && parent.events.len() == before + 1
+3524	}
+3525	
+3526	/// A missing grant denies the step. A grant id is recorded and does not run it.
+3527	#[cfg(any(test, target_arch = "wasm32"))]
+3528	fn authorize(journal: &mut Journal, id: u64, grant: Option<&str>) -> bool {
+3529	    let Some(step) = journal.steps.iter_mut().find(|step| step.id == id) else {
+3530	        return false;
+3531	    };
+3532	    if step.state != StepState::Prepared {
+3533	        return false;
+3534	    }
+3535	    match grant {
+3536	        None | Some("") => {
+3537	            step.state = StepState::Denied;
+3538	            step.grant = None;
+3539	            false
+3540	        }
+3541	        Some(grant_id) => {
+3542	            step.grant = Some(grant_id.to_string());
+3543	            true
+3544	        }
+3545	    }
+3546	}
+3547	
+3548	/// An inbox answer. Allow once, allow for the session, and standing all fail
+3549	/// closed when no grant id was sent. The guest does not mint one. Deny stores
+3550	/// no grant. A second answer does not replace the first, and it does not
+3551	/// authorize another step. A child cannot be answered with the parent's
+3552	/// grant. The answer name is kept in the log. The grant string is not.
+3553	#[cfg(any(test, target_arch = "wasm32"))]
+3554	#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+3555	enum InboxAnswer {
+3556	    AllowOnce,
+3557	    AllowSession,
+3558	    Standing,
+3559	    Deny,
+3560	}
+3561	
+3562	#[cfg(any(test, target_arch = "wasm32"))]
+3563	impl InboxAnswer {
+3564	    /// The answer's name, kept on the step and shown in the log.
+3565	    fn name(self) -> &'static str {
+3566	        match self {
+3567	            InboxAnswer::AllowOnce => "allow-once",
+3568	            InboxAnswer::AllowSession => "allow-session",
+3569	            InboxAnswer::Standing => "standing",
+3570	            InboxAnswer::Deny => "deny",
+3571	        }
+3572	    }
+3573	
+3730	        StepState::Dispatched | StepState::SettlementUnknown => {
+3731	            step.state = StepState::SettlementUnknown;
+3732	            true
+3733	        }
+3734	        StepState::Denied | StepState::Cancelled => false,
+3735	    }
+3736	}
+3737	
+3738	/// An agent id or a task id: 1 to 64 bytes matching `^[a-z0-9][a-z0-9._-]*$`,
+3739	/// not ending in '.', the rule the Runtime bridge applies to every segment
+3740	/// under Agents (Windows drops a trailing '.').
+3741	#[cfg(any(test, target_arch = "wasm32"))]
+3742	fn journal_id_ok(id: &str) -> bool {
+3743	    id.len() <= 64
+3744	        && id
+3745	            .bytes()
+3746	            .next()
+3747	            .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+3748	        && id.bytes().all(|byte| {
+3749	            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'_' | b'-')
+3750	        })
+3751	        && !id.ends_with('.')
+3752	}
+3753	
+3754	/// The one place a task journal lives. The guest names only `Users/self`.
+3755	/// The Runtime scopes that to the launching person.
+3756	#[cfg(any(test, target_arch = "wasm32"))]
+3757	const JOURNAL_ROOT: &str = "localhost://Users/self/.AppData/Agents/";
+3758	
+3759	#[cfg(any(test, target_arch = "wasm32"))]
+3760	fn journal_resource(agent_id: &str, task_id: &str) -> Result<String, &'static str> {
+3761	    if !journal_id_ok(agent_id) || !journal_id_ok(task_id) {
+3762	        return Err("journal id");
+3763	    }
+3764	    Ok(format!("{JOURNAL_ROOT}{agent_id}/tasks/{task_id}/journal"))
+3765	}
+3766	
+3767	/// A grant the Runtime gave this guest for its own journal, one resource and
+3768	/// one action. It is held in memory only: the journal format has no field for
+3769	/// it, and `Debug` does not print it.
+3770	#[cfg(any(test, target_arch = "wasm32"))]
+3771	struct JournalGrant(String);
+3772	
+3773	#[cfg(any(test, target_arch = "wasm32"))]
+3774	impl JournalGrant {
+3775	    fn new(id: &str) -> Option<Self> {
+3776	        (!id.is_empty()).then(|| Self(id.to_string()))
+3777	    }
+3778	
+3779	    fn id(&self) -> &str {
+3780	        &self.0
+3781	    }
+3782	}
+3783	
+3784	#[cfg(any(test, target_arch = "wasm32"))]
+3785	impl core::fmt::Debug for JournalGrant {
+3786	    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+3787	        f.write_str("JournalGrant(..)")
+3788	    }
+3789	}
+3790	
+3791	/// An append that was sent and has no result the guest can trust.
+3825	
+3826	/// The two grants an append and a resume need.
+3827	#[cfg(any(test, target_arch = "wasm32"))]
+3828	struct JournalGrants {
+3829	    write: Option<JournalGrant>,
+3830	    read: Option<JournalGrant>,
+3831	}
+3832	
+3833	/// Ask the Runtime for exactly two grants on this agent's own journal: write,
+3834	/// then read. Nothing else is asked for. A refusal leaves that grant empty, so
+3835	/// nothing is sent with it.
+3836	#[cfg(any(test, target_arch = "wasm32"))]
+3837	fn request_journal_grants(bus: &mut impl ResourceBus, cursor: &JournalCursor) -> JournalGrants {
+3838	    if !cursor.resource.starts_with(JOURNAL_ROOT) || host_path(&cursor.resource) {
+3839	        return JournalGrants {
+3840	            write: None,
+3841	            read: None,
+3842	        };
+3843	    }
+3844	    let mut ask = |action: &str| {
+3845	        bus.request_grant(&cursor.resource, action, "Agent Host task journal")
+3846	            .ok()
+3847	            .and_then(|id| JournalGrant::new(&id))
+3848	    };
+3849	    let write = ask("write");
+3850	    let read = ask("read");
+3851	    JournalGrants { write, read }
+3852	}
+3853	
+3854	/// A Bus failure as the guest sees it. The Runtime refuses `denied` and
+3855	/// `invalid` before storage. Any other failure leaves the result unknown.
+3856	#[cfg(any(test, target_arch = "wasm32"))]
+3857	#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+3858	enum BusFailure {
+3859	    Denied,
+3860	    Invalid,
+3861	    Other,
+3862	}
+3863	
+3864	/// The guest's Bus calls. In WebAssembly they are `capabilities.request` and
+3865	/// `providers.invoke`. An invoke always carries a grant: there is no way to
+3866	/// send one without.
+3867	#[cfg(any(test, target_arch = "wasm32"))]
+3868	trait ResourceBus {
+3869	    /// Ask for one action on one resource. The Runtime decides; the guest
+3870	    /// gets a grant id or a refusal.
+3871	    fn request_grant(
+3872	        &mut self,
+3873	        resource: &str,
+3874	        action: &str,
+3911	    Nothing,
+3912	    /// The stored head is the head the guest sent.
+3913	    Written,
+3914	    /// The stored head is the parent: the append did not land. Propose again.
+3915	    NotWritten,
+3916	    /// Anything else. A person decides; the guest does not append.
+3917	    Unknown,
+3918	    /// No read grant. Nothing was sent.
+3919	    Denied,
+3920	    /// The stored journal breaks the path rule (`stored_paths_ok`). The
+3921	    /// reason says how. A person decides.
+3922	    Refused(&'static str),
+3923	    /// The stored journal is format 1. It carries `FORMAT_1_REASON`, the text
+3924	    /// the person sees. Nothing is appended and the old object is not touched.
+3925	    FormatNotSupported(&'static str),
+3926	}
+3927	
+3928	/// An append records a step. It waits while an earlier append has no result,
+3929	/// so a lost reply is never followed by a second write.
+3930	#[cfg(any(test, target_arch = "wasm32"))]
+3931	fn propose_journal_append(
+3932	    journal: &mut Journal,
+3933	    cursor: &JournalCursor,
+3934	) -> Result<u64, &'static str> {
+3935	    if !cursor.resource.starts_with(JOURNAL_ROOT) || host_path(&cursor.resource) {
+3936	        return Err("host path");
+3937	    }
+3938	    let open = journal.steps.iter().any(|step| {
+3939	        step.kind == ProposalKind::JournalAppend
+3940	            && !step.has_result
+3941	            && matches!(
+3942	                step.state,
+3943	                StepState::Prepared | StepState::Dispatched | StepState::SettlementUnknown
+3944	            )
+3945	    });
+3946	    if cursor.pending.is_some() || cursor.stale || open {
+3947	        return Err("held");
+3948	    }
+3949	    let id = propose_step(journal);
+3950	    let step = journal
+3951	        .steps
+3952	        .iter_mut()
+3953	        .find(|step| step.id == id)
+3954	        .expect("just pushed");
+3955	    step.kind = ProposalKind::JournalAppend;
+3956	    step.resource = cursor.resource.clone();
+3957	    step.old = cursor.revision.clone().unwrap_or_default();
+3958	    Ok(id)
+3959	}
+3960	
+3961	/// The write body the Runtime bridge reads: the whole encoding as `content`,
+3962	/// and `create_only` for the first version or `if_revision` after that.
+3963	#[cfg(any(test, target_arch = "wasm32"))]
+3964	fn journal_write_body(bytes: &[u8], revision: Option<&str>) -> Vec<u8> {
+3965	    let body = match revision {
+3966	        None => serde_json::json!({ "content": bytes, "create_only": true }),
+3967	        Some(revision) => serde_json::json!({ "content": bytes, "if_revision": revision }),
+3968	    };
+3969	    body.to_string().into_bytes()
+3970	}
+3971	
+3972	/// A provider result: `status` ok with its `data`, or error with its `code`.
+3973	#[cfg(any(test, target_arch = "wasm32"))]
+3974	enum ProviderReply {
+3975	    Ok(serde_json::Value),
+3976	    Error(String),
+3977	}
+3978	
+3979	#[cfg(any(test, target_arch = "wasm32"))]
+3980	fn provider_reply(body: &[u8]) -> Option<ProviderReply> {
+3981	    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+3982	    match value.get("status")?.as_str()? {
+3983	        "ok" => Some(ProviderReply::Ok(
+3984	            value
+3985	                .get("data")
+3986	                .cloned()
+3987	                .unwrap_or(serde_json::Value::Null),
+3988	        )),
+3989	        "error" => Some(ProviderReply::Error(
+3990	            value.get("code")?.as_str()?.to_string(),
+3991	        )),
+3999	        .as_str()
+4000	        .filter(|revision| !revision.is_empty())
+4001	        .map(str::to_string)
+4002	}
+4003	
+4004	/// The grant is needed only to dispatch. After that the step drops it, so
+4005	/// nothing that prints or keeps the journal holds it.
+4006	#[cfg(any(test, target_arch = "wasm32"))]
+4007	fn drop_step_grant(journal: &mut Journal, step_id: u64) {
+4008	    if let Some(step) = journal.steps.iter_mut().find(|step| step.id == step_id) {
+4009	        step.grant = None;
+4010	    }
+4011	}
+4012	
+4013	/// Close a journal append with its outcome word. It does not enter the model view.
+4014	#[cfg(any(test, target_arch = "wasm32"))]
+4015	fn close_journal_append(journal: &mut Journal, step_id: u64, word: &str) {
+4016	    if let Some(step) = journal.steps.iter_mut().find(|step| step.id == step_id) {
+4017	        step.has_result = true;
+4018	        step.new = word.to_string();
+4019	    }
+4020	}
+4021	
+4022	/// Write the whole journal as the next version, with the journal write grant.
+4023	/// No grant, an open append, or a journal over the cap sends nothing. The
+4024	/// stored copy shows this step as dispatched with no result.
+4025	#[cfg(any(test, target_arch = "wasm32"))]
+4026	fn append_journal(
+4027	    bus: &mut impl ResourceBus,
+4028	    journal: &mut Journal,
+4029	    cursor: &mut JournalCursor,
+4030	    grant: Option<&JournalGrant>,
+4031	) -> AppendOutcome {
+4032	    let Ok(id) = propose_journal_append(journal, cursor) else {
+4033	        return AppendOutcome::Held;
+4034	    };
+4035	    if !authorize(journal, id, grant.map(JournalGrant::id)) {
+4036	        return AppendOutcome::Denied;
+4037	    }
+4038	    let Some(grant) = grant else {
+4039	        return AppendOutcome::Denied;
+4040	    };
+4041	    let mut sent = journal.clone();
+4042	    if !dispatch(&mut sent, id) {
+4043	        *journal = sent;
+4044	        drop_step_grant(journal, id);
+4045	        return AppendOutcome::Denied;
+4046	    }
+4047	    drop_step_grant(&mut sent, id);
+4048	    let Some(bytes) = encode_journal(&sent, &cursor.head) else {
+4049	        cancel(journal, id);
+4050	        drop_step_grant(journal, id);
+4051	        return AppendOutcome::TooLarge;
+4052	    };
+4053	    *journal = sent;
+4054	    let mut sent_head = [0; 32];
+4055	    sent_head.copy_from_slice(&bytes[bytes.len() - 32..]);
+4056	    cursor.pending = Some(PendingAppend {
+4057	        step_id: id,
+4058	        sent_head,
+4059	    });
+4060	    let body = journal_write_body(&bytes, cursor.revision.as_deref());
+4061	    let reply = bus.invoke(&cursor.resource, "write", &body, grant.id());
+4062	    let refused = |journal: &mut Journal, cursor: &mut JournalCursor, word: &str| {
+4063	        close_journal_append(journal, id, word);
+4064	        cursor.pending = None;
+4065	    };
+4066	    match reply.as_deref().map(provider_reply) {
+4067	        Err(BusFailure::Denied | BusFailure::Invalid) => {
+4068	            refused(journal, cursor, "refused");
+4069	            AppendOutcome::Refused
+4070	        }
+4071	        Ok(Some(ProviderReply::Error(code))) if code == "revision_conflict" => {
+4072	            refused(journal, cursor, "conflict");
+4073	            cursor.stale = true;
+4074	            AppendOutcome::Conflict
+4075	        }
+4076	        Ok(Some(ProviderReply::Ok(data))) if reply_revision(&data).is_some() => {
+4077	            close_journal_append(journal, id, "written");
+4078	            cursor.revision = reply_revision(&data);
+4079	            cursor.head = sent_head;
+4080	            cursor.pending = None;
+4081	            AppendOutcome::Written
+4082	        }
+4083	        _ => {
+4084	            note_crash(journal, id);
+4085	            AppendOutcome::Unknown
+8125	                &mut WasmBus,
+8126	                &mut journal,
+8127	                &mut cursor,
+8128	                grants.read.as_ref(),
+8129	            ) != ResumeOutcome::Nothing
+8130	        {
+8131	            return Err(elastos::bus::types::BusError::Invalid(
+8132	                "the journal append did not follow its grants".to_string(),
+8133	            ));
+8134	        }
+8135	        Ok(())
+8136	    }
+8137	}
+8138	
+8139	#[cfg(target_arch = "wasm32")]
+8140	export!(AgentHost);
+8141	
+8142	/// The format the rendering table belongs to. A test fails when this is not
+8143	/// `JOURNAL_FORMAT`.
+8144	#[cfg(test)]
+8145	const RENDERING_FORMAT: u16 = 2;
+8146	
+8147	/// The declared per-step asks, compiled in from `asks.json` in this lane. The
+8148	/// file is an auditable declaration, not the policy check: the Runtime
+8149	/// enforces each grant (P4, P18). It is a lane-local stand-in for the Runtime
+8150	/// manifest and retires into that one place when the Runtime defines per-step
+8151	/// asks (P10). It is read by this module's tests only, so the shipped guest
+8152	/// keeps no new production path.
+8153	#[cfg(test)]
+8154	const ASKS_JSON: &str = include_str!("../asks.json");
+8155	
+8156	#[cfg(test)]
+8157	const ASKS_SCHEMA: &str = "elastos.agent-host.asks/v1";
+8158	
+8159	/// The one marker a declared pattern may hold: the user-namespace root,
+8160	/// `Users/<one name>`. The declaration names no person and no host path.
+8161	#[cfg(test)]
+8162	const PRINCIPAL_MARKER: &str = "<principal>";
+8163	
+8164	/// The one principal a declared pattern may name. The guest names only
+8165	/// `Users/self`, which the Runtime scopes to the launching person, so the
+8166	/// declaration covers that person and no other `Users/<name>`.
+8167	#[cfg(test)]
+8168	const LAUNCHING_PRINCIPAL: &str = "Users/self";
+8169	
+8170	/// One declared ask: a proposal kind and the resource pattern after
+8171	/// `localhost://` that it may name.
+8172	#[cfg(test)]
+8173	#[derive(Clone, Debug, PartialEq, Eq)]
+8174	struct Ask {
+8175	    kind: ProposalKind,
+8176	    pattern: String,
+8177	}
+8178	
+8179	/// The declared name of one kind. The match has no wildcard, so a new
+8180	/// `ProposalKind` does not compile until it is named here or marked as the
+8181	/// placeholder. `Unspecified` marks a step opened without a proposal and is
+8182	/// not an ask.
+8183	#[cfg(test)]
+8184	fn ask_kind_name(kind: ProposalKind) -> Option<&'static str> {
+8185	    match kind {
+8186	        ProposalKind::Unspecified => None,
+8187	        ProposalKind::Read => Some("read"),
+8188	        ProposalKind::Edit => Some("edit"),
+8189	        ProposalKind::Run => Some("run"),
+8190	        ProposalKind::Restore => Some("restore"),
+8191	        ProposalKind::Hosted => Some("hosted"),
+8192	        ProposalKind::Child => Some("child"),
+8193	        ProposalKind::Init => Some("init"),
+8194	        ProposalKind::JournalAppend => Some("journal-append"),
+8195	    }
+8196	}
+8197	
+8198	#[cfg(test)]
+8199	fn proposal_kind(name: &str) -> Option<ProposalKind> {
+8200	    match name {
+8201	        "read" => Some(ProposalKind::Read),
+8202	        "edit" => Some(ProposalKind::Edit),
+8203	        "run" => Some(ProposalKind::Run),
+8204	        "restore" => Some(ProposalKind::Restore),
+8205	        "hosted" => Some(ProposalKind::Hosted),
+8206	        "child" => Some(ProposalKind::Child),
+8207	        "init" => Some(ProposalKind::Init),
+8208	        "journal-append" => Some(ProposalKind::JournalAppend),
+8209	        _ => None,
+8210	    }
+8211	}
+8212	
+8213	/// Every kind the guest can propose. `ask_kind_name` names each one, so this
+8214	/// list and that match cannot disagree without a failing test.
+8215	#[cfg(test)]
+8216	const PROPOSABLE_KINDS: &[ProposalKind] = &[
+8217	    ProposalKind::Read,
+8218	    ProposalKind::Edit,
+8464	#[cfg(test)]
+8465	fn ask_pattern_root(pattern: &str) -> String {
+8466	    let expanded = match pattern.strip_prefix(PRINCIPAL_MARKER) {
+8467	        Some(tail) => format!("{LAUNCHING_PRINCIPAL}{tail}"),
+8468	        None => pattern.to_string(),
+8469	    };
+8470	    expanded.trim_end_matches('/').to_string()
+8471	}
+8472	
+8473	/// Whether one declared ask's pattern covers a proposed resource. The
+8474	/// pattern's root is expanded once and `resource_covers` decides the
+8475	/// boundary, so a sibling such as `ProjectsX` stays outside `Projects` (P10).
+8476	#[cfg(test)]
+8477	fn ask_covers(ask: &Ask, resource: &str) -> bool {
+8478	    resource
+8479	        .strip_prefix("localhost://")
+8480	        .is_some_and(|path| resource_covers(&ask_pattern_root(&ask.pattern), path))
+8481	}
+8482	
+8483	/// The declaration's answer for one proposal. `Unspecified` matches nothing.
+8484	#[cfg(test)]
+8485	fn declared_ask(kind: ProposalKind, resource: &str) -> bool {
+8486	    declared_asks()
+8487	        .iter()
+8488	        .any(|ask| ask.kind == kind && ask_covers(ask, resource))
+8489	}
+8490	
+8492	///
+8493	/// One client, one skip-guard. `post_json` reads exactly one response framing:
+8494	/// `Transfer-Encoding` must be the single exact coding `chunked`, or the body
+8495	/// must carry `Content-Length`. `gzip`, `xchunked`, mixed framings and short
+8496	/// reads are refused with their reason, never decoded as a plain body.
+8497	#[cfg(test)]
+8498	mod sparks_http {
+8499	    use std::io::{Read, Write};
+8500	    use std::net::{TcpListener, TcpStream};
+8501	    use std::time::Duration;
+8502	
+8503	    /// The single opt-in decision: no `SPARKS_MODEL_URL` means the model is
+8504	    /// skipped. No other code in this crate reads that variable.
+8505	    pub(crate) fn sparks_model_url() -> Option<String> {
+8506	        std::env::var("SPARKS_MODEL_URL")
+8507	            .ok()
+8508	            .filter(|url| !url.is_empty())
+8509	    }
+8510	
+8511	    /// One canned loopback server. It accepts one connection, reads the whole
+8512	    /// request, writes `response`, and closes. `request()` joins it and returns
+== lab/agent-conformance/standin-runtime/mod.rs 6279
+689	    pub fn delete_capsule(
+== lab/capsule-identity/README.md 2161
+946	The rule: a valid signature grants nothing by itself. A bundle whose test-key
+== lab/capsule-identity/src/lib.rs 1929
+1383	pub fn name_signature_message(name: &str) -> [u8; 32] {
+1393	pub fn sign_bundle(key: &SigningKey, bundle: &Path) -> Result<NameSignature, Refusal> {
+1425	/// `Ok(())` means all four passed. It is not a trust, admission or launch
+1428	pub fn verify_checked_signature(
+1506	    pub fn package_record_payload(&self) -> Vec<u8> {
+1596	pub fn verify_checked_package_record(
+1643	    pub fn variant_binding_payload(&self) -> Vec<u8> {
+1756	pub fn verify_checked_variant_binding(
+== lab/capsule-identity/tests/bytes.rs 150
+41	fn one_byte_change_in_the_manifest_changes_the_lab_cid() {
+65	fn one_byte_change_in_any_payload_file_changes_the_lab_cid() {
+102	fn adding_or_removing_a_payload_file_changes_the_lab_cid() {
+132	fn one_byte_change_in_asks_json_changes_the_lab_cid() {
+== lab/capsule-identity/tests/encoding.rs 340
+33	fn lab_cid_does_not_depend_on_listing_order() {
+59	fn path_and_content_boundaries_cannot_collide() {
+107	fn lab_cid_prints_with_the_lab_label() {
+140	fn single_block_at_the_chunk_limit_has_the_pinned_cid() {
+149	fn file_over_one_leaf_has_the_pinned_cid() {
+224	fn directory_over_the_hamt_threshold_is_refused() {
+247	fn empty_file_has_the_pinned_cid() {
+256	fn long_utf8_name_has_the_pinned_cid() {
+273	fn encoder_refuses_file_directory_conflict() {
+298	fn encoder_refuses_a_path_with_an_empty_or_dot_part() {
+318	fn encoder_refuses_a_duplicate_path() {
+== lab/capsule-identity/tests/location.rs 182
+64	fn renaming_the_bundle_folder_keeps_the_lab_cid() {
+83	fn moving_the_bundle_to_another_parent_keeps_the_lab_cid() {
+106	fn changing_the_url_or_store_row_keeps_the_lab_cid() {
+142	fn file_times_and_modes_do_not_change_the_lab_cid() {
+== lab/capsule-identity/tests/name_signature.rs 650
+135	fn checked_signature_judges_the_checked_bytes() {
+== lab/capsule-identity/tests/package_record.rs 572
+93	fn package_record_binds_the_cid_and_verifies() {
+117	fn package_record_stays_outside_the_bundle() {
+160	fn record_signed_under_the_wrong_domain_is_refused() {
+236	fn checked_record_judges_the_checked_bytes() {
+== lab/capsule-identity/tests/refusals.rs 281
+28	fn bundle_without_capsule_json_is_refused() {
+45	fn manifest_with_an_unknown_field_is_refused() {
+66	fn manifest_that_fails_runtime_validate_is_refused() {
+157	fn symlink_in_bundle_is_refused_with_its_path() {
+234	fn non_utf8_path_is_refused() {
+261	fn unreadable_folder_is_refused_with_its_path() {
+== lab/capsule-identity/tests/variant_binding.rs 1313
+280	fn variant_binding_binds_each_variant_cid_and_verifies() {
+476	fn variant_binding_signed_under_another_domain_is_refused() {
+699	fn variant_binding_stays_outside_the_bundles() {
+== lab/capsule-identity/tests/walk.rs 317
+55	fn entry_swapped_for_a_link_before_open_is_refused() {
+84	fn entry_swapped_for_a_fifo_before_open_is_refused_without_blocking() {
+111	fn entry_swapped_for_a_folder_before_open_is_refused() {
+139	fn entry_swapped_after_its_handle_is_checked_names_the_checked_bytes() {
+156	fn checked_entries_are_the_bytes_the_walk_checked() {
+194	fn folder_swapped_after_its_handle_is_checked_names_the_checked_bytes() {
+237	fn link_at_the_bundle_root_is_refused() {
+260	fn root_path_through_a_link_loop_keeps_the_system_reason() {
+== lab/grant-binding/README.md 42
+12	reference model, not the Runtime; counts toward no M1 check; the Runtime half is Anders's (#464, #463, #181)
+== lab/grant-binding/src/ask.rs 359
+64	fn model_admitted_ask_sets_the_ceiling() {
+92	fn model_over_budget_ask_is_refused() {
+127	fn model_ask_at_the_cap_is_admitted() {
+== lab/grant-binding/src/ledger.rs 1949
+32	fn handles_match(bound: Handle, presented: Handle) -> bool {
+167	            ReleaseRefuse::Uncertain => formatter.write_str("uncertain hold is not released"),
+231	    pub fn admit(&self, ceiling: u64) {
+234	    }
+241	    pub fn reserve(
+249	        let identity = self
+295	        }
+319	    pub fn settle(
+424	    pub fn release(
+504	fn model_reserve_over_the_ceiling_is_refused() {
+525	fn model_reserve_past_the_u64_total_is_refused() {
+580	fn model_reported_usage_does_not_lower_the_hold() {
+612	fn model_forged_instance_does_not_move_the_reserve() {
+637	fn model_settle_known_outcome_charges_the_measured_figure() {
+655	fn model_reported_usage_does_not_lower_the_settled_charge() {
+700	fn model_unknown_outcome_keeps_the_hold() {
+722	fn model_release_returns_the_unused_hold() {
+788	fn model_forged_instance_does_not_move_the_release() {
+814	fn model_settle_below_the_hold_returns_the_rest() {
+839	fn model_release_twice_is_refused() {
+862	fn model_concurrent_reserves_keep_one_ceiling() {
+898	fn model_settle_above_the_reservation_is_refused() {
+931	fn model_settle_past_the_u64_charge_is_refused() {
+971	fn model_settle_on_another_handle_is_refused() {
+1014	fn model_release_on_another_handle_is_refused() {
+1049	fn model_forged_ceiling_does_not_raise_the_ceiling() {
+1082	fn model_lower_ceiling_leaves_the_hold() {
+1137	fn model_one_release_returns_only_that_hold() {
+1155	fn model_one_settle_drops_only_that_hold() {
+1203	fn model_reserve_before_admit_is_refused() {
+1287	fn model_reported_usage_does_not_keep_the_released_hold() {
+1313	fn model_lower_ceiling_does_not_refuse_the_settle() {
+1374	fn model_release_after_unknown_is_refused() {
+1406	fn model_timeout_ends_an_uncertain_hold() {
+1488	fn model_forged_instance_does_not_move_the_settle() {
+1627	fn model_forged_instance_does_not_move_the_timeout() {
+1659	fn model_unknown_from_another_handle_does_not_mark_the_hold() {
+1696	fn model_second_agent_does_not_raise_the_ceiling() {
+1751	fn model_lower_admit_binds_an_asked_agent() {
+1785	fn model_unasked_agent_reads_the_last_admit() {
+1842	fn model_other_agent_hold_does_not_fill_the_ceiling() {
+1900	fn model_second_agent_hold_past_the_shared_u64_total_is_refused() {
+== lab/grant-binding/src/lib.rs 1155
+23	/// An opaque grant handle. The guest holds only this.
+25	pub struct Handle(u64);
+144	    pub fn register_instance(&mut self, identity: &str, session: &str) -> InstanceId {
+162	    /// Binds the instance's identity and session, the owned root and the rights
+164	    pub fn bind_grant(
+238	    pub fn use_path(&self, call: &Call, request: &GuestRequest, path: &str) -> Result<(), Refuse> {
+244	    /// Uses a grant. The guest's claims are not read.
+245	    pub fn use_grant(&self, call: Call, request: &GuestRequest) -> Result<Decision, Refuse> {
+266	fn resource_name(agent: &str, name: &str, owned_root: Option<&str>) -> Result<String, Refuse> {
+280	    if parts.len() < 3 || parts[0] != "UsersAI" || parts[1] != agent {
+421	fn model_different_identity_is_refused() {
+438	fn model_extended_identity_is_refused() {
+488	fn model_extended_session_is_refused() {
+573	fn model_unknown_handle_is_refused() {
+597	fn model_unknown_instance_is_refused() {
+654	fn model_host_path_root_is_refused() {
+736	fn model_public_storage_read_is_refused() {
+762	fn model_public_prefix_is_not_a_public_read() {
+790	fn model_use_path_under_the_owned_root_is_allowed() {
+975	fn model_use_path_dotdot_is_refused() {
+993	fn model_use_path_outside_the_owned_root_is_refused() {
+1011	fn model_symlink_shaped_use_path_is_refused() {
+1052	fn model_use_path_on_a_sibling_instance_is_refused() {
+== lab/grant-binding/src/ops.rs 991
+47	    pub fn operate(
+72	    pub fn create_child_journal(
+162	fn model_overwrite_grant_does_not_permit_append() {
+181	fn model_forged_overwrite_right_has_no_effect() {
+309	fn model_append_and_overwrite_do_not_permit_child_journal() {
+380	fn model_child_journal_under_the_owned_root_is_allowed() {
+425	fn model_child_journal_create_without_the_right_is_refused() {
+540	fn model_child_journal_returns_its_own_handle() {
+588	fn model_forged_rights_do_not_widen_the_child_grant() {
+625	fn model_refused_child_journal_stores_no_grant() {
+759	fn model_forged_identity_does_not_move_the_child_path() {
+787	fn model_forged_instance_does_not_move_the_child_grant() {
+824	fn model_forged_session_does_not_move_the_child_path() {

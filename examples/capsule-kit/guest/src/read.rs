@@ -76,6 +76,7 @@ impl Refusal {
                 CallError::Bus(BusFailure::Unavailable(_)) | CallError::Provider { .. } => {
                     BusFailure::Unavailable(message)
                 }
+                CallError::Bus(BusFailure::Conflict(_)) => BusFailure::Conflict(message),
                 CallError::Bus(BusFailure::Invalid(_)) => BusFailure::Invalid(message),
                 CallError::Bus(BusFailure::Internal(_)) | CallError::Shape(_) => {
                     BusFailure::Internal(message)

@@ -1,0 +1,58 @@
+{
+  "schema": "elastos.capsule/v1",
+  "name": "wallet-walletconnect",
+  "version": "0.3.0",
+  "description": "Connect a wallet on your phone and check its requests",
+  "author": "elastos",
+  "role": "app",
+  "window_policy": "single",
+  "type": "wasm",
+  "runtime_abi": "elastos.component/v1",
+  "execution": "component",
+  "entrypoint": "wallet-walletconnect.component.wasm",
+  "icon": "icons",
+  "wit_interfaces": {
+    "elastos:core@0.1": "0debcb613a5885b67cdd6cfc38dc176b7322cad5d199e2d044089d5fb5bfe8b5",
+    "elastos:ui@0.3": "29779ab894ee0abd256fa24571644732544955b918634d14a849470e37c0468c"
+  },
+  "asks": [
+    {
+      "resource": "elastos://home/wallet",
+      "actions": [
+        "read",
+        "write"
+      ]
+    }
+  ],
+  "interfaces": [
+    {
+      "id": "elastos.wallet.approval-method",
+      "version": "0.5.0",
+      "description": "WalletConnect approval method projection",
+      "methods": [
+        {
+          "id": "method.connect",
+          "description": "Connect WalletConnect as a Wallet approval method",
+          "risk": "privileged",
+          "approval": "user",
+          "audit": "event",
+          "resource": "localhost://wallet/approval-method/walletconnect",
+          "operation": "connect"
+        },
+        {
+          "id": "approval.review",
+          "description": "Review an approval routed from Wallet before any connector effect",
+          "risk": "payment",
+          "approval": "user",
+          "audit": "full",
+          "resource": "localhost://wallet/approval",
+          "operation": "review"
+        }
+      ]
+    }
+  ],
+  "resources": {
+    "memory_mb": 64,
+    "gpu": false
+  }
+}

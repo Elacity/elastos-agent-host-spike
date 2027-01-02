@@ -34,6 +34,14 @@ have none are on `scripts-without-a-job.txt`, which only gets shorter.
   advertised release files before publication.
 - `vendor-walletconnect-adapter.sh` refreshes the pinned WalletConnect asset.
 
+- `developer-site/build.py` makes the pages for people who make apps from
+  `docs/developers`; `developer-site/check.py` holds them to the source.
+  `developer-site/walk.py <folder with programs>` types every command of the
+  pages with an installed program and uses the apps, and
+  `developer-site/ten_minutes.py` does it for the first page on a machine that
+  has nothing yet. `developer-site/ten-minutes-on-linux.sh <host>` runs that on
+  a Linux computer over ssh.
+
 Use the `justfile` for repository gates:
 
 ```bash
@@ -158,7 +166,7 @@ unclear, reproduce that exact step locally before the next push. Hold the same
 lease, use the task's approved isolated fixture, and record the candidate,
 command and result in its issue. Repair the failure, then repeat that step.
 The hook prints this operator requirement; it does not claim an installed
-journey passed. Review a large diff with Opus before starting long Mac CI. At
+journey passed. Have a large diff reviewed before starting long Mac CI. At
 the first CI failure caused by your candidate, cancel its remaining jobs. If CI is the only
 remaining work, end the turn and check again in 15 minutes.
 
@@ -208,6 +216,16 @@ an absent output directory outside the checkout:
 ```sh
 scripts/prepare-release-platform.sh --version VERSION --output /path/to/new-platform-input
 python3 scripts/release-platform-input.py verify /path/to/new-platform-input
+```
+
+On Linux, first build the Runtime that can load connection modules, from the same
+commit and version, on a system with glibc 2.35 such as Ubuntu 22.04. Then name its
+folder in the preparation. See [Two Linux Runtimes](../docs/VERSIONING.md#two-linux-runtimes).
+
+```sh
+scripts/build-glibc-runtime.sh --version VERSION --output /path/to/glibc-runtime
+scripts/prepare-release-platform.sh --version VERSION --glibc-runtime /path/to/glibc-runtime \
+  --output /path/to/new-platform-input
 ```
 
 Before CID attachment, build the folder identity helper with locked offline
@@ -538,8 +556,8 @@ reviewed commit merged into `develop` with successful required checks. The
 operator verifies its source commit/tree and installed file hash, and records
 the canonical GitHub pull request and check links in the owning issue. The
 protected policy approval carries this review and CI acceptance; the signer's
-GitHub source checks prove commit/tree identity and branch membership. Anders
-approves each canary signing and publication. The operator alone
+GitHub source checks prove commit/tree identity and branch membership. The release
+owner approves each canary signing and publication. The operator alone
 sets the protected Ed25519 PEM key path. Use the signer from its installed,
 reviewed path, with a clean environment and its pinned Python:
 

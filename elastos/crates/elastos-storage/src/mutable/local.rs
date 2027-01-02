@@ -16,8 +16,8 @@ use super::{
 /// Local filesystem storage
 ///
 /// All paths are relative to the base_path.
-/// Example: if base_path is `/home/user/.elastos/storage/user123/`
-/// then path `config.json` maps to `/home/user/.elastos/storage/user123/config.json`
+/// Example: if base_path is `/data/storage/example/`
+/// then path `config.json` maps to `/data/storage/example/config.json`
 pub struct LocalMutableStorage {
     base_path: PathBuf,
 }

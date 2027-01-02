@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <title data-say="file-viewer.viewer_elastos">Viewer - ElastOS</title>
+  <script type="module" src="./words.js"></script>
+  <link rel="icon" href="icons/icon-64.png" type="image/png">
+  <script src="./elastos-theme.js"></script>
+  <script defer src="./elastos-keyboard.js"></script>
+  <script src="./yes-no-sheet.js?v=yes-no-sheet-1"></script>
+  <link rel="stylesheet" href="./elastos-ui.css">
+  <link rel="stylesheet" href="viewer.css?v=file-viewer-1">
+</head>
+<body>
+  <main class="viewer">
+    <header class="bar" id="bar">
+      <button class="tool" id="back" type="button" aria-label="Back" title="Back" hidden data-say-aria-label="file-viewer.back" data-say-title="file-viewer.back"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M9 4 3 10l6 6M3 10h14"/></svg></button>
+      <div class="group" id="page-tools" role="group" aria-label="Pages" hidden data-say-aria-label="file-viewer.pages">
+        <button class="tool" id="page-back" type="button" aria-label="Previous page" title="Previous page" data-say-aria-label="file-viewer.previous_page" data-say-title="file-viewer.previous_page"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M12.5 4.5 7 10l5.5 5.5"/></svg></button>
+        <label class="where"><span class="hidden-words" id="page-word" data-say="file-viewer.page">Page</span><input id="page-now" type="text" inputmode="numeric" autocomplete="off" value="1"> <span id="page-all" data-say="file-viewer.of_1">of 1</span></label>
+        <button class="tool" id="page-next" type="button" aria-label="Next page" title="Next page" data-say-aria-label="file-viewer.next_page" data-say-title="file-viewer.next_page"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M7.5 4.5 13 10l-5.5 5.5"/></svg></button>
+      </div>
+      <div class="group" id="size-tools" role="group" aria-label="Size" hidden data-say-aria-label="file-viewer.size">
+        <button class="tool" id="size-out" type="button" aria-label="Smaller" title="Smaller" data-say-aria-label="file-viewer.smaller" data-say-title="file-viewer.smaller"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4.5 10h11"/></svg></button>
+        <button class="tool words" id="size-fit" type="button" aria-label="Fit to the window" title="Fit to the window" data-say-aria-label="file-viewer.fit_to_the_window" data-say-title="file-viewer.fit_to_the_window">100%</button>
+        <button class="tool" id="size-in" type="button" aria-label="Larger" title="Larger" data-say-aria-label="file-viewer.larger" data-say-title="file-viewer.larger"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4.5 10h11M10 4.5v11"/></svg></button>
+      </div>
+      <button class="tool" id="turn" type="button" aria-label="Turn the picture" title="Turn the picture" hidden data-say-aria-label="file-viewer.turn_the_picture" data-say-title="file-viewer.turn_the_picture"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M15.5 10a5.5 5.5 0 1 1-1.8-4.1M15.5 3.5v3.2h-3.2"/></svg></button>
+      <span class="gap"></span>
+      <form class="find" id="find" role="search" hidden>
+        <input id="find-words" type="search" autocomplete="off" placeholder="Find in this file" aria-label="Find in this file" maxlength="200" data-say-placeholder="file-viewer.find_in_this_file" data-say-aria-label="file-viewer.find_in_this_file">
+        <span id="find-count" role="status"></span>
+        <button class="tool" id="find-back" type="button" aria-label="Previous place" title="Previous place" data-say-aria-label="file-viewer.previous_place" data-say-title="file-viewer.previous_place"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4.5 12.5 10 7l5.5 5.5"/></svg></button>
+        <button class="tool" id="find-next" type="submit" aria-label="Next place" title="Next place" data-say-aria-label="file-viewer.next_place" data-say-title="file-viewer.next_place"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4.5 7.5 10 13l5.5-5.5"/></svg></button>
+        <button class="tool" id="find-close" type="button" aria-label="Close" title="Close" data-say-aria-label="file-viewer.close" data-say-title="file-viewer.close"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="m5.5 5.5 9 9m0-9-9 9"/></svg></button>
+      </form>
+      <button class="tool" id="find-open" type="button" aria-label="Find in this file" title="Find in this file" hidden data-say-aria-label="file-viewer.find_in_this_file" data-say-title="file-viewer.find_in_this_file"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="9" cy="9" r="4.8"/><path d="m12.6 12.6 3.6 3.6"/></svg></button>
+      <button class="tool words outside" id="outside" type="button" hidden><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M8 4.5H5.5a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1V12M11.5 4.5h4v4M15.2 4.8 9.5 10.5"/></svg><span id="outside-words"></span></button>
+    </header>
+    <p class="note" id="note" role="status" hidden></p>
+    <div class="room" id="room"></div>
+    <section class="told" id="told" aria-live="polite">
+      <p class="told-sign" id="told-sign" aria-hidden="true"></p>
+      <h1 id="told-title" data-say="file-viewer.opening_the_file">Opening the file…</h1>
+      <p id="told-words"></p>
+      <progress id="told-progress" max="1" hidden></progress>
+      <form id="password" hidden>
+        <input id="password-words" type="password" autocomplete="off" aria-label="Password of this file" data-say-aria-label="file-viewer.password_of_this_file">
+        <button class="act" type="submit" data-say="file-viewer.open">Open</button>
+      </form>
+      <div class="acts">
+        <button class="act" id="library" type="button" hidden data-say="file-viewer.back_to_library">Back to Library</button>
+        <button class="act" id="told-again" type="button" hidden data-say="file-viewer.try_again">Try again</button>
+        <button class="act" id="told-outside" type="button" hidden></button>
+      </div>
+    </section>
+    <dialog id="handoff" aria-labelledby="handoff-words">
+      <p id="handoff-words"></p>
+      <button class="act" type="button" id="handoff-back" data-say="file-viewer.close">Close</button>
+    </dialog>
+  </main>
+  <script type="module" src="viewer.js?v=file-viewer-2"></script>
+</body>
+</html>

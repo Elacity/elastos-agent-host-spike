@@ -56,12 +56,48 @@ impl PrincipalRootObjectMutation<'_> {
     }
 }
 
+pub(crate) enum PrincipalRootObjectPrecondition<'a> {
+    Absent,
+    Revision(&'a str),
+    Seen(held_path::FileMark),
+}
+
 impl PrincipalRootObjectPrecondition<'_> {
     pub(super) fn creates(&self) -> Option<BeforeItsName<'static>> {
         match self {
             Self::Absent => Some(&|_| Ok(())),
-            Self::Revision(_) => None,
+            Self::Revision(_) | Self::Seen(_) => None,
         }
+    }
+}
+
+impl PrincipalRootObjectMutation<'_> {
+    /// Like [`Self::write`], in place of a file that still holds `old`.
+    pub(crate) fn write_over(
+        &self,
+        principal_id: &str,
+        localhost_root: &str,
+        object_uri: &str,
+        path: &Path,
+        old: &[u8],
+        plaintext: &[u8],
+    ) -> anyhow::Result<()> {
+        let old = principal_root_object_revision(principal_id, object_uri, old);
+        write_principal_root_object_locked(
+            self.data_dir,
+            principal_id,
+            localhost_root,
+            object_uri,
+            path,
+            plaintext,
+            PrincipalRootObjectWriteOptions {
+                require_protection: false,
+                create_only: None,
+                precondition: Some(PrincipalRootObjectPrecondition::Revision(&old)),
+                create_owner_only_parent: false,
+                kept_elsewhere: false,
+            },
+        )
     }
 }
 
@@ -171,7 +207,7 @@ pub(crate) fn principal_root_object_content_bound(
 
 /// Lazy protection of a legacy plaintext Library file. Only a file of at
 /// most 16 MiB whose whole bytes are plaintext is encrypted; damaged or
-/// envelope bytes are never wrapped.
+/// envelope bytes are never wrapped. It is read and replaced under one lock.
 pub(crate) fn protect_legacy_plaintext_principal_root_object(
     data_dir: &Path,
     principal_id: &str,
@@ -185,30 +221,25 @@ pub(crate) fn protect_legacy_plaintext_principal_root_object(
         localhost_root,
         object_uri,
     )?;
-    let mut store = ObjectStore {
+    let _guard = PrincipalRootObjectMutation::acquire(data_dir)?;
+    let protection = load_principal_root_protection(data_dir, principal_id, localhost_root)?
+        .ok_or_else(|| anyhow!("principal-root protection is missing"))?;
+    #[cfg(test)]
+    principal_object_io::record_write(data_dir, path);
+    ObjectStore {
         data_dir,
         path,
         expected: PrincipalRootObjectExpectation {
             principal_id,
             localhost_root,
             object_uri,
-            data_key_id: None,
+            data_key_id: Some(&protection.data_key_id),
         },
-    };
-    let bytes = store.legacy_plaintext()?;
-    let protection = load_principal_root_protection(data_dir, principal_id, localhost_root)?
-        .ok_or_else(|| anyhow!("principal-root protection is missing"))?;
-    store.expected.data_key_id = Some(&protection.data_key_id);
-    store.check_legacy_plaintext(&bytes)?;
-    write_principal_root_object(
+    }
+    .open_or_seal(&principal_root_data_key_from_protection(
         data_dir,
-        principal_id,
-        localhost_root,
-        object_uri,
-        path,
-        &bytes,
-    )?;
-    Ok(bytes)
+        &protection,
+    )?)
 }
 
 pub(super) fn write_principal_root_object_locked_unchecked(
@@ -224,18 +255,22 @@ pub(super) fn write_principal_root_object_locked_unchecked(
     // through a symlink. The protected writer keeps its own, stricter parent
     // check below (and its own error); the others get this one.
     if !options.require_protection {
-        ensure_no_symlink_components(data_dir, path)?;
+        crate::object_store::guard_components(data_dir, path)?;
     }
+    let mut seen = None;
     if let Some(precondition) = options.precondition {
-        let exists = match std::fs::symlink_metadata(path) {
-            Ok(_) => true,
-            Err(err) if err.kind() == ErrorKind::NotFound => false,
-            Err(err) => return Err(err.into()),
-        };
+        // Taken before the content is read, so every save after it is a later
+        // one, also that of another process, which this lock does not hold up.
+        let there = crate::object_store::mark_at(data_dir, path)?;
+        seen = there;
         let matches = match precondition {
-            PrincipalRootObjectPrecondition::Absent => !exists,
+            PrincipalRootObjectPrecondition::Absent => there.is_none(),
+            PrincipalRootObjectPrecondition::Seen(mark) => {
+                seen = Some(mark);
+                there.is_some()
+            }
             PrincipalRootObjectPrecondition::Revision(expected) => {
-                exists
+                there.is_some()
                     && principal_root_object_revision(
                         principal_id,
                         object_uri,
@@ -269,6 +304,7 @@ pub(super) fn write_principal_root_object_locked_unchecked(
         .as_ref()
         .map(|protection| principal_root_data_key_from_protection(data_dir, protection))
         .transpose()?;
+    let data_key = data_key.as_ref().map(|key| key as &dyn FilesKey);
     let store = ObjectStore {
         data_dir,
         path,
@@ -281,7 +317,7 @@ pub(super) fn write_principal_root_object_locked_unchecked(
                 .map(|protection| protection.data_key_id.as_str()),
         },
     };
-    let write = store.prepare_write(data_key.as_deref(), plaintext)?;
+    let write = store.prepare_write(data_key, plaintext)?;
     if options.require_protection {
         ensure_protected_principal_root_object_parent(data_dir, path)?;
     }
@@ -293,5 +329,27 @@ pub(super) fn write_principal_root_object_locked_unchecked(
     if let Some(ready) = options.create_only {
         return write.create(ready);
     }
-    write.replace()
+    match seen {
+        Some(mark) => write.replace_seen(mark),
+        None => write.replace(),
+    }
+}
+
+/// Puts the sealed file in the place of the plain one that it was made from. A
+/// file of the person's own keeps the rights that they gave it.
+#[cfg(unix)]
+pub(super) fn commit_staged_object(
+    data_dir: &Path,
+    localhost_root: &str,
+    object: &PreparedPrincipalRootMigrationObject,
+) -> anyhow::Result<()> {
+    tempfile::TempPath::try_from_path(object.journal.stage_path.clone())?
+        .persist(&object.path)
+        .map_err(|error| error.error)
+        .context("failed to atomically commit staged principal-root object")?;
+    if crate::object_store::is_the_persons_own(localhost_root, &object.journal.object_uri) {
+        held_path::HeldName::hold(data_dir, object.path.strip_prefix(data_dir)?)?
+            .give_rights(object.journal.original_mode)?;
+    }
+    sync_parent_directory(&object.path)
 }

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { productSmokeLaunchOptions, requireProductSmokePlaywright } from "./product-smoke-browser.mjs";
-import { DESK, NEVER, PHONE, PHRASE, RESTARTED, fits, gate, openDoor, words } from "./lib/home-door-fixture.mjs";
+import { DESK, NEVER, PHONE, PHRASE, RESTARTED, fits, gate, openDoor, openSystem, words } from "./lib/home-door-fixture.mjs";
 import { jsonResponse, makeAppearanceRecord, makeSystemSummary, startSystemFixtureServer } from "./system-uiux-fixture.mjs";
 
 // System > Security has the button, and Home's own page asks for the passphrases.
@@ -17,29 +17,10 @@ const browserFor = async (t) => {
 const changes = (home) => home.asked.filter(([what]) => what === "change").map(([, body]) => body);
 const fingers = (home) => home.asked.filter(([what]) => what === "finger");
 
-async function appWindow(view, target) {
-  const { page, desktop } = view;
-  await desktop.locator('body[data-home-status="ready"]').waitFor();
-  const wish = desktop.getByRole("button", { name: "Just look around", exact: true });
-  if (await wish.isVisible()) await wish.click();
-  const from = page.frames().find((frame) => frame.url().includes("/apps/home-gui/"));
-  await from.evaluate((target) => document.querySelector(`[data-target="${target}"]`).click(), target);
-  await desktop.locator(`section.window[data-target="${target}"] iframe`).waitFor({ state: "attached" });
-  let app;
-  while (!app) {
-    app = page.frames().find((frame) => frame.url().includes(`#home_token=${target}-`));
-    if (!app) await page.waitForTimeout(20);
-  }
-  return app;
-}
-// What System's button sends, and what the window hears once the sheet has closed.
-const press = (app) => app.evaluate(() => {
-  window.heard = new Promise((heard) => addEventListener("message", ({ data }) => { if (data?.requestId === "one") heard(data); }));
-  top.postMessage({ type: "home:change-passphrase", requestId: "one", homeToken }, "*");
-});
+const press = (system) => system.locator("#passphrase-change").click();
 async function openSheet(t, browser, state = {}, options = DESK) {
   const view = await openDoor(t, browser, { ...OPEN, ...state }, options);
-  const system = await appWindow(view, "system");
+  const system = await openSystem(view);
   await press(system);
   const sheet = view.page.locator("#home-passphrase");
   await sheet.waitFor();
@@ -94,7 +75,8 @@ test("another passphrase for a Home", { timeout: 180_000 }, async (t) => {
       await sheet.getByRole("button", { name: "Done", exact: true }).and(page.locator(":focus")).waitFor();
       await page.keyboard.press("Enter");
       await sheet.waitFor({ state: "detached" });
-      assert.equal((await system.evaluate(() => window.heard)).result, true, "System takes the keyboard back");
+      // System takes the keyboard back.
+      await system.locator("#passphrase-change:focus").waitFor();
       assert.equal(await page.evaluate((kept) => kept.some((text) => JSON.stringify([{ ...localStorage }, { ...sessionStorage }]).includes(text)), [PHRASE, NEW]), false);
       assert.deepEqual(errors, []);
     });
@@ -130,7 +112,7 @@ test("another passphrase for a Home", { timeout: 180_000 }, async (t) => {
     await says(view, "not the passphrase you have now");
     await now.and(page.locator(":focus")).waitFor();
     assert.deepEqual([await now.inputValue(), await next.inputValue(), await again.inputValue()], ["seven maple lantern", NEW, NEW]);
-    assert.ok(await sheet.getByText("Home cannot change it without the old one").isVisible());
+    assert.ok(await sheet.getByRole("button", { name: "I forgot the passphrase", exact: true }).isVisible(), "there is a way without the old one");
     await now.press("End");
     await page.keyboard.type("s");
     await page.keyboard.press("Enter");
@@ -196,8 +178,25 @@ test("another passphrase for a Home", { timeout: 180_000 }, async (t) => {
     assert.equal(changes(home).length, 1);
   });
 
+  await t.test("which passphrase to try after a change that nobody is sure of stays to be read", async (t) => {
+    const view = await openSheet(t, browser);
+    view.home.refuse[CHANGE] = [409, "Home could not finish changing the passphrase. Lock Home and open it with the new passphrase. If it does not open, use the old one."];
+    await type(view);
+    const held = gate(view.home, CHANGE);
+    await view.go.click();
+    await held.reached;
+    view.home.locked = true;
+    held.open();
+    await says(view, "If it does not open, use the old one");
+    const summary = () => view.page.waitForResponse((answer) => answer.url().endsWith("/api/apps/home/summary") && answer.status() === 423);
+    await Promise.all([summary(), view.page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")))]);
+    await summary();
+    assert.equal(await view.sheet.isVisible(), true, "the page asked Home twice and stayed");
+    await says(view, "If it does not open, use the old one");
+  });
+
   await t.test("a change that locked Home is read before the lock shows itself", async (t) => {
-    const note = "Home locked itself, because its apps did not take the change. Unlock it with the new passphrase.";
+    const note = "Home locked itself, because its apps did not take the new key. Open it with the new passphrase.";
     const view = await openSheet(t, browser, { note });
     await type(view);
     const held = gate(view.home, CHANGE);
@@ -205,9 +204,11 @@ test("another passphrase for a Home", { timeout: 180_000 }, async (t) => {
     await held.reached;
     view.home.locked = true;
     held.open();
-    await view.sheet.getByText("Unlock it with the new passphrase").waitFor();
+    await view.sheet.getByText("Open it with the new passphrase").waitFor();
+    await view.sheet.getByText("Tell the other owners the new passphrase now. They need it to open this Home.").waitFor();
+    assert.equal(await view.sheet.getByText("Everybody stays signed in").count(), 0, "it is locked already");
     const summary = () => view.page.waitForResponse((answer) => answer.url().endsWith("/api/apps/home/summary") && answer.status() === 423);
-    await Promise.all([summary(), view.system.evaluate(() => top.postMessage({ type: "home:refresh-summary", homeToken }, "*"))]);
+    await Promise.all([summary(), view.page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")))]);
     await summary();
     assert.equal(await view.sheet.isVisible(), true, "the page asked Home twice and stayed");
     const loaded = view.page.waitForEvent("domcontentloaded");
@@ -247,15 +248,19 @@ test("another passphrase for a Home", { timeout: 180_000 }, async (t) => {
 
   await t.test("only System opens it", async (t) => {
     const view = await openDoor(t, browser, OPEN);
-    const library = await appWindow(view, "library");
-    await press(library);
+    await openSystem(view);
+    // Whoever has the right of System and is not its page is no System.
+    await view.page.evaluate(() => {
+      const right = new URLSearchParams(new URL(document.querySelector('[data-frame="settings"]').dataset.route).hash.slice(1)).get("home_token");
+      window.postMessage({ type: "home:change-passphrase", requestId: "one", homeToken: right }, location.origin);
+    });
     await view.page.waitForLoadState("networkidle");
     assert.equal(await view.page.locator("#home-passphrase").count(), 0);
   });
 
   await t.test("a Home without a passphrase gets its first one on the usual sheet", async (t) => {
     const view = await openDoor(t, browser, OPEN);
-    const system = await appWindow(view, "system");
+    const system = await openSystem(view);
     view.home.kek = "legacy-plaintext";
     await press(system);
     await view.page.getByRole("dialog", { name: "Keep your Home safe", exact: true }).waitFor();

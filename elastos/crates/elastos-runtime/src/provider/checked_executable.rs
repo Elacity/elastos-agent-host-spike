@@ -98,14 +98,30 @@ impl HeldCopy {
             }
         }
         let mut file = &self.file;
-        let mut hash = Sha256::new();
-        file.seek(SeekFrom::Start(0))
-            .and_then(|_| std::io::copy(&mut file, &mut hash))
+        let digest = file
+            .seek(SeekFrom::Start(0))
+            .and_then(|_| digest_of(&mut file))
             .map_err(|e| format!("it cannot be read: {e}"))?;
-        if hash.finalize()[..] != self.digest[..] {
+        if digest != self.digest {
             return Err("its bytes changed".into());
         }
         Ok(state)
+    }
+}
+
+/// SHA-256 of what is left of a file, in bounded reads. Every start and every
+/// app reads whole programs through this, so it uses the processor's own
+/// instructions, also on ARM.
+#[cfg(unix)]
+pub(super) fn digest_of(file: &mut dyn std::io::Read) -> std::io::Result<[u8; 32]> {
+    let (mut hash, mut buffer) = (Sha256::new(), vec![0; 64 * 1024]);
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => return Ok(hash.finalize().into()),
+            Ok(count) => hash.update(&buffer[..count]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
     }
 }
 
@@ -375,6 +391,8 @@ pub(super) fn empty_folder(path: &Path) {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn recover_verified_copies(data_dir: &Path) -> Result<(), String> {
     recover_ipc(Path::new("/tmp"), "engine-bind-");
+    // The sockets of the AI helper, in either place that `broker_ipc_root` takes.
+    recover_ipc(Path::new("/tmp"), "em-");
     recover_ipc(&std::env::temp_dir(), "em-");
     if let Some(mac) = elastos_common::local_engine::graphics::this_mac() {
         recover_ipc(&mac.cache, super::engine_graphics::PREFIX);
@@ -512,6 +530,18 @@ fn remove_if_unchanged(
     remove_copy_contents(std::fs::read_dir(path)?)?;
     std::fs::remove_file(lock_path)?;
     std::fs::remove_dir(path)
+}
+
+/// A private copy that macOS still checks stays, with its lock, until the answer.
+#[cfg(target_os = "macos")]
+impl Drop for PreparedExecutable {
+    fn drop(&mut self) {
+        if let Some(dir) = self._private_dir.take() {
+            let folder = dir.path().to_path_buf();
+            let held = (dir, self._liveness_lock.take());
+            elastos_common::first_check::remove_after_check(&folder, held);
+        }
+    }
 }
 
 impl PreparedExecutable {
@@ -898,15 +928,14 @@ impl CheckedExecutable {
         let opened = file
             .metadata()
             .map_err(|e| format!("provider executable cannot be inspected: {e}"))?;
-        let mut hash = Sha256::new();
-        std::io::copy(&mut file, &mut hash)
-            .map_err(|e| format!("provider executable cannot be read: {e}"))?;
+        let digest =
+            digest_of(&mut file).map_err(|e| format!("provider executable cannot be read: {e}"))?;
         let after = std::fs::symlink_metadata(&self.path)
             .map_err(|e| format!("provider executable changed during verification: {e}"))?;
         if (after.dev(), after.ino(), after.len()) != (opened.dev(), opened.ino(), opened.len()) {
             return Err("provider executable changed during verification".into());
         }
-        if hash.finalize()[..] != self.digest[..] {
+        if digest != self.digest {
             return Err(CHANGED_PROGRAM.into());
         }
         Ok(file)
@@ -924,7 +953,7 @@ impl CheckedExecutable {
             .map_err(|e| format!("provider executable copy cannot be created: {e}"))?;
         file.seek(SeekFrom::Start(0))
             .map_err(|e| format!("provider executable cannot be reread: {e}"))?;
-        std::io::copy(file, &mut copy)
+        elastos_common::program_copy::copy_program(file, &mut copy)
             .map_err(|e| format!("provider executable cannot be copied: {e}"))?;
         copy.sync_all()
             .map_err(|e| format!("provider executable copy cannot be synced: {e}"))?;
@@ -936,10 +965,9 @@ impl CheckedExecutable {
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(dest)
             .map_err(|e| format!("provider executable copy cannot be reopened: {e}"))?;
-        let mut copied_hash = Sha256::new();
-        std::io::copy(&mut copy, &mut copied_hash)
+        let digest = digest_of(&mut copy)
             .map_err(|e| format!("provider executable copy cannot be read: {e}"))?;
-        if copied_hash.finalize()[..] != self.digest[..] {
+        if digest != self.digest {
             return Err("provider executable copy differs from verified release checksum".into());
         }
         Ok(copy)
@@ -1152,6 +1180,7 @@ mod macos_recovery_tests {
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn provider_exec_closes_copy_lock_descriptor() {
+        use elastos_common::test_process::TestCommand as _;
         let home = tempfile::tempdir().unwrap();
         let source = home.path().join("fd-probe.c");
         let binary = home.path().join("fd-probe");
@@ -1174,22 +1203,27 @@ int main(void) {
             .args(["-O2", "-Wall", "-Wextra", "-o"])
             .arg(&binary)
             .arg(&source)
-            .status()
+            .test_status()
             .unwrap()
             .success());
         let checksum = format!(
-            "sha256:{:x}",
-            Sha256::digest(std::fs::read(&binary).unwrap())
+            "sha256:{}",
+            hex::encode(Sha256::digest(std::fs::read(&binary).unwrap()))
         );
         let prepared = CheckedExecutable::pinned(&binary, &checksum)
             .unwrap()
             .with_home_data_dir(home.path())
             .verify_at_spawn()
             .unwrap();
-        let status = tokio::process::Command::new(prepared.exec_path())
-            .status()
-            .await
-            .unwrap();
+        let status = tokio::time::timeout(
+            elastos_common::test_process::LIMIT,
+            tokio::process::Command::new(prepared.exec_path())
+                .kill_on_drop(true)
+                .status(),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("provider descriptor probe timed out"))
+        .unwrap();
         assert!(status.success(), "provider received a regular descriptor");
     }
 
@@ -1213,6 +1247,32 @@ int main(void) {
         assert!(held.is_empty(), "macOS still had to check {held:?}");
     }
 
+    /// When macOS has not answered its check, the provider's copy stays with
+    /// its lock until that answer has come.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_provider_copy_that_macos_still_checks_stays_until_the_answer() {
+        let home = tempfile::tempdir().unwrap();
+        let provider = home.path().join("provider-1");
+        std::fs::write(&provider, [0xcf, 0xfa, 0xed, 0xfe]).unwrap();
+        std::fs::set_permissions(&provider, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let checked = CheckedExecutable::for_test(&provider);
+        let (prepared, slow) =
+            elastos_common::first_check::slow_check(|| checked.verify_at_spawn());
+        let prepared = prepared.unwrap();
+        let copy = prepared.exec_path().to_path_buf();
+        drop(prepared);
+        assert!(copy.exists(), "the copy went while macOS checked it");
+        recover_verified_copies(home.path()).unwrap();
+        assert!(copy.exists(), "the copy was removed while macOS checked it");
+        drop(slow);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while copy.parent().unwrap().exists() {
+            assert!(std::time::Instant::now() < deadline, "the copy stayed");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn owner_keeps_copy_lock_until_provider_is_reaped() {
@@ -1221,8 +1281,8 @@ int main(void) {
         std::fs::write(&binary, b"#!/bin/sh\nexec /bin/sleep 30\n").unwrap();
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
         let checksum = format!(
-            "sha256:{:x}",
-            Sha256::digest(std::fs::read(&binary).unwrap())
+            "sha256:{}",
+            hex::encode(Sha256::digest(std::fs::read(&binary).unwrap()))
         );
         let prepared = CheckedExecutable::pinned(&binary, &checksum)
             .unwrap()
@@ -1254,12 +1314,11 @@ int main(void) {
             prepared.exec_path().exists(),
             "the owner keeps the copy lock through the provider's reap"
         );
-        let PreparedExecutable {
-            _private_dir,
-            _liveness_lock,
-            exec_path,
-            ..
-        } = prepared;
+        let mut prepared = prepared;
+        let _private_dir = prepared._private_dir.take();
+        let _liveness_lock = prepared._liveness_lock.take();
+        let exec_path = prepared.exec_path.clone();
+        drop(prepared);
         // A killed owner leaves a stale directory for the next recovery.
         std::mem::forget(_private_dir);
         drop(_liveness_lock);
@@ -1877,6 +1936,34 @@ mod copy_gate {
     }
 }
 
+/// A signal in the middle of a read does not refuse a start; every other fault does.
+#[cfg(all(test, unix))]
+#[test]
+fn an_interrupted_read_is_tried_again() {
+    use std::io::{Error, ErrorKind};
+    let mut answers = vec![
+        Ok(0),
+        Err(ErrorKind::Interrupted),
+        Ok(2),
+        Err(ErrorKind::Interrupted),
+        Ok(1),
+    ];
+    struct Answers<'a>(&'a mut Vec<Result<usize, ErrorKind>>);
+    impl std::io::Read for Answers<'_> {
+        fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+            let count = self.0.pop().unwrap().map_err(Error::from)?;
+            bytes[..count].fill(b'a');
+            Ok(count)
+        }
+    }
+    let digest = digest_of(&mut Answers(&mut answers)).unwrap();
+    assert_eq!(digest[..], Sha256::digest(b"aaa")[..]);
+    assert!(answers.is_empty());
+    answers = vec![Err(ErrorKind::PermissionDenied), Ok(1)];
+    let fault = digest_of(&mut Answers(&mut answers)).unwrap_err();
+    assert_eq!(fault.kind(), ErrorKind::PermissionDenied);
+}
+
 #[cfg(test)]
 mod executor_tests {
     #[tokio::test(flavor = "current_thread")]
@@ -1894,10 +1981,35 @@ mod executor_tests {
     }
 }
 
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod copy_program_tests {
+    #[test]
+    fn a_program_that_changes_while_it_is_copied_is_refused() {
+        let home = tempfile::tempdir().unwrap();
+        let mut program = vec![7; (2 << 20) + 1];
+        let digest = <sha2::Sha256 as sha2::Digest>::digest(&program);
+        let path = home.path().join("program");
+        std::fs::write(&path, &program).unwrap();
+        let checked = format!("sha256:{}", hex::encode(digest));
+        let checked = super::CheckedExecutable::pinned(&path, &checked).unwrap();
+        let mut held = std::fs::File::open(&path).unwrap();
+        let copy = home.path().join("copy");
+        checked.sealed_copy(&mut held, &copy).unwrap();
+        assert!(std::fs::read(&copy).unwrap() == program);
+        // One byte in the last piece, after the check and before the copy.
+        *program.last_mut().unwrap() = 8;
+        std::fs::write(&path, &program).unwrap();
+        let why = checked.sealed_copy(&mut held, &home.path().join("changed"));
+        let why = why.unwrap_err();
+        assert!(why.contains("differs from verified release"), "{why}");
+    }
+}
+
 /// One private copy for every start: what each start checks, and what follows.
 #[cfg(all(test, target_os = "macos"))]
 mod one_copy_tests {
     use super::*;
+    use elastos_common::test_process::TestCommand as _;
     use std::sync::Arc;
 
     struct Home {
@@ -1922,7 +2034,7 @@ mod one_copy_tests {
         let built = std::process::Command::new("cc")
             .arg("-o")
             .args([program, &source])
-            .status();
+            .test_status();
         assert!(built.unwrap().success());
     }
 
@@ -1949,7 +2061,7 @@ mod one_copy_tests {
     }
 
     fn run(prepared: &PreparedExecutable) -> i32 {
-        let ended = std::process::Command::new(prepared.start_path().unwrap()).status();
+        let ended = std::process::Command::new(prepared.start_path().unwrap()).test_status();
         ended.unwrap().code().unwrap_or(-1)
     }
 
@@ -2073,7 +2185,7 @@ mod one_copy_tests {
             std::fs::rename(place, &away).unwrap();
             std::fs::create_dir_all(folder).unwrap();
             std::fs::copy(&other, &copy).unwrap();
-            let named = std::process::Command::new(&copy).status().unwrap();
+            let named = std::process::Command::new(&copy).test_status().unwrap();
             assert_eq!(named.code(), Some(9), "the other program is in place");
             assert_eq!(run(&prepared), 7, "{}", place.display());
             if place.is_dir() {

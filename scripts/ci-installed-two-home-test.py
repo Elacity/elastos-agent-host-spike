@@ -249,6 +249,9 @@ class TwoHomeReceiptTests(unittest.TestCase):
                 operator.mkdir()
                 (checkout/'carrier-relay-spki-sha256.txt').write_text('original pin\n')
                 shutil.copyfile(ROOT/'components.json', checkout/'components.json')
+                for place in ('home-desk', 'inbox/sealed', 'chat-room/app'):
+                    (checkout/'capsules'/place).mkdir(parents=True)
+                    (checkout/'capsules'/place/'capsule.json').write_text('{}')
                 calls, staged = [], []
                 def stage_helper(cleanup, *, parent):
                     self.assertIn('install', calls)
@@ -313,7 +316,7 @@ class TwoHomeReceiptTests(unittest.TestCase):
                                      {'installed-journeys.json', 'two-home-ui.json', 'failed-b-0.png'})
                     self.assertFalse((saved/'matrix.json').exists())
                 module.bundle_helper.assert_called_once()
-                self.assertEqual(calls[:2], ['capsules/helper', 'install'])
+                self.assertEqual(calls[:6], ['capsules/home-desk', 'capsules/inbox/sealed', 'capsules/chat-room/app', 'capsules/agent-host', 'capsules/helper', 'install'])
                 self.assertEqual(calls.count('unshare'), 1 if fail else 4)
                 self.assertFalse(staged[0].exists())
                 self.assertEqual((checkout/'carrier-relay-spki-sha256.txt').read_text(), 'original pin\n')
@@ -459,7 +462,7 @@ class TwoHomeReceiptTests(unittest.TestCase):
                 'transitions':self.transitions(),
                 'results':{name:'passed' for name in ('community_post','direct_received','sender_delivered',
                                                      'offline_pending','restart_delivery')},
-                'negative_controls':{name:{'assertion_rejected':True, 'api_state':'pending', 'ui_detail':'Sending'}
+                'negative_controls':{name:{'assertion_rejected':True, 'api_state':'pending', 'ui_detail':'On your Home, not there yet'}
                                      for name in ('sender_delivered',)}}
 
     def test_acceptance_refuses_stale_identity_unchecked_failure_controls_or_surviving_processes(self):
@@ -986,12 +989,19 @@ class TwoHomeReceiptTests(unittest.TestCase):
             observed['ticket_addresses'] = [{'Relay':'https://203.0.113.1:8443/'}]
         row.update(promotion_candidates={'a':'a'*64,'b':'b'*64}, meeting_point={'origin':'https://203.0.113.1:8443/', 'spki_sha256':['a'*64]}, route_observations=['relay', 'direct'], all_carrier_paths_blocked=True, discovery_packets=12,
                    delivery_warning_count=2,
-                   visible_failure={'reason':'peer_unreachable', 'ui_detail':'Unconfirmed',
+                   visible_failure={'reason':'peer_unreachable', 'ui_detail':'On your Home, not there yet',
                                     'elapsed_ms':65000, 'retry_same_message':True, 'b_alive':True, 'b_health':200, 'dropped_packets':12})
         row['results']['visible_failure'] = 'passed'
         row['results']['network_recovery'] = 'passed'
         check = JOURNEY['two_home_receipt_valid']
         self.assertTrue(check(row, self.identity(), 'relay-to-direct'))
+        component = copy.deepcopy(row)
+        component['visible_failure'].update(component=True, ui_detail='Sending')
+        self.assertFalse(check(component, self.identity(), 'relay-to-direct'))
+        component['negative_controls']['sender_delivered']['ui_detail'] = 'Sending'
+        self.assertTrue(check(component, self.identity(), 'relay-to-direct'))
+        del component['visible_failure']['component']
+        self.assertFalse(check(component, self.identity(), 'relay-to-direct'))
         changed = copy.deepcopy(row)
         changed['promotion_candidates'] = {}
         self.assertFalse(check(changed, self.identity(), 'relay-to-direct'))
@@ -1005,6 +1015,9 @@ class TwoHomeReceiptTests(unittest.TestCase):
             changed = copy.deepcopy(row)
             changed['route_observations'] = routes
             self.assertFalse(check(changed, self.identity(), 'relay-to-direct'))
+        changed = copy.deepcopy(row)
+        changed['visible_failure']['ui_detail'] = 'Arrived'
+        self.assertFalse(check(changed, self.identity(), 'relay-to-direct'))
         for key, value in [('all_carrier_paths_blocked',False), ('delivery_warning_count',0),
                            ('delivery_warning_count',3), ('visible_failure',{})]:
             changed = copy.deepcopy(row)
@@ -1209,7 +1222,7 @@ class TwoHomeReceiptTests(unittest.TestCase):
         runtime = data/'bin/elastos'
         runtime.write_bytes(b'fixture runtime')
         manifest = {'capsules':{}}
-        for name in ('home','home-gui','inbox','chat-room'):
+        for name in ('home','inbox','chat-room'):
             directory = data/'capsules'/name
             directory.mkdir(parents=True)
             (directory/'index.html').write_text('fixture page')
@@ -1338,7 +1351,7 @@ class FixtureManifestTests(unittest.TestCase):
                     "\x1b[2m2026-12-27T16:16:55Z\x1b[0m \x1b[32m INFO\x1b[0m elastos: checking local app files\n"
                     "\x1b[33m WARN\x1b[0m elastos: a helper was refused: Permission denied (os error 13)\n"
                     "INFO elastos::server_infra: collaboration startup: starting Carrier\n")
-        carrier = ("Error: Configured Carrier listener could not start\n\nCaused by:\n"
+        carrier = ("Error: Could not start the configured listener for peer connections\n\nCaused by:\n"
                    "    0: Failed to bind requested Carrier address 10.0.2.2:46307\n"
                    "    1: Failed to bind sockets\n    2: Address already in use (os error 98)\n")
         self.assertEqual(reason(self.private_log(starting + carrier)),
@@ -1437,7 +1450,7 @@ class FixtureManifestTests(unittest.TestCase):
             for name in ("scripts", "components.json"):
                 (source / name).symlink_to(ROOT / name)
             apps = JOURNEY["agent_apps"](ROOT)
-            self.assertEqual(apps, ("helper",))
+            self.assertEqual(apps, ("agent-host", "helper"))
             for name in (*JOURNEY["MESSAGE_CAPSULES"], *apps, "wallet-provider"):
                 shutil.copytree(ROOT / "capsules" / name, source / "capsules" / name,
                                 ignore=shutil.ignore_patterns("target", "*.component.wasm"))
@@ -1445,8 +1458,12 @@ class FixtureManifestTests(unittest.TestCase):
                 JOURNEY["prepare_assets"](source, data, programs)
             shutil.rmtree(data)
             (data / "bin").mkdir(parents=True)
-            for name in apps:
-                (source / "capsules" / name / f"{name}.component.wasm").write_bytes(b"stand-in for the built program")
+            sources = JOURNEY["message_app_sources"](source)
+            self.assertEqual({name: str(folder.relative_to(source / "capsules")) for name, folder in sources.items()},
+                             {"home": "home", "home-desk": "home-desk", "inbox": "inbox/sealed", "chat-room": "chat-room/app",
+                              "agent-host": "agent-host", "helper": "helper"})
+            for name in ("home-desk", "inbox", "chat-room", *apps):
+                (sources[name] / f"{name}.component.wasm").write_bytes(b"stand-in for the built program")
             JOURNEY["prepare_assets"](source, data, programs)
             manifest = json.loads((data / "components.json").read_text())
             self.assertEqual(set(manifest["capsules"]), {*JOURNEY["MESSAGE_CAPSULES"], *apps})

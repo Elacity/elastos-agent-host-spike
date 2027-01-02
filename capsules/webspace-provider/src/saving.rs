@@ -4,7 +4,7 @@
 
 use super::*;
 
-const DISK_FULL: &str = "The disk of this Home is full.";
+const DISK_FULL: &str = say!("webspace.the_disk_of_this_home_is_full");
 
 impl ProviderState {
     pub(super) fn change(

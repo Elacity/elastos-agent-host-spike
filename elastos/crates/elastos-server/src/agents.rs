@@ -71,7 +71,6 @@ use elastos_runtime::auth::{
     ProofBinding, ProofBindingKind, RuntimeAuditEventV1, DEFAULT_PRINCIPAL_ROOT_CIPHER,
     PRINCIPAL_ROOT_PROTECTION_SCHEMA,
 };
-use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -81,6 +80,9 @@ use crate::auth::{
     PRINCIPAL_RECORD_VERSION,
 };
 use crate::host_lock::FileLock;
+
+mod key_exchange;
+pub(crate) use key_exchange::*;
 
 #[cfg(all(test, unix))]
 pub(crate) mod tests;
@@ -94,11 +96,11 @@ const OWED_ASIDE_FILE: &str = "agent-stops-owed.json";
 pub(crate) const FEATURE_OFF: &str = "agents are not built into this Runtime";
 /// A root-key change in a build that cannot read the agent file it found.
 pub(crate) const AGENTS_FILE_UNREADABLE: &str =
-    "This Home has an agents file this build cannot read, so a root-key change is refused.";
+    say!("server.this_home_has_an_agents_file_this_build");
 /// The open lock file was not the file at the path when the lock was taken.
 #[cfg(unix)]
 pub(crate) const AGENTS_LOCK_CHANGED: &str =
-    "The agents lock changed while this Home was taking it, so the write is refused.";
+    say!("server.the_agents_lock_changed_while_this_home_was");
 /// The most bytes a root-key change reads from the agent file.
 pub(crate) const MAX_AGENT_FILE_BYTES: u64 = 256 * 1024;
 
@@ -133,8 +135,8 @@ const NOT_AN_AGENT: &str = "agent file holds a record that is not an agent";
 const AGENT_IS_ADMIN: &str = "agent record carries a role an agent never has";
 const REPEATED_ID: &str = "agent id is repeated";
 const REPEATED_ROOT: &str = "agent root is repeated";
-const REPEATED_AGENT_DID: &str = "Two agents have the same signing identity";
-const BAD_AGENT_DID: &str = "An agent's signing identity is not valid";
+const REPEATED_AGENT_DID: &str = say!("server.two_agents_have_the_same_signing_identity");
+const BAD_AGENT_DID: &str = say!("server.an_agents_signing_identity_is_not_valid");
 pub(crate) const DEVICE_KEY_UNREADABLE: &str = "device signing key cannot be read";
 pub(crate) const AGENT_FILE_FLOOR_MISMATCH: &str =
     "the agent file does not match this Home's signed record";
@@ -342,6 +344,11 @@ pub(crate) struct StoredAgent {
     /// Public Ed25519 `did:key`. Absent on pre-U2 records; create always sets it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) agent_did: Option<String>,
+    /// The key that signs for this agent since its owner exchanged the first
+    /// one. Absent until then. An older build refuses a file that carries this
+    /// field by name, instead of going on with the exchanged key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) signing_key: Option<AgentSigningKey>,
 }
 
 fn active_when_absent() -> bool {
@@ -778,30 +785,6 @@ fn repeated_id_or_root(agents: &[StoredAgent]) -> Option<&'static str> {
     None
 }
 
-fn repeated_or_invalid_agent_did(
-    agents: &[StoredAgent],
-    device_did: Option<&str>,
-) -> Option<&'static str> {
-    for (index, agent) in agents.iter().enumerate() {
-        let Some(did) = agent.agent_did.as_deref() else {
-            continue;
-        };
-        if crate::crypto::decode_did_key(did).is_err() {
-            return Some(BAD_AGENT_DID);
-        }
-        if device_did == Some(did) {
-            return Some(BAD_AGENT_DID);
-        }
-        if agents[..index]
-            .iter()
-            .any(|other| other.agent_did.as_deref() == Some(did))
-        {
-            return Some(REPEATED_AGENT_DID);
-        }
-    }
-    None
-}
-
 /// Whether any record of the owner's sign-in file holds this id, root or
 /// binding id. Create never reuses one, whatever kind of record holds it.
 fn held_in_owner_file(owner_file: &[PrincipalRecord], record: &PrincipalRecord) -> bool {
@@ -1117,6 +1100,7 @@ enum Operation {
     Retire,
     SetActive,
     RenewHost,
+    ExchangeKey,
     Charge,
     /// Sign a spend repair or a change to the stops Home owes.
     Heal,
@@ -1132,6 +1116,7 @@ impl Operation {
             Self::Retire => "agent.record.retire",
             Self::SetActive => "agent.record.active",
             Self::RenewHost => "agent.record.host",
+            Self::ExchangeKey => "agent.record.key",
             Self::Charge => "agent.record.spend",
             Self::Heal => "agent.record.heal",
         }
@@ -1149,6 +1134,8 @@ impl Operation {
 /// - set active: one agent's `active`, and its `updated_at`;
 /// - renew host: one agent's `agent_host_package`, by another package of the
 ///   same name, and its `updated_at`;
+/// - exchange key: one agent's `signing_key`, by another one with the next
+///   number, and its `updated_at`; `agent_did` stays;
 /// - charge: one active agent's `model_tokens_spent`, raised by one block;
 /// - heal: any non-retired agent's `model_tokens_spent`, raised, or else `owed_stops` alone.
 fn permits(operation: Operation, before: &AgentRecordsFile, after: &AgentRecordsFile) -> bool {
@@ -1175,6 +1162,7 @@ fn permits(operation: Operation, before: &AgentRecordsFile, after: &AgentRecords
         Operation::Retire => one_agent(before, after, same_enabled, retires),
         Operation::SetActive => one_agent(before, after, same_enabled, sets_active),
         Operation::RenewHost => one_agent(before, after, same_enabled, renews_host),
+        Operation::ExchangeKey => one_agent(before, after, same_enabled, exchanges_key),
         Operation::Charge => one_agent(before, after, same_enabled, spends),
         Operation::Heal => {
             same_enabled
@@ -1776,9 +1764,9 @@ fn write(
         confirmed: false,
         pending_signature: None,
     });
-    let (key, _) = elastos_identity::load_or_create_did(data_dir)?;
+    let key = elastos_identity::runtime_signer(data_dir)?;
     let unsigned = serde_json::to_vec_pretty(&recorded)?;
-    let (signature, _) = crate::crypto::domain_separated_sign(&key, PENDING_DOMAIN, &unsigned);
+    let (signature, _) = crate::crypto::sign_in_domain(&key, PENDING_DOMAIN, &unsigned)?;
     if let Some(audit) = recorded.last_audit.as_mut() {
         audit.pending_signature = Some(signature);
     }
@@ -1857,42 +1845,22 @@ pub(crate) fn refuse_inactive_agent(data_dir: &Path, principal_id: &str) -> anyh
     Ok(())
 }
 
-/// Wraps an agent's data key under the key `auth` derived for it. The nonce
-/// is fresh and random each time, so two wraps of one key never match.
-fn wrap_data_key(
-    wrap_key: &[u8; 32],
-    data_key: &[u8; 32],
-) -> anyhow::Result<PrincipalRootProtectorEnvelopeV1> {
-    let mut nonce = [0u8; 12];
-    rand::rngs::OsRng.fill_bytes(&mut nonce);
-    Ok(PrincipalRootProtectorEnvelopeV1 {
-        cipher: DEFAULT_PRINCIPAL_ROOT_CIPHER.to_string(),
-        kdf: OWNER_ROOT_KDF.to_string(),
-        salt: OWNER_ROOT_ENVELOPE_SALT.to_string(),
-        nonce: crate::auth::b64_url(&nonce),
-        wrapped_data_key: crate::auth::encrypt_aes256_gcm_bytes(wrap_key, &nonce, data_key)?,
-    })
-}
-
-/// A new data key for an agent's root, wrapped under its owner's root. The
-/// caller receives that key in a `Zeroizing` wrapper, and the wrapper erases
-/// it when dropped. The record keeps only the wrap. This module never sees
-/// the owner's protection: `auth` loads it and hands back only the derived
-/// wrap key. `None`: the owner has no storage protection.
+/// A new data key for an agent's root, wrapped under its owner's root. The record
+/// keeps only the wrap. This module never sees the owner's protection: `auth`
+/// loads it, and hands back the wrap and what writes the agent's files. `None`:
+/// the owner has no storage protection.
 fn protect_agent_root(
     data_dir: &Path,
     owner: &PrincipalRecord,
     agent_id: &str,
     localhost_root: &str,
     now: u64,
-) -> anyhow::Result<Option<(PrincipalRootProtectionV1, zeroize::Zeroizing<[u8; 32]>)>> {
-    let mut data_key = zeroize::Zeroizing::new([0u8; 32]);
-    rand::rngs::OsRng.fill_bytes(data_key.as_mut_slice());
+) -> anyhow::Result<Option<(PrincipalRootProtectionV1, crate::auth::RootDataKey)>> {
     let mut protection = PrincipalRootProtectionV1 {
         schema: PRINCIPAL_ROOT_PROTECTION_SCHEMA.to_string(),
         principal_id: agent_id.to_string(),
         localhost_root: localhost_root.to_string(),
-        data_key_id: crate::auth::principal_data_key_id(data_key.as_slice()),
+        data_key_id: String::new(),
         crypto: PrincipalRootCryptoProfileV1 {
             recovery_kdf: OWNER_ROOT_KDF.to_string(),
             ..PrincipalRootCryptoProfileV1::default()
@@ -1901,11 +1869,11 @@ fn protect_agent_root(
         created_at: now,
         updated_at: now,
     };
-    let Some(wrap_key) = crate::auth::owner_root_wrap_key(
+    let Some(new) = crate::auth::new_agent_data_key(
         data_dir,
         &owner.principal_id,
         &owner.localhost_root,
-        &protection,
+        &mut protection,
     )?
     else {
         return Ok(None);
@@ -1916,15 +1884,21 @@ fn protect_agent_root(
             agent_id.trim_start_matches("agent:v2:")
         ),
         kind: PrincipalRootProtectorKind::OwnerRoot,
-        label: "Owner root".to_string(),
+        label: say!("server.owner_root").to_string(),
         subject: Some(owner.principal_id.clone()),
         created_at: now,
         verified_at: None,
-        envelope: Some(wrap_data_key(&wrap_key, &data_key)?),
+        envelope: Some(PrincipalRootProtectorEnvelopeV1 {
+            cipher: DEFAULT_PRINCIPAL_ROOT_CIPHER.to_string(),
+            kdf: OWNER_ROOT_KDF.to_string(),
+            salt: OWNER_ROOT_ENVELOPE_SALT.to_string(),
+            nonce: crate::auth::b64_url(&new.nonce),
+            wrapped_data_key: new.wrapped,
+        }),
         archive: None,
         profile_coverage: None,
     });
-    Ok(Some((protection, data_key)))
+    Ok(Some((protection, new.key)))
 }
 
 /// The refusal for create, list, rename and retire while agents are off for a Home.
@@ -2026,32 +2000,6 @@ pub(crate) struct CreateRequest {
     pub(crate) display_name: String,
     pub(crate) agent_host: String,
     pub(crate) request_id: String,
-}
-
-/// What an owner is shown of one of their agents.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct AgentView {
-    pub(crate) agent_id: String,
-    pub(crate) display_name: String,
-    pub(crate) agent_host: Option<AgentHostPackage>,
-    pub(crate) created_at: u64,
-    pub(crate) retired_at: Option<u64>,
-    // Read-only. The activate route is what changes it.
-    pub(crate) active: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) agent_did: Option<String>,
-}
-
-fn view(agent: &StoredAgent) -> AgentView {
-    AgentView {
-        agent_id: agent.record.principal_id.clone(),
-        display_name: agent.record.display_name.clone(),
-        agent_host: agent.record.agent_host_package.clone(),
-        created_at: agent.record.created_at,
-        retired_at: agent.record.retired_at,
-        active: agent.active,
-        agent_did: agent.agent_did.clone(),
-    }
 }
 
 fn owned_by(agent: &StoredAgent, owner: &PrincipalRecord) -> bool {
@@ -2199,6 +2147,7 @@ fn create_in_any_build(
         active: false,
         model_tokens_spent: 0,
         agent_did: Some(agent_did),
+        signing_key: None,
     };
     let mut after = opened.file.clone();
     after.sequence = next_sequence;
@@ -2387,14 +2336,17 @@ fn data_key_opens(
 }
 
 pub(crate) const CANNOT_OPEN_THE_WRAP: &str =
-    "This Home cannot open the key that wraps an agent's data, so a root-key change is refused.";
+    say!("server.this_home_cannot_open_the_key_that_wraps_an");
 
-pub(crate) const PASSKEY_NO_LONGER_NAMES: &str = "This passkey no longer names the account this recovery started with, so the recovery is refused.";
+pub(crate) const PASSKEY_NO_LONGER_NAMES: &str =
+    say!("server.this_passkey_no_longer_names_the_account_this");
 
 pub(crate) fn agents_would_stop_opening(count: usize) -> String {
     let word = if count == 1 { "agent" } else { "agents" };
     format!(
-        "{count} {word} on this Home would stop opening, so nothing was changed. Use this Recovery Kit on another Home instead."
+        say!("server.count_word_on_this_home_would_stop_opening_so"),
+        count = count,
+        word = word
     )
 }
 
@@ -2406,7 +2358,10 @@ pub(crate) fn agents_use_a_key_not_in_a_kit(count: usize) -> String {
         ("agents", "use")
     };
     format!(
-        "{count} {word} on this Home {verb} a key this Home can't put in a Recovery Kit yet, so nothing was changed."
+        say!("server.count_word_on_this_home_verb_a_key_this_home"),
+        count = count,
+        word = word,
+        verb = verb
     )
 }
 
@@ -2417,7 +2372,10 @@ pub(crate) fn agents_would_belong_to_nobody(count: usize) -> String {
         ("agents", "their records name")
     };
     format!(
-        "{count} {word} on this Home would belong to nobody. This recovery changes the owner id {names}."
+        say!("server.count_word_on_this_home_would_belong_to"),
+        count = count,
+        word = word,
+        names = names
     )
 }
 
@@ -2796,22 +2754,6 @@ pub(crate) fn renew_host(
         agent_id,
         now,
     )
-}
-
-/// The public identity of this owner's agent, or `None` when it has none, is
-/// retired, or belongs to somebody else. Turning an agent off keeps it.
-pub(crate) fn live_agent_did(
-    data_dir: &Path,
-    owner_id: &str,
-    agent_id: &str,
-) -> anyhow::Result<Option<String>> {
-    let opened = open(data_dir, false)?;
-    let agent = opened.file.agents.iter().find(|agent| {
-        agent.record.principal_id == agent_id
-            && agent.record.owner.as_deref() == Some(owner_id)
-            && agent.record.retired_at.is_none()
-    });
-    Ok(agent.and_then(|agent| agent.agent_did.clone()))
 }
 
 /// The recorded DID for one agent id, also of a retired agent.
@@ -3351,7 +3293,9 @@ fn wrap_parts(
 /// Adds the agent file's records to what the sign-in file's loader returns,
 /// while agents are on for this Home. It never fails: an agent fault leaves the
 /// owner's own load exactly as it was. A record already present stays one.
+/// The state keeps what was added, for `without_agent_roots`.
 pub(crate) fn merge_into(data_dir: &Path, state: &mut crate::auth::AuthState) {
+    state.merged_agents.clear();
     if !build_allows_for_home(data_dir) {
         return;
     }
@@ -3371,37 +3315,28 @@ pub(crate) fn merge_into(data_dir: &Path, state: &mut crate::auth::AuthState) {
             .iter()
             .any(|record| record.principal_id == agent.record.principal_id)
         {
+            state.merged_agents.push(agent.record.clone());
             state.principals.push(agent.record);
         }
     }
 }
 
-/// The sign-in file's own records: `state` without the agent records the
-/// agent file holds unchanged. A caller that adds or changes an agent record
-/// keeps it here, and the save guard refuses it. `None` when nothing is
+/// The sign-in file's own records: `state` without the agent records its load
+/// added, as far as they are unchanged. A caller that adds or changes an agent
+/// record keeps it here, and the save guard refuses it. `None` when nothing is
 /// dropped, which is every build without the feature.
+///
+/// The agent file is not read again: another task can have changed an agent
+/// since the load, and its lock is not the one of the sign-in file.
 pub(crate) fn without_agent_roots(
-    data_dir: &Path,
     state: &crate::auth::AuthState,
 ) -> Option<crate::auth::AuthState> {
-    if !build_allows_for_home(data_dir) {
-        return None;
-    }
-    // The file's records are read here, never through the sign-in loader: a
-    // save holds the sign-in lock while it asks, and the loader needs it.
-    let mut stored = Vec::new();
-    if let Ok(path) = agent_file_path(data_dir) {
-        if let Ok(Some(bytes)) = read_agent_file(data_dir, &path) {
-            if let Ok(file) = parse_strict(&bytes) {
-                stored = file.agents;
-            }
-        }
-    }
-    let is_agent = |record: &PrincipalRecord| stored.iter().any(|agent| agent.record == *record);
+    let is_agent = |record: &PrincipalRecord| state.merged_agents.contains(record);
     if !state.principals.iter().any(is_agent) {
         return None;
     }
     let mut stripped = state.clone();
     stripped.principals.retain(|record| !is_agent(record));
+    stripped.merged_agents.clear();
     Some(stripped)
 }

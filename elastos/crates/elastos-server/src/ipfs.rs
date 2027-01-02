@@ -103,7 +103,7 @@ impl IpfsBridge {
         collect_files_for_ipfs(dir, dir, &mut files)?;
 
         if files.is_empty() {
-            anyhow::bail!("No files found in {}", dir.display());
+            anyhow::bail!(say!("cli.no_files_found_in_dir"), dir = dir.display());
         }
 
         let mut file_entries = Vec::new();
@@ -273,8 +273,12 @@ impl IpfsBridge {
             }
         }
         let data = resp.get("data").cloned().unwrap_or(serde_json::Value::Null);
-        serde_json::from_value(data)
-            .map_err(|e| anyhow::anyhow!("Invalid ipfs-provider status response: {}", e))
+        serde_json::from_value(data).map_err(|e| {
+            anyhow::anyhow!(
+                say!("cli.invalid_ipfs_provider_status_response_value"),
+                value = e
+            )
+        })
     }
 
     // ── Response helpers ────────────────────────────────────────
@@ -293,7 +297,7 @@ impl IpfsBridge {
             .and_then(|d| d.get("cid"))
             .and_then(|c| c.as_str())
             .map(String::from)
-            .ok_or_else(|| anyhow::anyhow!("No CID in ipfs-provider response"))
+            .ok_or_else(|| anyhow::anyhow!(say!("cli.no_cid_in_ipfs_provider_response")))
     }
 
     fn extract_bytes(&self, resp: &serde_json::Value) -> anyhow::Result<Vec<u8>> {
@@ -310,10 +314,15 @@ impl IpfsBridge {
             .get("data")
             .and_then(|d| d.get("data"))
             .and_then(|d| d.as_str())
-            .ok_or_else(|| anyhow::anyhow!("No data in ipfs-provider response"))?;
+            .ok_or_else(|| anyhow::anyhow!(say!("cli.no_data_in_ipfs_provider_response")))?;
         base64::engine::general_purpose::STANDARD
             .decode(data_b64)
-            .map_err(|e| anyhow::anyhow!("Invalid base64 from ipfs-provider: {}", e))
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    say!("cli.invalid_base64_from_ipfs_provider_value"),
+                    value = e
+                )
+            })
     }
 
     fn ensure_success(&self, resp: &serde_json::Value, operation: &str) -> anyhow::Result<()> {
@@ -342,12 +351,21 @@ pub async fn prepare_capsule_from_cid(
 ) -> anyhow::Result<std::path::PathBuf> {
     // Fetch manifest via ipfs-provider bridge
     let manifest_bytes = ipfs.cat_with_path(cid, "capsule.json").await?;
-    let manifest_data = String::from_utf8(manifest_bytes)
-        .map_err(|e| anyhow::anyhow!("Manifest is not valid UTF-8 for CID {}: {}", cid, e))?;
+    let manifest_data = String::from_utf8(manifest_bytes).map_err(|e| {
+        anyhow::anyhow!(
+            say!("cli.manifest_is_not_valid_utf_8_for_cid_cid_value"),
+            cid = cid,
+            value = e
+        )
+    })?;
     let manifest: elastos_common::CapsuleManifest = serde_json::from_str(&manifest_data)?;
-    manifest
-        .validate()
-        .map_err(|e| anyhow::anyhow!("Invalid manifest from CID {}: {}", cid, e))?;
+    manifest.validate().map_err(|e| {
+        anyhow::anyhow!(
+            say!("cli.invalid_manifest_from_cid_cid_value"),
+            cid = cid,
+            value = e
+        )
+    })?;
 
     tracing::info!(
         "Loading capsule '{}' ({:?}) from CID",
@@ -368,42 +386,43 @@ pub async fn prepare_capsule_from_cid(
 
     // Handle MicroVM capsules specially
     if manifest.capsule_type == elastos_common::CapsuleType::MicroVM {
-        let microvm = manifest
-            .microvm
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("MicroVM capsule missing microvm configuration"))?;
+        let microvm = manifest.microvm.as_ref().ok_or_else(|| {
+            anyhow::anyhow!(say!("cli.microvm_capsule_missing_microvm_configuration"))
+        })?;
 
         let rootfs_cid = microvm.rootfs_cid.as_ref().ok_or_else(|| {
-            anyhow::anyhow!("MicroVM capsule loaded from CID must specify rootfs_cid")
+            anyhow::anyhow!(say!("cli.microvm_capsule_loaded_from_cid_must_specify"))
         })?;
 
         // Get or create large file cache
         let cache = elastos_storage::LargeFileCache::with_defaults()
             .await
-            .map_err(|e| anyhow::anyhow!("Failed to create cache: {}", e))?;
+            .map_err(|e| anyhow::anyhow!(say!("cli.failed_to_create_cache_value"), value = e))?;
 
         // Check cache for rootfs
         let rootfs_path = if let Some(cached) = cache.get(rootfs_cid).await {
-            println!("Using cached rootfs: {}", cached.display());
+            tell!("cli.using_cached_rootfs_cached", cached = cached.display());
             cached
         } else {
-            println!("Downloading rootfs from IPFS...");
-            println!("CID: {}", rootfs_cid);
+            tell!("cli.downloading_rootfs_from_ipfs");
+            tell!("cli.cid_rootfs_cid", rootfs_cid = rootfs_cid);
             if let Some(size) = microvm.rootfs_size {
-                println!("Size: {} MB", size / (1024 * 1024));
+                tell!("cli.size_size_mb", size = size / (1024 * 1024));
             }
-            println!("This may take a while for large files.");
+            tell!("cli.this_may_take_a_while_for_large_files");
 
             let temp_path = cache.temp_path(rootfs_cid);
             ipfs.cat_to_path(rootfs_cid, &temp_path)
                 .await
-                .map_err(|e| anyhow::anyhow!("Failed to download rootfs: {}", e))?;
+                .map_err(|e| {
+                    anyhow::anyhow!(say!("cli.failed_to_download_rootfs_value"), value = e)
+                })?;
 
             let metadata = tokio::fs::metadata(&temp_path).await?;
             cache
                 .register(rootfs_cid, metadata.len())
                 .await
-                .map_err(|e| anyhow::anyhow!("Failed to cache rootfs: {}", e))?
+                .map_err(|e| anyhow::anyhow!(say!("cli.failed_to_cache_rootfs_value"), value = e))?
         };
 
         // Create symlink to cached rootfs
@@ -412,7 +431,7 @@ pub async fn prepare_capsule_from_cid(
         tokio::fs::symlink(&rootfs_path, &rootfs_link).await?;
         #[cfg(not(unix))]
         {
-            println!("Copying rootfs (symlinks not supported on this platform)...");
+            tell!("cli.copying_rootfs_symlinks_not_supported_on_this");
             tokio::fs::copy(&rootfs_path, &rootfs_link).await?;
         }
 
@@ -423,17 +442,21 @@ pub async fn prepare_capsule_from_cid(
             let kernel_path = if let Some(cached) = cache.get(kernel_cid).await {
                 cached
             } else {
-                println!("Downloading kernel...");
+                tell!("cli.downloading_kernel");
                 let temp_path = cache.temp_path(kernel_cid);
                 ipfs.cat_to_path(kernel_cid, &temp_path)
                     .await
-                    .map_err(|e| anyhow::anyhow!("Failed to download kernel: {}", e))?;
+                    .map_err(|e| {
+                        anyhow::anyhow!(say!("cli.failed_to_download_kernel_value"), value = e)
+                    })?;
 
                 let metadata = tokio::fs::metadata(&temp_path).await?;
                 cache
                     .register(kernel_cid, metadata.len())
                     .await
-                    .map_err(|e| anyhow::anyhow!("Failed to cache kernel: {}", e))?
+                    .map_err(|e| {
+                        anyhow::anyhow!(say!("cli.failed_to_cache_kernel_value"), value = e)
+                    })?
             };
 
             let kernel_link = capsule_dir.join(kernel_name);
@@ -447,16 +470,19 @@ pub async fn prepare_capsule_from_cid(
             tokio::fs::copy(&kernel_path, &kernel_link).await?;
         }
 
-        println!("MicroVM capsule prepared at: {}", capsule_dir.display());
+        tell!(
+            "cli.microvm_capsule_prepared_at_capsule_dir",
+            capsule_dir = capsule_dir.display()
+        );
     } else if manifest.capsule_type == elastos_common::CapsuleType::Data {
         // Data capsules are multi-file bundles — download all files from the IPFS directory
         ipfs.download_directory(cid, &capsule_dir).await?;
         let entrypoint_path = capsule_dir.join(&manifest.entrypoint);
         if !entrypoint_path.is_file() {
             anyhow::bail!(
-                "Data capsule entrypoint '{}' missing after download from CID {}",
-                manifest.entrypoint,
-                cid
+                say!("cli.data_capsule_entrypoint_entrypoint_missing"),
+                entrypoint = manifest.entrypoint,
+                cid = cid
             );
         }
     } else {
@@ -496,30 +522,32 @@ pub async fn publish_microvm_capsule(
     manifest: &mut elastos_common::CapsuleManifest,
     ipfs: &IpfsBridge,
 ) -> anyhow::Result<()> {
-    println!("Publishing MicroVM capsule '{}' to IPFS...", manifest.name);
-    println!("This requires ipfs-provider for upload of large files.");
+    tell!(
+        "cli.publishing_microvm_capsule_name_to_ipfs",
+        name = manifest.name
+    );
+    tell!("cli.this_requires_ipfs_provider_for_upload_of");
     let rootfs_size = check_microvm_files(path, manifest)?;
 
     // Check IPFS availability
     if !ipfs.health().await.unwrap_or(false) {
-        anyhow::bail!(
-            "ipfs-provider not healthy.\n\
-             Publishing MicroVM capsules requires a running IPFS daemon.\n\
-             Start it with: ipfs daemon"
-        );
+        anyhow::bail!(say!("cli.ipfs_provider_not_healthy_publishing_microvm"));
     }
 
     // Upload rootfs
     let rootfs_path = path.join(&manifest.entrypoint);
 
-    println!("\nUploading rootfs ({} MB)...", rootfs_size / (1024 * 1024));
+    tell!(
+        "cli.uploading_rootfs_rootfs_size_mb",
+        rootfs_size = rootfs_size / (1024 * 1024)
+    );
 
     let rootfs_cid = ipfs
         .add_path(&rootfs_path)
         .await
-        .map_err(|e| anyhow::anyhow!("Failed to upload rootfs: {}", e))?;
+        .map_err(|e| anyhow::anyhow!(say!("cli.failed_to_upload_rootfs_value"), value = e))?;
 
-    println!("Rootfs uploaded: {}", rootfs_cid);
+    tell!("cli.rootfs_uploaded_rootfs_cid", rootfs_cid = rootfs_cid);
 
     // Upload kernel if specified
     let kernel_cid = {
@@ -527,14 +555,13 @@ pub async fn publish_microvm_capsule(
         if let Some(ref kernel_name) = microvm.kernel {
             let kernel_path = path.join(kernel_name);
             if kernel_path.exists() {
-                println!("\nUploading kernel...");
+                tell!("cli.uploading_kernel");
 
-                let cid = ipfs
-                    .add_path(&kernel_path)
-                    .await
-                    .map_err(|e| anyhow::anyhow!("Failed to upload kernel: {}", e))?;
+                let cid = ipfs.add_path(&kernel_path).await.map_err(|e| {
+                    anyhow::anyhow!(say!("cli.failed_to_upload_kernel_value"), value = e)
+                })?;
 
-                println!("Kernel uploaded: {}", cid);
+                tell!("cli.kernel_uploaded_cid", cid = cid);
                 Some(cid)
             } else {
                 None
@@ -559,7 +586,7 @@ pub async fn publish_microvm_capsule(
     // prepare_capsule_from_cid fetches cid/capsule.json, which requires a directory CID.
     let updated_manifest = serde_json::to_string_pretty(manifest)?;
 
-    println!("\nUploading manifest...");
+    tell!("cli.uploading_manifest");
 
     let tmp_dir = tempfile::Builder::new()
         .prefix("elastos-microvm-pub-")
@@ -568,23 +595,23 @@ pub async fn publish_microvm_capsule(
     let cid = ipfs.add_directory_from_path(tmp_dir.path()).await?;
 
     println!("\n========================================");
-    println!("MicroVM capsule published successfully!");
+    tell!("cli.microvm_capsule_published_successfully");
     println!("========================================");
     println!();
-    println!("Capsule CID: {}", cid);
-    println!("Rootfs CID:  {}", rootfs_cid);
+    tell!("cli.capsule_cid_cid", cid = cid);
+    tell!("cli.rootfs_cid_rootfs_cid", rootfs_cid = rootfs_cid);
     if let Some(ref k) = kernel_cid {
-        println!("Kernel CID:  {}", k);
+        tell!("cli.kernel_cid_value", value = k);
     }
     println!();
-    println!("Run with (while `elastos serve` is running):");
-    println!("  elastos run --cid {}", cid);
+    tell!("cli.run_with_while_elastos_serve_is_running");
+    tell!("cli.elastos_run_cid_cid", cid = cid);
     println!();
-    println!(
-        "Note: First run will download the rootfs ({} MB) from IPFS.",
-        rootfs_size / (1024 * 1024)
+    tell!(
+        "cli.note_first_run_will_download_the_rootfs",
+        rootfs_size = rootfs_size / (1024 * 1024)
     );
-    println!("Subsequent runs will use the cached rootfs.");
+    tell!("cli.subsequent_runs_will_use_the_cached_rootfs");
 
     Ok(())
 }
@@ -613,11 +640,8 @@ pub fn find_viewer_dir(name: &str) -> anyhow::Result<std::path::PathBuf> {
     }
 
     anyhow::bail!(
-        "Viewer '{}' not installed.\n\n\
-         Run first:\n\n\
-         \x20 elastos setup --with documents\n\n\
-         Then try again.",
-        name
+        say!("cli.viewer_name_not_installed_run_first_elastos"),
+        name = name
     )
 }
 

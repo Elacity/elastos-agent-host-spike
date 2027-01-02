@@ -4,12 +4,14 @@ use super::{
     gateway_router, passkey_authority, passkey_authority_with_name_role_credential,
     test_browser_request, test_state, TestPasskeyAuthority,
 };
-use crate::api::home_lock_gateway::CHANGE as YES;
-use crate::auth::archive_custody::{load_existing_recovery_archive_key, stop};
+use crate::api::home_key_store_gateway::CHANGE as YES;
+use crate::auth::archive_custody::{load_existing_recovery_archive_key, stop, CHANGE_UNSURE};
 use crate::auth_state_files::{write_secret_bytes_atomic, AUTH_STATE_WRITE_HOOKS};
-use crate::home_key_custody::{HomeKekBackend, CHANGE_UNSURE};
-use crate::home_key_custody::{HomePassphraseMismatch, Key, WrappedHomeKeyEnvelopeV1 as Envelope};
+use crate::home_key_custody::{
+    HomeKekBackend, HomePassphraseMismatch, Key, WrappedHomeKeyEnvelopeV1 as Envelope,
+};
 use crate::wallet_key_custody::load_or_create_wallet_storage_key as wallet_key;
+use crate::wallet_key_custody::{WALLET_UNREAD, WALLET_WAITS};
 use crate::HomeKeyVault;
 use axum::body::Body;
 use axum::http::StatusCode;
@@ -25,6 +27,8 @@ const CHANGE: &str = "/api/auth/home/change-passphrase";
 const UNLOCK: &str = "/api/auth/home/unlock";
 const ARCHIVE: &str = "ElastOS/System/Auth/recovery-archive.key.enc";
 const WALLET: &str = "ElastOS/SystemServices/Wallet/wallet-key.enc";
+/// Both files for the next passphrase, while a change is not finished.
+const RECORD: &str = "ElastOS/System/Auth/home-passphrase-change.enc";
 
 fn phrase(text: &str) -> Zeroizing<String> {
     Zeroizing::new(text.to_owned())
@@ -49,8 +53,7 @@ fn unlock(dir: &Path, text: &str) -> anyhow::Result<()> {
 }
 
 fn change(dir: &Path, old: &str, new: &str) -> anyhow::Result<()> {
-    let next = HomeKeyVault::next_passphrase(dir, phrase(old), phrase(new))?;
-    HomeKeyVault::change_passphrase(dir, next)
+    HomeKeyVault::set_new_passphrase(dir, Some(phrase(old)), phrase(new), &|| Ok(()))
 }
 
 fn files(dir: &Path) -> Vec<PathBuf> {
@@ -66,15 +69,9 @@ fn files(dir: &Path) -> Vec<PathBuf> {
     found
 }
 
-/// The wallet's file for the next passphrase, while a change is not finished.
+/// The record of a change that is not finished.
 fn waiting(dir: &Path) -> Option<PathBuf> {
-    let mut found = files(dir);
-    found.retain(|path| {
-        let name = path.file_name().unwrap().to_str().unwrap();
-        name.starts_with("wallet-key.") && *path != dir.join(WALLET)
-    });
-    assert!(found.len() < 2, "{found:?}");
-    found.pop()
+    Some(dir.join(RECORD)).filter(|path| path.exists())
 }
 
 /// The files of this Home, under any name, that this passphrase opens.
@@ -137,8 +134,9 @@ fn copied(dir: &Path) -> (tempfile::TempDir, PathBuf) {
 #[test]
 fn a_stop_after_any_write_leaves_one_passphrase_for_both_keys() {
     for (step, opens, refused) in [
-        ("next wallet key", OLD, NEW),
+        ("change recorded", OLD, NEW),
         ("archive rewrapped", NEW, OLD),
+        ("wallet rewrapped", NEW, OLD),
         ("", NEW, OLD),
     ] {
         let (_temp, dir, keys) = home();
@@ -178,17 +176,20 @@ fn another_key_never_takes_the_wallets_place() {
     assert!(stopped.join().is_err());
     let (_disk, after) = copied(&dir);
     let before = std::fs::read(after.join(WALLET)).unwrap();
-    let next = waiting(&after).unwrap();
-    let salt = Envelope::read(&next, "wallet-storage").unwrap().salt;
+    let record = waiting(&after).unwrap();
+    let mut change: Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+    let kept: Envelope = serde_json::from_value(change["wallet"].clone()).unwrap();
+    let salt = kept.salt;
     let did = elastos_identity::load_existing_did(&after).unwrap().1;
     let kek = phrase(NEW).derive_passphrase_kek(&salt).unwrap();
     let id = ("wallet-storage", did.as_str());
     let other = Envelope::wrap(id, salt, &kek, &Key::new([3; 32])).unwrap();
-    write_secret_bytes_atomic(&next, &serde_json::to_vec(&other).unwrap()).unwrap();
+    change["wallet"] = serde_json::to_value(&other).unwrap();
+    write_secret_bytes_atomic(&record, change.to_string().as_bytes()).unwrap();
     unlock(&after, NEW).unwrap();
     assert!(wallet_key(&after).is_err());
     assert_eq!(std::fs::read(after.join(WALLET)).unwrap(), before);
-    assert!(next.exists());
+    assert!(record.exists());
     HomeKeyVault::lock(&after);
 }
 
@@ -210,21 +211,11 @@ fn fail_at(path: PathBuf, times: usize) {
 
 #[test]
 fn a_failed_write_leaves_the_old_passphrase_and_an_open_home() {
-    for file in [WALLET, ARCHIVE] {
+    for file in [RECORD, ARCHIVE] {
         let (_temp, dir, keys) = home();
-        // The name of the wallet's next file is not known before the change.
-        let folder = dir.join(WALLET).parent().unwrap().to_owned();
-        let rights = |mode| {
-            std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode)).unwrap()
-        };
-        match file {
-            WALLET => rights(0o500),
-            _ => fail_at(dir.join(file), 1),
-        }
+        fail_at(dir.join(file), 1);
         let failed = change(&dir, OLD, NEW).unwrap_err().to_string();
-        rights(0o700);
-        let why = ["failed to create", "the disk failed"];
-        assert!(why.iter().any(|why| failed.starts_with(why)), "{failed}");
+        assert!(failed.starts_with("the disk failed"), "{failed}");
         assert_eq!(waiting(&dir), None, "{file}");
         assert_eq!(opened_by(&dir, NEW), [] as [PathBuf; 0], "{file}");
         // The open Home goes on with what it has.
@@ -232,6 +223,14 @@ fn a_failed_write_leaves_the_old_passphrase_and_an_open_home() {
         assert!(wallet_key(&dir).unwrap() == keys.1, "{file}");
         only(&dir, OLD, NEW, &keys, file);
     }
+    // When the wallet's own file fails last, the change is made, and the next
+    // unlock writes it.
+    let (_temp, dir, keys) = home();
+    fail_at(dir.join(WALLET), 1);
+    change(&dir, OLD, NEW).unwrap();
+    assert!(waiting(&dir).is_some());
+    only(&dir, NEW, OLD, &keys, WALLET);
+    assert_eq!(waiting(&dir), None);
     // The way back fails too. Home cannot say which file the disk keeps, so it
     // keeps the wallet key under both until an unlock has shown it.
     let (_temp, dir, keys) = home();
@@ -272,14 +271,14 @@ fn the_wallet_key_has_to_be_ready_for_the_change() {
     std::fs::write(&plain, hex::encode(&keys.1[..])).unwrap();
     std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o600)).unwrap();
     let refused = change(&dir, OLD, NEW).unwrap_err().to_string();
-    assert!(refused.starts_with("Wallet has to finish"), "{refused}");
+    assert_eq!(refused, WALLET_WAITS);
     std::fs::remove_file(&plain).unwrap();
     let good = std::fs::read(dir.join(WALLET)).unwrap();
     let mut bad: Value = serde_json::from_slice(&good).unwrap();
     bad["nonce"] = json!(vec![1u8; 12]);
     std::fs::write(dir.join(WALLET), bad.to_string()).unwrap();
     let refused = change(&dir, OLD, NEW).unwrap_err().to_string();
-    assert!(refused.contains("cannot read the key"), "{refused}");
+    assert_eq!(refused, WALLET_UNREAD);
     std::fs::write(dir.join(WALLET), good).unwrap();
     assert_eq!(std::fs::read(dir.join(ARCHIVE)).unwrap(), before);
     only(&dir, OLD, NEW, &keys, "after two refusals");
@@ -352,7 +351,9 @@ async fn an_owner_changes_the_passphrase_and_nobody_is_sent_away() {
     let token = Some(owner.home_token.as_str());
     let body = asks(OLD, NEW, &yes(&dir, &owner, YES));
     let (status, text) = post(&dir, CHANGE, token, body).await;
-    assert_eq!((status, &*text), (StatusCode::OK, r#"{"note":null}"#));
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let state: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(state["locked"], false);
     assert_eq!(rows(&dir, "auth.home.passphrase_changed"), 1);
     assert_eq!(rows(&dir, "auth.home.locked"), 0);
     // Home stays open, for this page and for the other owner's.
@@ -471,4 +472,62 @@ async fn the_owner_reads_what_a_failed_disk_left() {
     assert!(!HomeKeyVault::is_unlocked(&dir));
     assert_eq!(rows(&dir, "auth.home.passphrase_changed"), 0);
     only(&dir, OLD, NEW, &keys, "after two failures");
+}
+
+/// ElastOS 3.0 kept the wallet's next file beside the one in use, under a name
+/// made from Home's own new file. An update can come between the two.
+#[test]
+fn a_change_that_the_version_before_left_half_done_is_finished() {
+    let (_temp, dir, keys) = home();
+    let (_old, before) = copied(&dir);
+    change(&dir, OLD, NEW).unwrap();
+    HomeKeyVault::lock(&dir);
+    // Home's own file is the new one already, and the wallet's waits.
+    std::fs::copy(dir.join(ARCHIVE), before.join(ARCHIVE)).unwrap();
+    let archive = Envelope::read(&dir.join(ARCHIVE), "recovery-archive").unwrap();
+    let digest = <sha2::Sha256 as sha2::Digest>::digest(serde_json::to_vec(&archive).unwrap());
+    let name = format!("wallet-key.{}.enc", hex::encode(&digest[..16]));
+    let next = before.join(WALLET).with_file_name(name);
+    std::fs::copy(dir.join(WALLET), &next).unwrap();
+    only(&before, NEW, OLD, &keys, "left by the version before");
+    assert!(!next.exists());
+}
+
+/// The place of a person in a household has their passphrase too, and so have the
+/// note behind their paper and the file of their space. Home alone would leave
+/// all of them with the old one. The yes of the passkey is not used up.
+#[tokio::test]
+async fn a_home_in_a_household_keeps_the_passphrase_of_its_place() {
+    const HOUSEHOLD: &str = "ELASTOS_HOME_OF_ONE_PERSON";
+    if std::env::var_os(HOUSEHOLD).is_none() {
+        // Every test of this program has the same settings, so this one has its own.
+        let name = std::thread::current().name().unwrap().to_owned();
+        let alone = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name])
+            .env(HOUSEHOLD, "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&alone.stdout);
+        assert!(alone.status.success(), "{said}");
+        assert!(said.contains("1 passed"), "{said}");
+        return;
+    }
+    let (_temp, dir, keys) = home();
+    let owner = passkey_authority(&dir);
+    let token = Some(owner.home_token.as_str());
+    let replace = {
+        let home = super::HOME_CAPSULE_ID;
+        let what = crate::api::home_key_store_gateway::REPLACE;
+        let intent = crate::api::home_key_store_gateway::replace_intent();
+        super::issue_passkey_step_up_token_for_test(&dir, &owner.home_token, home, what, &intent)
+            .unwrap()
+    };
+    let forgotten = json!({ "new_passphrase": NEW, "step_up_token": replace });
+    for body in [asks(OLD, NEW, &yes(&dir, &owner, YES)), forgotten] {
+        let (status, text) = post(&dir, CHANGE, token, body).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{text}");
+        assert!(text.contains("household"), "{text}");
+    }
+    assert_eq!(rows(&dir, "auth.home.passphrase_changed"), 0);
+    only(&dir, OLD, NEW, &keys, "in a household");
 }

@@ -1,6 +1,7 @@
 #![cfg(unix)]
 
 use super::*;
+use crate::api::opened_archives::tests::{first, look_at, number, one};
 
 fn provider_body(value: serde_json::Value) -> Body {
     Body::from(serde_json::to_vec(&value).unwrap())
@@ -73,6 +74,11 @@ pub(super) async fn post_library(
     op: &str,
     body: serde_json::Value,
 ) -> (StatusCode, serde_json::Value) {
+    // The opening of a tab has its purchase from the launch.
+    let made_here = op.ends_with("_viewer") && !token.starts_with("tab-");
+    if let Some(mint) = body["mint_id"].as_str().filter(|_| made_here) {
+        gateway_home_tab::note_mint_for_test(token, mint);
+    }
     let response = app
         .oneshot(
             test_browser_request("localhost:61180", "null")
@@ -1239,6 +1245,50 @@ async fn test_library_download_route_requires_library_token_and_streams_download
     assert_eq!(receipt["stream"]["backpressure"], "http_body_poll");
     assert_eq!(receipt["stream"]["cancel"], "drop_body");
 
+    // Home's own page draws Library's window, which gives a file to a website.
+    // It reads the file with Library's launch, and with no other one.
+    let home = "http://localhost:61180";
+    for (token, origin, fetch_site, status) in [
+        (&token, Some(home), "same-origin", StatusCode::OK),
+        (&token, None, "same-origin", StatusCode::OK),
+        (&token, None, "cross-site", StatusCode::FORBIDDEN),
+        (
+            &token,
+            Some("https://evil.example"),
+            "cross-site",
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            &token,
+            Some("http://localhost:61181"),
+            "same-site",
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            &documents_token,
+            Some(home),
+            "same-origin",
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        let mut request = Request::builder()
+            .uri(format!(
+                "/api/provider/object/download/raw?uri={encoded_uri}"
+            ))
+            .header(HOST, "localhost:61180")
+            .header("sec-fetch-site", fetch_site)
+            .header("x-elastos-home-token", token);
+        if let Some(origin) = origin {
+            request = request.header("origin", origin);
+        }
+        let answer = app
+            .clone()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(answer.status(), status, "{origin:?} {fetch_site}");
+    }
+
     let (range_status, range_headers, range_bytes) =
         get_library_download_with_range(app, &token, &uri, Some("bytes=4-11")).await;
     assert_eq!(range_status, StatusCode::PARTIAL_CONTENT);
@@ -1732,9 +1782,15 @@ async fn an_upload_keeps_the_free_space_of_this_computer() {
     let (status, _, said) = put_library_upload(app.clone(), &token, &uri, b"sixsix").await;
     refused((status, said));
     drop(full);
+    // Home does not begin what it could not finish: the parts lie beside the file,
+    // and each of the four at most has 32 bytes of its own.
+    for too_little in [11, 12, 12 + 4 * 32 - 1] {
+        let _held = hold_available_bytes(dir.path(), keeps + too_little);
+        refused(post_library_upload_start(app.clone(), &token, start()).await);
+    }
     assert!(!dir.path().join("Runtime/ObjectUploadSessions").exists());
 
-    let just_enough = hold_available_bytes(dir.path(), keeps + 6);
+    let just_enough = hold_available_bytes(dir.path(), keeps + 12 + 4 * 32);
     let (status, started) = post_library_upload_start(app.clone(), &token, start()).await;
     assert_eq!(status, StatusCode::OK, "{started}");
     let id = started["data"]["upload_id"].as_str().unwrap();
@@ -1912,6 +1968,202 @@ async fn test_gateway_provider_proxy_rejects_predeclared_runtime_metadata() {
         let message = String::from_utf8(body.to_vec()).unwrap();
         assert!(message.contains("provider request must not predeclare Runtime metadata field"));
         assert!(message.contains(reserved));
+    }
+}
+
+async fn ask_search(
+    app: &axum::Router,
+    path: &str,
+    token: &str,
+    body: serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
+    let request = test_browser_request("localhost:61180", "null")
+        .method("POST")
+        .uri(path)
+        .header("x-elastos-home-token", token)
+        .header(CONTENT_TYPE, "application/json")
+        .body(provider_body(body))
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX);
+    let bytes = bytes.await.unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+    )
+}
+
+/// Home's page and Library ask the same list, each with its own token, and only
+/// for the person who opened them.
+#[tokio::test]
+async fn search_answers_home_and_library_for_their_own_person() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = gateway_router(library_test_state(dir.path()).await);
+    let owner = passkey_authority_with_name(dir.path(), Some("admin"));
+    let shell = app_token_for_authority(dir.path(), HOME_GUI_SHELL_ID, &owner);
+    let library = app_token_for_authority(dir.path(), LIBRARY_CAPSULE_ID, &owner);
+    let people = app_token_for_authority(dir.path(), PEOPLE_CAPSULE_ID, &owner);
+    let root = crate::auth::principal_localhost_root(&owner.principal_id);
+    let write = json!({
+        "uri": format!("{root}/Documents/Rent 2027.txt"),
+        "data": base64::engine::general_purpose::STANDARD.encode("due in June"),
+    });
+    let (status, written) = post_library(app.clone(), &library, "write", write).await;
+    assert_eq!(status, StatusCode::OK, "{written}");
+    let other = dir.path().join("Users/somebody-else/Documents");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("Rent of others.txt"), "due in June").unwrap();
+
+    let (home, lib) = ("/api/apps/home/search", "/api/apps/library/search");
+    let (status, answer) = ask_search(&app, home, &shell, json!({"text": "rent"})).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["found"], 1, "{answer}");
+    assert_eq!(answer["hits"][0]["name"], "Rent 2027.txt");
+    assert_eq!(answer["hits"][0]["folder"], "Documents");
+    let question = json!({"text": "june", "fresh": true, "max": 5});
+    let (status, answer) = ask_search(&app, lib, &library, question).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let object = &answer["objects"][0];
+    assert_eq!(object["id"], format!("{root}/Documents/Rent 2027.txt"));
+    assert_eq!(
+        (&object["kind"], &object["found_in"], &object["in"]["name"]),
+        (&json!("file"), &json!("text"), &json!("Documents"))
+    );
+    assert_eq!(
+        (&answer["total"], &answer["unread"]),
+        (&json!(1), &json!(0))
+    );
+
+    // Another app's token opens neither, nor does one page's token the other's.
+    for (path, token) in [
+        (home, &people),
+        (home, &library),
+        (lib, &people),
+        (lib, &shell),
+    ] {
+        let (status, answer) = ask_search(&app, path, token, json!({"text": "rent"})).await;
+        assert!(!status.is_success(), "{path} {status} {answer}");
+        assert!(!answer.to_string().contains("Rent 2027"), "{answer}");
+    }
+    // A person is not named in the question, and the list is no provider operation.
+    let named = json!({"text": "rent", "principal_id": "person:local:someone-else"});
+    let (status, _) = ask_search(&app, home, &shell, named).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, _) = ask_search(&app, "/api/provider/object/search", &library, json!({})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(crate::provider_resource::provider_operation_action("object", "search").is_none());
+}
+
+/// Stands in for the object helper and gives this answer to every question.
+struct ObjectHelper<F>(F);
+
+#[async_trait::async_trait]
+impl<F: Fn() -> serde_json::Value + Send + Sync> Provider for ObjectHelper<F> {
+    async fn handle(&self, _request: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
+        Err(ProviderError::Provider("raw requests only".into()))
+    }
+    fn schemes(&self) -> Vec<&'static str> {
+        vec!["object"]
+    }
+    fn name(&self) -> &'static str {
+        "object-helper-fixture"
+    }
+    async fn send_raw(
+        &self,
+        _request: &serde_json::Value,
+    ) -> Result<serde_json::Value, ProviderError> {
+        Ok((self.0)())
+    }
+}
+
+/// Home with that helper, and the tokens of its page and of Library.
+async fn home_with_helper(
+    data_dir: &std::path::Path,
+    answer: impl Fn() -> serde_json::Value + Send + Sync + 'static,
+) -> (axum::Router, String, String) {
+    let mut state = test_state(data_dir);
+    let registry = Arc::new(ProviderRegistry::new());
+    let helper = Arc::new(ObjectHelper(answer));
+    crate::provider_claims::replace_builtin(&registry, "test", helper)
+        .await
+        .unwrap();
+    state.provider_registry = Some(registry);
+    let owner = passkey_authority_with_name(data_dir, Some("admin"));
+    let shell = app_token_for_authority(data_dir, HOME_GUI_SHELL_ID, &owner);
+    let library = app_token_for_authority(data_dir, LIBRARY_CAPSULE_ID, &owner);
+    (gateway_router(state), shell, library)
+}
+
+/// Home reads the waiting texts without being asked again. When it gets
+/// nowhere it rests, and no page goes on waiting.
+#[tokio::test]
+async fn search_reads_on_by_itself_and_rests_when_it_gets_nowhere() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    for reads in [1, 0] {
+        let dir = tempfile::tempdir().unwrap();
+        let (left, looks) = (Arc::new(AtomicUsize::new(9)), Arc::new(AtomicUsize::new(0)));
+        let (texts, count) = (left.clone(), looks.clone());
+        let (app, shell, _) = home_with_helper(dir.path(), move || {
+            count.fetch_add(1, SeqCst);
+            let less = |left: usize| Some(left.saturating_sub(reads));
+            let waiting = texts.fetch_update(SeqCst, SeqCst, less).unwrap();
+            let data = json!({"known": true, "waiting": waiting, "found": 0, "hits": []});
+            json!({"status": "ok", "data": data})
+        })
+        .await;
+        let ask = |question: serde_json::Value| {
+            let (app, shell) = (&app, &shell);
+            async move {
+                let (status, answer) =
+                    ask_search(app, "/api/apps/home/search", shell, question).await;
+                assert_eq!(status, StatusCode::OK, "{answer}");
+                answer["waiting"].as_u64().unwrap()
+            }
+        };
+        assert_eq!(ask(json!({"text": "rent", "fresh": true})).await, 9);
+        let mut asked = 1;
+        while ask(json!({"text": "rent", "wait": true})).await > 0 {
+            asked += 1;
+            assert!(asked < 9, "the page waits for ever");
+        }
+        assert_eq!(left.load(SeqCst), 9 * (1 - reads));
+        let before = looks.load(SeqCst);
+        assert!(before > 5, "Home looked by itself");
+        if reads == 0 {
+            // At rest only the questions of the page reach the helper.
+            assert_eq!(ask(json!({"text": "rent"})).await, 0);
+            assert_eq!(looks.load(SeqCst), before + 1);
+            assert_eq!(ask(json!({"text": "rent", "fresh": true})).await, 9);
+        }
+    }
+}
+
+/// A page hears that Home is locked, and nothing of what the helper said.
+#[tokio::test]
+async fn search_of_a_locked_home_tells_no_name() {
+    for (code, status, said) in [
+        ("home_locked", StatusCode::LOCKED, "home_locked"),
+        (
+            "library_request_failed",
+            StatusCode::SERVICE_UNAVAILABLE,
+            "search_unavailable",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, shell, library) = home_with_helper(dir.path(), move || {
+            json!({"status": "error", "code": code, "message": "Rent 2027.txt cannot be read"})
+        })
+        .await;
+        for (path, token) in [
+            ("/api/apps/home/search", &shell),
+            ("/api/apps/library/search", &library),
+        ] {
+            let (got, answer) = ask_search(&app, path, token, json!({"text": "rent"})).await;
+            assert_eq!(got, status, "{path} {answer}");
+            let whole = json!({"status": "error", "code": said, "message": said});
+            assert_eq!(answer, whole, "{path}");
+        }
     }
 }
 
@@ -2920,10 +3172,10 @@ async fn test_library_provider_marks_generic_archive_families_policy_gated() {
         .unwrap();
     assert_eq!(direct_read.status(), StatusCode::FORBIDDEN);
 
-    let told = archive.ask(&uri, "archive_entries", json!({})).await;
+    let told = archive.ask(&uri, "archive_entries", first()).await;
     assert_eq!(told["code"], "unsupported", "{told}");
     assert!(told.get("data").is_none());
-    let look = json!({"entry": "a.txt"});
+    let look = json!({"number": 0, "revision": ""});
     let told = archive.ask(&uri, "archive_preview_entry", look).await;
     assert_eq!(told["status"], "error", "{told}");
     no_page_reads_an_archive(&app, &archive_token, &uri).await;
@@ -3454,6 +3706,29 @@ async fn test_library_provider_extracts_plain_tar_archive() {
 }
 
 #[tokio::test]
+async fn home_webspace_offer_resolves_through_the_registered_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = library_webspace_test_state(dir.path()).await;
+    let registry = state.provider_registry.unwrap();
+    std::fs::create_dir_all(dir.path().join("bin")).unwrap();
+    std::fs::write(dir.path().join("bin/webspace-provider"), b"").unwrap();
+    let services = home_services_snapshot(dir.path());
+    let offer = services["local_offers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|offer| offer["offer_id"] == "local:provider:webspace-hosting")
+        .unwrap();
+    assert_eq!(offer["provider_uri"], "localhost://WebSpaces/*");
+    assert_eq!(offer["service_uri"], "localhost://WebSpaces/hosting");
+    for field in ["service_uri", "provider_uri"] {
+        let uri = offer[field].as_str().unwrap();
+        let route = registry.registration_for_uri(uri).await.unwrap();
+        assert_eq!(route.provider, "mock-webspace-provider");
+    }
+}
+
+#[tokio::test]
 async fn test_library_gateway_lists_webspaces_through_runtime_provider() {
     let dir = tempfile::tempdir().unwrap();
     let app = gateway_router(library_webspace_test_state(dir.path()).await);
@@ -3847,22 +4122,18 @@ async fn test_library_provider_lists_supported_archive_entries_through_viewer_ro
         .unwrap();
     assert_eq!(direct_roots.status(), StatusCode::FORBIDDEN);
 
-    let told = archive.ask(&zip_uri, "archive_entries", json!({})).await;
-    assert_eq!(told["status"], "ok", "{told}");
-    assert!(told["data"]["entries"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|entry| entry["path"] == "Nested/deep.txt" && entry["blocked"] == false));
-    assert!(told["data"]["folders"]
+    let list = archive.list(&zip_uri).await;
+    let at = number(&list, "Nested/deep.txt");
+    assert_eq!(list["entries"][at]["blocked"], false, "{list}");
+    assert!(list["folders"]
         .as_array()
         .unwrap()
         .iter()
         .any(|folder| folder["label"] == "Documents" && folder["id"] == "documents"));
     // Home has something to say here only when a ZIP writes names in an older way.
-    assert_eq!(told["data"].get("note"), Some(&json!(null)), "{told}");
+    assert_eq!(list.get("note"), Some(&json!(null)), "{list}");
 
-    let look = json!({"entry": "Nested/deep.txt"});
+    let look = look_at(&list, "Nested/deep.txt");
     let told = archive.ask(&zip_uri, "archive_preview_entry", look).await;
     let shown = json!({"text": "zip nested", "truncated": false});
     assert_eq!(told["data"], shown, "{told}");
@@ -4180,15 +4451,12 @@ async fn test_library_provider_selectively_extracts_archive_entries_through_view
     assert_eq!(direct_extract.status(), StatusCode::FORBIDDEN);
 
     no_page_reads_an_archive(&app, &archive_token, &zip_uri).await;
-    let one = json!({
-        "entries": ["Nested/deep.txt"], "folder": "archive-folder", "same_name": "replace"
-    });
-    let told = archive
-        .ask(&zip_uri, "archive_extract_entries", one.clone())
-        .await;
+    let list = archive.list(&zip_uri).await;
+    let one = one(&list, "Nested/deep.txt", "archive-folder", "replace");
+    let told = archive.copy(&zip_uri, one.clone()).await;
     assert_eq!(told["code"], "not_confirmed", "{told}");
     archive.confirm();
-    let told = archive.ask(&zip_uri, "archive_extract_entries", one).await;
+    let told = archive.copy(&zip_uri, one).await;
     assert_eq!(told["status"], "ok", "{told}");
     assert_eq!(told["data"]["written"], 1);
     assert_eq!(told["data"]["skipped"], 0);
@@ -5672,6 +5940,51 @@ async fn test_library_gateway_operator_webspace_adapter_caches_bytes_and_viewer(
     );
 }
 
+/// Archive has an archive in a Space as it has one of the person's own: the
+/// list, a file in it, and a copy.
+#[tokio::test]
+async fn archive_reads_and_copies_an_archive_in_a_space() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = library_webspace_test_state(dir.path()).await;
+    let registry = state.provider_registry.clone().unwrap();
+    let app = gateway_router(state);
+    let authority = passkey_authority_with_name(dir.path(), Some("admin"));
+    let token = app_token_for_authority(dir.path(), LIBRARY_CAPSULE_ID, &authority);
+    let root = crate::auth::principal_localhost_root(&authority.principal_id);
+    let folder = json!({ "parent_uri": root, "name": "Documents" });
+    post_library(app.clone(), &token, "mkdir", folder).await;
+
+    let uri = "localhost://WebSpaces/Operator/Projects/Bundle.zip";
+    let archive = archive_reader(dir.path(), registry, &authority, uri);
+    let first = json!({"from": 0, "revision": ""});
+    let list = archive.ask(uri, "archive_entries", first).await;
+    assert_eq!(list["status"], "ok", "{list}");
+    let revision = &list["data"]["revision"];
+    let mut rows = list["data"]["entries"].as_array().unwrap().iter();
+    let number = rows.position(|row| row["shown"] == "Nested/deep.txt");
+    let number = number.expect("the file is on the list");
+    let look = json!({"number": number, "revision": revision});
+    let shown = archive.ask(uri, "archive_preview_entry", look).await;
+    assert_eq!(shown["data"]["text"], "zip nested", "{shown}");
+
+    archive.confirm_in(crate::api::opened_archives::tests::WINDOW);
+    let copy = json!({
+        "items": [[number, number]], "everything": false, "folder": "documents", "inside": "In",
+        "same_name": "keep_both", "revision": revision,
+    });
+    let mut copied = archive.ask(uri, "archive_extract_entries", copy).await;
+    while copied["code"] == "working" {
+        let wait = json!({"copying": "wait"});
+        copied = archive.ask(uri, "archive_extract_entries", wait).await;
+    }
+    assert_eq!(copied["data"]["written"], 1, "{copied}");
+    let place = format!("{root}/Documents/In/Nested/deep.txt");
+    assert_eq!(archive.text(&place).await, "zip nested");
+    for told in [&list, &shown, &copied] {
+        assert!(!told.to_string().contains("operator://"), "{told}");
+    }
+}
+
 #[tokio::test]
 async fn test_library_gateway_lists_external_webspace_archive_entries_without_resolver_leak() {
     let dir = tempfile::tempdir().unwrap();
@@ -5683,16 +5996,12 @@ async fn test_library_gateway_lists_external_webspace_archive_entries_without_re
 
     let uri = "localhost://WebSpaces/Operator/Projects/Bundle.zip";
     let archive = archive_reader(dir.path(), registry, &authority, uri);
-    let list = archive.ask(uri, "archive_entries", json!({})).await;
-    assert_eq!(list["status"], "ok", "{list}");
-    assert!(list["data"]["entries"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|entry| entry["path"] == "Nested/deep.txt" && entry["blocked"] == false));
+    let list = archive.list(uri).await;
+    let at = number(&list, "Nested/deep.txt");
+    assert_eq!(list["entries"][at]["blocked"], false, "{list}");
     assert!(!list.to_string().contains("operator://"));
 
-    let look = json!({"entry": "Nested/deep.txt"});
+    let look = look_at(&list, "Nested/deep.txt");
     let shown = archive.ask(uri, "archive_preview_entry", look).await;
     assert_eq!(shown["data"]["text"], "zip nested", "{shown}");
     assert!(!shown.to_string().contains("operator://"));
@@ -5789,15 +6098,9 @@ async fn test_library_gateway_imports_external_webspace_archive_entries_to_local
     assert!(!extract.to_string().contains("operator://"));
 
     archive.confirm();
-    let copied = archive
-        .ask(
-            source_uri,
-            "archive_extract_entries",
-            json!({
-                "entries": ["Nested/deep.txt"], "folder": "documents", "same_name": "replace"
-            }),
-        )
-        .await;
+    let list = archive.list(source_uri).await;
+    let one = one(&list, "Nested/deep.txt", "documents", "replace");
+    let copied = archive.copy(source_uri, one).await;
     assert_eq!(copied["data"]["written"], 1, "{copied}");
     assert_eq!(copied["data"]["folder"], "Documents");
     assert!(!copied.to_string().contains("operator://"));
@@ -7389,15 +7692,7 @@ async fn trash_can_be_emptied_and_recorded_when_the_disk_is_full() {
     let reserve = crate::disk_reserve::path(dir.path());
     assert!(reserve.metadata().unwrap().len() > 1024 * 1024);
 
-    let full = crate::install_transaction::tests::hold_available_bytes(dir.path(), 0);
-    let held = reserve.clone();
-    let save = move |_: &std::path::Path| match held.exists() {
-        true => Err(std::io::Error::from_raw_os_error(libc::ENOSPC).into()),
-        false => Ok(()),
-    };
-    let hooks = crate::auth_state_files::AUTH_STATE_WRITE_HOOKS.get_or_init(Default::default);
-    let sign_in_file = crate::auth::auth_state_path(dir.path()).unwrap();
-    hooks.lock().unwrap().insert(sign_in_file, Box::new(save));
+    let full = crate::disk_reserve::tests::full(dir.path());
     let (status, emptied) = post_library(app.clone(), &token, "empty_trash", json!({})).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(emptied["data"]["deleted_count"], 1, "{emptied}");
@@ -7412,8 +7707,15 @@ async fn trash_can_be_emptied_and_recorded_when_the_disk_is_full() {
     );
 
     drop(full);
-    let (_, emptied) = post_library(app, &token, "empty_trash", json!({})).await;
+    let (_, emptied) = post_library(app.clone(), &token, "empty_trash", json!({})).await;
     assert_eq!(emptied["status"], "ok");
+    assert!(reserve.exists());
+
+    // Also after one that did not end well: the next full disk needs it.
+    std::fs::remove_file(&reserve).unwrap();
+    let gone = json!({ "uri": format!("{root}/Documents/never.txt") });
+    let (_, refused) = post_library(app, &token, "trash", gone).await;
+    assert_ne!(refused["status"], "ok", "{refused}");
     assert!(reserve.exists());
 }
 
@@ -8974,7 +9276,10 @@ async fn test_runtime_custody_creator_tail_wallet_or_transient_chain_pending_nev
     let (state, wallet_provider) = wallet_chain_test_state_with_observer(dir.path()).await;
     let registry = state.provider_registry.as_ref().unwrap().clone();
     registry
-        .register_sub_provider("content", std::sync::Arc::new(MockContentProvider))
+        .register_sub_provider(
+            "content",
+            std::sync::Arc::new(MockContentProvider { counted: true }),
+        )
         .await
         .unwrap();
     reset_mock_content_publish_requests();
@@ -9085,7 +9390,10 @@ async fn test_runtime_custody_creator_tail_raises_exactly_one_wallet_effect() {
     let (state, wallet_provider) = wallet_chain_test_state_with_observer(dir.path()).await;
     let registry = state.provider_registry.as_ref().unwrap().clone();
     registry
-        .register_sub_provider("content", std::sync::Arc::new(MockContentProvider))
+        .register_sub_provider(
+            "content",
+            std::sync::Arc::new(MockContentProvider { counted: true }),
+        )
         .await
         .unwrap();
     reset_mock_content_publish_requests();
@@ -9204,7 +9512,10 @@ async fn test_runtime_custody_creator_tail_confirmed_replay_is_exact_and_immutab
     let (state, wallet_provider) = wallet_chain_test_state_with_observer(dir.path()).await;
     let registry = state.provider_registry.as_ref().unwrap().clone();
     registry
-        .register_sub_provider("content", std::sync::Arc::new(MockContentProvider))
+        .register_sub_provider(
+            "content",
+            std::sync::Arc::new(MockContentProvider { counted: true }),
+        )
         .await
         .unwrap();
     reset_mock_content_publish_requests();
@@ -9658,7 +9969,10 @@ async fn test_runtime_custody_creator_tail_refuses_recorded_terms_when_the_defau
     let (state, wallet_provider) = wallet_chain_test_state_with_observer(dir.path()).await;
     let registry = state.provider_registry.as_ref().unwrap().clone();
     registry
-        .register_sub_provider("content", std::sync::Arc::new(MockContentProvider))
+        .register_sub_provider(
+            "content",
+            std::sync::Arc::new(MockContentProvider { counted: true }),
+        )
         .await
         .unwrap();
     reset_mock_content_publish_requests();
@@ -9788,7 +10102,7 @@ impl CreatorRecoveryFixture {
         let (state, wallet_provider) = wallet_chain_test_state_with_observer(dir.path()).await;
         let registry = state.provider_registry.as_ref().unwrap().clone();
         registry
-            .register_sub_provider("content", Arc::new(MockContentProvider))
+            .register_sub_provider("content", Arc::new(MockContentProvider { counted: true }))
             .await
             .unwrap();
         reset_mock_content_publish_requests();
@@ -10521,9 +10835,9 @@ async fn test_runtime_custody_creator_attempt_is_archived_only_once_its_approval
 
 /// An approval that went to an external connector (MetaMask, WalletConnect)
 /// may be signed and sent there without the Wallet knowing, so it is never
-/// declined and its attempt never set aside -- pending, expired or declined.
-/// The refusal names the connector, offers no Start over, and Resume stays
-/// the way on.
+/// declined and its attempt never set aside -- pending, handed over or
+/// dismissed after that. The refusal names the connector, offers no Start
+/// over, and Resume stays the way on.
 #[tokio::test]
 async fn test_runtime_custody_creator_connector_approval_is_never_declined_or_set_aside() {
     let _guard = protected_content_gateway_mock_test_guard().lock().await;
@@ -10553,7 +10867,7 @@ async fn test_runtime_custody_creator_connector_approval_is_never_declined_or_se
     let mut attempts = Vec::new();
     for (name, seed, status) in [
         ("pending.mp4", 0xc1, "pending"),
-        ("expired.mp4", 0xc2, "expired"),
+        ("approved.mp4", 0xc2, "approved"),
         ("declined.mp4", 0xc3, "rejected"),
     ] {
         let input = fx.input(name, seed);
@@ -10563,6 +10877,14 @@ async fn test_runtime_custody_creator_connector_approval_is_never_declined_or_se
             .provider
             .set_latest_transaction_approval_status(status)
             .await;
+        if status != "pending" {
+            // The wallet got it. Without this the request never left Home:
+            // `test_creator_starts_over_when_no_other_wallet_got_the_request`.
+            let mut approvals = fx.wallet_provider.provider.approvals.lock().await;
+            let mut newest = approvals.iter_mut().rev();
+            let approval = newest.find(|approval| approval["intent"] == "transaction_intent");
+            approval.unwrap()["approved_at"] = json!(crate::auth::now_ts());
+        }
 
         // Offered back with Resume only.
         match fx.unfinished(&input).await {
@@ -10600,11 +10922,18 @@ async fn test_runtime_custody_creator_connector_approval_is_never_declined_or_se
         attempts.push((name, input, facts));
     }
 
-    // Resume is the way on: a pending approval waits for the person, and an
-    // expired one is asked again. A declined one stays closed -- the known
-    // limitation recorded in the report.
+    // Resume is the way on: a pending approval waits for the person, and one
+    // that was handed over waits for the wallet. A dismissed one stays closed
+    // until the wallet's hash comes: nobody says that nothing was sent.
     for (name, input, facts) in &attempts {
         if *name == "declined.mp4" {
+            let error = fx.resume(input, facts).await.unwrap_err();
+            let value = crate::library::provider_error_from_for_test(&error);
+            assert_eq!(value["approval_closed"]["reason"], "maybe_sent", "{value}");
+            assert_eq!(
+                value["detail"],
+                crate::protected_content_runtime::RUNTIME_CUSTODY_MAYBE_SENT_MESSAGE
+            );
             continue;
         }
         assert_eq!(
@@ -10612,6 +10941,130 @@ async fn test_runtime_custody_creator_connector_approval_is_never_declined_or_se
             RECOVERY_PENDING_MESSAGE,
             "{name}"
         );
+    }
+}
+
+/// The person rejected the request in Wallet, or it ran out of time, before any
+/// other wallet got it. Nothing was sent, so nothing holds the file: Start over
+/// is offered, a new mint at other terms goes on, and one that ran out can still
+/// be asked again. The same attempt that was handed over is never set aside:
+/// `test_runtime_custody_creator_connector_approval_is_never_declined_or_set_aside`.
+#[tokio::test]
+async fn test_creator_starts_over_when_no_other_wallet_got_the_request() {
+    let _guard = protected_content_gateway_mock_test_guard().lock().await;
+    let fx = CreatorRecoveryFixture::new().await;
+    fx.link_account_to_connector("metamask").await;
+    for (name, seed, status, resumes) in [
+        ("rejected.mp4", 0xc4, "rejected", false),
+        ("ran-out.mp4", 0xc5, "expired", false),
+        ("asked-again.mp4", 0xc6, "expired", true),
+    ] {
+        let input = fx.input(name, seed);
+        let facts = seed_completed_runtime_custody_mint(fx.dir.path(), &input);
+        assert!(fx.tail(&input, &facts).await.is_err(), "{name}");
+        let wallet = &fx.wallet_provider.provider;
+        wallet.set_latest_transaction_approval_status(status).await;
+        if resumes {
+            assert_eq!(
+                fx.resume(&input, &facts).await.unwrap_err().to_string(),
+                RECOVERY_PENDING_MESSAGE,
+                "{name}"
+            );
+            let now = wallet.latest_transaction_approval_status().await;
+            assert_eq!(now.as_deref(), Some("pending"), "{name}: asked again");
+            continue;
+        }
+        assert!(
+            crate::api::gateway::runtime_custody_attempt_may_start_over(
+                &fx.state,
+                &fx.wallet_authority(),
+                &input.principal_id,
+                &input.object_uri,
+                &input.source_storage,
+            )
+            .await,
+            "{name}"
+        );
+        let attempt = fx.current_attempt(&input);
+        let mut other = input.clone();
+        other.copies = "0x64".to_string();
+        let error = fx.tail(&other, &facts).await.unwrap_err();
+        assert!(
+            error
+                .downcast_ref::<crate::protected_content_runtime::RuntimeCustodyCreatorAttemptArchived>()
+                .is_some(),
+            "{name}: {error:#}"
+        );
+        assert!(!fx.is_in_journal(facts.mint_id), "{name}");
+        let (_, note) = archived_attempt(fx.dir.path(), attempt.request_id());
+        assert_eq!(note["stage"], "approval_closed", "{name}");
+        assert_eq!(note["chain"]["transaction"], "none", "{name}");
+        assert_eq!(fx.current_attempt(&input).attempt(), 1, "{name}");
+    }
+}
+
+/// Wallet holds nothing of the request any more, or never answered when it was
+/// asked for. Until its time is over it can still wait in another sign-in, and
+/// Resume is the way on. After that nothing can answer it: Start over sets it
+/// aside, with the note that nobody knows whether it was sent.
+#[tokio::test]
+async fn test_creator_starts_over_when_wallet_forgot_the_request() {
+    use crate::api::gateway::RuntimeCustodyUnfinishedMintOutcome as Outcome;
+    let _guard = protected_content_gateway_mock_test_guard().lock().await;
+    let fx = CreatorRecoveryFixture::new().await;
+    fx.link_account_to_connector("wallet-metamask").await;
+    for (name, seed, copied) in [("noted.mp4", 0xc7, true), ("not-noted.mp4", 0xc8, false)] {
+        let input = fx.input(name, seed);
+        let facts = seed_completed_runtime_custody_mint(fx.dir.path(), &input);
+        assert!(fx.tail(&input, &facts).await.is_err(), "{name}");
+        fx.wallet_provider.provider.approvals.lock().await.clear();
+        if copied {
+            let waits = fx.resume(&input, &facts).await.unwrap_err();
+            let answer = crate::library::provider_error_from_for_test(&waits);
+            let conflict = &answer["attempt_conflict"];
+            assert_eq!(conflict["cause"], "not_on_record", "{answer}");
+            assert_eq!(conflict["can_resume"], true, "{answer}");
+            assert_eq!(conflict["can_start_over"], false, "{answer}");
+        }
+
+        let_payments_run_out_for_test(&fx.state, &fx.authority.principal_id, copied);
+        let refused = fx.resume(&input, &facts).await.unwrap_err();
+        let answer = crate::library::provider_error_from_for_test(&refused);
+        let conflict = &answer["attempt_conflict"];
+        assert_eq!(conflict["reason"], "approval_handoff_expired", "{answer}");
+        assert_eq!(conflict["can_start_over"], true, "{answer}");
+        assert_eq!(
+            refused.to_string(),
+            crate::protected_content_runtime::RUNTIME_CUSTODY_APPROVAL_HANDOFF_EXPIRED_MESSAGE
+        );
+        let Outcome::Unfinished(entry) = fx.unfinished(&input).await else {
+            panic!("{name}: Creator lists it, so the person can start over");
+        };
+        assert_eq!(entry["stage"], "approval_handoff_expired", "{entry}");
+        assert_eq!(entry["can_start_over"], true, "{entry}");
+        let attempt = fx.current_attempt(&input);
+        crate::api::gateway::archive_runtime_custody_creator_attempt(
+            &fx.state,
+            &fx.wallet_authority(),
+            &input.principal_id,
+            &input.object_uri,
+            &input.source_storage,
+            crate::protected_content_runtime::RuntimeCustodyAttemptArchiveReason::StartOver,
+        )
+        .await
+        .unwrap();
+        assert!(!fx.is_in_journal(facts.mint_id), "{name}");
+        let (_, note) = archived_attempt(fx.dir.path(), attempt.request_id());
+        assert_eq!(note["chain"]["transaction"], "unknown", "{name}");
+        // This is what the next request for the file is told of.
+        let told = crate::protected_content_runtime::set_aside_publications(
+            fx.dir.path(),
+            &input.object_uri,
+        );
+        assert_eq!(told.len(), 1, "{name}");
+        assert!(told[0].nobody_knows, "{name}");
+        let asked = fx.wallet_provider.provider.approvals.lock().await;
+        assert!(asked.is_empty(), "{name}: nothing asks for it again");
     }
 }
 
@@ -10730,6 +11183,7 @@ async fn test_creator_publishes_a_file_again_when_its_payment_number_was_used() 
 /// raises a new approval for the same file. A waiting WalletConnect stays live.
 #[tokio::test]
 async fn test_creator_same_file_after_expired_handoff_and_waiting_walletconnect() {
+    const ASKED: &str = "Create protected-content creator listing";
     struct ExternalMintChain {
         hash: String,
         payload: Value,
@@ -10769,9 +11223,76 @@ async fn test_creator_same_file_after_expired_handoff_and_waiting_walletconnect(
         }
     }
 
+    /// As in a real Home, what two files say about themselves has two addresses.
+    /// The stand-in for the file store has one for everything.
+    struct OwnAddresses {
+        store: MockContentProvider,
+        made: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for OwnAddresses {
+        async fn handle(
+            &self,
+            request: ResourceRequest,
+        ) -> Result<ResourceResponse, ProviderError> {
+            self.store.handle(request).await
+        }
+
+        fn schemes(&self) -> Vec<&'static str> {
+            self.store.schemes()
+        }
+
+        fn name(&self) -> &'static str {
+            self.store.name()
+        }
+
+        async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
+            use sha2::Digest as _;
+            let mut asked = request.clone();
+            let mut own = None;
+            if let Some(cid) = request["cid"].as_str() {
+                if self.made.lock().unwrap().iter().any(|made| made == cid) {
+                    own = Some(cid.to_owned());
+                    asked["cid"] = json!(TEST_CIDV1);
+                }
+            } else if request["op"] == "publish" && request["object_kind"] == "directory" {
+                let digest = sha2::Sha256::digest(request["files"].to_string());
+                let hash = cid::multihash::Multihash::<64>::wrap(0x12, &digest).unwrap();
+                let cid = cid::Cid::new_v1(0x70, hash).to_string();
+                self.made.lock().unwrap().push(cid.clone());
+                own = Some(cid);
+            }
+            let mut answer = self.store.send_raw(&asked).await?;
+            if let Some(cid) = own {
+                let data = &mut answer["data"];
+                data["uri"] = json!(format!("elastos://{cid}"));
+                if data["receipt"].is_object() {
+                    data["receipt"]["cid"] = json!(cid);
+                }
+                data["cid"] = json!(cid);
+            }
+            Ok(answer)
+        }
+    }
+
     let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
     let fx = CreatorRecoveryFixture::new().await;
     enable_protected_content(fx.dir.path());
+    fx.registry
+        .unregister_sub_provider("content")
+        .await
+        .unwrap();
+    fx.registry
+        .register_sub_provider(
+            "content",
+            Arc::new(OwnAddresses {
+                store: MockContentProvider { counted: true },
+                made: Default::default(),
+            }),
+        )
+        .await
+        .unwrap();
     fx.registry
         .register_sub_provider(
             "object",
@@ -10787,7 +11308,16 @@ async fn test_creator_same_file_after_expired_handoff_and_waiting_walletconnect(
     let mut seeded = Vec::new();
     for (name, seed, connector, status) in [
         ("expired-send.mp4", 0xd1, "wallet-metamask", "expired"),
+        // The creator says that MetaMask did not send it, and nobody knows.
+        ("given-up-send.mp4", 0xd4, "wallet-metamask", "rejected"),
         ("waiting-send.mp4", 0xd2, "wallet-walletconnect", "approved"),
+        // The creator dismissed it here, and said yes on the phone afterwards.
+        (
+            "dismissed-send.mp4",
+            0xd3,
+            "wallet-walletconnect",
+            "rejected",
+        ),
     ] {
         fx.link_account_to_connector(connector).await;
         let input = fx.input(name, seed);
@@ -10811,14 +11341,21 @@ async fn test_creator_same_file_after_expired_handoff_and_waiting_walletconnect(
                 .iter_mut()
                 .find(|a| a["request_id"] == old_id)
                 .unwrap();
+            // What became of another file is nothing to say here.
+            assert_eq!(approval["reason"], ASKED, "{name}");
             approval["status"] = json!(status);
             approval["approved_at"] = json!(crate::auth::now_ts() - 2);
+            if name == "given-up-send.mp4" {
+                approval["wallet_outcome"] = json!("declined");
+                approval["rejection_reason"] =
+                    json!(elastos_wallet_contract::OWNER_SAYS_NOT_SENT_REASON);
+            }
         }
-        seeded.push((input, facts, old_id, connector));
+        seeded.push((input, facts, old_id, connector, status));
     }
     let _process_fixture = crate::protected_content_runtime::tests::register_runtime_custody_process_providers_for_test_registry(fx.dir.path(), &fx.registry).await;
     crate::protected_content_runtime::tests::register_runtime_custody_mock_media_provider_for_test_registry(fx.dir.path(), &fx.registry).await;
-    for (input, facts, old_id, connector) in seeded {
+    for (input, facts, old_id, connector, status) in seeded {
         fx.link_account_to_connector(connector).await;
         if connector == "wallet-walletconnect" {
             match fx.unfinished(&input).await {
@@ -10882,6 +11419,16 @@ async fn test_creator_same_file_after_expired_handoff_and_waiting_walletconnect(
                     json!("elastos.wallet.external-transaction-result/v1"),
                 );
                 result.insert("connector_id".into(), json!(connector));
+                if status == "rejected" {
+                    approval["status"] = json!("rejected");
+                }
+            }
+            match fx.unfinished(&input).await {
+                crate::api::gateway::RuntimeCustodyUnfinishedMintOutcome::Unfinished(entry) => {
+                    assert_eq!(entry["stage"], "transaction_sent", "{status}: {entry}");
+                    assert_eq!(entry["can_start_over"], false, "{status}");
+                }
+                other => panic!("{status}: a sent mint must be offered: {other:?}"),
             }
             assert!(fx
                 .resume(&input, &facts)
@@ -10891,10 +11438,27 @@ async fn test_creator_same_file_after_expired_handoff_and_waiting_walletconnect(
                 .is_some());
             continue;
         }
-        assert_eq!(
-            fx.resume(&input, &facts).await.unwrap_err().to_string(),
-            crate::protected_content_runtime::RUNTIME_CUSTODY_APPROVAL_HANDOFF_EXPIRED_MESSAGE
-        );
+        let refused = fx.resume(&input, &facts).await.unwrap_err();
+        // The open screen offers Start over, also for a file that is in Library.
+        let answer = crate::library::provider_error_from_for_test(&refused);
+        let conflict = &answer["attempt_conflict"];
+        assert_eq!(conflict["reason"], "approval_handoff_expired", "{answer}");
+        assert_eq!(conflict["can_start_over"], true, "{answer}");
+        if status == "rejected" {
+            let closed = refused
+                .downcast_ref::<crate::protected_content_runtime::RuntimeCustodyApprovalClosed>();
+            assert_eq!(closed.unwrap().reason_label(), "maybe_sent", "{refused:#}");
+            // They can publish it again, so nothing says that Home does not.
+            assert_eq!(
+                closed.unwrap().to_string(),
+                crate::protected_content_runtime::RUNTIME_CUSTODY_SAID_NOT_SENT_MESSAGE
+            );
+        } else {
+            assert_eq!(
+                refused.to_string(),
+                crate::protected_content_runtime::RUNTIME_CUSTODY_APPROVAL_HANDOFF_EXPIRED_MESSAGE
+            );
+        }
         let old_attempt = fx.current_attempt(&input);
         let (_, discarded) = post_library(
             app.clone(),
@@ -10927,14 +11491,53 @@ async fn test_creator_same_file_after_expired_handoff_and_waiting_walletconnect(
                 .iter()
                 .find(|a| a["request_id"] == old_id)
                 .unwrap()["status"],
-            "expired"
+            status
         );
+        let asked = approvals.iter().find(|a| a["request_id"] == new_id);
+        assert_eq!(asked.unwrap()["status"], "pending");
         assert_eq!(
-            approvals
-                .iter()
-                .find(|a| a["request_id"] == new_id)
-                .unwrap()["status"],
-            "pending"
+            asked.unwrap()["reason"],
+            format!(
+                "{ASKED}. It asked for the same before, and nobody knows whether that one was sent."
+            ),
+            "{status}"
+        );
+        drop(approvals);
+        if status != "rejected" {
+            continue;
+        }
+
+        // MetaMask names the hash of the first one after all. The creator gives
+        // the second one up too, and the third says that one was sent.
+        for approval in fx
+            .wallet_provider
+            .provider
+            .approvals
+            .lock()
+            .await
+            .iter_mut()
+        {
+            if approval["request_id"] == old_id {
+                approval["signed_result"] = json!({"transaction_hash": "0xaa"});
+            } else if approval["request_id"] == new_id {
+                approval["status"] = json!("rejected");
+                approval["approved_at"] = json!(crate::auth::now_ts());
+                approval["wallet_outcome"] = json!("declined");
+                approval["rejection_reason"] =
+                    json!(elastos_wallet_contract::OWNER_SAYS_NOT_SENT_REASON);
+            }
+        }
+        let (_, third) = post_library(app.clone(), &token, "publish", json!({
+            "uri": input.object_uri,
+            "protection": {"mode": "runtime_custody", "channel": input.channel, "copies": input.copies, "price": input.price, "new_attempt": true},
+        })).await;
+        assert_eq!(third["message"], RECOVERY_PENDING_MESSAGE, "{third}");
+        let approvals = fx.wallet_provider.provider.approvals.lock().await;
+        let newest = approvals.last().unwrap();
+        assert_eq!(newest["status"], "pending", "{newest}");
+        assert_eq!(
+            newest["reason"],
+            format!("{ASKED}. It asked for the same before, and that one was sent."),
         );
     }
 }
@@ -11456,7 +12059,10 @@ async fn test_runtime_custody_creator_tail_transient_listing_error_stays_pending
     let (state, wallet_provider) = wallet_chain_test_state_with_observer(dir.path()).await;
     let registry = state.provider_registry.as_ref().unwrap().clone();
     registry
-        .register_sub_provider("content", std::sync::Arc::new(MockContentProvider))
+        .register_sub_provider(
+            "content",
+            std::sync::Arc::new(MockContentProvider { counted: true }),
+        )
         .await
         .unwrap();
     reset_mock_content_publish_requests();
@@ -11987,7 +12593,7 @@ async fn r4_runtime_custody_buy_loads_agent_profile() {
         .provider_registry
         .as_ref()
         .unwrap()
-        .register_sub_provider("content", Arc::new(MockContentProvider))
+        .register_sub_provider("content", Arc::new(MockContentProvider { counted: true }))
         .await
         .unwrap();
     reset_mock_protected_content_chain_mode();
@@ -12168,7 +12774,7 @@ async fn test_runtime_custody_buy_native_terminal_replay_is_exact_and_listing_st
     let (state, wallet_provider) = wallet_chain_test_state_with_observer(dir.path()).await;
     let registry = state.provider_registry.as_ref().unwrap().clone();
     registry
-        .register_sub_provider("content", Arc::new(MockContentProvider))
+        .register_sub_provider("content", Arc::new(MockContentProvider { counted: true }))
         .await
         .unwrap();
     reset_mock_protected_content_chain_mode();
@@ -12343,7 +12949,7 @@ async fn test_runtime_custody_buy_completion_projects_outcome_under_the_approval
     let (state, wallet_provider) = wallet_chain_test_state_with_observer(dir.path()).await;
     let registry = state.provider_registry.as_ref().unwrap().clone();
     registry
-        .register_sub_provider("content", Arc::new(MockContentProvider))
+        .register_sub_provider("content", Arc::new(MockContentProvider { counted: true }))
         .await
         .unwrap();
     reset_mock_protected_content_chain_mode();
@@ -12520,7 +13126,7 @@ async fn test_runtime_custody_buy_refuses_an_item_a_market_purchase_holds() {
     let (state, wallet_provider) = wallet_chain_test_state_with_observer(dir.path()).await;
     let registry = state.provider_registry.as_ref().unwrap().clone();
     registry
-        .register_sub_provider("content", Arc::new(MockContentProvider))
+        .register_sub_provider("content", Arc::new(MockContentProvider { counted: true }))
         .await
         .unwrap();
     reset_mock_protected_content_chain_mode();
@@ -12644,7 +13250,7 @@ async fn test_runtime_custody_buy_erc20_orders_approval_then_buy_without_duplica
     let (state, wallet_provider) = wallet_chain_test_state_with_observer(dir.path()).await;
     let registry = state.provider_registry.as_ref().unwrap().clone();
     registry
-        .register_sub_provider("content", Arc::new(MockContentProvider))
+        .register_sub_provider("content", Arc::new(MockContentProvider { counted: true }))
         .await
         .unwrap();
     reset_mock_protected_content_chain_mode();
@@ -12803,7 +13409,7 @@ async fn test_runtime_custody_buy_confirmed_approval_stage_is_not_redriven() {
     let (state, wallet_provider) = wallet_chain_test_state_with_observer(dir.path()).await;
     let registry = state.provider_registry.as_ref().unwrap().clone();
     registry
-        .register_sub_provider("content", Arc::new(MockContentProvider))
+        .register_sub_provider("content", Arc::new(MockContentProvider { counted: true }))
         .await
         .unwrap();
     reset_mock_protected_content_chain_mode();
@@ -12947,7 +13553,7 @@ async fn test_runtime_custody_buy_access_corroboration_stays_nonterminal_until_a
     let (state, wallet_provider) = wallet_chain_test_state_with_observer(dir.path()).await;
     let registry = state.provider_registry.as_ref().unwrap().clone();
     registry
-        .register_sub_provider("content", Arc::new(MockContentProvider))
+        .register_sub_provider("content", Arc::new(MockContentProvider { counted: true }))
         .await
         .unwrap();
     reset_mock_protected_content_chain_mode();
@@ -13077,7 +13683,7 @@ async fn buy_reports_unbound_content_access_id() {
     let (state, wallet_provider) = wallet_chain_test_state_with_observer(dir.path()).await;
     let registry = state.provider_registry.as_ref().unwrap().clone();
     registry
-        .register_sub_provider("content", Arc::new(MockContentProvider))
+        .register_sub_provider("content", Arc::new(MockContentProvider { counted: true }))
         .await
         .unwrap();
     reset_mock_protected_content_chain_mode();
@@ -13188,7 +13794,7 @@ async fn test_runtime_custody_buy_selects_latest_chain_transaction_default() {
     let (state, wallet_provider) = wallet_chain_test_state_with_observer(dir.path()).await;
     let registry = state.provider_registry.as_ref().unwrap().clone();
     registry
-        .register_sub_provider("content", Arc::new(MockContentProvider))
+        .register_sub_provider("content", Arc::new(MockContentProvider { counted: true }))
         .await
         .unwrap();
     reset_mock_protected_content_chain_mode();
@@ -14108,7 +14714,7 @@ struct RecordingMockContentProvider(std::sync::Mutex<Vec<Value>>);
 #[async_trait::async_trait]
 impl Provider for RecordingMockContentProvider {
     async fn handle(&self, request: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
-        MockContentProvider.handle(request).await
+        MockContentProvider { counted: true }.handle(request).await
     }
 
     fn schemes(&self) -> Vec<&'static str> {
@@ -14121,7 +14727,9 @@ impl Provider for RecordingMockContentProvider {
 
     async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
         self.0.lock().unwrap().push(request.clone());
-        MockContentProvider.send_raw(request).await
+        MockContentProvider { counted: true }
+            .send_raw(request)
+            .await
     }
 }
 
@@ -14553,7 +15161,10 @@ async fn first_segment_requires_durable_play_receipt_journey() {
     reset_mock_protected_content_chain_mode();
     reset_mock_protected_content_purchase_fixture();
     registry
-        .register_sub_provider("content", std::sync::Arc::new(MockContentProvider))
+        .register_sub_provider(
+            "content",
+            std::sync::Arc::new(MockContentProvider { counted: true }),
+        )
         .await
         .unwrap();
     registry
@@ -15722,7 +16333,10 @@ mod route_17_two_person_purchases {
         reset_mock_protected_content_chain_mode();
         reset_mock_protected_content_purchase_fixture();
         registry
-            .register_sub_provider("content", std::sync::Arc::new(MockContentProvider))
+            .register_sub_provider(
+                "content",
+                std::sync::Arc::new(MockContentProvider { counted: true }),
+            )
             .await
             .unwrap();
         registry
@@ -16858,7 +17472,10 @@ async fn test_runtime_custody_audio_publish_lists_the_aac_rendition() {
     reset_mock_protected_content_chain_mode();
     reset_mock_protected_content_purchase_fixture();
     registry
-        .register_sub_provider("content", std::sync::Arc::new(MockContentProvider))
+        .register_sub_provider(
+            "content",
+            std::sync::Arc::new(MockContentProvider { counted: true }),
+        )
         .await
         .unwrap();
     registry
@@ -16994,7 +17611,10 @@ async fn test_runtime_custody_object_publish_buy_open_read_chunk_and_close() {
     reset_mock_protected_content_chain_mode();
     reset_mock_protected_content_purchase_fixture();
     registry
-        .register_sub_provider("content", std::sync::Arc::new(MockContentProvider))
+        .register_sub_provider(
+            "content",
+            std::sync::Arc::new(MockContentProvider { counted: true }),
+        )
         .await
         .unwrap();
     // Watches what owning a copy keeps on this machine.
@@ -18919,6 +19539,180 @@ async fn adoption_binds_to_a_listing_already_held_on_the_same_terms() {
     assert_eq!(closed["status"], "ok", "{closed}");
 }
 
+/// The listing this Home holds for `mint_id`, changed and written again. A
+/// published one states the digest of the package it has now.
+fn change_held_listing(
+    buyer: &AdoptionBuyer,
+    mint_id: elastos_protected_content_contracts::Digest32,
+    change: impl FnOnce(&mut crate::protected_content_runtime::RuntimePortableListingPackage),
+) -> crate::protected_content_runtime::RuntimeCustodyListingRecord {
+    use sha2::Digest as _;
+    let home = buyer.runtime.path();
+    let mut held = crate::protected_content_runtime::load_runtime_custody_listing(home, mint_id)
+        .unwrap()
+        .unwrap();
+    change(&mut held.package);
+    if let crate::protected_content_runtime::RuntimeCustodyListingOrigin::Imported {
+        package_sha256,
+        ..
+    } = &mut held.origin
+    {
+        *package_sha256 = hex::encode(sha2::Sha256::digest(
+            serde_json::to_vec(&held.package).unwrap(),
+        ));
+    }
+    held.validate().unwrap();
+    crate::protected_content_runtime::persist_runtime_custody_listing(home, &held).unwrap();
+    held
+}
+
+/// The copy of `person` is bound to `held`, which is as it was, and opens.
+async fn assert_market_copy_opens_through(
+    buyer: &AdoptionBuyer,
+    person: &TestPasskeyAuthority,
+    mint_id: elastos_protected_content_contracts::Digest32,
+    held: &crate::protected_content_runtime::RuntimeCustodyListingRecord,
+) {
+    let home = buyer.runtime.path();
+    let kept = crate::protected_content_runtime::load_runtime_custody_listing(home, mint_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(&kept, held, "the held listing is not overwritten");
+    let copy = crate::protected_content_runtime::load_runtime_custody_purchase(
+        home,
+        &person.principal_id,
+        mint_id,
+    )
+    .unwrap()
+    .expect("what was paid is recorded as this person's copy");
+    assert_eq!(copy.listing_sha256, held.portable_package_digest());
+    assert_eq!(
+        copy.acquisition,
+        crate::protected_content_runtime::RuntimeCustodyAcquisitionV1::Market
+    );
+    let player = projection_launch_token_for_authority_context(
+        home,
+        ELACITY_PLAYER_CAPSULE_ID_FOR_TEST,
+        person,
+    );
+    assert_granted_test_copy_opens(buyer, &player, &held.package.mint_id, "who paid").await;
+}
+
+/// R39: the seller asks for more since the link was added here. Whoever pays
+/// the new price opens the item through the listing that this Home holds. A
+/// held listing that names other content is never bound, and the next press
+/// makes the copy good without a second payment.
+#[tokio::test]
+async fn adoption_binds_to_a_listing_already_held_at_another_price() {
+    let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
+    reset_mock_chain_raw_requests();
+    reset_mock_protected_content_chain_mode();
+    reset_mock_protected_content_purchase_fixture();
+    set_mock_protected_content_purchase_native();
+
+    let asset = publish_two_runtime_market_asset().await;
+    let package = asset.package.clone();
+    let (buyer, mint_id) = buyer_holding_an_imported_listing(&asset).await;
+    assert_ne!(package.price, "0x1");
+    assert_ne!(package.metadata_cid, package.content_cid);
+    let other = change_held_listing(&buyer, mint_id, |held| {
+        held.price = "0x1".to_string();
+        held.content_cid = held.metadata_cid.clone();
+    });
+    let complete = complete_adoption_market_purchase(&buyer, &package).await;
+    assert_eq!(complete["adoption"], "pending", "{complete}");
+    let kept = crate::protected_content_runtime::load_runtime_custody_listing(
+        buyer.runtime.path(),
+        mint_id,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(kept, other);
+    assert!(
+        crate::protected_content_runtime::load_runtime_custody_purchase(
+            buyer.runtime.path(),
+            &buyer.buyer.principal_id,
+            mint_id,
+        )
+        .unwrap()
+        .is_none(),
+        "a listing of other content is no copy of what was bought"
+    );
+
+    let held = change_held_listing(&buyer, mint_id, |held| {
+        held.content_cid = package.content_cid.clone();
+    });
+    assert_eq!(held.package.price, "0x1");
+    let (_, again) = post_library(
+        buyer.app.clone(),
+        &buyer.market_token,
+        "buy_offer",
+        adoption_buy_offer_body(&package),
+    )
+    .await;
+    assert_eq!(again["data"]["adoption"], "adopted", "{again}");
+    let approvals = buyer.wallet.provider.approvals.lock().await;
+    let payments = approvals
+        .iter()
+        .filter(|approval| approval["intent"] == "transaction_intent")
+        .count();
+    drop(approvals);
+    assert_eq!(payments, 1, "nothing is paid twice");
+    assert_market_copy_opens_through(&buyer, &buyer.buyer, mint_id, &held).await;
+}
+
+/// R39: another person of this Home bought the item earlier, from another
+/// seller and at another price. Whoever buys it now opens it too.
+#[tokio::test]
+async fn adoption_binds_to_what_another_person_here_paid_another_seller() {
+    let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
+    reset_mock_chain_raw_requests();
+    reset_mock_protected_content_chain_mode();
+    reset_mock_protected_content_purchase_fixture();
+    set_mock_protected_content_purchase_native();
+
+    let asset = publish_two_runtime_market_asset().await;
+    let package = asset.package.clone();
+    let buyer = adoption_buyer(&asset).await;
+    let first = complete_adoption_market_purchase(&buyer, &package).await;
+    assert_eq!(first["adoption"], "adopted", "{first}");
+    let mint_id = granted_test_mint_id(&package);
+    let seller = "0x00000000000000000000000000000000000000a1";
+    assert_ne!(package.seller_address, seller);
+    let held = change_held_listing(&buyer, mint_id, |held| {
+        held.price = "0x1".to_string();
+        held.seller_address = seller.to_string();
+    });
+    assert!(matches!(
+        held.origin,
+        crate::protected_content_runtime::RuntimeCustodyListingOrigin::Asset { .. }
+    ));
+
+    let other = passkey_authority_with_profile_role_credential(
+        buyer.runtime.path(),
+        "market-asset-other",
+        crate::auth::RuntimePrincipalRole::Admin,
+        "gateway-test-passkey-market-asset-other",
+    );
+    let other_account = buyer
+        .wallet
+        .provider
+        .seed_managed_evm_account_for_principal_with_index(&other.principal_id, 3)
+        .await;
+    set_mock_wallet_transaction_default(
+        &buyer.wallet.provider,
+        &other.principal_id,
+        "eip155:8453",
+        &other_account,
+        10,
+    )
+    .await;
+    let token = app_token_for_authority(buyer.runtime.path(), MARKETPLACE_CAPSULE_ID, &other);
+    let second = complete_adoption_market_purchase_as(&buyer, &token, &package).await;
+    assert_eq!(second["adoption"], "adopted", "{second}");
+    assert_market_copy_opens_through(&buyer, &other, mint_id, &held).await;
+}
+
 /// A buyer Home holding an imported copy of the creator's listing, so the
 /// Library `buy` (the listing-package path) can buy the same item that
 /// Marketplace `buy_offer` names.
@@ -19065,6 +19859,36 @@ async fn declined_library_buy_does_not_block_a_market_purchase() {
     );
 
     assert_market_buy_starts(&buyer, &package).await;
+}
+
+/// Wallet holds nothing of a Library `buy` any more, and its time is over. The
+/// purchase ends, and the item can be bought again.
+#[tokio::test]
+async fn library_buy_goes_on_after_wallet_forgot_the_request() {
+    let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
+    reset_mock_chain_raw_requests();
+    reset_mock_protected_content_chain_mode();
+    reset_mock_protected_content_purchase_fixture();
+    set_mock_protected_content_purchase_native();
+    set_mock_protected_content_purchase_access_denied();
+    let asset = publish_two_runtime_market_asset().await;
+    let (buyer, mint_id) = buyer_holding_an_imported_listing(&asset).await;
+    let first = start_library_buy(&buyer, mint_id).await;
+    let elsewhere = tempfile::tempdir().unwrap();
+    let mut state = test_state_without_source_mode(elsewhere.path());
+    state.data_dir = buyer.runtime.path().to_path_buf();
+    let_payments_run_out_for_test(&state, &buyer.buyer.principal_id, false);
+    buyer.wallet.provider.approvals.lock().await.clear();
+    let (_, ended) = post_library(
+        buyer.app.clone(),
+        &buyer.library_token,
+        "buy",
+        json!({"mint_id": asset.package.mint_id}),
+    )
+    .await;
+    assert_eq!(ended["approval_closed"]["reason"], "maybe_sent", "{ended}");
+    let again = start_library_buy(&buyer, mint_id).await;
+    assert_ne!(again.attempt_id, first.attempt_id);
 }
 
 /// Both entry points respect the pending external result for the imported listing.
@@ -19402,7 +20226,10 @@ async fn test_runtime_custody_creator_tail_rejects_resolved_source_drift_before_
     let (state, wallet_provider) = wallet_chain_test_state_with_observer(dir.path()).await;
     let registry = state.provider_registry.as_ref().unwrap().clone();
     registry
-        .register_sub_provider("content", std::sync::Arc::new(MockContentProvider))
+        .register_sub_provider(
+            "content",
+            std::sync::Arc::new(MockContentProvider { counted: true }),
+        )
         .await
         .unwrap();
     reset_mock_content_publish_requests();
@@ -20407,6 +21234,85 @@ async fn a_published_document_keeps_its_place_until_it_is_unpublished() {
     helper.bridge().shutdown().await.unwrap();
 }
 
+/// The real file helper, in its box, may do what this takes: it encrypts a file
+/// from before the passphrase, saves it and moves it, and the rights that the
+/// person gave it stay. A read-only one is not replaced, and the answer says why.
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
+#[tokio::test]
+async fn the_file_helper_in_its_box_leaves_the_rights_of_a_file() {
+    use crate::confine_helper_tests::{helper_data_root, provider_binary, spawn_object};
+    use std::os::unix::fs::PermissionsExt as _;
+    let heavy = crate::test_support::enter_heavy_test().await;
+    let (hold, data) = helper_data_root();
+    let state = library_external_provider_test_state(&data).await;
+    let registry = state.provider_registry.clone().unwrap();
+    let authority = passkey_authority_with_name(&data, Some("admin"));
+    let token = app_token_for_authority(&data, LIBRARY_CAPSULE_ID, &authority);
+    let root = crate::auth::store_test_principal_root_protection(&data, &authority.principal_id)
+        .localhost_root;
+    let at = |place: &str| {
+        let uri = format!("{root}/{place}");
+        let path = elastos_common::localhost::rooted_localhost_fs_path(&data, &uri).unwrap();
+        (uri, path)
+    };
+    let (uri, path) = at("Documents/plan.txt");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"plain").unwrap();
+    let mode =
+        |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let allow = |mode| {
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(&path, mode).unwrap();
+    };
+    allow(0o644);
+    let (_, did) = elastos_identity::load_or_create_did(&data).unwrap();
+    let binary = provider_binary("object-provider");
+    let helper = spawn_object(&heavy, &hold, &binary, &data, &did).await;
+    registry.unregister_sub_provider("object").await.unwrap();
+    let object = crate::library::installed_object_provider(helper.bridge().clone(), &data);
+    registry
+        .register_sub_provider("object", object)
+        .await
+        .unwrap();
+    let app = gateway_router(state);
+    let ask = |op: &'static str, body: serde_json::Value| {
+        let (app, token) = (app.clone(), token.clone());
+        async move { post_library(app, &token, op, body).await.1 }
+    };
+
+    let read = ask("read", json!({"uri": uri})).await;
+    assert_eq!(read["data"]["data"], "cGxhaW4=", "{read}");
+    assert_ne!(std::fs::read(&path).unwrap(), b"plain");
+    assert_eq!(mode(&path), 0o644);
+    let revision = read["data"]["object"]["revision"].clone();
+    for named in [revision, serde_json::Value::Null] {
+        let body = json!({"uri": uri, "data": "YWJj", "if_revision": named});
+        let saved = ask("write", body).await;
+        assert_eq!(saved["status"], "ok", "{saved}");
+        assert_eq!(mode(&path), 0o644);
+    }
+    allow(0o444);
+    let refused = ask("write", json!({"uri": uri, "data": "eHl6"})).await;
+    let why = say!("server.this_file_is_read_only_so_it_was_not");
+    assert_eq!(refused["message"], why, "{refused}");
+    let moved = ask("rename", json!({"uri": uri, "name": "new.txt"})).await;
+    assert_eq!(moved["status"], "ok", "{moved}");
+    let (uri, path) = at("Documents/new.txt");
+    assert_eq!(mode(&path), 0o444);
+    let read = ask("read", json!({"uri": uri})).await;
+    assert_eq!(read["data"]["data"], "YWJj", "{read}");
+    helper.bridge().shutdown().await.unwrap();
+}
+
 // Task 7 (#42 gap 2): the `creator` app capsule uploads through the Library
 // transport and protects-and-lists in one flow. These two tests prove the
 // gateway allowlist change: a Creator launch token may reach the upload and
@@ -20433,7 +21339,10 @@ async fn test_creator_token_can_upload_and_publish_runtime_custody() {
     reset_mock_protected_content_chain_mode();
     reset_mock_protected_content_purchase_fixture();
     registry
-        .register_sub_provider("content", std::sync::Arc::new(MockContentProvider))
+        .register_sub_provider(
+            "content",
+            std::sync::Arc::new(MockContentProvider { counted: true }),
+        )
         .await
         .unwrap();
     registry
@@ -20605,7 +21514,7 @@ async fn test_creator_new_mint_of_the_same_file_proceeds_unless_the_last_one_was
     reset_mock_protected_content_purchase_fixture();
     set_mock_runtime_listing_publish_failure(false);
     registry
-        .register_sub_provider("content", Arc::new(MockContentProvider))
+        .register_sub_provider("content", Arc::new(MockContentProvider { counted: true }))
         .await
         .unwrap();
     registry
@@ -21132,7 +22041,7 @@ async fn test_runtime_custody_download_rebuilds_an_owned_copy_and_refuses_one_th
     let (state, wallet_provider) = wallet_chain_test_state_with_observer(dir.path()).await;
     let registry = state.provider_registry.as_ref().unwrap().clone();
     registry
-        .register_sub_provider("content", Arc::new(MockContentProvider))
+        .register_sub_provider("content", Arc::new(MockContentProvider { counted: true }))
         .await
         .unwrap();
     reset_mock_protected_content_chain_mode();
@@ -24055,17 +24964,17 @@ async fn viewer_gate_routes_keep_viewer_actor_and_content_selection() {
     );
     write_test_static_capsule(
         dir.path(),
-        "archive-manager",
+        "media-viewer",
         "viewer",
-        "Test Archive viewer",
-        "<!doctype html><title>Archive</title>",
+        "Test Viewer",
+        "<!doctype html><title>Viewer</title>",
     );
     write_test_viewer_capsule(
         dir.path(),
-        "archive-item",
-        "archive-manager",
-        "item.zip",
-        "Archive item",
+        "paper-item",
+        "media-viewer",
+        "item.epub",
+        "Paper",
     );
     write_test_browser_capsule(dir.path(), "other-viewer", "viewer", "Other viewer", None);
     let home_id = format!("ho{}", "me");
@@ -24099,9 +25008,9 @@ async fn viewer_gate_routes_keep_viewer_actor_and_content_selection() {
         "other-viewer",
     );
     let gba = token(GBA_EMULATOR_CAPSULE_ID, GBA_EMULATOR_CAPSULE_ID);
-    let archive = token("archive-manager", "archive-manager");
+    let paper = token("media-viewer", "media-viewer");
     let gba_item = token("demo-rom", GBA_EMULATOR_CAPSULE_ID);
-    let archive_item = token("archive-item", "archive-manager");
+    let paper_item = token("paper-item", "media-viewer");
     let gba_launch = token(
         &format!(
             "elastos://launch/{}/photo-set/{}",
@@ -24110,13 +25019,13 @@ async fn viewer_gate_routes_keep_viewer_actor_and_content_selection() {
         ),
         GBA_EMULATOR_CAPSULE_ID,
     );
-    let archive_launch = token(
+    let paper_launch = token(
         &format!(
             "elastos://launch/{}/photo-set/{}",
             "ab".repeat(16),
             "ef".repeat(16)
         ),
-        "archive-manager",
+        "media-viewer",
     );
     let home_request = test_browser_request("localhost:61180", "http://localhost:61180")
         .uri("/api/viewers/gba-emulator/library")
@@ -24136,7 +25045,7 @@ async fn viewer_gate_routes_keep_viewer_actor_and_content_selection() {
     let library_token = app_token_for_authority(dir.path(), LIBRARY_CAPSULE_ID, &authority);
     let root = crate::auth::principal_localhost_root(&authority.principal_id);
     let documents = format!("{root}/Documents");
-    let zip_uri = format!("{documents}/Bundle.zip");
+    let paper_uri = format!("{documents}/Paper.epub");
     let (status, _) = post_library(
         app.clone(),
         &library_token,
@@ -24145,24 +25054,14 @@ async fn viewer_gate_routes_keep_viewer_actor_and_content_selection() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let zip_bytes = {
-        use std::io::Write as _;
-        let cursor = std::io::Cursor::new(Vec::new());
-        let mut writer = zip::ZipWriter::new(cursor);
-        writer
-            .start_file("alpha.txt", zip::write::SimpleFileOptions::default())
-            .unwrap();
-        writer.write_all(b"zip alpha").unwrap();
-        writer.finish().unwrap().into_inner()
-    };
     let (status, _) = post_library(
         app.clone(),
         &library_token,
         "write",
         json!({
-            "uri": zip_uri,
-            "mime": "application/zip",
-            "data": base64::engine::general_purpose::STANDARD.encode(zip_bytes),
+            "uri": paper_uri,
+            "mime": "application/epub+zip",
+            "data": base64::engine::general_purpose::STANDARD.encode(b"a book"),
         }),
     )
     .await;
@@ -24183,12 +25082,12 @@ async fn viewer_gate_routes_keep_viewer_actor_and_content_selection() {
         .unwrap();
     assert_eq!(save.status(), StatusCode::NO_CONTENT);
 
-    let encoded_zip = zip_uri.replace(':', "%3A").replace('/', "%2F");
-    let object_uri = format!("/api/viewers/archive-manager/library-object?uri={encoded_zip}");
+    let encoded_paper = paper_uri.replace(':', "%3A").replace('/', "%2F");
+    let object_uri = format!("/api/viewers/media-viewer/library-object?uri={encoded_paper}");
     let object_stat_uri = format!("{object_uri}&stat_only=true");
     let extract = br#"{"destination_uri":"localhost://Users","entries":["alpha.txt"]}"#;
     let copy_out =
-        viewer_gate_route_status(&app, "POST", &object_uri, &archive, "null", extract).await;
+        viewer_gate_route_status(&app, "POST", &object_uri, &paper, "null", extract).await;
     assert_eq!(
         copy_out,
         StatusCode::METHOD_NOT_ALLOWED,
@@ -24216,14 +25115,14 @@ async fn viewer_gate_routes_keep_viewer_actor_and_content_selection() {
             "library object get",
             "GET",
             object_stat_uri.as_str(),
-            &archive,
-            &archive_item,
+            &paper,
+            &paper_item,
             &b""[..],
         ),
     ];
     for (family, method, uri, projection, item, body) in routes {
         let viewer = if family == "library object get" {
-            "archive-manager"
+            "media-viewer"
         } else {
             GBA_EMULATOR_CAPSULE_ID
         };
@@ -24329,8 +25228,8 @@ async fn viewer_gate_routes_keep_viewer_actor_and_content_selection() {
                 &app,
                 method,
                 uri,
-                if viewer == "archive-manager" {
-                    &archive_launch
+                if viewer == "media-viewer" {
+                    &paper_launch
                 } else {
                     &gba_launch
                 },
@@ -25201,6 +26100,7 @@ async fn home_opens_while_the_file_helper_is_at_work() {
     assert_eq!(during["authority"]["signed_in"], true);
     assert_eq!(during["desktop_objects"]["stale"], true);
     assert!(during["desktop_objects"]["error"].is_null(), "{during}");
+    age_desktop_seen(dir.path(), &authority.principal_id);
     let events = home(format!("/api/apps/home/events?wait_ms=0&cursor={cursor}")).await;
     assert_eq!(events["keepalive"], true, "waiting is no change: {events}");
 
@@ -25209,3 +26109,104 @@ async fn home_opens_while_the_file_helper_is_at_work() {
     assert_eq!(after["desktop_objects"]["stale"], false, "{after}");
     assert_eq!(names(&after), ["Photos", "Trash"]);
 }
+
+/// Library's helper that counts how often it is asked for its events.
+struct CountingEvents {
+    files: MockExternalObjectProvider,
+    asked: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl Provider for CountingEvents {
+    async fn handle(&self, request: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
+        self.files.handle(request).await
+    }
+
+    fn schemes(&self) -> Vec<&'static str> {
+        self.files.schemes()
+    }
+
+    fn name(&self) -> &'static str {
+        self.files.name()
+    }
+
+    async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
+        if request["op"] == "events" {
+            self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.files.send_raw(request).await
+    }
+}
+
+/// Home's news ask the file helper about the Desktop only after the person's
+/// files changed, and tell of that change at the next look.
+#[tokio::test]
+async fn home_asks_about_the_desktop_only_after_a_change() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let dir = tempfile::tempdir().unwrap();
+    let state = library_external_provider_test_state(dir.path()).await;
+    let helper = Arc::new(CountingEvents {
+        files: MockExternalObjectProvider {
+            data_dir: dir.path().to_path_buf(),
+        },
+        asked: Default::default(),
+    });
+    let registry = state.provider_registry.as_ref().unwrap();
+    registry.unregister_sub_provider("object").await.unwrap();
+    registry
+        .register_sub_provider("object", helper.clone())
+        .await
+        .unwrap();
+    let registry = registry.clone();
+    let app = gateway_router(state);
+    let authority = passkey_authority_with_name(dir.path(), Some("admin"));
+    let token = app_token_for_authority(dir.path(), LIBRARY_CAPSULE_ID, &authority);
+    let root = crate::auth::principal_localhost_root(&authority.principal_id);
+    let news = async |cursor: &str| {
+        let cursor: String = url::form_urlencoded::byte_serialize(cursor.as_bytes()).collect();
+        let request = test_browser_request("localhost:61180", "http://localhost:61180")
+            .uri(format!("/api/apps/home/events?wait_ms=0&cursor={cursor}"))
+            .header("x-elastos-home-token", authority.home_token.as_str())
+            .body(Body::empty())
+            .unwrap();
+        let answer = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(answer.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(answer.into_body(), usize::MAX).await;
+        let news: Value = serde_json::from_slice(&body.unwrap()).unwrap();
+        let events = news["events"].as_array().unwrap();
+        let desktop = events.iter().any(|event| event["scope"] == "desktop");
+        (news["cursor"].as_str().unwrap().to_owned(), desktop)
+    };
+    let make = async |name: &str| {
+        let body = json!({"parent_uri": format!("{root}/Desktop"), "name": name});
+        let (_, made) = post_library(app.clone(), &token, "mkdir", body).await;
+        assert_eq!(made["status"], "ok", "{made}");
+    };
+
+    let (mut cursor, _) = news("").await;
+    for name in ["Photos", "Letters"] {
+        let before = helper.asked.load(SeqCst);
+        for _ in 0..10 {
+            let (next, desktop) = news(&cursor).await;
+            assert!(!desktop);
+            cursor = next;
+        }
+        assert_eq!(helper.asked.load(SeqCst) - before, 0, "nothing changed");
+        make(name).await;
+        let before = helper.asked.load(SeqCst);
+        let (next, desktop) = news(&cursor).await;
+        assert!(desktop, "the change of the Desktop is told");
+        assert_eq!(helper.asked.load(SeqCst) - before, 2);
+        cursor = next;
+    }
+    age_desktop_seen(dir.path(), &authority.principal_id);
+    let before = helper.asked.load(SeqCst);
+    let (cursor, desktop) = news(&cursor).await;
+    assert!(!desktop);
+    assert_eq!(helper.asked.load(SeqCst) - before, 2, "asked again later");
+    registry.unregister_sub_provider("object").await.unwrap();
+    assert!(news(&cursor).await.1, "a helper that left is told at once");
+}
+
+#[cfg(all(unix, feature = "product-bundle"))]
+mod homes_of_rc5;

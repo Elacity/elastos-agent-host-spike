@@ -11,9 +11,10 @@ trap cleanup EXIT
 
 cd "$repo_root"
 
-cargo build --quiet --manifest-path elastos/tools/browser-native-proxy-engine/Cargo.toml
+native_proxy_engine_target="${CARGO_TARGET_DIR:-$repo_root/elastos/tools/browser-native-proxy-engine/target}"
+cargo build --quiet --manifest-path elastos/tools/browser-native-proxy-engine/Cargo.toml --target-dir "$native_proxy_engine_target"
 
-engine_bin="$repo_root/elastos/tools/browser-native-proxy-engine/target/debug/browser-native-proxy-engine"
+engine_bin="$native_proxy_engine_target/debug/browser-native-proxy-engine"
 relay_socket="$tmp_dir/relay.sock"
 proof_file="$tmp_dir/proof.json"
 relay_file="$tmp_dir/relay.json"

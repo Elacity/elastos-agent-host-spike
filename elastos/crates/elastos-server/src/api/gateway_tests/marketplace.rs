@@ -93,7 +93,7 @@ async fn marketplace_and_model_detail_share_one_installed_release_read_during_st
     assert_eq!(reads(), 5, "failed verification was cached");
     assert_eq!(
         launch().await.unwrap_err().to_string(),
-        "Installed release envelope verification failed"
+        "A part of Home was changed or is damaged: elastos. Close Home and start it again. If this message stays, run the installer again."
     );
     assert_eq!(reads(), 6);
 
@@ -296,7 +296,10 @@ mod plan_b_custody_route {
 
     const NOW: u64 = 2_000_000_000;
 
-    const LISTING_SOURCE: &str = include_str!("../gateway_marketplace_listing.rs");
+    const LISTING_SOURCE: &str = concat!(
+        include_str!("../gateway_marketplace_listing.rs"),
+        include_str!("../gateway_marketplace_listing_card.rs"),
+    );
     const BUY_SOURCE: &str = include_str!("../gateway_marketplace_buy.rs");
     const RUNTIME_SOURCE: &str = concat!(
         include_str!("../../protected_content_runtime.rs"),
@@ -511,4 +514,112 @@ mod plan_b_custody_route {
         )
         .contains("runtime_custody_pool_for_key_envelope_cached("));
     }
+}
+
+/// Home's service `catalog`: a look at the coins that failed is told as one, so
+/// an app keeps the coins it knows and a price stays readable.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn the_catalog_service_says_when_the_coins_of_prices_could_not_be_read() {
+    use super::gateway_catalog_service::{answer, Why};
+    use super::listing_object::{ListingChainFixture, ListingEnv};
+    let env = ListingEnv::new(ListingChainFixture::default(), Default::default()).await;
+    let who = &env.authority;
+    let person = HomeLaunchTokenContext::for_test(
+        who.principal_id.clone(),
+        who.session_id.clone(),
+        Some(who.proof_binding_id.clone()),
+        who.grant_id.clone(),
+        crate::auth::PrincipalKind::Human,
+    );
+    let prices = || answer(&env.state, &person, "prices", json!({}), None);
+    let told = prices().await.unwrap();
+    assert_eq!(told["coins"][0]["symbol"], "USDC");
+    assert_eq!(told["coins"][0]["decimals"], 6);
+    env.chain.lock().unwrap().mint_source_unavailable = true;
+    assert_eq!(prices().await.unwrap_err().kind, Why::Unavailable);
+    env.chain.lock().unwrap().mint_source_unavailable = false;
+    assert_eq!(prices().await.unwrap(), told);
+}
+
+/// Home's service `catalog`: the owner's yes to the addresses that Home named,
+/// with a passkey step that is good for that one launch and those hosts.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_catalog_service_allows_addresses_only_with_the_owners_own_passkey(
+) -> anyhow::Result<()> {
+    use super::gateway_catalog_service::{answer, launch, question, Proof, Why};
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    let state = test_state(home);
+    let owner = passkey_authority(home);
+    let role = crate::auth::RuntimePrincipalRole::Guest;
+    let guest = passkey_authority_with_name_role(home, Some("Guest"), role);
+    let context = |who: &TestPasskeyAuthority| {
+        HomeLaunchTokenContext::for_test(
+            who.principal_id.clone(),
+            who.session_id.clone(),
+            Some(who.proof_binding_id.clone()),
+            who.grant_id.clone(),
+            crate::auth::PrincipalKind::Human,
+        )
+    };
+    let (owner, guest) = (context(&owner), context(&guest));
+    MARKET_DIRECTORY.store_policy(home, "owner", 1)?;
+    let ask = "allow-access";
+    let told = question(&state, &owner, ask, json!({})).await.unwrap();
+    let (operation, intent) = told.passkey.unwrap();
+    assert_eq!(
+        (operation, &intent["hosts"]),
+        ("web-access.allow", &json!(told.says))
+    );
+    let allowed = || crate::carrier_www::allows_host(home, &told.says[0]);
+
+    let none = answer(&state, &owner, ask, json!({}), None).await;
+    assert_eq!(none.unwrap_err().kind, Why::Denied);
+    let of_guest = question(&state, &guest, ask, json!({})).await;
+    assert_eq!(of_guest.unwrap_err().kind, Why::Denied);
+
+    // The same for the default hosting pool.
+    let pool = question(&state, &guest, "connect-pool", json!({})).await;
+    assert_eq!(pool.unwrap_err().kind, Why::Denied);
+    let pool = question(&state, &owner, "connect-pool", json!({})).await;
+    assert_eq!(
+        pool.unwrap().passkey.unwrap(),
+        (
+            "protected_content.default_pool.connect",
+            json!({"schema": "elastos.protected-content.default-pool.connect/v1"})
+        )
+    );
+    let none = answer(&state, &owner, "connect-pool", json!({}), None).await;
+    assert_eq!(none.unwrap_err().kind, Why::Denied);
+
+    let mine = launch(&state, &owner).unwrap();
+    let step = |request: &serde_json::Value| {
+        step_up_token_for_app_context(home, MARKETPLACE_CAPSULE_ID, &mine, operation, request)
+    };
+    let (good, other) = (step(&intent), step(&json!({"hosts": ["example.com"]})));
+    let elsewhere = launch(&state, &owner).unwrap();
+    for (launch, step_up_token) in [(&elsewhere, &good), (&mine, &other)] {
+        let proof = Proof {
+            launch,
+            step_up_token,
+        };
+        let refused = answer(&state, &owner, ask, json!({}), Some(&proof)).await;
+        assert_eq!(refused.unwrap_err().kind, Why::Denied);
+        assert!(!allowed());
+    }
+    let proof = Proof {
+        launch: &mine,
+        step_up_token: &good,
+    };
+    answer(&state, &owner, ask, json!({}), Some(&proof))
+        .await
+        .unwrap();
+    assert!(allowed());
+    let after = answer(&state, &owner, "access", json!({}), None)
+        .await
+        .unwrap();
+    assert!(!after["needs"].to_string().contains(&told.says[0]));
+    Ok(())
 }

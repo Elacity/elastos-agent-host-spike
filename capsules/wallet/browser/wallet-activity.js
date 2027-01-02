@@ -1,13 +1,14 @@
+import "./words.js";
 import { chainLabel, readText, relativeTime, requestTitle, requestOrigin, requestOutcomeName, requestingAppName, shortAddress } from "./wallet-format.js?v=wallet-20261225a";
 import { coinAmount } from "./transaction-text.js?v=transaction-text-1";
 
 const ROWS = 12;
 
 const LOOKED = Object.freeze({
-  asking: "Home looks at the chain.",
-  none: "The chain does not have this request yet. If your wallet still asks you about it, say no there first.",
-  one: "This address has sent something since then. It may be this request. Look for it in your wallet.",
-  failed: "Home could not look at the chain. Nothing changed. Try again.",
+  asking: say("wallet.home_looks_at_the_chain"),
+  none: say("wallet.the_chain_does_not_have_this_payment_yet_if"),
+  one: say("wallet.this_address_has_sent_something_since_then_it"),
+  failed: say("wallet.home_could_not_look_at_the_chain_nothing"),
 });
 
 /**
@@ -29,6 +30,8 @@ export function createWalletActivity({ activityNode, textNode, lookAtChain, sayN
     renderActivity(drawn);
   }
 
+  const nobodyKnows = () => textNode("p", say("wallet.your_wallet_got_this_payment_and_did_not_say"), "wallet-activity-payment");
+
   // The two ways out of a payment that nobody knows the end of: look, or say so.
   function unansweredNodes(request) {
     const id = readText(request.request_id), said = looked.get(id);
@@ -43,16 +46,13 @@ export function createWalletActivity({ activityNode, textNode, lookAtChain, sayN
       return node;
     };
     actions.append(
-      button("Look at the chain", "look", () => { void look(id); }),
-      button("It was not sent", "not-sent", () => sayNotSent(request, said === LOOKED.one)),
+      button(say("wallet.look_at_the_chain"), "look", () => { void look(id); }),
+      button(say("wallet.it_was_not_sent"), "not-sent", () => sayNotSent(request, said === LOOKED.one)),
     );
     const news = textNode("p", said || "", "wallet-activity-payment");
     news.setAttribute("role", "status");
     news.hidden = !said;
-    return [
-      textNode("p", "Your wallet got a request from Home, and nobody knows how it ended. If it was a payment and you pay again before you know, you could pay twice.", "wallet-activity-payment"),
-      news, actions,
-    ];
+    return [nobodyKnows(), news, actions];
   }
 
   function renderActivity(requests) {
@@ -62,11 +62,10 @@ export function createWalletActivity({ activityNode, textNode, lookAtChain, sayN
     const held = globalThis.document?.activeElement?.dataset?.walletPayment;
     activityNode.replaceChildren();
     if (requests.length === 0) {
-      activityNode.append(textNode("p", "No wallet activity yet.", "wallet-state"));
+      activityNode.append(textNode("p", say("wallet.no_wallet_activity_yet"), "wallet-state"));
       return;
     }
-    // What waits for the person stands first.
-    const recent = [...requests].sort((a, b) => unansweredPayment(b) - unansweredPayment(a) || activityTime(b) - activityTime(a));
+    const recent = recentFirst(requests);
     for (const request of recent.slice(0, shown)) {
       const row = document.createElement("article");
       row.className = "wallet-activity-row";
@@ -82,10 +81,10 @@ export function createWalletActivity({ activityNode, textNode, lookAtChain, sayN
         ...(site.textContent ? [site] : []),
         ...(payment ? [textNode("p", payment, "wallet-activity-payment")] : []),
         textNode("small", activitySubtitle(request)),
-        ...(unanswered ? unansweredNodes(request) : []),
+        ...(unanswered ? unansweredNodes(request) : givenUpPayment(request) ? [nobodyKnows()] : []),
       );
       if (hash) {
-        const copy = textNode("button", "Copy transaction hash", "wallet-copy-button");
+        const copy = textNode("button", say("wallet.copy_transaction_hash"), "wallet-copy-button");
         copy.type = "button";
         copy.dataset.walletCopyAddress = hash;
         body.append(copy);
@@ -94,7 +93,7 @@ export function createWalletActivity({ activityNode, textNode, lookAtChain, sayN
       activityNode.append(row);
     }
     if (recent.length > shown) {
-      const more = textNode("button", "Show more", "wallet-button wallet-button-secondary");
+      const more = textNode("button", say("wallet.show_more"), "wallet-button wallet-button-secondary");
       more.type = "button";
       more.addEventListener("click", () => {
         const next = shown;
@@ -121,18 +120,30 @@ export function pendingRequests(requests) {
       && readText(request.connector_id) === "wallet-walletconnect"));
 }
 
+/** What waits for the person first, then what was answered last, with a yes or a no. The requests come in their order, and their times are
+ * whole seconds: of two in one second the one that came later is the newer one. */
+export function recentFirst(requests) {
+  return [...requests].reverse()
+    .sort((a, b) => unansweredPayment(b) - unansweredPayment(a) || activityTime(b) - activityTime(a));
+}
+
 export function activityTime(request) {
-  return Number(request.completed_at || request.created_at || 0);
+  return Math.max(Number(request.completed_at || request.rejected_at || 0), Number(request.created_at || 0));
 }
 
 function decisionWasDismissed(request) {
   return request.wallet_outcome !== "declined" && (Boolean(request.approved_at) || request.localDecisionKind === "dismissed");
 }
 
+// Another payment took its number, or Home stopped before it began to send it.
+function neverMade(request) {
+  return request.wallet_outcome === "number_used" || request.wallet_outcome === "not_sent";
+}
+
 // Home signed this payment, and neither the chain nor another wallet said what
 // became of it.
 function signedOnly(request) {
-  return readText(request.status) === "completed" && request.intent === "transaction_intent" && !request.transaction_hash && request.wallet_outcome !== "number_used";
+  return readText(request.status) === "completed" && request.intent === "transaction_intent" && !request.transaction_hash && !neverMade(request);
 }
 
 /** Another wallet got this request, to pay or for an allowance, and nobody knows whether it sent it. */
@@ -142,18 +153,23 @@ export function unansweredPayment(request) {
     && !request.wallet_outcome && !activityHash(request);
 }
 
+/** The person says that their wallet did not send this payment. The wallet did not say so, and can still give its hash. */
+function givenUpPayment(request) {
+  return request.wallet_outcome === "owner_not_sent" && !activityHash(request);
+}
+
 /** The chain has not said yet what became of this payment. */
 export function unconfirmedPayment(request) {
-  return signedOnly(request) && request.wallet_outcome !== "number_used";
+  return signedOnly(request);
 }
 
 export function activityIcon(request) {
   const status = readText(request.status);
-  if (request.wallet_outcome === "number_used") return "×";
+  if (neverMade(request)) return "×";
   if (signedOnly(request)) return "!";
   if (request.transaction_hash || status === "completed") return "✓";
   if (request.wallet_outcome === "not_asked") return "×";
-  if (unansweredPayment(request) && status !== "rejected") return "!";
+  if (givenUpPayment(request) || unansweredPayment(request)) return "!";
   if (status === "rejected" && decisionWasDismissed(request)) return "·";
   if (status === "rejected" || status === "expired") return "×";
   return "!";
@@ -163,34 +179,37 @@ export function activityTitle(request) {
   const status = readText(request.status);
   const capsule = requestingAppName(request);
   if (request.transaction_hash && status === "rejected" && decisionWasDismissed(request)) {
-    return `${capsule} · ${request.wallet_outcome === "owner_not_sent" ? "You said it was not sent" : "Dismissed"}, but your wallet reported it as sent`;
+    return (request.wallet_outcome === "owner_not_sent" ? say("wallet.capsule_you_said_it_was_not_sent_but_your", { capsule }) : say("wallet.capsule_dismissed_but_your_wallet_reported_it", { capsule }));
   }
   if (request.transaction_hash) {
-    return `${capsule} · Sent transaction`;
+    return say("wallet.capsule_sent_transaction", { capsule });
   }
   if (request.wallet_outcome === "number_used") {
-    return `${capsule} · Not sent. Another payment used its number.`;
+    return say("wallet.capsule_not_sent_another_payment_used_its", { capsule });
+  }
+  if (request.wallet_outcome === "not_sent") {
+    return say("wallet.capsule_not_sent_home_stopped_before_it", { capsule });
   }
   if (signedOnly(request)) {
-    return `${capsule} · Signed. Home cannot confirm it was sent.`;
+    return say("wallet.capsule_signed_home_cannot_confirm_it_was", { capsule });
   }
   if (status === "completed") {
-    return `${capsule} · Approved ${requestOutcomeName(request)}`;
+    return say("wallet.capsule_approved_request_outcome_name", { capsule, requestOutcomeName: requestOutcomeName(request) });
   }
   if (unansweredPayment(request) && status !== "rejected") {
-    return `${capsule} · Home does not know whether your wallet sent this`;
+    return say("wallet.capsule_home_does_not_know_whether_your", { capsule });
   }
   if (status === "rejected") {
-    if (request.wallet_outcome === "not_asked") return `${capsule} · Not sent. Your wallet was not asked.`;
-    if (request.wallet_outcome === "owner_not_sent") return `${capsule} · You said this was not sent`;
-    if (request.wallet_outcome === "declined") return `${capsule} · Wallet declined ${requestOutcomeName(request)}`;
+    if (request.wallet_outcome === "not_asked") return say("wallet.capsule_not_sent_your_wallet_was_not_asked", { capsule });
+    if (request.wallet_outcome === "owner_not_sent") return say("wallet.capsule_you_said_this_was_not_sent", { capsule });
+    if (request.wallet_outcome === "declined") return say("wallet.capsule_wallet_declined_request_outcome_name", { capsule, requestOutcomeName: requestOutcomeName(request) });
     if (request.intent === "transaction_intent" && decisionWasDismissed(request) && readText(request.connector_id)) {
-      return `${capsule} · Dismissed transaction request`;
+      return say("wallet.capsule_dismissed_transaction_request", { capsule });
     }
-    return `${capsule} · Rejected ${requestOutcomeName(request)}`;
+    return say("wallet.capsule_rejected_request_outcome_name", { capsule, requestOutcomeName: requestOutcomeName(request) });
   }
   if (status === "expired") {
-    return `${capsule} · Expired ${requestOutcomeName(request)}`;
+    return say("wallet.capsule_expired_request_outcome_name", { capsule, requestOutcomeName: requestOutcomeName(request) });
   }
   return `${capsule} · ${requestTitle(request)}`;
 }
@@ -201,10 +220,10 @@ function activityHash(request) {
     || (signedOnly(request) ? readText(request.signed_transaction_hash) : "");
 }
 
-/** How much a payment sent, on which chain and to whom, or "" until somebody said that it was sent. */
+/** How much a payment sent, on which chain and to whom, or "" when it surely was not sent. */
 export function activityPayment(request) {
   // The row that this page adds right after Send has Home's own record.
-  const known = request.transaction_hash || unansweredPayment(request);
+  const known = request.transaction_hash || unansweredPayment(request) || givenUpPayment(request);
   const transaction = known && request.intent === "transaction_intent" && (request.review?.transaction || request.payload);
   if (!transaction) return "";
   try {
@@ -213,16 +232,17 @@ export function activityPayment(request) {
     const to = readText(transaction.to);
     if (!to) return "";
     return transaction.data === "0x"
-      ? `${amount} on ${chainLabel(chain)} to ${to}`
-      : `Instruction to the contract ${to} on ${chainLabel(chain)}, sent with ${amount}`;
+      ? say("wallet.amount_on_chain_label_to_to", { amount, chainLabel: chainLabel(chain), to })
+      : say("wallet.instruction_to_the_contract_to_on_chain_label", { to, chainLabel: chainLabel(chain), amount });
   } catch (_) {
     return "";
   }
 }
 
 function activityDate(value) {
-  const ago = relativeTime(value);
-  return ago && `${new Date(value * 1000).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })} (${ago})`;
+  // What happened can stand a few seconds ahead of a clock that was put back.
+  const ago = relativeTime(Math.min(value, Date.now() / 1000 - 1));
+  return ago && `${new Date(value * 1000).toLocaleString(elastosWords.locale(), { dateStyle: "medium", timeStyle: "short" })} (${ago})`;
 }
 
 export function activitySubtitle(request) {
@@ -232,7 +252,7 @@ export function activitySubtitle(request) {
   }
   const hash = activityHash(request);
   if (hash) {
-    parts.push(`Transaction hash: ${hash}`);
+    parts.push(say("wallet.transaction_hash_hash_2", { hash }));
   } else if (request.reason && request.intent !== "browser_account_access") {
     parts.push(readText(request.reason));
   }

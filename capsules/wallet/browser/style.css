@@ -177,10 +177,10 @@ button {
   place-items: center;
   min-width: 16px;
   height: 16px;
-  margin-left: 0;
+  margin-inline-start: 0;
   padding: 0 4px;
   border-radius: 999px;
-  background: var(--accent);
+  background: var(--el-accent-fill);
   color: var(--accent-ink);
   font-size: 10px;
   font-weight: 700;
@@ -411,7 +411,7 @@ html[data-wallet-presentation="rail"] .wallet-hero-face-back {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  text-align: right;
+  text-align: end;
   color: var(--ink-mute);
   font-size: 12.5px;
   font-weight: 500;
@@ -481,7 +481,7 @@ html[data-wallet-presentation="rail"] .wallet-hero-face-back {
   font-size: 10.5px;
   font-weight: 450;
   line-height: 1.3;
-  text-align: left;
+  text-align: start;
 }
 
 #wallet-privacy:not(.is-active) .wallet-eye-closed {
@@ -493,7 +493,7 @@ html[data-wallet-presentation="rail"] .wallet-hero-face-back {
   color: var(--ink);
   font-size: 13px;
   line-height: 1.4;
-  text-align: left;
+  text-align: start;
 }
 
 .wallet-hero-face-back .wallet-flow-form,
@@ -658,7 +658,7 @@ html:not([data-wallet-presentation="rail"]) .wallet-hero-face-front {
   color: var(--pos);
   font-size: 12.5px;
   font-weight: 600;
-  text-align: right;
+  text-align: end;
   white-space: nowrap;
 }
 
@@ -667,6 +667,8 @@ html:not([data-wallet-presentation="rail"]) .wallet-hero-face-front {
 }
 
 .wallet-account-card {
+  /* The card is dark in both looks. */
+  --el-focus: color-mix(in srgb, var(--el-accent) 50%, #ffffff);
   position: relative;
   display: grid;
   grid-template-rows: auto auto auto;
@@ -827,7 +829,7 @@ html:not([data-wallet-presentation="rail"]) .wallet-hero-face-front {
   font-weight: 550;
   letter-spacing: 0;
   color: rgba(245, 245, 247, 0.62);
-  text-align: right;
+  text-align: end;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -936,7 +938,7 @@ html:not([data-wallet-presentation="rail"]) .wallet-account-card {
 .wallet-segmented {
   display: inline-flex;
   gap: 4px;
-  margin-left: auto;
+  margin-inline-start: auto;
   border: 1px solid var(--line);
   border-radius: 8px;
   background: var(--surface);
@@ -964,7 +966,7 @@ html:not([data-wallet-presentation="rail"]) .wallet-account-card {
 .wallet-segmented-full {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(4.5rem, 1fr));
-  margin-left: 0;
+  margin-inline-start: 0;
 }
 
 .wallet-hero > .wallet-state {
@@ -1306,7 +1308,7 @@ h3 {
   width: 20px;
   height: 20px;
   border-radius: 7px;
-  background: var(--accent);
+  background: var(--el-accent-fill);
   color: var(--accent-ink);
   font-weight: 600;
   overflow: hidden;
@@ -1453,12 +1455,12 @@ h3 {
 }
 
 .wallet-request-review dt {
-  padding-right: 16px;
+  padding-inline-end: 16px;
   color: var(--ink-mute);
 }
 
 .wallet-request-review dd {
-  text-align: right;
+  text-align: end;
 }
 
 .wallet-review-first dd {
@@ -1507,7 +1509,7 @@ h3 {
 
 .wallet-signing-text dd {
   padding-top: 2px;
-  text-align: left;
+  text-align: start;
 }
 
 .wallet-signing-warning {
@@ -1648,7 +1650,7 @@ h3 {
 .wallet-drawer {
   position: fixed;
   top: 0;
-  right: 0;
+  inset-inline-end: 0;
   bottom: 0;
   z-index: 41;
   display: flex;
@@ -1659,12 +1661,12 @@ h3 {
   width: min(420px, 90vw);
   height: auto;
   overflow: hidden;
-  border-width: 0 0 0 1px;
-  border-radius: 20px 0 0 20px;
+  border-block-width: 0; border-inline-width: 1px 0;
+  border-start-start-radius: 20px; border-start-end-radius: 0; border-end-end-radius: 0; border-end-start-radius: 20px;
   background: var(--el-surface-raised, #16181d);
   box-shadow: -30px 0 80px rgba(0, 0, 0, 0.4);
   padding: 18px;
-  transform: translateX(104%);
+  transform: translateX(calc(104% * var(--el-side, 1)));
   transition: transform 320ms cubic-bezier(0.2, 0, 0, 1);
   will-change: transform;
 }
@@ -1761,7 +1763,7 @@ html[data-wallet-presentation="rail"] .wallet-drawer {
 }
 
 .wallet-methods .wallet-method > button {
-  margin-left: auto;
+  margin-inline-start: auto;
 }
 
 .wallet-method-group {
@@ -1789,7 +1791,7 @@ html[data-wallet-presentation="rail"] .wallet-drawer {
 }
 
 .wallet-method-account {
-  padding-left: 14px;
+  padding-inline-start: 14px;
   background: color-mix(in oklab, var(--surface) 92%, var(--ink) 3%);
 }
 
@@ -1896,7 +1898,7 @@ html[data-wallet-presentation="rail"] .wallet-drawer {
   background: var(--surface);
   cursor: pointer;
   padding: 11px;
-  text-align: left;
+  text-align: start;
 }
 
 .wallet-flow-row:hover {
@@ -2104,7 +2106,7 @@ textarea {
   .wallet-segmented {
     flex: 1 0 100%;
     justify-content: stretch;
-    margin-left: 0;
+    margin-inline-start: 0;
   }
 
   .wallet-segmented button {

@@ -22,8 +22,7 @@ use elastos_protected_content_provider_contracts::{
     require_protection_header_matches_release, DecryptProviderRequestOpV1,
     DecryptProviderResponseV1, ProviderFailureCodeV1, ValidatedCencDashRenditionSessionV2,
     ValidatedCencFmp4MediaSessionLayoutV1, ValidatedDecryptProviderRequestV1,
-    ViewerMediaPartSelectorV1, DECRYPT_PROVIDER_REQUEST_SCHEMA_V1,
-    DECRYPT_PROVIDER_RESPONSE_SCHEMA_V1, MAX_PREPARED_RECIPIENTS_V1, MAX_PROVIDER_FRAME_BYTES_V1,
+    ViewerMediaPartSelectorV1, MAX_PREPARED_RECIPIENTS_V1, MAX_PROVIDER_FRAME_BYTES_V1,
     MAX_PROVIDER_OPAQUE_HANDLE_BYTES_V1, MAX_VIEWER_SESSIONS_V1, VIEWER_SESSION_ID_BYTES_V1,
 };
 use rand::{rngs::StdRng, SeedableRng as _};
@@ -37,8 +36,11 @@ use zeroize::Zeroizing;
 mod support;
 
 #[cfg(test)]
+mod local_pool_tests;
+#[cfg(test)]
 mod pool_session_tests;
 
+mod local_pool;
 mod stateless;
 use stateless::{open_pool_session, STATELESS_KEY_EPOCH_SECS};
 
@@ -214,6 +216,7 @@ struct ConfiguredDecryptProvider {
 
 pub struct DecryptProvider {
     state: Option<ConfiguredDecryptProvider>,
+    confined: bool,
 }
 
 impl std::fmt::Debug for DecryptProvider {
@@ -239,7 +242,10 @@ impl std::fmt::Debug for DecryptProvider {
 
 impl DecryptProvider {
     pub fn new() -> Self {
-        Self { state: None }
+        Self {
+            state: None,
+            confined: false,
+        }
     }
 
     pub fn handle_frame_at(
@@ -281,7 +287,8 @@ impl DecryptProvider {
                 | "prepare_recipient_v2"
                 | "open_viewer_session_v2"
                 | "read_viewer_media_part_sealed"
-                | "read_viewer_object_chunk_sealed",
+                | "read_viewer_object_chunk_sealed"
+                | "open_local_pool_viewer_session",
             ) => {
                 if !matches!(envelope, EnvelopeState::Present) {
                     return (invalid_request(), false);
@@ -328,30 +335,6 @@ impl DecryptProvider {
                 "decrypt provider configuration is invalid",
             ),
         }
-    }
-
-    fn status(&self) -> ProviderResponse {
-        ProviderResponse::ok(json!({
-            "provider": PROTECTED_CONTENT_DECRYPT_PROVIDER_TARGET,
-            "version": PROVIDER_VERSION,
-            "configured": self.state.is_some(),
-            "supported_operations": [
-                "status",
-                "prepare_recipient",
-                "open_viewer_session",
-                "read_viewer_media_part",
-                "cancel_prepared_recipient",
-                "close_viewer_session",
-                "read_viewer_object_chunk",
-                "prepare_recipient_v2",
-                "open_viewer_session_v2",
-                "read_viewer_media_part_sealed",
-                "read_viewer_object_chunk_sealed",
-                "shutdown"
-            ],
-            "request_schema": DECRYPT_PROVIDER_REQUEST_SCHEMA_V1,
-            "response_schema": DECRYPT_PROVIDER_RESPONSE_SCHEMA_V1,
-        }))
     }
 
     fn handle_decrypt_request(
@@ -528,8 +511,12 @@ impl DecryptProvider {
                 state.prepared_by_handle.insert(handle, entry);
                 typed_ok(response)
             }
+            DecryptProviderRequestOpV1::OpenLocalPoolViewerSession if !self.confined => {
+                invalid_request()
+            }
             DecryptProviderRequestOpV1::OpenViewerSession
-            | DecryptProviderRequestOpV1::OpenViewerSessionV2 => {
+            | DecryptProviderRequestOpV1::OpenViewerSessionV2
+            | DecryptProviderRequestOpV1::OpenLocalPoolViewerSession => {
                 let audit_key = audit_digest(request.audit_request_id());
                 if let Some(replay) = state.open_replays.get(&audit_key) {
                     return if replay.request_digest == request_digest {
@@ -549,7 +536,7 @@ impl DecryptProvider {
                         ProviderFailureCodeV1::BackendUnavailable,
                     ));
                 }
-                let wallet = if request.op() == DecryptProviderRequestOpV1::OpenViewerSessionV2 {
+                let wallet = if request.op() != DecryptProviderRequestOpV1::OpenViewerSession {
                     request
                         .authenticated_runtime_release_operation_v2()
                         .map(|op| op.binding().wallet())
@@ -585,10 +572,18 @@ impl DecryptProvider {
                             ProviderFailureCodeV1::HandleAbsent,
                         ));
                     };
-                    if request.op() == DecryptProviderRequestOpV1::OpenViewerSessionV2 {
-                        open_pool_session(&request, prepared, now_unix_seconds)
-                    } else {
-                        open_v1_session(&request, prepared, now_unix_seconds)
+                    match request.op() {
+                        DecryptProviderRequestOpV1::OpenViewerSessionV2 => {
+                            open_pool_session(&request, prepared, now_unix_seconds)
+                        }
+                        DecryptProviderRequestOpV1::OpenViewerSession => {
+                            open_v1_session(&request, prepared, now_unix_seconds)
+                        }
+                        _ => local_pool::open_local_pool_session(
+                            &request,
+                            prepared,
+                            now_unix_seconds,
+                        ),
                     }
                 };
                 // A refusal consumes nothing: the prepared recipient stays.
@@ -1582,10 +1577,10 @@ pub fn run_provider_loop<R: BufRead, W: Write>(
 }
 
 pub fn run_provider_process() {
+    let mut provider = local_pool::confined_provider();
     let stdin = io::stdin();
     let mut input = stdin.lock();
     let mut stdout = io::stdout();
-    let mut provider = DecryptProvider::new();
     run_provider_loop(&mut input, &mut stdout, &mut provider);
 }
 

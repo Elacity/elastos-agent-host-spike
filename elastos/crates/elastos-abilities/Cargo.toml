@@ -1,0 +1,39 @@
+[package]
+name = "elastos-abilities"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Parts that describe what they can do: find, permit, run and record them"
+
+[dependencies]
+base64 = "0.22"
+getrandom = "0.2"
+hex = "0.4"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+elastos-common = { path = "../elastos-common" }
+# The engine and version of elastos-compute. Only synchronous components run
+# here, and only in the closed worker process.
+wasmtime = { version = "=48.0.12", default-features = false, optional = true, features = [
+    "runtime",
+    "cranelift",
+    "component-model",
+    "std",
+] }
+
+[features]
+# The inside of the closed process. Home is built without it.
+engine = ["dep:wasmtime"]
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+# The tests of this crate run the programs beside themselves. How they run in
+# the closed process, elastos-server tests.
+elastos-abilities = { path = ".", features = ["engine"] }
+tempfile = "3.10"
+wat = "=1.254.2"
+wit-component = "=0.247.0"

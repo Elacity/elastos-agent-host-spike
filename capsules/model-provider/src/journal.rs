@@ -120,7 +120,12 @@ impl StoredRun {
     }
 }
 
+#[path = "journal_private.rs"]
+mod private;
+pub(crate) use private::keeps_private_words;
+
 pub struct RunJournal {
+    private: private::PrivateRuns,
     runs_dir: PathBuf,
     request_floor_path: PathBuf,
     pruned_requests_dir: PathBuf,
@@ -183,6 +188,7 @@ impl RunJournal {
         ensure_journal_dir_owner_only(&root)?;
         ensure_journal_dir_owner_only(&runs_dir)?;
         let journal = Self {
+            private: Default::default(),
             runs_dir,
             request_floor_path: root.join("pruned-request-floor.json"),
             pruned_requests_dir: root.join("pruned-requests"),
@@ -419,26 +425,8 @@ impl RunJournal {
         } else {
             &self.runs_dir
         };
-        load_verified_run_file(&hashed_path(directory, run_id), directory, Some(run_id))
-    }
-
-    pub fn load_run_if_present(&self, run_id: &str) -> Result<Option<StoredRun>, ProviderFault> {
-        validate_run_id(run_id).map_err(|_| ProviderFault::invalid_request("invalid run_id"))?;
-        let path = hashed_path(&self.runs_dir, run_id);
-        match fs::symlink_metadata(&path) {
-            Ok(_) => self.load_run(run_id).map(Some),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                if self.is_archived_run(run_id)? {
-                    self.load_run(run_id).map(Some)
-                } else {
-                    Ok(None)
-                }
-            }
-            Err(err) => Err(ProviderFault::corrupt_journal(format!(
-                "failed to inspect model run journal {}: {err}",
-                path.display()
-            ))),
-        }
+        let run = load_verified_run_file(&hashed_path(directory, run_id), directory, Some(run_id))?;
+        Ok(self.private.whole(run))
     }
 
     pub fn store_run(&self, run: &StoredRun) -> Result<(), ProviderFault> {
@@ -473,7 +461,7 @@ impl RunJournal {
             Err(_) if recovery => MAX_RUN_JOURNAL_BYTES,
             Err(fault) => return Err(fault),
         };
-        let bytes = encode_bounded(run, limit)?;
+        let bytes = private::encode_run(run, limit)?;
         let charge = run_charge(run, bytes.len() as u64);
         if let Some((old_charge, _)) = previous {
             // Existing reservations permit streaming and settlement without
@@ -509,7 +497,9 @@ impl RunJournal {
         }
         self.verify_census(&census)?;
         let expected = existing.map(|entry| &entry.metadata);
-        atomic_write_owner_only(&path, &bytes, expected)
+        atomic_write_owner_only(&path, &bytes, expected)?;
+        self.private.hold(run);
+        Ok(())
     }
 
     pub fn active_run_count(&self, offer_id: &str) -> Result<usize, ProviderFault> {
@@ -1077,10 +1067,7 @@ impl RunJournal {
 }
 
 fn journal_budget_fault() -> ProviderFault {
-    ProviderFault::policy_limit(
-        "Model run history is full. Retained outcomes expire after their history window; then try again.",
-        "model run journal admission or growth limit exceeded",
-    )
+    ProviderFault::history_full("model run journal admission or growth limit exceeded")
 }
 
 struct BoundedEncoding {
@@ -2854,6 +2841,90 @@ mod tests {
     }
 
     #[test]
+    fn a_private_run_keeps_the_words_of_the_model_in_memory_only() {
+        let root = temp_root("private-run");
+        let journal = RunJournal::open(root.clone()).unwrap();
+        let now = now_ms();
+        let id = |name: &str| format!("model-v1:{now}:private.{name}");
+        let words = "Sales rose in March.";
+        let mut run = completed_run(&id("done"), now, now, 60);
+        run.output = Some(serde_json::json!({"schema": RUN_OUTPUT_TEXT_SCHEMA, "text": words}));
+        run.events[0].data = serde_json::json!({"text": words});
+        run.events[0]
+            .backend_report
+            .as_mut()
+            .unwrap()
+            .resolved_model = BackendFact::Reported {
+            value: words.to_string(),
+        };
+        journal.store_run(&run).unwrap();
+        let mut failed = failed_run(&id("failed"), now, now, 60);
+        failed.error.as_mut().unwrap().message = words.to_string();
+        journal.store_run(&failed).unwrap();
+        let mut running = prepared_run(&id("running"));
+        running.status = RunStatus::Running;
+        running.backend_state =
+            Some(crate::adapters::serialize_local_text_backend_state(false).unwrap());
+        running.events = vec![RunEvent {
+            schema: RUN_EVENT_SCHEMA.to_string(),
+            sequence: 1,
+            kind: "text_delta".to_string(),
+            data: serde_json::json!({"text": words}),
+            backend_report: None,
+            terminal: false,
+        }];
+        running.next_sequence = 2;
+        journal.store_run(&running).unwrap();
+        for entry in fs::read_dir(root.join("runs")).unwrap() {
+            let disk = String::from_utf8(file_bytes(&entry.unwrap().path())).unwrap();
+            assert!(!disk.contains(words), "{disk}");
+        }
+        assert_eq!(journal.load_run(&run.run_id).unwrap().output, run.output);
+        let held = journal
+            .load_run_if_present(&failed.run_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(held.error.unwrap().message, words);
+        let held = journal.load_run(&running.run_id).unwrap();
+        assert_eq!(held.events[0].data["text"], words);
+        let reopened = RunJournal::open(root.clone()).unwrap();
+        let after = reopened.load_run(&run.run_id).unwrap();
+        assert_eq!(after.status, RunStatus::Completed);
+        assert!(after.output.is_none());
+        let mut job = running.clone();
+        job.backend_state = Some(serde_json::json!({"schema": "job", "job_id": words}));
+        assert!(journal.store_run(&job).is_err());
+        let plain = completed_run(&format!("model-v1:{now}:plain"), now, now, 60);
+        journal.store_run(&plain).unwrap();
+        assert_eq!(
+            reopened.load_run(&plain.run_id).unwrap().output,
+            plain.output
+        );
+    }
+
+    #[test]
+    fn the_words_of_an_expired_private_run_are_let_go_when_the_log_asks() {
+        let root = temp_root("private-expired");
+        let journal = RunJournal::open(root).unwrap();
+        let now = now_ms();
+        let then = now - 3_600_000;
+        let fresh = completed_run(&format!("model-v1:{now}:private.fresh"), now, now, 60);
+        let old = completed_run(&format!("model-v1:{then}:private.old"), then, then, 60);
+        journal.store_run(&fresh).unwrap();
+        journal.store_run(&old).unwrap();
+        assert!(keeps_private_words());
+        assert!(journal.load_run(&old.run_id).unwrap().output.is_none());
+        assert_eq!(
+            journal.load_run(&fresh.run_id).unwrap().output,
+            fresh.output
+        );
+        let replay = now + 360_000;
+        assert!(journal.private.alone_at(replay));
+        assert!(!journal.private.alone_at(replay + 1));
+        assert!(journal.load_run(&fresh.run_id).unwrap().output.is_none());
+    }
+
+    #[test]
     fn stored_decision_output_retains_operation_and_pinned_model() {
         let mut run = prepared_run("decision");
         run.offer.operation = elastos_model_contract::decisions::OPERATION.into();
@@ -3884,7 +3955,7 @@ mod tests {
         let rejected = prepared_run("reserved-overflow");
         assert_eq!(
             journal.store_run(&rejected).unwrap_err().code(),
-            "policy_limit"
+            "history_full"
         );
         assert!(!run_path(&root, &rejected.run_id).exists());
         assert_eq!(
@@ -3912,7 +3983,7 @@ mod tests {
         }
         assert_eq!(
             journal.store_run(&rejected).unwrap_err().code(),
-            "policy_limit"
+            "history_full"
         );
         assert!(!run_path(&root, &rejected.run_id).exists());
     }
@@ -3933,7 +4004,7 @@ mod tests {
                 .store_run(&prepared_run("blocked-new"))
                 .unwrap_err()
                 .code(),
-            "policy_limit"
+            "history_full"
         );
         let recovered = settle_unknown(&legacy);
         journal.store_run(&recovered).unwrap();
@@ -4015,7 +4086,7 @@ mod tests {
             Some(serde_json::json!({"opaque":"x".repeat(MAX_RUN_BACKEND_STATE_BYTES as usize)}));
         assert_eq!(
             journal.store_run(&active).unwrap_err().code(),
-            "policy_limit"
+            "history_full"
         );
         assert_eq!(file_bytes(&path), original);
         // Exercise the raw encoding cap separately from stored-string validation.
@@ -4492,7 +4563,7 @@ mod tests {
         let filler = fs::OpenOptions::new().write(true).open(filler).unwrap();
         filler.set_len(31 * 1024 * 1024 - 96 * 1024).unwrap();
         let next = prepared_run("next");
-        assert_eq!(journal.store_run(&next).unwrap_err().code(), "policy_limit");
+        assert_eq!(journal.store_run(&next).unwrap_err().code(), "history_full");
         journal.make_room_for_new_run().unwrap();
         assert!(!run_path(&root, &ahead.run_id).exists());
         assert!(journal

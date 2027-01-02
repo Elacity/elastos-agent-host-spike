@@ -14,10 +14,11 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 import urllib.parse
 
+import people_app
 import v3home
-from app_interfaces import whole_interface
 from app_workers import WORKER, Watch, apps, workers
 from v3home import ROOT, Case, NoResult, NotConnected, Outside, confined, no_root
 
@@ -34,26 +35,23 @@ def build_documents(home):
     shutil.copy2(source / name, home.data / "capsules/documents" / name)
 
 
-def record_documents(home):
-    """What setup records of an app it installs. Home prepares and opens an installed folder only with it."""
-    folder = (home.data / "capsules/documents").resolve()
-    named = subprocess.run([str(Path(os.environ["V3_BIN"]) / "bundle-cid"), str(folder)],
-                           capture_output=True, text=True, timeout=600, check=True).stdout.split()[-1]
-    (home.data / "capsules/install-cids.json").write_text(json.dumps({str(folder): named}))
-
-
-def documents(home):
-    """Open Documents with a file, as Library does. Home prepares this app after a person signs in."""
+def a_document(home):
+    """A document of this person, written by Library, and what opens it. Library is an app with a worker of its own."""
     summary = home.ok("/api/apps/home/summary")
     library = home.ok("/api/apps/home/launch", {"target": "library", "query": {"home_origin": home.origin}})
-    fragment = urllib.parse.parse_qs(urllib.parse.urlsplit(library["route"]).fragment)
     uri = summary["browser_state"]["localhost_root"] + "/Documents/path-03.md"
-    written = home.app("/api/provider/object/write", token=fragment["home_token"][0], body={
+    written = home.app("/api/provider/object/write", token=v3home.token_of(library), body={
         "uri": uri, "data": base64.b64encode(b"# Prepared\n").decode()})
     assert written.status == 200, f"the document is not saved: {written}"
-    opened = home.ok("/api/apps/home/launch", {"target": "documents", "query": {"home_origin": home.origin, "uri": uri}})
-    assert opened.get("launch_status") in (None, "", "launched"), f"Documents does not open: {opened}"
-    return home.frame(opened["capsule_id"], "Prepared")
+
+    def documents():
+        """Open Documents with it, as Library does. Home prepares this app after a person signs in."""
+        opened = home.ok("/api/apps/home/launch",
+                         {"target": "documents", "query": {"home_origin": home.origin, "uri": uri}})
+        assert opened.get("launch_status") in (None, "", "launched"), f"Documents does not open: {opened}"
+        return home.frame(opened["capsule_id"], "Prepared")
+
+    return documents
 
 
 def one_new(home, known):
@@ -82,25 +80,19 @@ def pinned_app(home, name):
     return project / "dist/bundle"
 
 
-def whole_app(home, name="notes-demo"):
-    """The same app for the whole interface, which its manifest names by one digest. It has a title of its own."""
+def other_app(home, name="notes-demo"):
+    """The same app with a title of its own, so that a screen tells whose it is."""
     home.run("capsule", "init", name)
     project = home.folder / name
-    whole_interface(project)
-    head, code = PINNED_APP.split("});", 1)
-    assert "elastos:core/core@0.1.0" in head, "the first lines of the app are not where this test looks for them"
-    for pinned, whole in (("elastos::ui::ui", "elastos::bus::ui"), ("elastos::core::", "elastos::bus::"),
-                          (PINNED_TITLE, WHOLE_TITLE)):
-        assert pinned in code, f"the app no longer has {pinned}"
-        code = code.replace(pinned, whole)
-    (project / "src/lib.rs").write_text('wit_bindgen::generate!({ path: "wit", world: "product-capsule-v2" });' + code)
+    assert PINNED_TITLE in PINNED_APP, "the title of the app is not where this test looks for it"
+    (project / "src/lib.rs").write_text(PINNED_APP.replace(PINNED_TITLE, OTHER_TITLE))
     home.build_app(project)
     return project / "dist/bundle"
 
 
 # Each app shows its own title, so a screen says which program drew it.
 PINNED_TITLE = "Pinned starter"
-WHOLE_TITLE = "Whole starter"
+OTHER_TITLE = "Other starter"
 
 PINNED_APP = '''wit_bindgen::generate!({
     path: ["wit/core-0.1", "wit/ui-0.2"],
@@ -109,12 +101,13 @@ PINNED_APP = '''wit_bindgen::generate!({
     generate_all,
 });
 
-use elastos::core::types::{BusError, Event};
+use elastos::core::types::BusError;
 use elastos::ui::ui::{present, Block, Button, Span};
+use exports::elastos::core::lifecycle::{Deed, Event, Guest, Input};
 
 struct Capsule;
 
-fn screen(count: u32) -> Vec<Block> {
+fn screen(count: u32, typed: &str) -> Vec<Block<'static>> {
     vec![
         Block::Heading((1, vec![Span::Plain("PINNED_TITLE".to_string())])),
         Block::Paragraph(vec![Span::Plain(format!("Presses: {count}"))]),
@@ -123,18 +116,29 @@ fn screen(count: u32) -> Vec<Block> {
             label: vec![Span::Plain("Add one".to_string())],
             grant: None,
         }),
+        Block::Paragraph(vec![Span::Plain(format!("Typed: {typed}."))]),
+        Block::Composer(Button {
+            action: "write".to_string(),
+            label: vec![Span::Plain("Write".to_string())],
+            grant: None,
+        }),
     ]
 }
 
-impl exports::elastos::core::lifecycle::Guest for Capsule {
+impl Guest for Capsule {
     async fn run(mut events: wit_bindgen::StreamReader<Event>) -> Result<(), BusError> {
         let mut count = 0_u32;
-        present(screen(count)).await?;
+        let mut typed = String::new();
+        present(screen(count, &typed)).await?;
         while let Some(event) = events.next().await {
             match event {
-                Event::Pressed(action) if action == "increment" => {
+                Event::Input(Input { action, deed: Deed::Pressed, .. }) if action == "increment" => {
                     count += 1;
-                    present(screen(count)).await?;
+                    present(screen(count, &typed)).await?;
+                }
+                Event::Input(Input { action, deed: Deed::Text(text), .. }) if action == "write" => {
+                    typed.push_str(&text);
+                    present(screen(count, &typed)).await?;
                 }
                 Event::StopRequested => break,
                 _ => {}
@@ -153,6 +157,47 @@ def page_press(home, app, revision):
     return home.post("/api/apps/home/press", {"app": app, "revision": revision, "action": "increment"})
 
 
+def type_into(home, app, screen, text):
+    """The request Home's own page sends when a person sends what they typed."""
+    sent = home.post("/api/apps/home/frame/submit",
+                     {"app": app, "revision": screen["revision"], "action": "write", "text": text})
+    assert sent.status == 200 and sent.json == {"submitted": True}, f"the text was answered {sent}"
+
+
+MANY = 40
+
+
+def many_apps(home, start, real):
+    """Open MANY apps one after the other and type into each. Then come back to each: the text is there, and goes on.
+    Home keeps one process for each app all the time, so none was ended and started again. Returns what the
+    largest process of any open app holds, in MiB. `real` is the process of Documents, a real app and a larger one."""
+    before, opened = set(workers(home)), []
+    for number in range(1, MANY + 1):
+        try:
+            app, screen = start()
+        except AssertionError as why:
+            raise AssertionError(f"app {number} of {MANY} did not open: {why}") from why
+        type_into(home, app, screen, f"note {number}")
+        home.frame(app, f"Typed: note {number}.")
+        opened.append(app)
+    assert len(set(opened)) == MANY, "one app was opened twice instead of two apps"
+    kept = set(workers(home)) - before
+    assert len(kept) == MANY, f"{MANY} open apps have {len(kept)} processes"
+    for number, app in enumerate(opened, 1):
+        assert recorded(home, app)[0] == "running", f"app {number} ended: {recorded(home, app)}"
+        screen = home.frame(app, f"Typed: note {number}.")
+        type_into(home, app, screen, ", and more")
+        home.frame(app, f"Typed: note {number}, and more.")
+    assert set(workers(home)) - before == kept, "an app was ended and started again"
+    every = set(workers(home))
+    assert real in every, "Documents, which was open before, has ended"
+    held = subprocess.run(["ps", "-o", "rss=", "-p", ",".join(map(str, every))], capture_output=True, text=True, timeout=60)
+    sizes = [int(size) for size in held.stdout.split()]
+    if len(sizes) != len(every):
+        raise NoResult(f"the size of {len(sizes)} of {len(every)} processes was seen: {held.stderr[-200:]}")
+    return max(sizes) // 1024
+
+
 def recorded(home, app):
     """(status, cause) of one app, from the Runtime below the gateway that runs it."""
     row, = [row for row in apps(home) if row["id"] == app]
@@ -162,11 +207,13 @@ def recorded(home, app):
 # `start()` runs `elastos gateway`, as people do.
 with Case("CORE-3") as case:
     v3home.PAGES = (*v3home.PAGES, "library", "documents")
-    home = case.home().install(build_documents)
-    record_documents(home)
+    home = case.home().install(lambda home: (build_documents(home), people_app.lay_out(home)))
+    for name in ("documents", people_app.NAME):  # Home prepares and opens an installed folder only with this record
+        people_app.record(home, name)
     home.start()
     home.enrol()
-    accepted, cid = home.install_app(whole_app(home))
+    bundle = other_app(home)
+    accepted, cid = home.install_app(bundle)
     taken, pinned = home.install_app(pinned_app(home, "pinned-demo"), "pinned-demo")
     with case.check("CORE-3") as proven:
         assert accepted, f"the app was refused: {cid}"
@@ -213,10 +260,10 @@ with Case("CORE-3") as case:
             second, screen = start(pinned)
         kept = one_new(home, (lost,))
         assert first != second, "the second launch gave the first app again"
-        titles = [[title for title in (WHOLE_TITLE, PINNED_TITLE) if title in json.dumps(shown["nodes"])]
+        titles = [[title for title in (OTHER_TITLE, PINNED_TITLE) if title in json.dumps(shown["nodes"])]
                   for shown in (last_screen, screen)]
-        assert titles == [[WHOLE_TITLE], [PINNED_TITLE]], \
-            f"not one app with the whole interface and then one with pinned interfaces: {titles}"
+        assert titles == [[OTHER_TITLE], [PINNED_TITLE]], \
+            f"not first the one app and then the other: {titles}"
         digest = hashlib.sha256((home.data / "bin" / WORKER).read_bytes()).hexdigest()
         for pid in (lost, kept):
             assert confined(pid) is True, "an app's worker process is not confined by the operating system"
@@ -251,17 +298,54 @@ with Case("CORE-3") as case:
         # What Home's page asks for after a person signs in. Home then prepares the apps in its launcher.
         with Watch(home) as preparing:
             home.ok("/api/apps/home/runtime/ensure", {})
-            assert home.until(lambda: preparing.split()[0], 60), "no app was prepared after sign-in"
-            quiet = lambda: not preparing.split()[1]
-            assert home.until(quiet, 60), "a worker that only prepares an app goes on running"
-        with Watch(home) as prepared:
-            documents(home)
-        compiler, running = prepared.split()
-        assert not compiler and len(running) == 1, "Documents was prepared, and is compiled again when it opens"
-        # The second app pins its interfaces one by one, the first names a whole contract.
+            assert home.until(lambda: len(preparing.split()[0]) >= 2, 120), "People and Documents were not prepared after sign-in"
+            # Home prepares the apps of its launcher one after the other, and there are more of them than these two. Between
+            # two of them no worker is there for a moment, so all is done once none has come for a while.
+            last = [None, 0]
+
+            def quiet():
+                compiled, running = preparing.split()
+                if running or len(compiled) != last[0]:
+                    last[:] = [len(compiled), time.monotonic()]
+                return time.monotonic() - last[1] > 15
+
+            assert home.until(quiet, 300), "a worker that only prepares an app goes on running"
+        open_document = a_document(home)  # before the watch: Library's own worker is none of these
+        for name, open_it in ((people_app.NAME, lambda: home.ok("/api/apps/home/launch", {
+                "target": people_app.NAME, "query": {"home_origin": home.origin}})), ("documents", open_document)):
+            with Watch(home) as prepared:
+                open_it()
+            compiler, running = prepared.split()
+            assert not compiler, f"{name} was prepared, and is compiled again when it opens"
+            assert len(running) == 1, f"{name} opened, and {len(running)} workers came"
+        real, = running
+        # The same as a person does it: open the app on the desktop, lose it, and open it again there.
+        home.add_app(bundle, cid)
+        others = set(workers(home))
+        gone = home.open_from_launcher("notes-demo", cid)
+        press(gone, home.frame(gone, "Presses: 0"), "Presses: 1")
+        os.kill(one_new(home, others), signal.SIGKILL)
+
+        def told():
+            """What the panel asks Home: it names its run, and that it wants to hear of the end."""
+            reply = home.get(f"/api/apps/home/frame?app={gone}&watch_run=true")
+            assert reply.status == 200, f"the panel of the lost app was answered {reply}"
+            return reply.json["nodes"] == [] and reply.json.get("ended")
+
+        assert home.until(told, 60), "Home does not tell the panel of the lost app that it ended"
+        # A browser that was hidden asks later than this, when Home does not know the run any more.
+        assert home.until(lambda: all(row["id"] != gone for row in apps(home)), 180), "Home lists the lost app for ever"
+        assert told(), "the panel of the lost app goes empty without a word once Home has forgotten the app"
+        anew = home.open_from_launcher("notes-demo", cid)
+        press(anew, home.frame(anew, "Presses: 0"), "Presses: 1")
+        assert recorded(home, second)[0] == "running", "opening the lost app again ended the other app"
+        largest = many_apps(home, lambda: start(pinned), real)
+        # Two apps with a title each.
         proven("each app runs in its own confined worker; killing one app's worker "
-               "ends that app only, and the other app still answers a press. An app is compiled by a worker of its "
-               "own that ends: at the press when it was opened too early, once for the same app, and before the press "
-               "for Documents, which then starts from the prepared program. Seen: " + facts["report"](seen)
+               "ends that app only, and the other app still answers a press. The panel hears of the end, also when it "
+               "asks after Home has forgotten the app, and the app opens again from the desktop. An app is compiled by a "
+               "worker of its own that ends: at the press when it was opened too early, once for the same app, and before the press "
+               "for People and Documents, which then start from the prepared program. "
+               f"{MANY} apps opened one after the other, and each still had what was typed into it; the largest process of all open apps, Documents among them, held {largest} MiB. Seen: " + facts["report"](seen)
                + ("; the system says that both workers may not: " if sys.platform == "darwin" else
                   "; tried in both workers, and refused: ") + denied)

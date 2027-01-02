@@ -1,13 +1,16 @@
 use std::path::Path;
 
+#[cfg(unix)]
+pub(crate) mod person_left;
+
 use elastos_runtime::auth::{AuthSessionGrantV1, RuntimeAuditEventV1};
 use zeroize::Zeroize;
 
 use super::{
-    append_audit_event, grant_passkey_session_in_state, mutate_auth_state, now_ts,
-    push_audit_event, random_secret_hex, revoke_session_grant, save_auth_state, sign_audit_event,
-    wallet_signin, AuthState, OwnerEnrollmentPhase, PasskeySessionRequest, PrincipalKind,
-    RuntimePrincipalRole,
+    append_audit_event, grant_passkey_session_in_state, guest_registration_capacity_error,
+    mutate_auth_state, now_ts, push_audit_event, random_secret_hex, revoke_session_grant,
+    save_auth_state, sign_audit_event, wallet_signin, AuthState, OwnerEnrollmentPhase,
+    PasskeySessionRequest, PrincipalKind, RuntimePrincipalRole, MAX_GUEST_REGISTRATIONS,
 };
 
 pub(crate) fn setup_closed(state: &AuthState) -> bool {
@@ -69,6 +72,42 @@ pub(super) fn close_setup_key(
     push_audit_event(data_dir, state, event)
 }
 
+/// In `household.rs`, each Home belongs to one person before it has a
+/// passkey. Only a browser on this computer that brings the answered claim can
+/// make the first one, for so many seconds. After that nobody can, until the
+/// next claim, which ends the one before. None: this Home has its owner.
+#[cfg(unix)]
+pub(crate) fn claim_for_its_person(
+    data_dir: &Path,
+    origin: &str,
+    seconds: u64,
+) -> anyhow::Result<Option<zeroize::Zeroizing<String>>> {
+    let claim = zeroize::Zeroizing::new(random_secret_hex());
+    let secret_digest = super::claimant_digest(&claim)?;
+    let runtime_id = elastos_identity::runtime_did(data_dir)?;
+    mutate_auth_state(data_dir, |state| {
+        if setup_closed(state) {
+            return Ok(None);
+        }
+        let phase = match state.owner_enrollment.take().map(|before| before.phase) {
+            // The passkey exists. Only the last step after it is missing.
+            Some(phase @ OwnerEnrollmentPhase::Verified { .. }) => phase,
+            _ => OwnerEnrollmentPhase::Issued,
+        };
+        state.owner_enrollment = Some(super::OwnerEnrollment {
+            runtime_id,
+            purpose: "first-owner".into(),
+            origin: origin.into(),
+            rp_id: "localhost".into(),
+            secret_digest,
+            expires_at: now_ts() + seconds,
+            public: true,
+            phase,
+        });
+        Ok(Some(claim))
+    })
+}
+
 pub(super) fn legacy_setup_on_load(state: &AuthState) -> bool {
     let consumed = state.owner_enrollment.as_ref().is_some_and(|enrollment| {
         matches!(enrollment.phase, OwnerEnrollmentPhase::Consumed { .. })
@@ -108,6 +147,28 @@ pub(super) fn destroy_expired_owner_recovery(
     clear_owner_recovery(state);
     save_auth_state(data_dir, state, None)?;
     Ok(true)
+}
+
+/// Drops the sign-ups whose time is over. In a full list one that was cut off
+/// makes room, because it has no end of its own: this names the one that was
+/// cut off first. It is never one that still runs, which holds the lock of the
+/// sign-in file from its first write to its end.
+pub(super) fn guest_registration_room(
+    state: &mut AuthState,
+    now: u64,
+) -> anyhow::Result<Option<usize>> {
+    let records = &mut state.guest_registrations;
+    records.retain(|record| {
+        let terminal = record.terminal.as_ref();
+        terminal.is_none_or(|terminal| terminal.expires_at > now)
+    });
+    if records.len() < MAX_GUEST_REGISTRATIONS {
+        return Ok(None);
+    }
+    match records.iter().position(|record| record.terminal.is_none()) {
+        Some(cut_off) => Ok(Some(cut_off)),
+        None => Err(guest_registration_capacity_error(state, now)),
+    }
 }
 
 pub(super) fn refuse_arm_if_setup_closed(data_dir: &Path) -> anyhow::Result<()> {
@@ -406,6 +467,73 @@ mod tests {
         .is_err());
     }
 
+    #[test]
+    fn a_home_of_a_household_waits_for_its_person_only() {
+        let root = tempfile::tempdir().unwrap();
+        let mut identity = elastos_identity::IdentityManager::new(root.path().into()).unwrap();
+        let origin = "http://localhost:8122";
+        let mut begin = |claimant: &str, at: u64| {
+            let admission = OwnerAdmission {
+                origin,
+                rp_id: "localhost",
+                claimant,
+                loopback: true,
+            };
+            let begun = begin_owner_enrollment_with_intent(
+                root.path(),
+                &mut identity,
+                &admission,
+                &format!("first-{at}-{}", &claimant[..8]),
+                None,
+                at,
+            );
+            begun.map(|begun| begun.unwrap())
+        };
+        let claim = |seconds| super::claim_for_its_person(root.path(), origin, seconds).unwrap();
+        let somebody = random_secret_hex();
+        // Made and not claimed yet: nobody, now or in a year.
+        claim(0).unwrap();
+        for at in [now_ts(), now_ts() + 365 * 24 * 3600] {
+            assert!(begin(&somebody, at).is_err());
+        }
+        let first = claim(900).unwrap();
+        assert!(begin(&somebody, now_ts()).is_err());
+        begin(&first, now_ts()).unwrap();
+        assert!(begin(&first, now_ts() + 901).is_err());
+        // The person comes back later, perhaps with another browser.
+        let second = claim(900).unwrap();
+        assert!(begin(&first, now_ts()).is_err());
+        let (ceremony, options) = begin(&second, now_ts()).unwrap();
+        let response =
+            owner_attestation_for_test(&options.unwrap().public_key.challenge, "localhost", origin);
+        let mut complete = |claimant: &str, response: Option<&_>| {
+            complete_owner_enrollment_with_intent(
+                root.path(),
+                &mut identity,
+                &OwnerAdmission {
+                    origin,
+                    rp_id: "localhost",
+                    claimant,
+                    loopback: true,
+                },
+                &ceremony,
+                response,
+                owner_completion(),
+                now_ts(),
+            )
+        };
+        assert!(complete(&somebody, Some(&response)).is_err());
+        // A stop after the passkey was saved: the next claim finishes with it.
+        fail_owner_enrollment_once_for_test(root.path(), OwnerEnrollmentTestFault::AfterCredential);
+        assert!(complete(&second, Some(&response)).is_err());
+        let third = claim(900).unwrap();
+        assert!(complete(&second, None).is_err());
+        complete(&third, None).unwrap().unwrap();
+        // It has its owner, and no claim makes another one.
+        assert!(claim(900).is_none());
+        super::assert_setup_key_absent_for_test(root.path(), &third);
+    }
+
     fn plant_consumed(root: &std::path::Path) -> String {
         let secret = arm_owner_enrollment(root, "https://home.example", "home.example", 300)
             .unwrap()
@@ -506,6 +634,34 @@ pub(crate) fn sign_in(
         end_in_state(data_dir, state, before, now)?;
         Ok(grant)
     })
+}
+
+/// Whoever wants to make room on a full disk signs in first, and that is saved.
+/// Home gives up its reserve for a passkey that [`sign_in`] lets in, and for no
+/// other. The passkey has proved itself, and nothing of this is saved yet. A
+/// sign-in on a disk with room makes the reserve again for the next full one.
+pub(crate) fn make_room_to_sign_in(
+    data_dir: &Path,
+    credential: &elastos_identity::StoredCredential,
+    origin: &str,
+) {
+    crate::disk_reserve::give_up_when_full_for(data_dir, || {
+        let request = PasskeySessionRequest {
+            credential,
+            origin,
+            user_verified: true,
+            display_name: None,
+            profile_display_name: None,
+            reason: "only a look",
+            purpose: super::PasskeySessionPurpose::SignIn,
+        };
+        super::load_auth_state(data_dir)
+            .and_then(|mut state| {
+                grant_passkey_session_in_state(data_dir, &mut state, request, now_ts())
+            })
+            .is_ok()
+    });
+    crate::disk_reserve::keep(data_dir);
 }
 
 /// Ends the session a browser had, with the row of its sign-out. One that has

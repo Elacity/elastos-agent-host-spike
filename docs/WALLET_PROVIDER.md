@@ -24,10 +24,36 @@ EIP-1193 provider and calls wallet RPC through it. A wallet address is a proof
 binding on a Runtime principal, not the principal itself.
 
 The generic provider plane exposes only read-only
-`elastos://wallet/meta/status`. Generic HTTP, component/Carrier, attached
+`localhost://wallet/meta/status`. Generic HTTP, component/Carrier, attached
 component, capability-request, and Inspect callers cannot select a principal,
 forward a local bearer token, dispatch `wallet_contract`, or request any Wallet
 account, proof, approval, signing, secret, Recovery, or transaction operation.
+
+## The sealed Wallet app
+
+`capsules/_next/wallet` is Wallet as a program in its own worker, with the larger
+app screen `elastos:ui@0.3`. It talks to Home's service `wallet`
+([UI_V03.md](UI_V03.md#wallet)). Home's side is
+`elastos-server/src/api/gateway_wallet_service.rs`, `gateway_wallet_service/questions.rs`: a closed list of operations
+that call the same handlers as the Wallet page, with a launch token for the
+person who opened the app. The app gets no launch token, no key and no passkey
+proof.
+
+What a signature or a payment holds is put into words once, in
+`gateway_wallet_service/words.rs`. The app draws these words, and Home's own
+question (`capsules/home/browser/home-wallet-question.js`) draws the same ones
+under the same `review_hash`. A request that cannot be shown whole gets no words
+and can only be rejected.
+
+MetaMask and UniSat are ways to connect inside Wallet and have no package of
+their own. After Home's question, Home's own page speaks to the extension,
+because an extension gives its object to no other page. `wallet-metamask` and
+`wallet-unisat` stay the names of these connections. An update from an earlier
+version keeps every linked address, permission and entry of history in Wallet,
+and Home serves no page for their old packages. WalletConnect keeps its connector window.
+
+The Wallet page `capsules/wallet/browser` stays until the sealed app is the one
+that Home opens.
 
 ## Wallet dashboard and sign-in
 
@@ -41,12 +67,11 @@ Wallet's dashboard shows addresses, balances, Send and Receive. Wallets & signer
 groups built-in addresses and connected MetaMask, UniSat and WalletConnect
 addresses. Connect opens a connection flow and starts it; Add address does the
 same for an already connected wallet. A wallet on a phone needs a new code for
-that, which ends the saved connection, so its window says so first. A window that
-has connected closes by itself, unless a request waits in it, and the wallet's
+that, which ends the saved connection, so its window says so first. Home's
+question closes once a wallet is connected, and the wallet's
 row says "Connected". For one more address the wallet asks which addresses this
 Home may see, and Home links the first one that Wallet does not have. When
-there is none, the window asks for another account and nothing is signed. In a browser without a wallet the MetaMask window leads
-to the one for a wallet on a phone. Settings manages addresses and Wallet recovery keys.
+there is none, Home's question asks for another account and nothing is signed. Settings manages addresses and Wallet recovery keys.
 A fresh passkey approval removes one selected address from Wallet. Each later
 app request has its own approval.
 
@@ -110,12 +135,12 @@ PC2's wallet bridge is useful reference material for method classification:
 wallet reads, wallet signing, and network RPC are separate authority classes.
 Runtime should reuse that classification as provider tests and connector
 behavior, not by injecting a broad EIP-1193 wallet object into ordinary app
-capsules. Browser wallets belong in dedicated connector capsules such as
+capsules. Browser wallets are connections inside Wallet with the IDs
 `wallet-metamask` and `wallet-unisat`; built-in wallet authority belongs in
 `wallet-provider`. External wallet links carry an explicit `connector_id`, and
 external approval completion fails closed if a different connector tries to
-finish the request. Opaque connector frames initiate the fixed link or approval
-intent, while the trusted Home host owns only the top-level injected-provider
+finish the request. Home's wallet service prepares the fixed link or approval
+intent, and the trusted Home host owns the top-level injected-provider
 effect; System does not initiate wallet-link ceremonies.
 
 ## User-Facing Wallet Ontology
@@ -138,13 +163,13 @@ capsules are on-demand approval surfaces; they should not compete with the
 single Wallet mental model.
 
 The visible Home launcher surface is `Wallet`. It summarizes accounts, native
-balances, pending requests, defaults, and approval methods. Connector capsules
-such as MetaMask, UniSat, and WalletConnect remain launchable only as approval methods
-from Wallet flows, not as separate top-level wallet products. Built-in
+balances, pending requests, defaults, and approval methods. MetaMask, UniSat,
+and WalletConnect are approval methods of Wallet flows, not separate top-level
+wallet products. Built-in
 Bitcoin accounts live beside EVM accounts in Wallet; external Bitcoin approval
-tools remain connector methods. The connector frames remain opaque and never
-receive browser-extension provider objects. For injected compatible Ethereum wallets and
-UniSat, a closed connector intent asks the trusted top-level Home host to perform
+tools remain connector methods. No app receives browser-extension provider
+objects. For injected compatible Ethereum wallets and
+UniSat, Home's own question asks the trusted top-level Home host to perform
 the exact Runtime challenge or typed approval effect. WalletConnect retains its
 configured connector-owned adapter path.
 
@@ -217,11 +242,11 @@ fresh passkey-bound Home token before the provider uses or changes key material.
 Ordinary signing keeps private keys inside wallet-provider; explicit recovery
 export and import can pass secret key material through Wallet or System.
 External wallets still use the same approval request and completion receipt
-shape, but the final signature is completed by the connector capsule that owns
+shape, but the final signature is completed by the connector that owns
 the linked account.
 
 Full Recovery Kits and individual Wallet recovery keys are intentionally
-different. System's Recovery Kit restores recovery authority, the data key,
+different. The Recovery Kit from This Home restores recovery authority, the data key,
 included Profile and contacts, and exported built-in Wallet keys. User files and
 external-wallet links need separate backups. The Recovery Kit does not restore
 MetaMask, WalletConnect, Ledger, Essentials, or UniSat links. Their private
@@ -248,7 +273,7 @@ The public provider surface is intentionally limited to one operation:
 
 | Operation | Capability resource | Action | Purpose |
 |-----------|---------------------|--------|---------|
-| `status` | `elastos://wallet/meta/status` | `read` | Report bounded provider identity, version, and adapter status without principal data |
+| `status` | `localhost://wallet/meta/status` | `read` | Report bounded provider identity, version, and adapter status without principal data |
 
 All principal-sensitive work uses the private Runtime-local Wallet Bus 2.3
 envelope. Runtime derives `RuntimeWalletAuthority` only from a successfully
@@ -282,14 +307,13 @@ ceremony at the moment of use. `POST
 /api/apps/wallet/wallet/approvals/:request_id/approve` approves managed wallet
 requests only when a fresh passkey-bound Home token is supplied; the provider
 then signs inside the wallet boundary and stores a receipt. External injected
-wallets are handled by dedicated opaque connector capsules plus the trusted Home
-host. compatible Ethereum wallets and UniSat frames can read their Runtime account and
-approval summaries, but their only effect request is the closed
-`home:wallet-connector-effect` contract. Runtime's Home connector endpoints
+wallets are handled by Home's own question and the trusted Home
+host. Home's wallet service gives that question one closed link or approval
+action. Runtime's Home connector endpoints
 validate exact same-origin Home authority and a carried connector launch token
 for the same principal, session, proof, and grant before issuing a challenge or
 typed handoff. Home alone calls the top-level injected provider and returns only
-status to the connector frame. The generic direct connector completion path
+status to Wallet. The generic direct connector completion path
 remains for configured WalletConnect, and only explicitly allowlisted
 connectors can use it. Wallet and Inbox can reject pending requests.
 App capsules still cannot call wallet RPC or receive signatures without the
@@ -340,6 +364,17 @@ wallet uses nothing up. How the handover can end:
 | The wallet gave a hash, in time or late, also after its owner gave the payment up | signed and sent | asked anew with the words that it was sent before |
 | The wallet did not answer, failed after it was asked, or the browser was closed | not known | the same request; nothing new |
 
+When the line to Home breaks, the person signs out, or the five minutes of
+Home's question pass while a wallet has the request, Wallet hears that nobody
+knows, never a no. A question of Home's own wallet that nobody answered in that
+time has ended, and nothing was done. Wallet hears the same when Home cannot read
+its record of the request, and when its owner put it away while the wallet had it.
+Before Home's page says that
+nothing was signed, it asks Home's record, because another window of Home may
+have given the same request to the wallet. Only a refusal with `unsigned: true`
+is that record's word. After any other answer, or none, the page says that Home
+could not confirm the result.
+
 Only an answer that says "nothing was signed" frees a payment. What is not known
 stands first in Activity with its amount and receiver and two buttons. "Look at
 the chain" sends `request_id` to `activity/check`, which answers `number_used`:
@@ -362,7 +397,10 @@ because the connector carries a real typed transaction handoff, so it is a
 usable transaction default; an external account with no linked connector
 reports `false` and is refused before any effect is raised. Callers must gate
 on `signing_available` alone — gating on the proof type as well would reject a
-linked external wallet that can in fact sign.
+linked external wallet that can in fact sign. A contract account
+(`siwe_erc1271`) sends payments the same way. Home cannot check a signature of
+such an account, so wallet-provider refuses every other request for it with
+`unsupported_erc1271_signature` before it asks the person.
 
 For built-in Bitcoin proof requests, wallet-provider only signs
 `elastos.wallet.bitcoin_bip322_request/v1` payloads that bind the managed
@@ -374,8 +412,8 @@ External Bitcoin proof requests use the same approval contract. For UniSat,
 Runtime returns the exact typed Bitcoin proof handoff only to the trusted Home
 bridge; Home asks the top-level provider to sign that message and completes the
 approval only after wallet-provider verifies the signature against the linked
-address, selected proof type, and stored Runtime challenge. Neither Wallet nor
-the opaque connector frame handles a free-form message or returned signature.
+address, selected proof type, and stored Runtime challenge. Wallet handles
+neither a free-form message nor a returned signature.
 
 Wallet price data is also treated as an external effect. Home asks the
 temporary CoinGecko HTTP source only while the owner's web access list names its
@@ -400,39 +438,36 @@ The default wallet path is now:
 
 The optional injected-wallet path is:
 
-`passkey unlock -> open opaque approval-method connector capsule -> send one closed link intent to trusted Home -> Home selects an announced EIP-6963 Ethereum wallet under the discovery rule below -> Runtime validates matching Home + connector launch-token v4 authority -> Runtime issues SIWE challenge -> Home signs only that challenge -> wallet-provider verifies and links account + connector_id to the existing principal -> audit -> revoke -> prove replay/expiry/wrong-chain/wrong-origin/wrong-connector fail closed`
+`passkey unlock -> Connect in Wallet -> yes in Home's question -> Home selects an announced EIP-6963 Ethereum wallet under the discovery rule below -> Runtime validates matching Home + connector launch-token v4 authority -> Runtime issues SIWE challenge -> Home signs only that challenge -> wallet-provider verifies and links account + connector_id to the existing principal -> audit -> revoke -> prove replay/expiry/wrong-chain/wrong-origin/wrong-connector fail closed`
 
 Home owns EIP-6963 discovery for the MetaMask option. On each Connect or Send,
 Home requests fresh announcements, removes conflicting objects, UUIDs and rdns
 values, and bounds the list to 32 distinct entries. Connect uses `io.metamask`
 when present, then the only wallet, then the person's choice from a name-sorted
-list. The list carries Home-issued one-use handles bound to that frame and its
-launch lifetime. The window sends the selected handle with the link action.
+list. The list carries Home-issued one-use handles. Home's question sends the
+selected handle with the link action.
 
-For Send, the window includes the linked address with the approval request ID.
+For Send, Home's wallet service includes the linked address with the approval request ID.
 Before taking the Runtime handoff, Home asks at most eight discovered wallets
 for `eth_accounts`, in parallel with a one-second timeout. Home uses a wallet
 that reports the linked address first, preferring MetaMask among matches. If none
-reports it, the request stays pending and the window offers Check again and
-Close window. Home retains the signer check after the handoff. Each selected
+reports it, because the wallet is locked, has another address selected or is not
+there, the request stays pending. Home's question ends, says that nothing was
+signed and what helps, and the request can be opened again. The same holds while
+that wallet still has an earlier request that nobody knows the end of: Home puts
+no second one beside it, says so, and holds up no other wallet. Home retains the signer check after the handoff. Each selected
 wallet is checked again before dispatch. UniSat uses its own provider contract.
 
-A yes in the wallet counts only while the window that asked is there and waits.
-Closing the window, Cancel, and 60 seconds without an answer end the attempt in
+A yes in the wallet counts only while Home's question that asked still waits.
+Cancel and three minutes without an answer end the attempt in
 Home: no signature is asked for any more, and one that comes is not used. Only
-when Home is already saving the address does it finish, and the window shows it
-as connected. Home tells an open Wallet what it saved, also when the window is
-gone. A wallet shows its account question once, so a new attempt waits for the
+when Home is already saving the address does it finish. Home tells an open
+Wallet what it saved. A wallet shows its account question once, so a new attempt waits for the
 one that is still open. A payment or a signature for an app has no such end: its
 real answer is recorded whenever it comes.
 
-The window retains wallet identity only for its current action. A successful
-link or approval returns the selected wallet's name, rdns and optional data-image
-icon. The account card shows that name and icon after success in this window;
-a saved link starts as Your wallet with its address and network and an empty
-mark slot. Announced identity stays inside window content. Home's header, tab
-title and hidden page title remain MetaMask. Each window has a hidden page
-title and its content starts with the status line. Home owns wallet objects;
+A successful link or approval returns the selected wallet's name, rdns and
+optional data-image icon. Home owns wallet objects;
 Runtime owns account links and one-use approval authority.
 
 The built-in Bitcoin proof path is now:
@@ -441,11 +476,11 @@ The built-in Bitcoin proof path is now:
 
 The optional external Bitcoin proof path uses the same connector boundary:
 
-`passkey unlock -> open opaque UniSat connector -> send one closed link intent to trusted Home -> Runtime validates matching Home + connector launch-token v4 authority -> Runtime issues the address-selected Bitcoin proof challenge -> Home asks top-level UniSat to sign that exact challenge using the selected proof mode -> verify through wallet-provider -> link BTC proof binding to the existing principal -> audit -> revoke`
+`passkey unlock -> Connect UniSat in Wallet -> yes in Home's question -> Runtime validates matching Home + connector launch-token v4 authority -> Runtime issues the address-selected Bitcoin proof challenge -> Home asks top-level UniSat to sign that exact challenge using the selected proof mode -> verify through wallet-provider -> link BTC proof binding to the existing principal -> audit -> revoke`
 
 For approval-gated Bitcoin proof signing after a BTC address is linked:
 
-`app requests typed bitcoin_bip322_proof -> Wallet/Inbox review -> opaque UniSat connector requests exact approval id -> Runtime gives trusted Home the typed handoff -> top-level UniSat signs the exact Runtime proof message using the selected proof mode -> wallet-provider verifies and records a signed receipt`
+`app requests typed bitcoin_bip322_proof -> Wallet/Inbox review -> Home's question takes the exact approval id -> Runtime gives trusted Home the typed handoff -> top-level UniSat signs the exact Runtime proof message using the selected proof mode -> wallet-provider verifies and records a signed receipt`
 
 The provider issues and verifies the SIWE proof challenge, and the browser EVM
 wallet-link route uses that provider only after an active passkey-backed Runtime
@@ -514,10 +549,13 @@ in the same Runtime session or a later session. System and Inbox list pending
 requests only. Runtime accepts dismissal through their owner-authorized actions
 if a pending card remains on screen after WalletConnect approves the send.
 The connector and requesting app keep their original authority. The requesting
-app keeps its rejection after dismissal. Completion keeps its original session
-binding. Dismiss does not cancel a wallet transaction.
+app keeps its rejection after dismissal, with one exception: when the wallet
+sends the payment afterwards, Home's own purchase or publication goes on with
+its hash, so the person gets what they paid for. Completion keeps its original
+session binding. Dismiss does not cancel a wallet transaction.
 Runtime records one hash returned within the same grace period after dismissal,
-with the normal completion bindings. The request stays dismissed; Activity shows
+with the normal completion bindings, and then what the chain says of that hash.
+The request stays dismissed; Activity shows
 "Dismissed, but your wallet reported it as sent" with the hash and a sent mark.
 Runtime logs `wallet.approval.sent_after_dismissal` for this receipt, and the
 connector reports "Request dismissed. Your wallet reported this transaction as sent."
@@ -680,14 +718,87 @@ Run it in the behaviour suite and both pinned browser engines. Keep existing
 cancellation guards; where a branch already works, retain it as a regression
 rather than inventing a failing provider response.
 
+### WalletConnect in Runtime
+
+This is the second way to a wallet on a phone, without the JavaScript library. The
+crate `elastos-phone-wallet` has the talk: square code, connection, questions,
+answers. `gateway_phone_wallet*.rs` gives it a line, a place under the lock and
+the one yes for each request. The release ships the sealed screen that uses it
+(`capsules/wallet-walletconnect/sealed`). The capsule above stays in the source
+for its tests.
+
+**Routes**, for the connector's own signed launch only, with the same checks as
+its other routes (signed in with a passkey, Home open, internet allowed):
+
+| Route under `/api/apps/wallet-walletconnect/phone` | What it does |
+|---|---|
+| `GET` | where the connection is, the addresses the phone allows, what waits, the last news |
+| `POST` | makes a new square code; an older one is void. The answer is the only place that has the code |
+| `DELETE` | takes the code back or ends the connection; the phone is told |
+| `POST /link` `{address, chain_id}` | asks the phone to sign Runtime's challenge, then links the address. The newest wish counts |
+| `POST /requests/:request_id` `{payload_hash}` | the yes for one request of Wallet, as it was shown |
+
+**The line.** Home has one way to the relay service: the exit helper and TLS to
+`relay.walletconnect.org`. Both the capsule's relay route and this one use it.
+A line takes one of the person's two places. It is open while a code is on the
+screen, a question waits, a goodbye waits, or somebody looked in the last five
+minutes. It ends when Home locks, the window signs out, the person is removed,
+or an admin chooses Turn Off. After a break it opens again, with longer pauses.
+Without a free place no code is made; a look and Disconnect work all the same,
+and the phone hears of the end with the next line. When a person removes from
+Wallet the last address linked this way, a connection that stands ends too.
+
+**Under the lock.** The state is one file in the person's own protected folder,
+`.AppData/ElastOS/PhoneWallet/connection.json`, sealed with that person's key.
+It is never written where a person's files have no key. In memory it exists only
+while its line task runs or a request is being answered. The lock of Home, Turn
+Off, a sign-out that ends the line and the removal of the person stop both at once,
+also while Wallet is still at work: nothing is kept or sent after that. It carries
+the number of the internet permission: Turn Off deletes the files of everybody, and
+one that stays behind is void under the next permission. A file that cannot be read
+is an error, not "no phone": the person can disconnect and start anew.
+
+**The order**, after every message: write the file, then send. The receipt to
+the relay service is among what is sent, so a message is given up there only when
+Home has it. If the file cannot be written, nothing goes out and the memory is
+dropped; the file is right.
+
+**One yes, one question.** Everything that can refuse is looked at first: the
+request still waits and has the hash that was shown, its time, the kind, the
+open line, the address and network that the phone allows, the size. Then Home
+writes down that the request is on its way, Wallet uses the yes up (pending to
+approved, once), the question is written down, and it goes out. It is never sent
+a second time.
+
+| Home stops or locks | At the next start or unlock |
+|---|---|
+| before Wallet used the yes up | the phone surely has nothing: the request ends as "not asked" |
+| after that, before the question was written down | the same, also when the person says yes again first |
+| after that | nobody knows whether the phone has it: the question stays open |
+
+**Answers.** Only the phone's own refusal is a no. No answer, an error of the
+phone or one that nobody can read is told as not known, and the payment stays
+open in Wallet. Disconnect while a question waits is the same: the phone may have
+it, so nobody writes "not asked" down. An answer is kept until Wallet has it. A
+signature counts only for the signed-in window that asked, and only in time. After
+a start another window may look first; the signature then waits for its own window,
+until the request or that sign-in ends. A no is written down also after that window
+signed out. The hash of a payment is written down for the request that started it,
+also after the person signed out and in again, for one day; if Wallet does not take
+it, the news show the hash. Runtime checks a hash's form only, as above.
+
+**Limits.** 32 requests, 16 news, the 8 windows that looked last for each person;
+2 MiB for the file; 64 KiB for a frame; the crate limits what the phone and the relay service can
+make it keep.
+
 ### N3 outside-wallet requests
 
 **Today.** The Inbox producer chooses `wallet-review-request` for Browser
 account access, external proofs and requests with connector metadata. Managed
 proofs without a connector use `wallet-approve-request`. Runtime keeps managed
-signing restricted to managed proofs. The Wallet toolbar badge in
-`capsules/home-gui/browser/shell-wallet-rail.js` counts both prefixes, once per
-request ID.
+signing restricted to managed proofs. The number at Wallet on the desktop
+(`wallet_waits` in `capsules/home/browser/gui/desk/facts.js`) counts every waiting
+entry of the kind `wallet_approval_request`, with either prefix.
 
 | Status | Runtime classification | Inbox action | Wallet decision |
 | --- | --- | --- | --- |
@@ -703,7 +814,7 @@ that same Wallet review rather than the source app or a signing operation.
 General Inbox presenter/unread policy remains outside this work.
 
 **After this work.** The navigation lane owns all
-`capsules/home-gui/browser/**`. In shell-wallet-rail.js the Wallet toolbar badge
+`capsules/home/browser/gui/**`. The number at Wallet on the desktop
 counts every wallet_approval_request entry whose action begins
 wallet-approve-request: or wallet-review-request:. This also adds Browser
 account-access requests to that badge. Each request ID counts once; moving a
@@ -766,7 +877,9 @@ original request expiry (maximum 30 minutes); WalletConnect alone has its
 existing grace/Dismiss rule. The active limit is 100 per principal. A signed
 payment that the chain has not confirmed counts toward it for 24 hours. After
 that it stays in the history, in a list of its own with room for 100 per
-principal, and a later chain outcome is still recorded. The
+principal, and a later chain outcome is still recorded. A payment that an
+outside wallet got, and that expired or was given up here before its hash came,
+has such a list too, for 24 hours after its request expires. The
 provider's replay helper does not yet make hash completion idempotent.
 
 **After this work — proposal for the human review of N1/N2.** Runtime/navigation
@@ -781,7 +894,7 @@ verified connector handoff invocation, not from the requesting app's distinct
 authority_binding and not from caller parameters. It binds principal, session,
 proof, grant, connector actor and launch ID; same-authority renewal preserves
 it. The caller sets neither field. Twelve hours is the proposed default for
-Irzhy to confirm; it never renews with a page, frame, token or later result.
+the security reviewer to confirm; it never renews with a page, frame, token or later result.
 
 **After this work — NB2.** The stored deadline may appear on Wallet's scoped
 summary for display; it never enters the existing handoff envelope or nested
@@ -875,7 +988,7 @@ until normal resolution reduces it. No unbounded new history or expiry reset
 is allowed. Storage/lifecycle bounds remain independent of active quota.
 
 **After this work — authority limit and risk.** This proposal changes Runtime
-recording authority and quota/visibility, so it waits for Irzhy, not just a
+recording authority and quota/visibility, so it waits for the security reviewer, not just a
 contract diff PASS. It creates no transaction, signing, linking, cancellation,
 internet or navigation authority; all money movement still needs its original
 one-time handoff and the wallet's own approval. A caller able to withhold a
@@ -912,7 +1025,7 @@ hash-only result collection with the same proposed 12-hour stored bound.
 Home preserves its observed refusal/prompt-close result locally; the Runtime
 record has no such knowledge and remains Approved/active until hash or bound.
 Its view is unrecorded result, not "the wallet is still waiting" and not a
-claim that the person declined. Proposed Wallet wording for Sasha: "Home has
+claim that the person declined. Proposed Wallet wording: "Home has
 not recorded a transaction result. It keeps this request open until {time}.
 Check your wallet before starting a payment." The connector may add: "The
 wallet did not approve this request. Home cannot save that answer." This is
@@ -1011,7 +1124,7 @@ open for this contract.
 
 **After this work.** Out of scope: general Inbox presenter/count redesign,
 stored reviewed state, automatic Home rejection on wallet decline, website
-navigation and UniSat transaction authority. Irzhy confirms the external-proof
+navigation and UniSat transaction authority. The security reviewer confirms the external-proof
 refusal and requester/source-app boundaries before product acceptance.
 
 ### N4 wallet name and mark
@@ -1176,7 +1289,7 @@ not installed acceptance.
 
 **After this work.** Out of scope: authenticated peer branding, remote icons,
 confusable detection, user-label/key migration, a new Brave mark and guaranteed
-branding retention through an old writer. Sasha and Irzhy review spoof-resistant
+branding retention through an old writer. Design and security review spoof-resistant
 presentation; brand marks for WalletConnect peers default to generic until a
 human decision.
 
@@ -1277,9 +1390,9 @@ cannot overwrite the newer permission state or resurrect a dropped intent.
 **After this work.** A guest is told to ask the owner; no Ask owner button,
 owner notification or question-creation path is added. A guest can explicitly
 check again after the owner acts under the existing rules. Whether a guest may
-ask the owner from this window remains Anders's question; default is instruction
+ask the owner from this window remains open; default is instruction
 only. Guest extension linking also keeps the existing Runtime proof rule until
-Anders decides its policy; no new guest-specific block or authority is inferred.
+its policy is decided; no new guest-specific block or authority is inferred.
 
 | Status | Required named tests | Lane / location |
 | --- | --- | --- |
@@ -1435,8 +1548,8 @@ in the behaviour suite; all affected Rust targets run in their lane's leased
 checks and release CI. Out of scope: website navigation, authenticated website
 branding, live-page attestation, new approval authority and new persistent
 request data. Human security question: may a recorded Browser origin be called
-a verified site without independent Browser-engine provenance? Irzhy with
-Anders answers; default is "Site reported by Browser", display only, with no
+a verified site without independent Browser-engine provenance? The security
+reviewer and the maintainer answer; default is "Site reported by Browser", display only, with no
 verified-site claim.
 
 ### Wallet connection integration proof
@@ -1478,8 +1591,8 @@ not claim real-wallet compatibility.
 
 **After this work.** Main's contract diff check permits only the pre-review
 column below. The scripted-extension fixture and shared-view enabling commits
-come first; the four build lanes then take those dependencies. Irzhy's recorded
-N1/N2 review, or Anders's explicit waiver, opens the gated column. N1 reviews
+come first; the four build lanes then take those dependencies. The recorded
+N1/N2 security review, or the maintainer's explicit waiver, opens the gated column. N1 reviews
 who may move Home's window; N2 reviews which page may drive an extension and
 with what authority, including nullable paymentPending, result settlement,
 close/return focus and the received-hash deadline. NB1 is a proposal: choose
@@ -1491,11 +1604,11 @@ diff PASS is not this human approval.
 | --- | --- | --- | --- |
 | After this work | Scripted-extension enabling | First commit creates scripts/fixtures/wallet-connector-v2-messages.json with valid/invalid draft packets, N1 rows, N4 wire and N7 summaries; recorded provider replays and primary-recording validation/import, including stalled MetaMask and transaction/unlock observations. Validate JSON/schema examples without enabling Home effects. | Real-module N1/N2 integration and any claim that draft conformance proves approved authority. Still-unrecorded Brave cases also wait for their recording. |
 | After this work | Shared-view enabling | Pure renderers/state reducers on supplied fixtures; isolated wallet/site text, fixed local copy, geometry and operable exits. Own the single joined wallet_windows_state_producers_and_controls and n7_connector_site_rendering matrices across all three real window views; run render-only cases now. | Live Home messages, hello/ready, N1 delivery and controls that invoke N2. Actual-producer branches of the joined state/control matrix wait; a render-only pass is partial evidence. |
-| After this work | Runtime/Inbox/Wallet/navigation; all Rust, capsules/inbox/browser/inbox.js, capsules/wallet/browser/** and capsules/home-gui/browser/** | N3 classification, existing direct-approval refusals, Reject/Dismiss acknowledgements and GUI badge; N4 shared cleaner, optional metadata/storage and existing-route cases; provider/list/card/count parts of session visibility; N5 current consent routes/kind/409 rules; N7 local projection/privacy/compatibility and Inbox/Wallet rendering. Run n3_direct_external_approve_refused, only provider/Inbox/Wallet subcases of n3_reject_dismiss_acknowledgement, n3_wallet_badge_counts_review_requests, n3_requester_provenance_without_site_invention, pure N4 cleaner/storage tests, N5 existing-route tests and N7 tests on current scoped routes. | Every N1 selector/read/allow-list/GUI selection, source-app row and close-return/focus extension; connector subcases of n3_reject_dismiss_acknowledgement; N3 Review in Wallet/open-stored-connector delivery and n3_same_request_to_each_connector; click/navigation cases of n3_external_inbox_review_action; N4 connector-selector/stale-adapter subcases of n4_pending_requests_current_session_only; n4_wire_fields_host_runtime and injected-link adapter cases; all new N2 routes/admission, shell-host hooks, payment safety routing, hash/no-hash settlement authority/binding/retention, waiting list/count, selected terminal-result read and result provider/storage/view changes. Full joined n2_* Home-plus-Runtime rows and all n1_* tests wait. |
+| After this work | Runtime/Inbox/Wallet/navigation; all Rust, capsules/inbox/browser/inbox.js, capsules/wallet/browser/** and capsules/home/browser/gui/** | N3 classification, existing direct-approval refusals, Reject/Dismiss acknowledgements and GUI badge; N4 shared cleaner, optional metadata/storage and existing-route cases; provider/list/card/count parts of session visibility; N5 current consent routes/kind/409 rules; N7 local projection/privacy/compatibility and Inbox/Wallet rendering. Run n3_direct_external_approve_refused, only provider/Inbox/Wallet subcases of n3_reject_dismiss_acknowledgement, n3_wallet_badge_counts_review_requests, n3_requester_provenance_without_site_invention, pure N4 cleaner/storage tests, N5 existing-route tests and N7 tests on current scoped routes. | Every N1 selector/read/allow-list/GUI selection, source-app row and close-return/focus extension; connector subcases of n3_reject_dismiss_acknowledgement; N3 Review in Wallet/open-stored-connector delivery and n3_same_request_to_each_connector; click/navigation cases of n3_external_inbox_review_action; N4 connector-selector/stale-adapter subcases of n4_pending_requests_current_session_only; n4_wire_fields_host_runtime and injected-link adapter cases; all new N2 routes/admission, shell-host hooks, payment safety routing, hash/no-hash settlement authority/binding/retention, waiting list/count, selected terminal-result read and result provider/storage/view changes. Full joined n2_* Home-plus-Runtime rows and all n1_* tests wait. |
 | After this work | Home-extension build; capsules/home/browser/home-wallet-connector-host.js | Review recorded replay data and draft fixture structure; prepare the test inputs. No new N2 product implementation. | All new N2 host effects, state/generation/readiness/continuation/paymentPending/retry code and real-host tests, including its single accountable n2_v2_message_fixtures_shared matrix. Runtime/navigation supplies home-shell-host hooks after the gate; extension imports them. |
-| After this work | MetaMask/UniSat-window build; their browser files | Consume the enabling pure views and draft snapshots for N4/N7 rendering and extension_request_feedback_in_view; contribute real view cases to the shared owner. Fixed copy and view-only tests use fixtures without invoking Home. | Sending hello, enabling N1 rows, current-authority effect clients, N2 state/effect routing and live controls; end-to-end test branches that reach Home/Runtime adapters. |
+| Retired | MetaMask/UniSat-window build; MetaMask and UniSat now connect through Home's own page | Consume the enabling pure views and draft snapshots for N4/N7 rendering and extension_request_feedback_in_view; contribute real view cases to the shared owner. Fixed copy and view-only tests use fixtures without invoking Home. | Sending hello, enabling N1 rows, current-authority effect clients, N2 state/effect routing and live controls; end-to-end test branches that reach Home/Runtime adapters. |
 | After this work | WalletConnect-window build; capsules/wallet-walletconnect/browser/** and scripts/walletconnect/adapter.mjs | Existing-authority SDK error/local wait/intent handling, E5 stopped-pairing cleanup and walletconnect_stopped_pairing_ends_before_new_qr, N4 peer-name rendering on its existing link route, N5 local intent/cleanup cases, N7 rendering contribution and walletconnect_request_feedback_in_view. Test these through current scoped APIs or pure view fixtures. | WalletConnect hello/ready as well as all its new N1 rows (including Inbox return/activity/source-app) and packet/state routing. Home-return/navigation subcases of n5_retired_intent_never_resumes wait. It remains outside injected-provider N2 effects. |
-| After this work | Integration/release | Assemble existing-route and render-only evidence with exact artifacts; retain partial results and named outstanding gates. Run ungated compatibility cases only after their implementations exist. | Full one-ID Inbox→Wallet→connector journeys, installed old-Home cases, received-hash/update/Undo proof and product acceptance wait for gated implementations, review and all dependencies. Anders's final trial remains required. |
+| After this work | Integration/release | Assemble existing-route and render-only evidence with exact artifacts; retain partial results and named outstanding gates. Run ungated compatibility cases only after their implementations exist. | Full one-ID Inbox→Wallet→connector journeys, installed old-Home cases, received-hash/update/Undo proof and product acceptance wait for gated implementations, review and all dependencies. A final trial by the maintainer remains required. |
 
 **After this work.** Split mixed tests into clearly named subcases inside the
 existing test name; do not create a second owner or a second test with the same
@@ -1512,10 +1625,10 @@ tests do not authorize an installed partial journey.
 | After this work | capsules/inbox/browser/inbox.js | Runtime/navigation, pre-review: N3 classification presentation/refusal/acknowledgement, N5 kind/consent controls and N7 text | Same lane, after review: N1 Review in Wallet selector/result delivery and any selector-dependent Open control. Preserve consent and display changes. |
 | After this work | capsules/wallet/browser/wallet-requests.js and wallet-activity.js | Runtime/navigation, pre-review: N4/N7 text, filtered list/count, existing Reject/Dismiss acknowledgement | Same lane, after review: selected-request connector launch through N1, then gated MetaMask result/settlement view and canonical waiting count/list. Wallet index heading/focus receiver also waits. Preserve earlier rendering and WalletConnect-only Dismiss predicate. |
 | After this work | capsules/wallet-walletconnect/browser/wallet-walletconnect.js | WalletConnect-window, pre-review: local waits/cleanup, existing consent intent, metadata/site/feedback views | Same lane, after review: hello/ready and N1 navigation/state delivery only, preserving those views and cleanup guards. Other lanes contribute tests/exports rather than editing this file. |
-| After this work | capsules/home/browser/home-shell-host.js and capsules/home-gui/browser/** | Runtime/navigation alone; pre-review GUI badge only, no new N1/N2 shell-host edits | Same lane after review owns N1 close/return/focus and the specified N2 hook exports, frame load/removal/expiry/renewal and state routing; Home-extension consumes the hooks and does not edit the file. |
+| After this work | capsules/home/browser/home-shell-host.js and capsules/home/browser/gui/** | Runtime/navigation alone; pre-review GUI badge only, no new N1/N2 shell-host edits | Same lane after review owns N1 close/return/focus and the specified N2 hook exports, frame load/removal/expiry/renewal and state routing; Home-extension consumes the hooks and does not edit the file. |
 | After this work | scripts/fixtures/wallet-connector-v2-messages.json | Scripted-extension enabling first commit: provisional protocol/examples before human review | Integrator coordinates accepted changes after review; every Home, Rust, shared-view and window consumer imports the same accepted bytes. No lane keeps a private copy or an older draft packet shape. |
 
-**After this work — fixture correction.** Replace round 5's seven-key
+**After this work — fixture correction.** Replace the seven-key
 transaction handoff example with the existing six-key envelope; the seventh
 deadline key is an invalid example. Preserve the real v2.0.1 Home source
 provenance for n2_old_home_transaction_handoff_compatible. New draft examples
@@ -1542,29 +1655,29 @@ phases; the phase boundary is not permission for concurrent edits.
 
 **After this work — proposals for review.** Main records the accepted contract
 tree, fixture commit, choices/waivers, checks/skips and next owner in #575.
-Irzhy's approval and Anders's scope decisions open only the gated work they
+The security reviewer's approval and the maintainer's scope decisions open only the gated work they
 cover. The default and fallback are alternatives for that review, not a runtime
-switch. Contract diff approval alone grants neither. Sasha owns final visible
+switch. Contract diff approval alone grants neither. Design owns final visible
 copy under the selected behavior.
 
 | Decision | Reviewer / proposed default until decided |
 | --- | --- |
-| Which page may drive which wallet, with what authority? | Irzhy; retain trusted Home plus matching carried proof-bound connector authority, exact closed effects, frame binding and one consumed handoff; no gated code before approval |
-| Which N1 moves are permitted, including source-app return? | Irzhy/Anders; only the documented rows; Runtime derives source app, excluding Home/shell/sender; selectors grant no authority |
-| Close-own-window and fixed Wallet return/focus? | Irzhy/Anders, Sasha on focus UX; retain existing self-close scope; gate the fixed Accounts return and non-action heading focus, preserving existing edits and provider-call occupancy |
-| Stored result-collection duration? | Irzhy; proposed 43,200 seconds from approved_at, immutable and independent of live token/session expiry; not a signing/send extension |
-| May Home report a settled no-hash result? | Irzhy; proposed NB1 default: 4001/4100 terminal not-sent, ambiguous settlement unresolved; Home-only dual-authorized Runtime mediation and stored connector-result binding. If refused, choose the explicit hash-only fallback and its 100-active quota cost |
-| May a no-send assertion outweigh positive hash evidence? | Irzhy; no. A same-bound late valid hash wins, no-hash cannot downgrade it, no second send; retain receipt bindings through the fixed bound under the store byte limit, admit new work only with reserved result space |
-| What about quota after late correction and old pages? | Irzhy; recorded no-send releases active quota, old/unreported declines follow fallback; late hash recording is not refused as new admission, and existing completed-result accounting may block later admissions |
-| How are outcomes/counts worded and counted? | Sasha with Irzhy; answered outcomes persist, no person-decline inference, no recorded answer differs from unresolved answer; one waiting list drives its labelled count and terminal not-sent leaves both |
-| How is unknown WalletConnect activity treated? | Anders/Irzhy; nullable safety: true only for known work, null for unobservable cross-window activity. Presence is not a payment; neutral uncertainty/Close/check recovery, no reload/alternative while unknown. No invented trusted status producer |
-| May a window read its selected retained result? | Irzhy; the gated scoped approvals selector returns at most one extra result for its verified principal/stored connector, preserves session rules and grants no mutation authority |
+| Which page may drive which wallet, with what authority? | Security; retain trusted Home plus matching carried proof-bound connector authority, exact closed effects, frame binding and one consumed handoff; no gated code before approval |
+| Which N1 moves are permitted, including source-app return? | Security and maintainer; only the documented rows; Runtime derives source app, excluding Home/shell/sender; selectors grant no authority |
+| Close-own-window and fixed Wallet return/focus? | Security and maintainer, design on focus; retain existing self-close scope; gate the fixed Accounts return and non-action heading focus, preserving existing edits and provider-call occupancy |
+| Stored result-collection duration? | Security; proposed 43,200 seconds from approved_at, immutable and independent of live token/session expiry; not a signing/send extension |
+| May Home report a settled no-hash result? | Security; proposed NB1 default: 4001/4100 terminal not-sent, ambiguous settlement unresolved; Home-only dual-authorized Runtime mediation and stored connector-result binding. If refused, choose the explicit hash-only fallback and its 100-active quota cost |
+| May a no-send assertion outweigh positive hash evidence? | Security; no. A same-bound late valid hash wins, no-hash cannot downgrade it, no second send; retain receipt bindings through the fixed bound under the store byte limit, admit new work only with reserved result space |
+| What about quota after late correction and old pages? | Security; recorded no-send releases active quota, old/unreported declines follow fallback; late hash recording is not refused as new admission, and existing completed-result accounting may block later admissions |
+| How are outcomes/counts worded and counted? | Design with security; answered outcomes persist, no person-decline inference, no recorded answer differs from unresolved answer; one waiting list drives its labelled count and terminal not-sent leaves both |
+| How is unknown WalletConnect activity treated? | Maintainer and security; nullable safety: true only for known work, null for unobservable cross-window activity. Presence is not a payment; neutral uncertainty/Close/check recovery, no reload/alternative while unknown. No invented trusted status producer |
+| May a window read its selected retained result? | Security; the gated scoped approvals selector returns at most one extra result for its verified principal/stored connector, preserves session rules and grants no mutation authority |
 | Can the handoff wire shape change for old Home? | Compatibility constraint for the review to verify: preserve current six keys, nested shapes and schemas; no new old-page negotiation/read; old Home completes a transaction against new Runtime |
-| May check disclose more accounts? | Irzhy/Anders; firstAccount for new link and required membership only |
-| Which wrapper fact produces extensions_unavailable? | Sasha supplies, Irzhy reviews, Anders accepts; no producer in this release until a trusted fact is agreed |
-| May a guest link or create an owner question? | Anders; existing proof rules and instruction to ask owner, no new guest request path |
-| Is a recorded origin a verified site, including remote Engine input? | Irzhy/Anders; local recorded Browser projection only, labelled reported by Browser; remote/unknown provenance absent, no authenticated-site claim |
-| Peer brand marks, name confusables or wallet unverified-origin warnings? | Sasha/Irzhy with Anders's decision; generic peer mark, the single bounded cleaner/isolated text, no extra authenticity claim or Home assurance |
+| May check disclose more accounts? | Security and maintainer; firstAccount for new link and required membership only |
+| Which wrapper fact produces extensions_unavailable? | Design supplies, security reviews, the maintainer accepts; no producer in this release until a trusted fact is agreed |
+| May a guest link or create an owner question? | Maintainer; existing proof rules and instruction to ask owner, no new guest request path |
+| Is a recorded origin a verified site, including remote Engine input? | Security and maintainer; local recorded Browser projection only, labelled reported by Browser; remote/unknown provenance absent, no authenticated-site claim |
+| Peer brand marks, name confusables or wallet unverified-origin warnings? | Design and security, the maintainer decides; generic peer mark, the single bounded cleaner/isolated text, no extra authenticity claim or Home assurance |
 
 **After this work.** Ungated display defaults apply only to the pre-review
 column. Gated proposals become implementation instructions only after Main
@@ -1573,7 +1686,7 @@ navigation, guest authority or connector reload capability.
 
 ### Design wording and focus constraints
 
-**After this work.** Sasha/design owns the exact busy/Close window sentences;
+**After this work.** Design owns the exact busy/Close window sentences;
 the contract owns behavior and focus mechanism. Replace the design sentence
 "You declined this transaction in MetaMask": 4001 also means native prompt
 close, so [N2's outcome rule](HOME_SHELL_HOST_CONTRACT.md#n2-waiting-settlement-and-memory)

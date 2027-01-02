@@ -1,6 +1,6 @@
 # Wallet connection view
 
-The view draws supplied data. Each window owns its real state, presentation lifetime and effects. Importing this module performs no work. The current window controllers opt into it separately.
+The view draws supplied data. Each window owns its real state, presentation lifetime and effects. Importing this module performs no work. WalletConnect's window and Home's sign-in use it. MetaMask and UniSat connect through Home's own question, and their states below remain presentation states of this module.
 
 The loading bootstrap reports natural content size from each connector's mount. Home owns the outer bounds and title bar. The normal QR has a 152px minimum within the available width, so fitting the window preserves its size. Compact views keep their separate 56px QR.
 
@@ -29,7 +29,7 @@ The module keeps no current request, timer or mount record. captureConnectionPre
 
 Choose compact for constrained frames. For post-action waits and outcomes, the compact tree keeps status, wait and exits outside scrolling content. A card that still offers approval with a site instead scrolls as a whole, with its site/action unit at the end. The smallest tested frame is 320 by 182 CSS pixels (320 by 220 outer desktop window and 38-pixel chrome); the phone frame is 360 by 596 inside a 360 by 640 outer window with 44-pixel chrome. The test measures these dimensions with Home's actual CSS.
 
-The module and closed screen definitions, CSS and four local PNG marks are copied into each connector by scripts/vendor-ui-tokens.sh. Product-data validation checks each copy and its containment. The packaging test calls the real release stage/archive functions and compares every archived asset to its shared source.
+The module and closed screen definitions, CSS and four local PNG marks are copied into WalletConnect and Home by scripts/vendor-ui-tokens.sh. Product-data validation checks each copy and its containment. The packaging test calls the real release stage/archive functions and compares every archived asset to its shared source.
 
 ## State production contract
 

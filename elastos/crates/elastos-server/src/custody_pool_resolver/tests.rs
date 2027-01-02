@@ -428,7 +428,7 @@ async fn resolver_sources_order_own_served_known() {
         .iter()
         .map(|source| source.name())
         .collect::<Vec<_>>();
-    assert_eq!(names, ["own", "served", "known"]);
+    assert_eq!(names, ["own", "served", "known", "resolved"]);
 
     // With no pool of its own and none served, a known pool resolves.
     let write = crate::custody_consent::lock_custody_writes().await;
@@ -1476,4 +1476,238 @@ async fn expired_known_pool_renews_via_helpers_and_cooldown_bounds_creator_wait(
         mint_pool.used.as_ref().map(|d| d.sequence()),
         Some(renewed.sequence())
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rc5_resolved_pool_serves_its_item_without_membership() {
+    use crate::home_of_2_1_fixture::{HomeOf21, NOTHING, RC5_WRITTEN_AT};
+    use crate::protected_content_runtime as pcr;
+
+    for name in ["buyer-v3", "buyer-v2"] {
+        let home = HomeOf21::open_rc5(name);
+        let before = home.files();
+        let [listing] = home
+            .names("protected-content/runtime-listings")
+            .try_into()
+            .unwrap();
+        let id = hex::decode(listing.trim_end_matches(".json")).unwrap();
+        let listing =
+            pcr::load_runtime_custody_listing(&home.dir, Digest32::new(id.try_into().unwrap()))
+                .unwrap()
+                .unwrap();
+        let envelope = base64::engine::general_purpose::STANDARD
+            .decode(&listing.package.key_envelope_identity_base64)
+            .unwrap();
+        let envelope = KeyEnvelopeIdentityV1::from_canonical_bytes(&envelope).unwrap();
+        let now = RC5_WRITTEN_AT;
+        let [kept] = resolved_pool_descriptors(&home.dir).try_into().unwrap();
+
+        let transport = FakeTransport::describing(std::slice::from_ref(&kept));
+        let client = PoolSessionClient::new(&transport);
+        let found = resolved::resolved_pool_candidates(&home.dir, &client, &envelope, now).await;
+        assert_eq!(found, std::slice::from_ref(&kept));
+        assert_eq!(transport.calls.lock().unwrap()[0].1, POOL_OP_DESCRIBE);
+        // A new purchase does not use this pool.
+        assert!(
+            pcr::runtime_custody_pool_for_key_envelope_cached(&home.dir, &envelope, now).is_err()
+        );
+        // The card of the bought item still offers Open.
+        let content = home.dir.with_file_name(format!("{name}-content"));
+        let metadata = content
+            .join(&listing.package.metadata_cid)
+            .join("metadata.json");
+        let card = crate::api::gateway::gateway_marketplace_listing::VerifiedMarketItem {
+            item: crate::protected_content_market::RuntimeMarketItem {
+                chain_namespace: listing.package.chain_namespace.clone(),
+                network: listing.package.network.clone(),
+                ledger: listing.package.ledger.clone(),
+                token_id: listing.package.token_id.clone(),
+                operative: listing.package.operative.clone(),
+                kid: None,
+            },
+            folder_cid: listing.package.metadata_cid.clone(),
+            metadata: Some(serde_json::from_slice(&std::fs::read(metadata).unwrap()).unwrap()),
+            kid_unreadable: false,
+        };
+        let held = held_in_resolved_pool;
+        assert!(held(
+            &home.dir,
+            "person:local:2084a2511a1954b534b8970ce5d9e655",
+            &card,
+            now
+        ));
+        assert!(!held(&home.dir, "person:local:other", &card, now));
+        let source =
+            resolved::ResolvedPoolSource::new(&home.dir, Arc::new(ProviderRegistry::new()));
+        assert!(source.candidates(&envelope).await.is_empty());
+        let open = ViewerOpen::default();
+        let opened = for_viewer_open(&open, source.candidates(&envelope)).await;
+        assert_eq!(opened, std::slice::from_ref(&kept));
+        // After its end the kept pool still serves an open, and nothing else.
+        let later = crate::auth::now_ts();
+        assert!(kept.verify(later).is_err());
+        let registry = Arc::new(ProviderRegistry::new());
+        let resolve = || {
+            pcr::runtime_custody_pool_for_key_envelope(
+                &home.dir,
+                registry.clone(),
+                &envelope,
+                later,
+            )
+        };
+        assert!(resolve().await.is_err());
+        let opened = for_viewer_open(&open, resolve()).await.unwrap();
+        assert_eq!(opened.signed, kept);
+
+        let pool =
+            pcr::runtime_listing_custody_pool_of_cid(&home.dir, &listing.package.content_cid)
+                .unwrap();
+        assert!(!pool_fetch_holders(&home.dir, pool, now).is_empty());
+        assert!(crate::custody_pool_descriptor::pool_copy_holders(&home.dir, pool, now).is_empty());
+        // The buyer neither uses nor serves this pool.
+        assert!(known_pool_descriptors(&home.dir).is_empty());
+        assert!(crate::custody_consent::served_pools(&home.dir)
+            .unwrap()
+            .entries
+            .is_empty());
+        assert!(
+            crate::custody_pool_descriptor::describe(&home.dir, kept.pool(), now)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(home.changed(&before), NOTHING);
+    }
+
+    // A newer descriptor replaces the kept one; an older one does not.
+    let (_dir, data_dir) = data_dir();
+    owner_only_dir(&protected_content_root(&data_dir));
+    let entry = serde_json::json!([{
+        "pool": pool_did().to_did_key().unwrap(),
+        "descriptor_b64": base64::engine::general_purpose::STANDARD
+            .encode(descriptor(2).canonical_bytes().unwrap()),
+        "last_used": NOW,
+    }]);
+    write_owner_only_bytes(
+        &protected_content_root(&data_dir).join("custody-resolved-pools.json"),
+        &serde_json::to_vec(&entry).unwrap(),
+    )
+    .unwrap();
+    let envelope = key_envelope_for(
+        &pool_bundle(xwing, NOW),
+        &EncryptedContentIdentityV1::new(Digest32::new([0x2b; 32]), 4096).unwrap(),
+    );
+    for (offered, kept) in [(1, 2), (3, 3)] {
+        let transport = FakeTransport::describing(&[descriptor(offered)]);
+        let client = PoolSessionClient::new(&transport);
+        let found = resolved::resolved_pool_candidates(&data_dir, &client, &envelope, NOW).await;
+        assert_eq!(found, [descriptor(kept)]);
+    }
+}
+
+/// Where a pool stands twice in the file, every reader and the refresh take
+/// its last entry.
+#[tokio::test]
+async fn a_resolved_pool_named_twice_is_its_last_entry_everywhere() {
+    use elastos_protected_content_contracts::test_fixtures::POOL_AUTHORITY_SEED;
+    let (_dir, data_dir) = data_dir();
+    owner_only_dir(&protected_content_root(&data_dir));
+    let bundle = pool_bundle(xwing, NOW);
+    let routed = |sequence, name: &'static str| -> SignedPoolDescriptorAnyV1 {
+        pool_descriptor_routed(&bundle, sequence, NOW, POOL_AUTHORITY_SEED, &|seed| {
+            format!("did:key:z6Mk{name}{seed}")
+        })
+        .into()
+    };
+    let (first, last, newer) = (routed(1, "First"), routed(3, "Last"), routed(4, "Last"));
+    let entries = [&first, &last].map(|descriptor| {
+        serde_json::json!({
+            "pool": descriptor.pool().to_did_key().unwrap(),
+            "descriptor_b64": base64::engine::general_purpose::STANDARD
+                .encode(descriptor.canonical_bytes().unwrap()),
+            "last_used": NOW,
+        })
+    });
+    write_owner_only_bytes(
+        &protected_content_root(&data_dir).join("custody-resolved-pools.json"),
+        &serde_json::to_vec(&entries).unwrap(),
+    )
+    .unwrap();
+    let envelope = key_envelope_for(
+        &bundle,
+        &EncryptedContentIdentityV1::new(Digest32::new([0x2b; 32]), 4096).unwrap(),
+    );
+    let pool = bundle.signed_pool().pool_identity().unwrap();
+    let holders = pool_fetch_holders(&data_dir, pool, NOW);
+    assert!(!holders.is_empty());
+    assert!(
+        holders.iter().all(|holder| holder.contains("Last")),
+        "{holders:?}"
+    );
+    assert_eq!(
+        resolved_pool_descriptors(&data_dir),
+        std::slice::from_ref(&last)
+    );
+    for (offered, kept) in [(2, &last), (4, &newer)] {
+        let transport = FakeTransport::describing(&[routed(offered, "Last")]);
+        let client = PoolSessionClient::new(&transport);
+        let found = resolved::resolved_pool_candidates(&data_dir, &client, &envelope, NOW).await;
+        assert_eq!(found, std::slice::from_ref(kept));
+    }
+}
+
+/// Where the last entry of a pool is damaged, every reader and the refresh
+/// take the last entry that the pool signed.
+#[tokio::test]
+async fn a_damaged_last_pool_entry_falls_back_on_the_last_valid_one() {
+    use elastos_protected_content_contracts::test_fixtures::POOL_AUTHORITY_SEED;
+    let (_dir, data_dir) = data_dir();
+    owner_only_dir(&protected_content_root(&data_dir));
+    let bundle = pool_bundle(xwing, NOW);
+    let routed = |sequence, name: &'static str| -> SignedPoolDescriptorAnyV1 {
+        pool_descriptor_routed(&bundle, sequence, NOW, POOL_AUTHORITY_SEED, &|seed| {
+            format!("did:key:z6Mk{name}{seed}")
+        })
+        .into()
+    };
+    let (kept, newer) = (routed(1, "Kept"), routed(2, "Kept"));
+    let pool = kept.pool().to_did_key().unwrap();
+    let encoded = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+    // One damage leaves nothing to read. The other leaves a descriptor that the pool did not sign.
+    let mut unsigned = routed(3, "Damaged").canonical_bytes().unwrap();
+    *unsigned.last_mut().unwrap() ^= 1;
+    let descriptor = SignedPoolDescriptorAnyV1::from_canonical_bytes(&unsigned).unwrap();
+    assert_eq!(descriptor.sequence(), 3);
+    let envelope = key_envelope_for(
+        &bundle,
+        &EncryptedContentIdentityV1::new(Digest32::new([0x2b; 32]), 4096).unwrap(),
+    );
+    for damaged in ["%%%%".to_string(), encoded(&unsigned)] {
+        let entries = [encoded(&kept.canonical_bytes().unwrap()), damaged].map(
+            |text| serde_json::json!({"pool": pool, "descriptor_b64": text, "last_used": NOW}),
+        );
+        write_owner_only_bytes(
+            &protected_content_root(&data_dir).join("custody-resolved-pools.json"),
+            &serde_json::to_vec(&entries).unwrap(),
+        )
+        .unwrap();
+        let holders = pool_fetch_holders(
+            &data_dir,
+            bundle.signed_pool().pool_identity().unwrap(),
+            NOW,
+        );
+        assert!(!holders.is_empty());
+        assert!(
+            holders.iter().all(|holder| holder.contains("Kept")),
+            "{holders:?}"
+        );
+        assert_eq!(
+            resolved_pool_descriptors(&data_dir),
+            std::slice::from_ref(&kept)
+        );
+        let transport = FakeTransport::describing(std::slice::from_ref(&newer));
+        let client = PoolSessionClient::new(&transport);
+        let found = resolved::resolved_pool_candidates(&data_dir, &client, &envelope, NOW).await;
+        assert_eq!(found, std::slice::from_ref(&newer));
+    }
 }

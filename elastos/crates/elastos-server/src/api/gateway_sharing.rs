@@ -18,8 +18,11 @@ use super::gateway_home_system::{change_sharing, sharing_summary, ServicesOfferU
 use super::{HomeLaunchTokenContext, HomeServiceOfferSummary, HomeServicesSummary};
 use crate::collaboration_discovery_runtime::CollaborationDiscoveryService;
 
-/// People on one screen: it has eight controls, and four of them lead on.
+/// People on one screen of the Sharing app: it has eight controls, and four of
+/// them lead on. System asks for more at once and says how many.
 const PEOPLE_ON_A_PAGE: usize = 4;
+/// System lists many people at once. An answer has to fit one frame.
+const MOST_PEOPLE_ON_A_PAGE: usize = 100;
 /// The app shows these names on one line, and nobody can change them there.
 const MOST_SET_UP_HERE: usize = 32;
 
@@ -40,6 +43,9 @@ pub(crate) struct SharingPage {
     /// in the list by now.
     #[serde(default)]
     person: Option<String>,
+    /// How many contacts one page has.
+    #[serde(default)]
+    max: Option<usize>,
 }
 
 impl SharingCall {
@@ -128,7 +134,17 @@ fn mine(data_dir: &Path, services: &HomeServicesSummary) -> Vec<Mine> {
         })
         .collect();
     rows.sort_by(|(left, a), (right, b)| left.cmp(right).then_with(|| a.name.cmp(&b.name)));
-    rows.into_iter().map(|(_, row)| row).collect()
+    let mut mine: Vec<_> = rows.into_iter().map(|(_, row)| row).collect();
+    if services.unavailable_engine_shared {
+        mine.push(Mine {
+            offer_id: crate::carrier::ENGINE_LOCAL_OFFER.into(),
+            kind: crate::carrier::ENGINE_SERVICE_KIND.into(),
+            name: None,
+            shared: true,
+            terms: None,
+        });
+    }
+    mine
 }
 
 fn list(data_dir: &Path, services: HomeServicesSummary, wanted: &SharingPage) -> Value {
@@ -180,19 +196,24 @@ fn list(data_dir: &Path, services: HomeServicesSummary, wanted: &SharingPage) ->
     }
     // Whoever this person asked for something comes first.
     people.sort_by(|(asked, id, a), (other, other_id, b)| {
-        let names = (a.name.to_lowercase(), id).cmp(&(b.name.to_lowercase(), other_id));
+        let order = crate::letter_forms::for_order;
+        let names = (order(&a.name), id).cmp(&(order(&b.name), other_id));
         other.cmp(asked).then(names)
     });
-    let pages = people.len().div_ceil(PEOPLE_ON_A_PAGE).max(1);
+    let on_a_page = wanted
+        .max
+        .map_or(PEOPLE_ON_A_PAGE, |max| max.clamp(1, MOST_PEOPLE_ON_A_PAGE));
+    let total = people.len();
+    let pages = total.div_ceil(on_a_page).max(1);
     let has = |person: &Person, id: &str| person.offers.iter().any(|offer| offer.offer_id == id);
     let place = (wanted.person.as_deref())
         .and_then(|id| people.iter().position(|(_, _, person)| has(person, id)));
-    let page = place.map_or(wanted.page.min(pages - 1), |at| at / PEOPLE_ON_A_PAGE);
+    let page = place.map_or(wanted.page.min(pages - 1), |at| at / on_a_page);
     let mut people: Vec<_> = people
         .into_iter()
         .map(|(_, _, person)| person)
-        .skip(page * PEOPLE_ON_A_PAGE)
-        .take(PEOPLE_ON_A_PAGE)
+        .skip(page * on_a_page)
+        .take(on_a_page)
         .collect();
     for person in &mut people {
         person.offers.sort_by(|a, b| b.kind.cmp(&a.kind));
@@ -203,6 +224,7 @@ fn list(data_dir: &Path, services: HomeServicesSummary, wanted: &SharingPage) ->
         "people": people,
         "page": page,
         "pages": pages,
+        "total": total,
         "set_up_here": set_up_here,
     })
 }
@@ -219,19 +241,25 @@ fn refusal(error: &anyhow::Error) -> Value {
     } else if let Some(profile) = super::gateway_home_system::profile_required_message(error) {
         ("profile_required", profile.to_string())
     } else if says("admin passkey required") {
-        let who = "Only an administrator of this Home can share a hosted model.";
+        let who = say!("server.only_an_administrator_of_this_home_can_share");
         ("not_allowed", who.into())
     } else if says("share terms") {
-        ("terms", "Accept the terms of this model first.".into())
+        (
+            "terms",
+            say!("server.accept_the_terms_of_this_model_first").into(),
+        )
     } else if says("catalog") || says("named model") {
-        let again = "This list of models is no longer current. Check the models again.";
+        let again = say!("server.this_list_of_models_is_no_longer_current");
         ("models_changed", again.into())
     } else if says("delivery failed") || says("Community") {
-        let later = "The request did not reach this person's Home. Try again when it is on.";
+        let later = say!("server.the_request_did_not_reach_this_persons_home");
         ("not_delivered", later.into())
     } else {
         tracing::warn!("sharing request failed: {error:#}");
-        ("failed", "Home could not do this. Try again.".into())
+        (
+            "failed",
+            say!("server.home_could_not_do_this_try_again").into(),
+        )
     };
     json!({"status": "error", "code": code, "message": message})
 }
@@ -245,9 +273,10 @@ pub(in crate::api) async fn answer(
     call: &SharingCall,
 ) -> Value {
     let home = PathBuf::from(data_dir);
+    let platform = crate::setup::detect_platform();
     let result = match call {
         SharingCall::List(asked) => {
-            sharing_summary(home, context.clone(), discovery, Some(registry))
+            sharing_summary(home, context.clone(), discovery, &platform, Some(registry))
                 .await
                 .map(|services| list(data_dir, services, asked))
         }
@@ -257,11 +286,16 @@ pub(in crate::api) async fn answer(
             return json!({"status": "error", "code": "not_allowed",
                 "message": super::gateway_guest_saves::REFUSED});
         }
-        SharingCall::Change(change) => {
-            change_sharing(home, context.clone(), discovery, change.clone())
-                .await
-                .map(|_| json!({}))
-        }
+        SharingCall::Change(change) => change_sharing(
+            home,
+            context.clone(),
+            discovery,
+            &platform,
+            Some(registry),
+            change.clone(),
+        )
+        .await
+        .map(|_| json!({})),
     };
     match result {
         Ok(data) => json!({"status": "ok", "data": data}),
@@ -275,6 +309,9 @@ pub(in crate::api) async fn answer(
 pub(super) mod over_http {
     use super::super::*;
     use super::*;
+
+    #[derive(Clone)]
+    pub(in crate::api::gateway) struct TestPlatform(pub &'static str);
 
     pub(in crate::api::gateway) fn routes() -> Router<GatewayState> {
         Router::new()
@@ -293,27 +330,49 @@ pub(super) mod over_http {
         }
     }
 
-    async fn summary(State(state): State<GatewayState>, headers: HeaderMap) -> Response {
+    async fn summary(
+        State(state): State<GatewayState>,
+        platform: Option<Extension<TestPlatform>>,
+        headers: HeaderMap,
+    ) -> Response {
         let discovery = state.collaboration_discovery_service.clone();
         let registry = state.provider_registry.clone();
+        let platform = platform.map_or_else(
+            crate::setup::detect_platform,
+            |Extension(TestPlatform(name))| name.to_owned(),
+        );
         match person(&state, &headers) {
-            Ok(context) => {
-                answered(sharing_summary(state.data_dir, context, discovery, registry).await)
-            }
+            Ok(context) => answered(
+                sharing_summary(state.data_dir, context, discovery, &platform, registry).await,
+            ),
             Err(error) => home_error_response(error),
         }
     }
 
     async fn change(
         State(state): State<GatewayState>,
+        platform: Option<Extension<TestPlatform>>,
         headers: HeaderMap,
         Json(request): Json<ServicesOfferUpdateRequest>,
     ) -> Response {
         let discovery = state.collaboration_discovery_service.clone();
+        let registry = state.provider_registry.clone();
+        let platform = platform.map_or_else(
+            crate::setup::detect_platform,
+            |Extension(TestPlatform(name))| name.to_owned(),
+        );
         match person(&state, &headers) {
-            Ok(context) => {
-                answered(change_sharing(state.data_dir, context, discovery, request).await)
-            }
+            Ok(context) => answered(
+                change_sharing(
+                    state.data_dir,
+                    context,
+                    discovery,
+                    &platform,
+                    registry,
+                    request,
+                )
+                .await,
+            ),
             Err(error) => home_error_response(error),
         }
     }
@@ -351,12 +410,28 @@ mod tests {
         SharingPage {
             page,
             person: person.map(str::to_owned),
+            max: None,
         }
     }
 
     fn names(list: &Value) -> Vec<&str> {
         let people = list["people"].as_array().unwrap().iter();
         people.map(|one| one["name"].as_str().unwrap()).collect()
+    }
+
+    #[test]
+    fn a_name_with_an_accent_stands_beside_its_letter() {
+        let home = tempfile::tempdir().unwrap();
+        let mut services = HomeServicesSummary::default();
+        for name in ["Zoe", "Émile", "Emil"] {
+            services
+                .contact_names
+                .insert(format!("c-{name}"), name.into());
+            let open = offer(Some(&format!("c-{name}")), "remote_exit", "requestable");
+            services.available_remote_offers.push(open);
+        }
+        let shown = list(home.path(), services, &page(0, None));
+        assert_eq!(names(&shown), ["Emil", "Émile", "Zoe"]);
     }
 
     /// Four contacts at a time, whoever was asked for something first, and only
@@ -406,6 +481,17 @@ mod tests {
         assert_eq!(names(&eve), ["Dan", "Eve"]);
         let nobody = list(home.path(), make(), &page(1, Some("c-Zoe:remote_model")));
         assert_eq!(nobody["page"], 1);
+        // System shows a list that has no pages, and asks for more at once.
+        let wide = |number: usize, max: usize| SharingPage {
+            max: Some(max),
+            ..page(number, None)
+        };
+        let all = list(home.path(), make(), &wide(0, 100));
+        assert_eq!(names(&all), ["Fay", "Ann", "bea", "Cid", "Dan", "Eve"]);
+        assert_eq!((&all["pages"], &all["total"]), (&json!(1), &json!(6)));
+        let two = list(home.path(), make(), &wide(2, 2));
+        assert_eq!(names(&two), ["Dan", "Eve"]);
+        assert_eq!(list(home.path(), make(), &wide(0, 0))["pages"], 6);
     }
 
     /// A person can stop sharing each hosted model, so the list names as many as

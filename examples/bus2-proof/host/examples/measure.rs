@@ -7,9 +7,7 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use bus2_host::{
-    run_resident, Ending, Event, HostState, Limits, ProductCapsuleV2, StubObject, Ticker,
-};
+use bus2_host::{run_resident, Ending, Event, HostState, Limits, Proof, StubObject, Ticker};
 use wasmtime::component::Component;
 use wasmtime::{Engine, Store};
 
@@ -31,7 +29,7 @@ async fn instantiate(engine: &Engine, component: &Component) {
     let mut store = Store::new(engine, HostState::default());
     store.set_fuel(Limits::default().instantiate_fuel).unwrap();
     store.set_epoch_deadline(Limits::default().max_ticks);
-    ProductCapsuleV2::instantiate_async(&mut store, component, &linker)
+    Proof::instantiate_async(&mut store, component, &linker)
         .await
         .unwrap();
 }

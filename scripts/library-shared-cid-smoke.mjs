@@ -10,7 +10,7 @@ import { productSmokeLaunchOptions, requireProductSmokePlaywright } from "./prod
 import path from "node:path";
 const repo = fileURLToPath(new URL("../", import.meta.url));
 const { chromium } = requireProductSmokePlaywright();
-const capsuleRoot = path.join(repo, "capsules/library/browser");
+const capsuleRoot = path.join(repo, "scripts/fixtures/former-pages/library/browser");
 const principalRoot = "localhost://Users/repro";
 const documentsUri = `${principalRoot}/Documents`;
 const roots = [

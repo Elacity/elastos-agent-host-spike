@@ -70,7 +70,7 @@ impl DispatchFence {
     pub async fn enter(&self) -> Result<OwnedRwLockReadGuard<bool>, String> {
         let guard = self.active.clone().read_owned().await;
         if !*guard {
-            return Err("Browser internet access has stopped".into());
+            return Err("Browser web access has stopped".into());
         }
         (self.validate)()?;
         self.check_deadline()?;

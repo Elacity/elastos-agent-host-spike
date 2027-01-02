@@ -1201,6 +1201,7 @@ mod tests {
             chain: "esc".into(),
             contract: "0x1111111111111111111111111111111111111111".into(),
             item_id: "42".into(),
+            witnesses: Vec::new(),
         };
         assert_eq!(
             policy.canonical_item_id(),

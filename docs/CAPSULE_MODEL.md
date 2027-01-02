@@ -9,9 +9,10 @@ For system context, see the [repository README](../README.md) and
 
 ## Current isolation and target boundary
 
-Home opens web projections in sandboxed frames. It uses typed frames for
-Documents and Archive, Bus v2 Components (`capsules/documents/capsule.json:9-10`,
-`capsules/archive-manager/capsule.json:9-10`).
+Home opens web projections in sandboxed frames. It uses a typed frame for
+Documents, a Bus v2 Component (`capsules/documents/capsule.json:9-10`). Archive
+has the larger screen, `elastos:ui@0.3` (`capsules/archive-manager/capsule.json:12`),
+which Home draws in a page of its own.
 Runtime checks the launch token against the executable actor. Home can obtain
 each app's capability. The target gives each app a revocable capability and
 limits Home to delegation. See `elastos/crates/elastos-server/src/api/`,
@@ -29,12 +30,12 @@ Native providers run as host processes. Runtime limits their rights according
 to the launch path. The following launch sites are in
 `elastos/crates/elastos-server/src/`.
 
-- Wallet and DID use confined starts (`server_infra.rs:540,1588`). macOS uses
+- Wallet and DID use confined starts (`spawn_confined` in `server_infra.rs`). macOS uses
   Seatbelt. Linux x86-64 and ARM64 apply the admitted rights before execution
   (`elastos/crates/elastos-runtime/src/provider/bridge.rs:1998`).
 - The localhost, object and chain providers use path allow-lists
-  (`server_infra.rs:601,1437`), enforced by the same kind of box.
-- Runtime confines the model provider (`server_infra.rs:2078,2092`) and starts
+  (`spawn_path_allow` in `server_infra.rs`), enforced by the same kind of box.
+- Runtime confines the model provider (`spawn_confined_model` in `server_infra.rs`) and starts
   `llama-server` separately (`elastos/crates/elastos-runtime/src/provider/engine_owner.rs:611`).
   Both use Seatbelt on macOS and Landlock and seccomp on Linux.
 - The block graph, IPFS, WebSpace and other providers start through a
@@ -65,8 +66,12 @@ An unlocked self-hosted Home trusts its owner and their host software. The
 Recovery Kit restores the same Profile signing seed and the same built-in Wallet
 private keys that were in the export. A new passkey controls sign-in only; it
 does not replace those keys. If your device or a Recovery Kit copy was stolen,
-move funds to new wallet keys and create a new Profile before you treat the old
-identity as closed.
+move funds to new wallet keys and
+exchange your identity key in This Home > Security.
+If you made and confirmed a **renewal file** before the theft, you need that
+file now. If you never confirmed one, each contact must call you and enter
+your 24 digits. [A stolen identity key](../SECURITY.md#a-stolen-identity-key)
+says what that can and cannot do.
 
 The [isolation plan](https://github.com/elastos/elastos-runtime/issues/173)
 records the remaining gates. Source checks describe this source tree. Accepted
@@ -148,10 +153,9 @@ combinations belong to [Capsule authoring](CAPSULE_AUTHORING.md).
 ## Capsule kernel contract
 
 A Component names in its manifest the interfaces it uses to request effects, each
-by its own version and digest (`wit_interfaces`). Runtime also supports an app
-that names one whole contract: `elastos:bus@v1` during migration, and
-`elastos:bus@2.0.0`. The common manifest parser checks modular interface pins, and admission checks
-the imports against them (`elastos/crates/elastos-common/src/manifest.rs:1327`
+by its own version and digest (`wit_interfaces`). Runtime also runs apps of
+ElastOS 2.0.2, which name one whole contract, `elastos:bus@v1`. The common
+manifest parser checks the names, and admission checks the imports against them (`elastos/crates/elastos-common/src/manifest.rs:1327`
 and `elastos/crates/elastos-server/src/component.rs:190`). The app's worker links
 the named interfaces and no other
 (`elastos/crates/elastos-compute/src/providers/component/worker.rs:327`).
@@ -161,7 +165,7 @@ Bus v1 removal date: **2027-03-31** (`BUS_V1_REMOVAL_DATE` in
 admits existing Bus v1 capsules and prints a deprecation notice, and
 `elastos init --type wasm` can still scaffold Bus v1. On or after that day,
 `elastos init` refuses a Bus v1 scaffold and writes no project. Runtime refuses
-`elastos:bus@v1` and requires `elastos:bus@2.0.0`. See
+`elastos:bus@v1` and says that an app names each interface it uses. See
 `elastos/crates/elastos-server/src/init.rs:167,178` and
 `elastos/crates/elastos-common/src/manifest.rs:581-589,1316`.
 
@@ -174,9 +178,10 @@ Bus v1 imports the following interfaces and data
 - identity context
 - an optional audit request ID in provider responses
 
-Bus v2 adds clock, random and typed UI interfaces. Both versions export
-`lifecycle.run`. Bus v2 receives an event stream
-(`elastos/wit-bus-v2/elastos-bus-v2.wit:93-99`).
+The packages an app of today names add a clock, random bytes, a typed screen, the
+app's own parts and messages. Both kinds of app export `lifecycle.run`, and an app
+of today receives a stream of events in it
+(`elastos/wit/packages/core-0.1/package.wit:48`).
 
 Component capsules do not receive gateway routes, host files, browser-only APIs,
 IPFS/Kubo APIs, wallet or node RPC, TAP devices, or provider implementation
@@ -189,9 +194,8 @@ Component WIT interface.
 The Component fixture and authoring template test this contract. Product App
 migration requires its own [isolation evidence](https://github.com/elastos/elastos-runtime/issues/173).
 
-Runtime checks the selected ABI against the
-[Bus v1](../elastos/wit/elastos-bus-v1.wit) or
-[Bus v2](../elastos/wit-bus-v2/elastos-bus-v2.wit) contract. Exact ABI fields,
+Runtime checks an app against the [packages](../elastos/wit/packages) it names, or
+against [Bus v1](../elastos/wit/elastos-bus-v1.wit). Exact ABI fields,
 SDK behavior, role restrictions, and validation rules belong to
 [Capsule authoring](CAPSULE_AUTHORING.md). Home launch grants and browser-host
 authority belong to the

@@ -24,6 +24,8 @@ const CREATOR_FINALITY_WATCH_LOCK_FILE: &str = ".lock";
 const MAX_CREATOR_FINALITY_WATCH_BYTES: usize = 1024 * 1024;
 const MAX_CREATOR_FINALITY_WATCHES: usize = 1024;
 const CREATOR_FINALITY_TICK_INTERVAL: Duration = Duration::from_secs(5);
+/// An empty queue that stays as it is gets a whole scan after this time.
+const CREATOR_FINALITY_SCAN_ANYWAY: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -665,6 +667,7 @@ pub(crate) enum CreatorFinalityAdvance {
     Deactivated,
 }
 
+#[cfg(test)]
 pub(crate) async fn run_creator_finality_tick<F, Fut>(
     state: &GatewayState,
     advancer: &F,
@@ -673,8 +676,20 @@ where
     F: Fn(GatewayState, CreatorFinalityWatchV1) -> Fut + Send + Sync,
     Fut: std::future::Future<Output = anyhow::Result<CreatorFinalityAdvance>> + Send,
 {
+    scan_creator_finality(state, advancer).await.map(|_| ())
+}
+
+/// One tick. `true` when the queue held no watch.
+async fn scan_creator_finality<F, Fut>(state: &GatewayState, advancer: &F) -> anyhow::Result<bool>
+where
+    F: Fn(GatewayState, CreatorFinalityWatchV1) -> Fut + Send + Sync,
+    Fut: std::future::Future<Output = anyhow::Result<CreatorFinalityAdvance>> + Send,
+{
+    #[cfg(test)]
+    tests::SCANS.set(tests::SCANS.get() + 1);
     let watches = load_creator_finality_watches(&state.data_dir)?;
     let eligible = eligible_open_creator_mints(&state.data_dir)?;
+    let none = watches.is_empty() && creator_finality_queue_holds_nothing(&state.data_dir);
     let watched = watches.keys().copied().collect::<BTreeSet<_>>();
     for mint_id in eligible.difference(&watched) {
         tracing::warn!(
@@ -729,7 +744,7 @@ where
             ),
         }
     }
-    Ok(())
+    Ok(none)
 }
 
 pub(crate) struct CreatorFinalityWatcher {
@@ -748,28 +763,73 @@ where
     let (shutdown, mut shutdown_rx) = tokio::sync::watch::channel(false);
     let notify = creator_finality_notify(&state.data_dir);
     let task = tokio::spawn(async move {
+        let mut empty: Option<(String, tokio::time::Instant)> = None;
         loop {
-            let tick = run_creator_finality_tick(&state, &advancer);
-            tokio::pin!(tick);
-            tokio::select! {
-                _ = shutdown_rx.changed() => break,
-                result = &mut tick => {
-                    if let Err(error) = result {
-                        tracing::warn!(
+            let queue = creator_finality_queue_state(&state.data_dir);
+            let rests = empty.as_ref().is_some_and(|(seen, at)| {
+                queue.as_ref() == Some(seen) && at.elapsed() < CREATOR_FINALITY_SCAN_ANYWAY
+            });
+            if !rests {
+                empty = None;
+                let tick = scan_creator_finality(&state, &advancer);
+                tokio::pin!(tick);
+                tokio::select! {
+                    _ = shutdown_rx.changed() => break,
+                    result = &mut tick => match result {
+                        Ok(none) => {
+                            empty = queue
+                                .filter(|_| none)
+                                .map(|queue| (queue, tokio::time::Instant::now()));
+                        }
+                        Err(error) => tracing::warn!(
                             error = %error,
                             "creator finality watcher: queue scan failed; the next tick will retry"
-                        );
+                        ),
                     }
                 }
             }
             tokio::select! {
                 _ = shutdown_rx.changed() => break,
-                _ = notify.notified() => {}
+                _ = notify.notified() => empty = None,
                 _ = tokio::time::sleep(CREATOR_FINALITY_TICK_INTERVAL) => {}
             }
         }
     });
     CreatorFinalityWatcher { shutdown, task }
+}
+
+/// Whether the queue has no record at all, also none that cannot be read now.
+fn creator_finality_queue_holds_nothing(data_dir: &Path) -> bool {
+    match fs::read_dir(creator_finality_watch_root(data_dir)) {
+        Ok(mut entries) => entries.all(|entry| {
+            entry.is_ok_and(|entry| entry.path().extension().is_none_or(|end| end != "json"))
+        }),
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+/// What tells that a record came into the queue or left it. `None` when that
+/// cannot be told.
+fn creator_finality_queue_state(data_dir: &Path) -> Option<String> {
+    let found = match fs::symlink_metadata(creator_finality_watch_root(data_dir)) {
+        Ok(found) => found,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(String::new()),
+        Err(_) => return None,
+    };
+    let at = found.modified().ok()?;
+    let state = format!("{}:{at:?}", found.len());
+    #[cfg(unix)]
+    let state = {
+        use std::os::unix::fs::MetadataExt as _;
+        format!(
+            "{state}:{}:{}:{}:{}",
+            found.ino(),
+            found.mode(),
+            found.ctime(),
+            found.ctime_nsec()
+        )
+    };
+    Some(state)
 }
 
 impl CreatorFinalityWatcher {
@@ -782,6 +842,45 @@ impl CreatorFinalityWatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        pub(super) static SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_empty_queue_is_scanned_once_a_minute() {
+        let home = tempfile::tempdir().unwrap();
+        let state = state(home.path());
+        fs::create_dir_all(&state.data_dir).unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
+        let watcher = start_creator_finality_watcher(state.clone(), move |_state, _watch| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async { Ok(CreatorFinalityAdvance::Pending) }
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(SCANS.get(), 1);
+        for _ in 0..11 {
+            tokio::time::advance(CREATOR_FINALITY_TICK_INTERVAL).await;
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(SCANS.get(), 1, "an empty queue that stays as it is rests");
+        tokio::time::advance(CREATOR_FINALITY_TICK_INTERVAL).await;
+        tokio::task::yield_now().await;
+        assert_eq!(SCANS.get(), 2, "a whole scan comes after a minute");
+
+        // A record that another process wrote is found at the next tick.
+        ensure_creator_finality_watch_root(&state.data_dir).unwrap();
+        let path = creator_finality_watch_path(&state.data_dir, digest(0x31));
+        crate::auth::atomic_write(&path, &serde_json::to_vec_pretty(&watch()).unwrap()).unwrap();
+        tokio::time::advance(CREATOR_FINALITY_TICK_INTERVAL).await;
+        tokio::task::yield_now().await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        tokio::time::advance(CREATOR_FINALITY_TICK_INTERVAL).await;
+        tokio::task::yield_now().await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        watcher.shutdown().await;
+    }
 
     fn state(root: &Path) -> GatewayState {
         GatewayState {

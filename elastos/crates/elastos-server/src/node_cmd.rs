@@ -107,37 +107,37 @@ async fn run_info(data_dir: &Path, json: bool) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    println!("Local operator node");
-    println!("DID:            {}", status.did);
-    println!(
-        "Runtime:        {}",
-        if status.runtime_running {
-            "running"
+    tell!("cli.local_operator_node");
+    tell!("cli.did_did", did = status.did);
+    tell!(
+        "cli.runtime_runtime_running",
+        runtime_running = if status.runtime_running {
+            told!("cli.running")
         } else {
-            "not running"
+            told!("cli.not_running")
         }
     );
     if let Some(version) = status.runtime_version.as_deref() {
-        println!("Version:        {}", version);
+        tell!("cli.version_version", version = version);
     }
     if let Some(kind) = status.runtime_kind.as_deref() {
-        println!("Runtime kind:   {}", kind);
+        tell!("cli.runtime_kind_kind", kind = kind);
     }
     if let Some(ticket) = status.connect_ticket.as_deref() {
-        println!("Connect ticket: {}", ticket);
+        tell!("cli.connect_ticket_ticket", ticket = ticket);
     } else if status.runtime_running {
-        println!("Connect ticket: unavailable");
+        tell!("cli.connect_ticket_unavailable");
     }
     if let Some(source) = status.source.as_ref() {
-        println!(
-            "Trusted source: {} ({}, channel {})",
-            source.name,
-            display_version(&source.installed_version),
-            source.channel
+        tell!(
+            "cli.trusted_source_name_installed_version_channel",
+            name = source.name,
+            installed_version = display_version(&source.installed_version),
+            channel = source.channel
         );
     }
     if let Some(note) = status.note.as_deref() {
-        println!("Note:           {}", note);
+        tell!("cli.note_note", note = note);
     }
     Ok(())
 }
@@ -158,11 +158,14 @@ async fn run_peer(data_dir: &Path, cmd: crate::NodePeerCommand) -> anyhow::Resul
             // into a peering entry, and guessing the identity from an address
             // is exactly the mistake this rejects.
             let ipfs_peer = match (ipfs_peer_id, ipfs_addr.is_empty()) {
-                (Some(id), _) => Some(OperatorPeerIpfs { id, addrs: ipfs_addr }),
+                (Some(id), _) => Some(OperatorPeerIpfs {
+                    id,
+                    addrs: ipfs_addr,
+                }),
                 (None, true) => None,
-                (None, false) => anyhow::bail!(
-                    "--ipfs-addr needs the node it belongs to. Re-run with --ipfs-peer-id <12D3Koo...>, or drop --ipfs-addr."
-                ),
+                (None, false) => {
+                    anyhow::bail!(say!("cli.ipfs_addr_needs_the_node_it_belongs_to_re_run"))
+                }
             };
             let peer = upsert_peer(
                 data_dir,
@@ -179,7 +182,7 @@ async fn run_peer(data_dir: &Path, cmd: crate::NodePeerCommand) -> anyhow::Resul
                 println!("{}", serde_json::to_string_pretty(&peer)?);
                 return Ok(());
             }
-            print_peer_summary("Saved operator peer.", &peer);
+            print_peer_summary(say!("cli.saved_operator_peer"), &peer);
             Ok(())
         }
         crate::NodePeerCommand::List { json } => {
@@ -189,7 +192,7 @@ async fn run_peer(data_dir: &Path, cmd: crate::NodePeerCommand) -> anyhow::Resul
                 return Ok(());
             }
             if config.peers.is_empty() {
-                println!("No operator peers configured.");
+                tell!("cli.no_operator_peers_configured");
                 return Ok(());
             }
             for peer in &config.peers {
@@ -206,7 +209,7 @@ async fn run_peer(data_dir: &Path, cmd: crate::NodePeerCommand) -> anyhow::Resul
                 println!("{}", serde_json::to_string_pretty(&peer)?);
                 return Ok(());
             }
-            print_peer_summary("Removed operator peer.", &peer);
+            print_peer_summary(say!("cli.removed_operator_peer"), &peer);
             Ok(())
         }
     }
@@ -221,47 +224,50 @@ async fn run_status(data_dir: &Path, did: &str, json: bool) -> anyhow::Result<()
         return Ok(());
     }
 
-    println!("Remote node");
-    println!("Peer DID:       {}", status.did);
-    println!(
-        "Runtime:        {}",
-        if status.runtime_running {
-            "running"
+    tell!("cli.remote_node");
+    tell!("cli.peer_did_did", did = status.did);
+    tell!(
+        "cli.runtime_runtime_running",
+        runtime_running = if status.runtime_running {
+            told!("cli.running")
         } else {
-            "not running"
+            told!("cli.not_running")
         }
     );
     if let Some(version) = status.runtime_version.as_deref() {
-        println!("Version:        {}", version);
+        tell!("cli.version_version", version = version);
     }
     if let Some(kind) = status.runtime_kind.as_deref() {
-        println!("Runtime kind:   {}", kind);
+        tell!("cli.runtime_kind_kind", kind = kind);
         if kind != "operator" {
-            println!(
-                "Note:           Target DID is currently served by `{}`. Start `elastos serve` on the target for strict operator control.",
-                kind
+            tell!(
+                "cli.note_target_did_is_currently_served_by_kind",
+                kind = kind
             );
         }
     }
     if let Some(source) = status.source.as_ref() {
-        println!(
-            "Trusted source: {} ({}, channel {})",
-            source.name,
-            display_version(&source.installed_version),
-            source.channel
+        tell!(
+            "cli.trusted_source_name_installed_version_channel",
+            name = source.name,
+            installed_version = display_version(&source.installed_version),
+            channel = source.channel
         );
     }
     if let Some(peer_count) = status.peer_count {
-        println!("Carrier peers:  {}", peer_count);
+        tell!("cli.carrier_peers_peer_count", peer_count = peer_count);
     }
     if !status.running_capsules.is_empty() {
-        println!("Capsules:       {}", status.running_capsules.join(", "));
+        tell!(
+            "cli.capsules_running_capsules",
+            running_capsules = status.running_capsules.join(", ")
+        );
     }
     if let Some(ticket) = status.connect_ticket.as_deref() {
-        println!("Connect ticket: {}", ticket);
+        tell!("cli.connect_ticket_ticket", ticket = ticket);
     }
     if let Some(note) = status.note.as_deref() {
-        println!("Note:           {}", note);
+        tell!("cli.note_note", note = note);
     }
     Ok(())
 }
@@ -283,30 +289,35 @@ async fn run_update(
                 return Ok(());
             }
 
-            println!("Remote update check");
-            println!("Peer DID:        {}", did);
-            println!("Trusted source:  {}", update.source_name);
-            println!("Channel:         {}", update.channel);
-            println!(
-                "Installed:       {}",
-                display_version(&update.current_version)
+            tell!("cli.remote_update_check");
+            tell!("cli.peer_did_did_2", did = did);
+            tell!(
+                "cli.trusted_source_source_name",
+                source_name = update.source_name
             );
-            println!(
-                "Latest:          {}",
-                display_version(&update.latest_version)
+            tell!("cli.channel_channel", channel = update.channel);
+            tell!(
+                "cli.installed_current_version",
+                current_version = display_version(&update.current_version)
             );
-            println!(
-                "Update available: {}",
-                if update.update_available { "yes" } else { "no" }
+            tell!(
+                "cli.latest_latest_version",
+                latest_version = display_version(&update.latest_version)
             );
-            println!("Discovery:       {}", update.discovery);
+            tell!(
+                "cli.update_available_update_available",
+                update_available = if update.update_available {
+                    told!("cli.yes")
+                } else {
+                    told!("cli.no")
+                }
+            );
+            tell!("cli.discovery_discovery", discovery = update.discovery);
             Ok(())
         }
         (false, true) => {
             if !yes {
-                anyhow::bail!(
-                    "Remote update apply is mutating. Re-run with `elastos node update --peer <did> --apply --yes`."
-                );
+                anyhow::bail!(say!("cli.remote_update_apply_is_mutating_re_run_with"));
             }
 
             let update = request_remote_update_apply(data_dir, &peer).await?;
@@ -315,42 +326,57 @@ async fn run_update(
                 return Ok(());
             }
 
-            println!("Remote update apply");
-            println!("Peer DID:         {}", did);
-            println!("Trusted source:   {}", update.source_name);
-            println!("Channel:          {}", update.channel);
-            println!(
-                "Previous:         {}",
-                display_version(&update.previous_version)
+            tell!("cli.remote_update_apply");
+            tell!("cli.peer_did_did_3", did = did);
+            tell!(
+                "cli.trusted_source_source_name_2",
+                source_name = update.source_name
             );
-            println!(
-                "Installed:        {}",
-                display_version(&update.installed_version)
+            tell!("cli.channel_channel_2", channel = update.channel);
+            tell!(
+                "cli.previous_previous_version",
+                previous_version = display_version(&update.previous_version)
             );
-            println!(
-                "Changed:          {}",
-                if update.changed { "yes" } else { "no" }
+            tell!(
+                "cli.installed_installed_version",
+                installed_version = display_version(&update.installed_version)
             );
-            println!(
-                "Runtime running:  {}",
-                if update.runtime_running { "yes" } else { "no" }
+            tell!(
+                "cli.changed_changed",
+                changed = if update.changed {
+                    told!("cli.yes")
+                } else {
+                    told!("cli.no")
+                }
+            );
+            tell!(
+                "cli.runtime_running_runtime_running",
+                runtime_running = if update.runtime_running {
+                    told!("cli.yes")
+                } else {
+                    told!("cli.no")
+                }
             );
             if let Some(version) = update.runtime_version.as_deref() {
-                println!("Runtime version:  {}", version);
+                tell!("cli.runtime_version_version", version = version);
             }
-            println!(
-                "Restart required: {}",
-                if update.restart_required { "yes" } else { "no" }
+            tell!(
+                "cli.restart_required_restart_required",
+                restart_required = if update.restart_required {
+                    told!("cli.yes")
+                } else {
+                    told!("cli.no")
+                }
             );
             if let Some(note) = update.note.as_deref() {
-                println!("Note:             {}", note);
+                tell!("cli.note_note_2", note = note);
             }
             Ok(())
         }
         (false, false) => {
-            anyhow::bail!("Choose one explicit operator action: `--check` or `--apply --yes`.")
+            anyhow::bail!(say!("cli.choose_one_explicit_operator_action_check_or"))
         }
-        (true, true) => anyhow::bail!("Choose only one of `--check` or `--apply`."),
+        (true, true) => anyhow::bail!(say!("cli.choose_only_one_of_check_or_apply")),
     }
 }
 
@@ -366,15 +392,15 @@ async fn require_operator_target(
     let runtime_kind = status.runtime_kind.as_deref().unwrap_or("unknown");
     if runtime_kind != "operator" {
         anyhow::bail!(
-            "operator peer '{}' is currently served by runtime kind '{}'. Start `elastos serve` on the target and retry.",
-            did,
-            runtime_kind
+            say!("cli.operator_peer_did_is_currently_served_by"),
+            did = did,
+            runtime_kind = runtime_kind
         );
     }
     if !status.runtime_running {
         anyhow::bail!(
-            "operator peer '{}' is not running. Start `elastos serve` on the target and retry.",
-            did
+            say!("cli.operator_peer_did_is_not_running_start"),
+            did = did
         );
     }
     Ok((peer, status))
@@ -388,10 +414,9 @@ fn load_peer(data_dir: &Path, did: &str) -> anyhow::Result<OperatorPeer> {
         .find(|peer| peer.did == did)
         .with_context(|| {
             format!(
-                "operator peer '{}' is not configured. Add it with:\n  elastos node peer add --did {} --ticket <connect-ticket>\nSupported allow actions: {}",
-                did,
-                did,
-                grantable_actions().join(", ")
+                say!("cli.operator_peer_did_is_not_configured_add_it"),
+                did = did,
+                grantable_actions = grantable_actions().join(", ")
             )
         })
 }
@@ -405,41 +430,41 @@ fn display_version(version: &str) -> &str {
 }
 
 fn print_peer_summary(prefix: &str, peer: &OperatorPeer) {
-    println!("{}", prefix);
-    println!("DID:            {}", peer.did);
+    println!("{}", elastos_server::words::again(prefix));
+    tell!("cli.did_did", did = peer.did);
     if !peer.label.is_empty() {
-        println!("Label:          {}", peer.label);
+        tell!("cli.label_label", label = peer.label);
     }
-    println!(
-        "Route:          {}",
-        if peer.connect_ticket.is_empty() {
-            "none"
+    tell!(
+        "cli.route_connect_ticket",
+        connect_ticket = if peer.connect_ticket.is_empty() {
+            told!("cli.none")
         } else {
-            "ticket configured"
+            told!("cli.ticket_configured")
         }
     );
-    println!(
-        "Allow:          {}",
-        if peer.allow.is_empty() {
-            "none".to_string()
+    tell!(
+        "cli.allow_allow",
+        allow = if peer.allow.is_empty() {
+            told!("cli.none").to_string()
         } else {
             peer.allow.join(", ")
         }
     );
-    println!(
-        "Provides:       {}",
-        if peer.provides.is_empty() {
-            "not declared".to_string()
+    tell!(
+        "cli.provides_provides",
+        provides = if peer.provides.is_empty() {
+            told!("cli.not_declared").to_string()
         } else {
             peer.provides.join(", ")
         }
     );
     if let Some(ipfs_peer) = peer.ipfs_peer.as_ref() {
-        println!("IPFS peer id:   {}", ipfs_peer.id);
-        println!(
-            "IPFS addrs:     {}",
-            if ipfs_peer.addrs.is_empty() {
-                "none (peer by id)".to_string()
+        tell!("cli.ipfs_peer_id_id", id = ipfs_peer.id);
+        tell!(
+            "cli.ipfs_addrs_addrs",
+            addrs = if ipfs_peer.addrs.is_empty() {
+                told!("cli.none_peer_by_id").to_string()
             } else {
                 ipfs_peer.addrs.join(", ")
             }
@@ -448,62 +473,71 @@ fn print_peer_summary(prefix: &str, peer: &OperatorPeer) {
 }
 
 fn print_remote_room_summary(peer_did: &str, summary: &RoomSummary) {
-    println!("Remote Chat");
-    println!("Peer DID:       {}", peer_did);
-    println!("Chat:           {}", summary.room_control.title);
-    println!("Slug:           {}", summary.room_slug);
-    println!(
-        "Root:           {}",
-        elastos_server::room_service::room_root_uri()
+    tell!("cli.remote_chat");
+    tell!("cli.peer_did_peer_did", peer_did = peer_did);
+    tell!("cli.chat_title", title = summary.room_control.title);
+    tell!("cli.slug_room_slug", room_slug = summary.room_slug);
+    tell!(
+        "cli.root_room_root_uri",
+        room_root_uri = elastos_server::room_service::room_root_uri()
     );
     if let Some(role) = summary.local_runtime_role.as_ref() {
-        println!("Role:           {}", role_label(role));
+        tell!("cli.role_role", role = role_label(role));
     } else {
-        println!("Access:         remote device is not connected to this conversation");
+        tell!("cli.access_remote_device_is_not_connected_to_this");
     }
-    println!(
-        "ElastOS DID:    {}",
-        summary
+    tell!(
+        "cli.elastos_did_local_runtime_did",
+        local_runtime_did = summary
             .local_runtime_did
             .as_deref()
-            .unwrap_or("(local DID unavailable)")
+            .unwrap_or(told!("cli.local_did_unavailable"))
     );
-    println!(
-        "People:         {} trusted, {} active, {} manager",
-        summary.room_control.member_count,
-        summary.room_control.active_member_count,
-        summary.room_control.admin_count
+    tell!(
+        "cli.people_member_count_trusted_active_member",
+        member_count = summary.room_control.member_count,
+        active_member_count = summary.room_control.active_member_count,
+        admin_count = summary.room_control.admin_count
     );
-    println!(
-        "Participants:   {} in Chat",
-        summary.active_participants.len()
+    tell!(
+        "cli.participants_active_participants_in_chat",
+        active_participants = summary.active_participants.len()
     );
-    println!("Join requests:  {} pending", summary.pending_requests.len());
+    tell!(
+        "cli.join_requests_pending_requests_pending",
+        pending_requests = summary.pending_requests.len()
+    );
     if let Some(url) = summary.canonical_hosted_guest_url.as_deref() {
-        println!("Public URL:     {}", url);
+        tell!("cli.public_url_url", url = url);
     }
     if let Some(url) = summary.ephemeral_hosted_guest_url.as_deref() {
-        println!("Quick URL:      {}", url);
+        tell!("cli.quick_url_url", url = url);
     }
     if let Some(status) = summary.transport.status.as_deref() {
-        println!("Transport:      {}", status);
+        tell!("cli.transport_status", status = status);
     }
 }
 
 fn print_remote_room_pending(peer_did: &str, summary: &RoomSummary) {
     if summary.pending_requests.is_empty() {
-        println!("No pending Chat web guest requests on {}.", peer_did);
+        tell!(
+            "cli.no_pending_chat_web_guest_requests_on_peer",
+            peer_did = peer_did
+        );
         return;
     }
-    println!(
-        "Pending Chat web guest requests on {}: {}",
-        peer_did,
-        summary.pending_requests.len()
+    tell!(
+        "cli.pending_chat_web_guest_requests_on_peer_did",
+        peer_did = peer_did,
+        pending_requests = summary.pending_requests.len()
     );
     for request in &summary.pending_requests {
-        println!(
-            "- {} on {} (id: {}, requested: {})",
-            request.display_name, request.device_label, request.request_id, request.requested_at
+        tell!(
+            "cli.display_name_on_device_label_id_request_id",
+            display_name = request.display_name,
+            device_label = request.device_label,
+            request_id = request.request_id,
+            requested_at = request.requested_at
         );
     }
 }
@@ -515,23 +549,24 @@ fn print_remote_room_approve(
 ) {
     match outcome {
         Some(outcome) => {
-            println!("Approved remote Chat web guest request.");
-            println!("Peer DID:       {}", peer_did);
-            println!("Request:        {}", outcome.request_id);
-            println!(
-                "Web guest:      {} on {}",
-                outcome.display_name, outcome.device_label
+            tell!("cli.approved_remote_chat_web_guest_request");
+            tell!("cli.peer_did_peer_did", peer_did = peer_did);
+            tell!("cli.request_request_id", request_id = outcome.request_id);
+            tell!(
+                "cli.web_guest_display_name_on_device_label",
+                display_name = outcome.display_name,
+                device_label = outcome.device_label
             );
-            println!("Expires:        {}", outcome.expires_at);
+            tell!("cli.expires_expires_at", expires_at = outcome.expires_at);
         }
         None => {
             if let Some(request_id) = requested_id {
-                println!(
-                    "That remote Chat web guest request is no longer pending: {}",
-                    request_id
+                tell!(
+                    "cli.that_remote_chat_web_guest_request_is_no",
+                    request_id = request_id
                 );
             } else {
-                println!("No pending remote Chat web guest requests.");
+                tell!("cli.no_pending_remote_chat_web_guest_requests");
             }
         }
     }
@@ -544,37 +579,38 @@ fn print_remote_room_deny(
 ) {
     match outcome {
         Some(outcome) => {
-            println!("Denied remote Chat web guest request.");
-            println!("Peer DID:       {}", peer_did);
-            println!("Request:        {}", outcome.request_id);
-            println!(
-                "Web guest:      {} on {}",
-                outcome.display_name, outcome.device_label
+            tell!("cli.denied_remote_chat_web_guest_request");
+            tell!("cli.peer_did_peer_did", peer_did = peer_did);
+            tell!("cli.request_request_id", request_id = outcome.request_id);
+            tell!(
+                "cli.web_guest_display_name_on_device_label",
+                display_name = outcome.display_name,
+                device_label = outcome.device_label
             );
-            println!("Reason:         {}", outcome.reason);
+            tell!("cli.reason_reason", reason = outcome.reason);
         }
         None => {
             if let Some(request_id) = requested_id {
-                println!(
-                    "That remote Chat web guest request is no longer pending: {}",
-                    request_id
+                tell!(
+                    "cli.that_remote_chat_web_guest_request_is_no",
+                    request_id = request_id
                 );
             } else {
-                println!("No pending remote Chat web guest requests.");
+                tell!("cli.no_pending_remote_chat_web_guest_requests");
             }
         }
     }
 }
 
 fn print_remote_room_open(peer_did: &str, opened: &OperatorRoomOpen) {
-    println!("Remote room gateway");
-    println!("Peer DID:       {}", peer_did);
-    println!("Bind:           {}", opened.bind_addr);
+    tell!("cli.remote_room_gateway");
+    tell!("cli.peer_did_peer_did", peer_did = peer_did);
+    tell!("cli.bind_bind_addr", bind_addr = opened.bind_addr);
     if let Some(room_url) = opened.room_urls.first() {
-        println!("Room:           {}", room_url);
+        tell!("cli.room_room_url", room_url = room_url);
     }
     for extra in opened.room_urls.iter().skip(1) {
-        println!("Also:           {}", extra);
+        tell!("cli.also_extra", extra = extra);
     }
 }
 

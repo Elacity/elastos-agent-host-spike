@@ -51,13 +51,14 @@ fn data_dir(home: &Path) -> PathBuf {
 }
 
 fn command(home: &Path, args: &[&str]) -> std::process::Output {
+    use elastos_common::test_process::TestCommand as _;
     Command::new(env!("CARGO_BIN_EXE_elastos"))
         .args(args)
         .env("HOME", home)
         .env("XDG_DATA_HOME", home.join("data"))
         .env("ELASTOS_QUIET_RUNTIME_NOTICES", "1")
         .env("NO_PROXY", "*")
-        .output()
+        .test_output()
         .unwrap()
 }
 
@@ -397,7 +398,7 @@ fn revoke(data: &Path, folder: &Path, key: &SigningKey) {
 fn sentence(key: &SigningKey) -> String {
     format!(
         "{ASK}{}). Open Home, compare the key and approve it, then try again.",
-        did_of(key)
+        elastos_server::publisher_key::fingerprint(&key.verifying_key())
     )
 }
 
@@ -873,4 +874,94 @@ fn a_locked_home_says_to_unlock_it() {
         text(&staged)
     );
     assert!(!text(&staged).contains(ASK), "{}", text(&staged));
+}
+
+/// The bundle of a service of this maker. Its program never runs.
+fn service(folder: &Path, maker_did: &str) -> PathBuf {
+    use elastos_server::outside_services::{full_name, rights};
+    let here = elastos_server::setup::detect_platform();
+    let program: &[u8] = match here.as_str() {
+        "darwin-arm64" => b"\xcf\xfa\xed\xfe\x0c\0\0\x01\0\0\0\0\x02",
+        "darwin-amd64" => b"\xcf\xfa\xed\xfe\x07\0\0\x01\0\0\0\0\x02",
+        "linux-arm64" => b"\x7fELF\x02\x01\0\0\0\0\0\0\0\0\0\0\x02\0\xb7\0",
+        _ => b"\x7fELF\x02\x01\0\0\0\0\0\0\0\0\0\0\x02\0\x3e\0",
+    };
+    let entrypoint = format!("programs/{here}/weather");
+    let resource = format!("localhost://{}/*", full_name(maker_did, "weather").unwrap());
+    let manifest = serde_json::json!({
+        "schema": "elastos.capsule/v1", "name": "weather", "version": "0.1.0",
+        "role": "provider", "type": "native-provider", "execution": "native-provider",
+        "runtime_abi": "elastos.provider-stdio/v1", "entrypoint": entrypoint, "provides": resource,
+        "authority": {"reason": "Your apps can ask for the weather.", "capabilities": [
+            {"resource": resource, "actions": ["read"], "operations": ["forecast"]}
+        ], "audit_events": ["weather.asked"], "rights": rights(false)}
+    });
+    fs::create_dir_all(folder.join(&entrypoint).parent().unwrap()).unwrap();
+    let mut program = program.to_vec();
+    program.resize(64, 0);
+    fs::write(folder.join(&entrypoint), program).unwrap();
+    fs::write(folder.join("capsule.json"), manifest.to_string()).unwrap();
+    folder.to_path_buf()
+}
+
+/// Home hears of a withdrawal where a service's maker answers. A terminal stores
+/// a service only when Home knows that place, or when the maker is this Home's
+/// own publisher, whose withdrawal counts here at once.
+#[test]
+fn a_terminal_stores_a_service_only_when_its_withdrawal_can_arrive() {
+    let maker = SigningKey::from_bytes(&[41; 32]);
+    let home = tempfile::tempdir().unwrap();
+    let data = data_dir(home.path());
+    fs::create_dir_all(&data).unwrap();
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(data.join("config.toml"), "").unwrap();
+    approve(&data, &maker);
+    let folder = service(&home.path().join("theirs"), &did_of(&maker));
+    let signature = home.path().join("theirs.sig.json");
+    sign_folder(&folder, &maker, &signature);
+    let refused = stage(home.path(), &folder, &signature);
+    let told = text(&refused);
+    assert!(!refused.status.success(), "{told}");
+    assert!(
+        told.contains("Install this service from Marketplace."),
+        "{told}"
+    );
+    assert!(!data.join("capsules").exists(), "{told}");
+
+    let source = serde_json::json!({"sources": [{
+        "name": "maker", "publisher_dids": [did_of(&maker)], "connect_ticket": "their-ticket"}]});
+    fs::write(data.join("sources.json"), source.to_string()).unwrap();
+    let asks = "Home asks you in Inbox if you want to use it.";
+    let stored = stage(home.path(), &folder, &signature);
+    assert!(stored.status.success(), "{}", text(&stored));
+    assert!(text(&stored).contains(asks), "{}", text(&stored));
+    let kept = data.join("ElastOS/System/Auth/other-services.json");
+    let kept = fs::read_to_string(kept).unwrap();
+    assert!(kept.contains("their-ticket"), "{kept}");
+
+    let key = elastos_server::publisher_key::open_publisher_key(&data).unwrap();
+    approve(&data, key.signing_key());
+    let own = service(&home.path().join("own"), key.did());
+    let signature = home.path().join("own.sig.json");
+    let (folder, out) = (own.to_str().unwrap(), signature.to_str().unwrap());
+    let signed = command(home.path(), &["sign-bundle", folder, "--out", out]);
+    assert!(signed.status.success(), "{}", text(&signed));
+    let stored = stage(home.path(), &own, &signature);
+    assert!(stored.status.success(), "{}", text(&stored));
+    assert!(text(&stored).contains(asks), "{}", text(&stored));
+    let withdrawn = "Its publisher withdrew it, so it does not run.";
+    let list = || text(&command(home.path(), &["service", "list"]));
+    assert!(!list().contains(withdrawn), "{}", list());
+    let cid = elastos_server::stage_cmd::bundle_cid(&own).unwrap();
+    let revoke = [
+        "catalog",
+        "revoke",
+        &cid,
+        "--unlisted",
+        "--reason",
+        "A fault",
+    ];
+    let revoked = command(home.path(), &revoke);
+    assert!(revoked.status.success(), "{}", text(&revoked));
+    assert_eq!(list().matches(withdrawn).count(), 1, "{}", list());
 }

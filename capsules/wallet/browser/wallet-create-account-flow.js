@@ -1,3 +1,4 @@
+import "./words.js";
 import { BITCOIN_STAYS, EVM_COINS } from "./wallet-format.js?v=wallet-20261225a";
 
 export function createWalletCreateAccountFlow({
@@ -37,7 +38,7 @@ export function createWalletCreateAccountFlow({
       rows.push(
         flowRow(
           "EVM",
-          "One address for Elastos Smart Chain and Base. Your passkey controls it.",
+          say("wallet.one_address_for_elastos_smart_chain_and_base"),
           () => openCreateAccountTypeForm("evm"),
         ),
       );
@@ -46,25 +47,25 @@ export function createWalletCreateAccountFlow({
       rows.push(
         flowRow(
           "Bitcoin",
-          `Native Bitcoin address controlled by this passkey. ${BITCOIN_STAYS}`,
+          say("wallet.native_bitcoin_address_controlled_by_this_2", { bitcoin_stays: BITCOIN_STAYS }),
           () => openCreateAccountTypeForm("bitcoin"),
         ),
       );
     }
     openFlowModal(
-      "Create address",
-      "Choose the address type you want to create.",
+      say("wallet.create_address"),
+      say("wallet.choose_the_address_type_you_want_to_create"),
       rows,
-      [modalButton("Cancel", closeModal, true)],
+      [modalButton(say("wallet.cancel"), closeModal, true)],
     );
   }
 
   function openCreateAccountTypeForm(accountType) {
     const form = document.createElement("form");
     form.className = "wallet-flow-form";
-    const defaultLabel = accountType === "bitcoin" ? "Savings" : "EVM address";
+    const defaultLabel = accountType === "bitcoin" ? say("wallet.savings") : say("wallet.evm_address");
     form.innerHTML = `
-      <label>Name <input name="label" autocomplete="off" maxlength="40" placeholder="${defaultLabel}"></label>
+      <label>${say("wallet.name")} <input name="label" autocomplete="off" maxlength="40" placeholder="${defaultLabel}"></label>
     `;
     form.addEventListener("submit", (event) => {
       event.preventDefault();
@@ -73,25 +74,27 @@ export function createWalletCreateAccountFlow({
       );
     });
     openFlowModal(
-      "Create address",
+      say("wallet.create_address"),
       accountType === "bitcoin"
-        ? `Create a native Bitcoin address. ${BITCOIN_STAYS}`
-        : `Create an EVM address. ${EVM_COINS}`,
+        ? say("wallet.create_a_native_bitcoin_address_bitcoin_stays", { bitcoin_stays: BITCOIN_STAYS })
+        : say("wallet.create_an_evm_address_evm_coins", { evm_coins: EVM_COINS }),
       [form],
       [
-        modalButton("Back", openCreateAccountFlow, true),
-        modalButton("Create", () => form.requestSubmit()),
+        modalButton(say("wallet.back"), openCreateAccountFlow, true),
+        modalButton(say("wallet.create_2"), () => form.requestSubmit()),
       ],
     );
   }
 
   // Each address has its own key, so this stays until the person closes it.
-  function askForNewRecoveryKit(holds) {
+  function askForNewRecoveryKit(sure) {
     openFlowModal(
-      "Save a new Recovery Kit",
-      `A Recovery Kit you saved before ${holds} this address. Without a new kit, you can lose the address and its money if the computer that runs Home breaks. Open System and download the kit now.`,
+      say("wallet.save_a_new_recovery_kit"),
+      sure
+        ? say("wallet.a_recovery_kit_you_saved_before_does_not_hold")
+        : say("wallet.a_recovery_kit_you_saved_before_may_not_hold"),
       [],
-      [modalButton("Done", closeModal)],
+      [modalButton(say("wallet.done"), closeModal)],
     );
   }
 
@@ -109,9 +112,9 @@ export function createWalletCreateAccountFlow({
             firstNamespace,
             buildViewAccounts().map((account) => account.name),
           )
-        : "EVM address");
+        : say("wallet.evm_address"));
     if (targetNamespaces.length === 0) {
-      showStatus("This address type is not available yet.", "error");
+      showStatus(say("wallet.this_address_type_is_not_available_yet"), "error");
       return;
     }
     const submit = flowHost().querySelector(
@@ -131,11 +134,11 @@ export function createWalletCreateAccountFlow({
           }),
         });
       }
-      askForNewRecoveryKit("does not hold");
+      askForNewRecoveryKit(true);
       showStatus(
         accountType === "bitcoin"
-          ? `${label} created. Save a new Recovery Kit in System to include this address.`
-          : `${label} EVM address created. Save a new Recovery Kit in System to include this address.`,
+          ? say("wallet.label_created_save_a_new_recovery_kit_in", { label })
+          : say("wallet.label_evm_address_created_save_a_new_recovery", { label }),
         "success",
         { safe: true },
       );
@@ -152,11 +155,11 @@ export function createWalletCreateAccountFlow({
     const form = document.createElement("form");
     form.className = "wallet-flow-form";
     form.innerHTML = `
-      <label>Wallet recovery key
-        <textarea name="recovery_key" rows="8" spellcheck="false" placeholder="Paste your Wallet recovery key"></textarea>
+      <label>${say("wallet.wallet_recovery_key")}
+        <textarea name="recovery_key" rows="8" spellcheck="false" placeholder="${say("wallet.paste_your_wallet_recovery_key")}"></textarea>
       </label>
-      <label>Name <input name="label" autocomplete="off" maxlength="40" placeholder="Recovered address"></label>
-      <p class="wallet-flow-hint">Paste one Wallet recovery key. To restore a full Home, open System → Import Recovery Kit.</p>
+      <label>${say("wallet.name")} <input name="label" autocomplete="off" maxlength="40" placeholder="${say("wallet.recovered_address")}"></label>
+      <p class="wallet-flow-hint">${say("wallet.paste_one_wallet_recovery_key_to_restore_a")}</p>
     `;
     form.addEventListener("submit", (event) => {
       event.preventDefault();
@@ -165,12 +168,12 @@ export function createWalletCreateAccountFlow({
       );
     });
     openFlowModal(
-      "Import recovery key",
-      "Requires fresh passkey verification.",
+      say("wallet.import_recovery_key"),
+      say("wallet.requires_fresh_passkey_verification"),
       [form],
       [
-        modalButton("Cancel", closeModal, true),
-        modalButton("Import", () => form.requestSubmit()),
+        modalButton(say("wallet.cancel"), closeModal, true),
+        modalButton(say("wallet.import_2"), () => form.requestSubmit()),
       ],
     );
   }
@@ -180,18 +183,18 @@ export function createWalletCreateAccountFlow({
     const recoveryKeyText = readText(data.get("recovery_key"));
     const label = readText(data.get("label"));
     if (!recoveryKeyText) {
-      showStatus("Paste a Wallet recovery key.", "error");
+      showStatus(say("wallet.paste_a_wallet_recovery_key"), "error");
       return;
     }
     let recoveryKey;
     try {
       recoveryKey = JSON.parse(recoveryKeyText);
     } catch {
-      showStatus("Recovery key must be valid JSON.", "error");
+      showStatus(say("wallet.recovery_key_must_be_valid_json"), "error");
       return;
     }
     if (!recoveryKey || recoveryKey.schema !== "elastos.wallet.recovery-key/v1") {
-      showStatus("This is not a valid Wallet recovery key.", "error");
+      showStatus(say("wallet.this_is_not_a_valid_wallet_recovery_key"), "error");
       return;
     }
     const submit = flowHost().querySelector(
@@ -210,7 +213,7 @@ export function createWalletCreateAccountFlow({
         intent,
       );
       if (!sheet.live()) {
-        showStatus("Nothing was imported.", "muted");
+        showStatus(say("wallet.nothing_was_imported"), "muted");
         return;
       }
       await fetchJson("/api/apps/wallet/wallet/accounts/import-recovery-key", {
@@ -221,9 +224,9 @@ export function createWalletCreateAccountFlow({
           ...intent,
         }),
       });
-      askForNewRecoveryKit("may not hold");
+      askForNewRecoveryKit(false);
       showStatus(
-        "Wallet recovery key imported. Save a new Recovery Kit in System to include this address.",
+        say("wallet.wallet_recovery_key_imported_save_a_new"),
         "success",
       );
       notifyHomeSummaryChanged();

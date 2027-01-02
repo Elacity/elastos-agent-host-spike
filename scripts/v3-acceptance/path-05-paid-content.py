@@ -18,17 +18,23 @@ import shutil
 import subprocess
 import threading
 import time
+import urllib.parse
 from pathlib import Path
+from types import SimpleNamespace
 
 import v3home
 from app_workers import Watch, settled, workers
+from large_screen import Page, answer
 from two_homes import fixed_home, join_homes, publish
-from v3home import LIMIT, ROOT, Case, NoResult, Outside, one_line, said, script
+from v3home import LIMIT, ROOT, Case, NoResult, Outside, said, script
 
 v3home.PAGES = tuple(dict.fromkeys((*v3home.PAGES, "wallet")))
 APP = ROOT / "elastos/tests/fixtures/components/bus-v2-paid"
+WITNESSED = APP.with_name("bus-v2-witnessed")  # believes three other nodes and not its Home
 CONTRACT = "0x" + "ab" * 20
 GATEWAY = "0x" + "01" * 20
+# A core module more, as a part of the component: its one function takes a value from an empty stack.
+NOT_COMPILED = bytes.fromhex("0119" "0061736d01000000" "010401600000" "03020100" "0a05010300" "1a0b")
 DENIED = "this person does not hold the paid item"
 INSTALLED = "paid-installed"
 WASM = "bus-v2-paid.component.wasm"
@@ -44,6 +50,8 @@ v3home.PAGES = tuple(dict.fromkeys((*v3home.PAGES, "marketplace")))
 class LocalChain:
     """Answers `hasAccess(wallet, contract, item)` for the wallets in `holders`, at its newest block.
 
+    Home asks for the newest block and then about that one, and another may come in between. So it still knows who had
+    access in each block before.
     It knows the exact calls Home should make for the wallets in `wallets`. Any other question is kept in
     `wrong` and gets no answer. After `sell_after` more answers of yes, the item is sold. `odd` names one server, 0 or 1,
     that tells something else than the other: about the "access", or about which "block" is the newest."""
@@ -53,7 +61,7 @@ class LocalChain:
         self.asked, self.wrong, self.servers, self.lock = 0, [], [], threading.Lock()
         self.odd = None  # (which server, "access" or "block")
         self.order = []  # the wallets asked about, in the order of their first question
-        self.height = 43
+        self.height, self.block, self.past = 43, None, {}
         self.new_block()
         chain = self
 
@@ -85,11 +93,20 @@ class LocalChain:
         """The one call that asks this chain's gateway contract whether `wallet` has access to `item`."""
         return "0xcf56b4eb" + wallet[2:].rjust(64, "0") + contract[2:].rjust(64, "0") + f"{item:064x}"
 
-    def new_block(self):
-        """The next block, the same from both servers, its time too. Call it while nobody asks. Home takes no answer
-        from a block older than 30 minutes."""
-        self.height += 1
-        self.block = {"number": hex(self.height), "timestamp": hex(int(time.time())), "hash": f"0x{self.height:064x}"}
+    def new_block(self, change=None):
+        """The next block, the same from both servers, its time too. Home takes no answer from a block older than 30
+        minutes. `change()` says who has access from this block on; the one before goes on saying what it said."""
+        with self.lock:
+            if self.block:
+                self.past[self.block["hash"]] = frozenset(self.holders)
+            if change:
+                change()
+            self.height += 1
+            self.block = {"number": hex(self.height), "timestamp": hex(int(time.time())), "hash": f"0x{self.height:064x}"}
+
+    def gives(self, *holders):
+        """From the next block on these have access, each a wallet and an item, and nobody else."""
+        self.new_block(lambda: setattr(self, "holders", set(holders)))
 
     def answer(self, query, which):
         method, params = query["method"], query.get("params")
@@ -107,13 +124,15 @@ class LocalChain:
             # As a real server answers about a block that it does not have.
             return {"jsonrpc": "2.0", "id": query["id"], "error": {"code": -32000, "message": "unknown block"}}
         elif (method == "eth_call" and len(params) == 2 and params[0]["to"] == GATEWAY
-              and params[0]["data"] in known and params[1].get("blockHash") == block["hash"]):
+              and params[0]["data"] in known and params[1].get("blockHash") in (block["hash"], *self.past)):
             with self.lock:
                 self.asked += 1
                 if known[params[0]["data"]][0] not in self.order:
                     self.order.append(known[params[0]["data"]][0])
-                yes = known[params[0]["data"]] in self.holders and self.sell_after != 0
-                if yes and self.sell_after:
+                before = self.past.get(params[1]["blockHash"])
+                yes = known[params[0]["data"]] in (self.holders if before is None else before)
+                yes = yes and (self.sell_after != 0 or before is not None)
+                if yes and before is None and self.sell_after:
                     self.sell_after -= 1
             result = f"0x{int(yes != (odd == 'access')):064x}"
         else:
@@ -271,6 +290,12 @@ def build_app(home):
     return (out / WASM).read_bytes()
 
 
+def with_bytes_of_its_own(program, name):
+    """Home compiles the same bytes only once, for whichever app. One section more, which says nothing, makes them other
+    bytes, so the first start of this app has to compile it, and that takes long enough to be seen."""
+    return program + bytes([0, len(name) + 1, len(name)]) + name.encode()
+
+
 def write_app(folder, name, wasm, item="7", **access):
     folder.mkdir()
     manifest = json.loads((APP / "capsule.json").read_text())
@@ -293,14 +318,18 @@ def refused(home, cid, status, words, what):
     """The launch is refused, and no worker process was started for it.
 
     Every app runs in a worker process of its own, and a worker compiles it before that and then ends. So this looks
-    all the time, and not only afterwards. It waits first until Home compiles no other app ahead."""
+    all the time, and not only afterwards. It waits first until Home compiles no other app ahead. The answer is how many
+    seconds the launch itself took: that wait and these looks are the test's own and say nothing about the chain."""
     settled(home)
     before = set(workers(home))
     with Watch(home) as watch:
+        began = time.monotonic()
         reply = home.launch(cid)
+        took = time.monotonic() - began
     assert reply.status == status and words in reply.text, f"{what}: {reply}"
     assert not watch.seen, f"{what}: {len(watch.seen)} worker processes were started"
     assert set(workers(home)) == before, f"{what}: the running apps changed"
+    return took
 
 
 def get_and_open(home, seller, chain, holder, visitor):
@@ -328,7 +357,7 @@ def get_and_open(home, seller, chain, holder, visitor):
         return reply.get("launch_status"), reply.get("launch_detail"), reply.get("capsule_id")
 
     app_bundle(seller, "first", seller.program)  # makes the seller's publisher key
-    write_app(seller.folder / SOLD, SOLD, seller.program)
+    write_app(seller.folder / SOLD, SOLD, with_bytes_of_its_own(seller.program, SOLD))
     sold = publish(seller, seller.folder / SOLD)
     slot = home.data / "capsules/by-cid" / sold["bundle_cid"]
     chain.new_block()
@@ -340,7 +369,8 @@ def get_and_open(home, seller, chain, holder, visitor):
         # Nobody has the pass yet, and a chain that does not answer is not a yes. Nothing is stored or started.
         kept_out("You need the pass for this app. Add the wallet that holds it to Home, then install the app.",
                  "an install without the pass")
-        chain.holders, chain.down = {(holder.wallet, 7)}, True
+        chain.gives((holder.wallet, 7))
+        chain.down = True
         kept_out("Home could not check your pass right now. The app was not installed. Try again.",
                  "an install while the chain does not answer")
         chain.down = False
@@ -352,7 +382,7 @@ def get_and_open(home, seller, chain, holder, visitor):
         assert app.open and app.proof, f"the installed app did not accept its proof: {app.why!r}"
     with visitor:
         assert icon() == ("failed", "access_not_held", None), f"another person opens the installed app: {icon()}"
-        chain.holders = {(visitor.wallet, 7)}
+        chain.gives((visitor.wallet, 7))
         theirs = Screen(home, home.open_from_launcher(SOLD, sold["bundle_cid"]))
         assert theirs.open, f"another person with a pass of their own stays locked out: {theirs.why!r}"
     with holder:
@@ -360,7 +390,8 @@ def get_and_open(home, seller, chain, holder, visitor):
         assert icon() == ("failed", "access_not_held", None), f"the app opens after its pass was given away: {icon()}"
         chain.down = True
         assert icon() == ("failed", "access_unchecked", None), f"the icon while the chain does not answer: {icon()}"
-        chain.down, chain.holders = False, set()
+        chain.gives()
+        chain.down = False
 
 
 def install_in_terminal(home, chain, holder, folder, cid):
@@ -369,10 +400,10 @@ def install_in_terminal(home, chain, holder, folder, cid):
     ask = f"Install {words['name']} {words['version']}.", "capsule", "install", cid
     code, _, err = home.run_approved(*ask)
     assert code and "You need the pass for this app." in err, f"the terminal installs without the pass: {said(err)}"
-    chain.holders = {(holder.wallet, 8)}
+    chain.gives((holder.wallet, 8))
     code, out, err = home.run_approved(*ask)
     assert code == 0 and cid in out, f"who has the pass cannot install in the terminal: {said(err or out)}"
-    chain.holders = set()
+    chain.gives()
 
 
 def open_free(home):
@@ -388,6 +419,111 @@ def open_free(home):
     reply = home.launch(cid)
     assert reply.status == 200, f"the free app does not start: {reply}"
     home.frame(reply.json["id"], "bus-v2")
+
+
+def chain_settings(home, chain):
+    """Tell this Home about the test's chain, with the installed program's own command."""
+    servers = [part for url in chain.urls for part in ("--evidence-rpc-url", url)]
+    home.run("protected-content-config", "generate-chain-config", "--data-dir", home.data,
+             "--id", "local-test", "--display-name", "Local test", "--chain-id", "31337",
+             "--rpc-url", chain.urls[0], *servers, "--rights-contract", GATEWAY,
+             "--authority-gateway-contract", GATEWAY, "--mint-ledger", CONTRACT,
+             "--mint-pay-token", "0x" + "02" * 20, "--mint-asset-created-emitter", "0x" + "03" * 20)
+
+
+def say_yes(home, item):
+    """What the person does in Wallet with the one request that waits: read it, and confirm it with the passkey."""
+    page = home.open_app("wallet")
+    waiting = [one for one in home.app("/api/apps/wallet/wallet/summary", token=page).json["wallet_approvals"]
+               ["approval_requests"] if one["status"] == "pending"]
+    assert len(waiting) == 1, f"{len(waiting)} requests wait in Wallet and not one: {waiting}"
+    text = waiting[0]["review"]["text"]
+    assert text.startswith(f"Open the paid item {item} in the Home did:key:") and "moves no money" in text, text
+    intent = {"request_id": waiting[0]["request_id"], "reason": "Approved in Wallet",
+              "review_hash": waiting[0]["review_hash"]}
+    done = home.app(f"/api/apps/wallet/wallet/managed-approvals/{urllib.parse.quote(intent['request_id'], safe='')}/approve",
+                    {"reason": intent["reason"], "review_hash": intent["review_hash"],
+                     "step_up_token": home.step_up("wallet.approve", intent, page)}, token=page)
+    assert done.status == 200, f"the person cannot say yes in Wallet: {done}"
+
+
+def with_witnesses(case):
+    """An app that names three other Homes. They look at the real chain of this test. The Home of the person asks two
+    servers of its own, which say that the pass is there when it is not: a Home that lies, without a changed program."""
+    truth, lie, nodes = LocalChain(), LocalChain(), []
+    for number in range(3):
+        node = fixed_home(case, f"witness{number}")
+        chain_settings(node, truth)
+        node.run("config", "set", "paid_witness", "true")
+        node.start()
+        node.enrol()
+        allow_chain(node)
+        name = re.search(r"did:key:z6Mk[1-9A-HJ-NP-Za-km-z]{44}", node.run("identity", "show"))[0]
+        nodes.append((node, {"key": name, "address": f"http://127.0.0.1:{node.port}"}))
+    witnesses = [named for _, named in nodes]
+    home = fixed_home(case, "asker")
+    # The names are compiled into the app, so it is built for these three.
+    source = home.folder / "witnessed"
+    shutil.copytree(WITNESSED, source)
+    up = "../" * (len(WITNESSED.relative_to(ROOT).parts) - 1)
+    for name in ("src/lib.rs", "Cargo.toml"):
+        text = (source / name).read_text()
+        for path in ("wit/packages-earlier/core-0.1", "wit/packages-earlier/ui-0.2", "wit/packages-earlier/access-0.1", "crates/elastos-common"):
+            text = text.replace(f'"{up}{path}"', f'"{ROOT / "elastos" / path}"')
+        (source / name).write_text(text)
+    manifest = json.loads((source / "capsule.json").read_text())
+    manifest["access"]["witnesses"] = witnesses
+    (source / "capsule.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    env = dict(home.env, HOME=os.environ.get("V3_REAL_HOME", os.environ["HOME"]),
+               CARGO_TARGET_DIR=str(home.folder / "app-target"), CARGO_BUILD_BUILD_DIR=str(home.folder / "app-build"))
+    made = subprocess.run(["bash", str(ROOT / "scripts/build-component-capsule.sh"), str(source)], env=env,
+                          capture_output=True, text=True)
+    if made.returncode:
+        raise NoResult(f"the app with witnesses did not build: {made.stderr[-400:]}")
+    folder = home.folder / "bundle"
+    folder.mkdir()
+    for name in ("capsule.json", "bus-v2-witnessed.component.wasm"):
+        shutil.copy(source / name, folder)
+
+    chain_settings(home, lie)
+    home.start()
+    person = Person(home, "Holder")
+    with person:
+        allow_chain(home)
+        truth.wallets, lie.wallets = [person.wallet], [person.wallet]
+        # Home takes no block that is older than half an hour, and four Homes and an app were made since the first one.
+        truth.new_block(), lie.new_block()
+        signature = home.folder / "witnessed.sig.json"
+        signed = json.loads(home.run("sign-bundle", folder, "--out", signature).splitlines()[-1])
+        home.trust_publisher(signed, "bus-v2-witnessed")
+        accepted, cid = home.stage(folder, signature)
+        assert accepted, f"the app with witnesses is not accepted: {cid}"
+        refused(home, cid, 403, DENIED, "an app with witnesses without the pass")
+        lie.gives((person.wallet, 7)), truth.new_block()  # both go on together
+        # Wallet has to say yes first. Pressing twice asks it once, and an install waits for the same yes.
+        for _ in range(2):
+            refused(home, cid, 503, "has to say yes first", "an app with witnesses before the wallet said yes")
+        words = json.loads((folder / "capsule.json").read_text())
+        code, _, err = home.run_approved(f"Install {words['name']} {words['version']}.", "capsule", "install", cid)
+        assert code and "Your wallet has to say yes once for this app" in err, f"no word about the wallet: {said(err)}"
+        say_yes(home, f"local-test:{CONTRACT}:7")
+        reply = home.launch(cid)
+        assert reply.status == 200, f"the app does not start after the yes: {reply}"
+        app = Screen(home, reply.json["id"])
+        app.locked(DENIED, "a Home whose own servers say that the pass is there")
+        truth.gives((person.wallet, 7)), lie.new_block()
+        assert app.press("again").open, f"the witnesses find the pass and the app stays locked: {app.why!r}"
+        nodes[2][0].stop()  # the first one started as a person starts Home and goes on, so the second keeps its way of start
+        assert app.press("again").open, f"two of three witnesses are not enough: {app.why!r}"
+        nodes[1][0].stop()
+        app.press("again").locked("unavailable", "one witness of three")
+        nodes[1][0].start(port=nodes[1][0].port)  # the app knows the address of this node
+        assert app.press("again").open, f"the second witness is back and the app stays locked: {app.why!r}"
+        truth.gives(), lie.new_block()
+        app.press("again").locked(DENIED, "a pass that was sold, while the person's Home says that it is there")
+    assert not truth.wrong and not lie.wrong, f"a Home asked something else: {(truth.wrong + lie.wrong)[:2]}"
+    for running in case.homes[-4:]:
+        running.stop()
 
 
 def staged(home, name, program, item, **access):
@@ -476,12 +612,7 @@ def paid_path(case, chain):
     # The paid app needs none of the product's own apps: this release has none.
     names = json.loads((home.data / "components.json").read_text())["external"]
     assert INSTALLED in names and not [name for name in names if "elacity" in name], f"the release has {sorted(names)}"
-    chain_arguments = [part for url in chain.urls for part in ("--evidence-rpc-url", url)]
-    home.run("protected-content-config", "generate-chain-config", "--data-dir", home.data,
-             "--id", "local-test", "--display-name", "Local test", "--chain-id", "31337",
-             "--rpc-url", chain.urls[0], *chain_arguments, "--rights-contract", GATEWAY,
-             "--authority-gateway-contract", GATEWAY, "--mint-ledger", CONTRACT,
-             "--mint-pay-token", "0x" + "02" * 20, "--mint-asset-created-emitter", "0x" + "03" * 20)
+    chain_settings(home, chain)
     # Home itself starts as a person starts it; the seller's, which only offers an app, is the second one beside it.
     join_homes(seller, first=home)
     holder = Person(home, "Holder")
@@ -499,12 +630,15 @@ def paid_path(case, chain):
         promoted = home.app(f"/api/auth/passkeys/{visitor.passkey_id}/promote-admin", {}, token=system,
                             headers={"x-elastos-step-up-token": proof})
         assert promoted.status == 200, f"the second person cannot become an admin: {promoted}"
-        folder, signature, signed = app_bundle(home, "paid-demo", program)
+        folder, signature, signed = app_bundle(home, "paid-demo", with_bytes_of_its_own(program, "paid-demo"))
         home.trust_publisher(signed, "paid-demo")
         accepted, cid = home.stage(folder, signature)
         assert accepted, f"the paid app cannot be installed: {cid}"
-        # The same policy on bytes that are no program at all. Only a compiler could tell.
-        accepted, broken = home.stage(*app_bundle(home, "paid-broken", b"not a program")[:2])
+        # Home refuses bytes that are no component at once, whoever holds what. The same policy on a program with one
+        # function that is none is taken: only a compiler could tell.
+        accepted, why = home.stage(*app_bundle(home, "paid-nothing", b"not a program")[:2])
+        assert not accepted and "bundle_not_a_component" in why, f"bytes that are no program are taken as an app: {why}"
+        accepted, broken = home.stage(*app_bundle(home, "paid-broken", program + NOT_COMPILED)[:2])
         assert accepted, f"the broken paid app cannot be installed: {broken}"
         accepted, other = home.stage(*app_bundle(home, "paid-other", program, item="8")[:2])
         assert accepted, f"the second paid app cannot be installed: {other}"
@@ -525,7 +659,8 @@ def paid_path(case, chain):
         # Home's page has its own words for each of these two names.
         opened = open_installed(home)
         assert opened == ("failed", "access_not_held", None), f"the icon for a person without the item: {opened}"
-        chain.holders = {(holder.wallet, 7), (holder.wallet, 8)}
+        both = (holder.wallet, 7), (holder.wallet, 8)
+        chain.gives(*both)
         chain.down = True
         refused(home, cid, 503, "the rights check is unavailable", "a chain that does not answer")
         opened = open_installed(home)
@@ -533,8 +668,8 @@ def paid_path(case, chain):
         chain.down = False
         # Two servers that disagree are no yes, whichever of them says it, for a person who holds the item and for one who
         # does not. Neither are two servers that do not have the same newest block.
-        for held in (chain.holders, set()):
-            truth, chain.holders = chain.holders, held
+        for held in (both, ()):
+            chain.gives(*held)
             for which in (0, 1):
                 for about in ("access", "block"):
                     chain.odd = which, about
@@ -542,10 +677,10 @@ def paid_path(case, chain):
                     refused(home, cid, 503, "the rights check is unavailable", what)
                     opened = open_installed(home)
                     assert opened == ("failed", "access_unchecked", None), f"the icon while {what}: {opened}"
-            chain.odd, chain.holders = None, truth
+            chain.odd = None
+        chain.gives(*both)
         reply = home.launch(broken)
-        broke = "bundle_not_a_component", "failed to parse component entrypoint"
-        assert reply.status == 400 and all(words in reply.text for words in broke), f"the holder's broken app: {reply}"
+        assert reply.status == 400 and "its program could not be compiled" in reply.text, f"the holder's broken app: {reply}"
 
         # 2. The holder starts it, and the app itself verifies the proof.
         settled(home)
@@ -558,9 +693,9 @@ def paid_path(case, chain):
         first = Screen(home, reply.json["id"])
         assert first.open and first.proof, f"the app did not accept its proof: {first.why!r}"
         old = first.proof
-        assert first.press("again").open and first.proof != old, "a second check gave no new proof"
+        assert first.press("again").open and first.proof != old, f"a second check gave no new proof: {first.why!r}"
         first.paste(old).locked("does not match the expected challenge nonce", "an earlier proof")
-        assert first.press("again").open, "a good proof no longer opens the app"
+        assert first.press("again").open, f"a good proof no longer opens the app: {first.why!r}"
 
     # 3. Another person on this Home is refused, though the item's holder uses the app now.
     with visitor:
@@ -592,8 +727,8 @@ def paid_path(case, chain):
         again = Screen(home, reply.json["id"])
         assert again.open, f"the second session is locked: {again.why!r}"
         again.paste(old).locked("holder", "a proof from another session")
-        assert again.press("again").open, "a good proof no longer opens the app"
-        assert again.paste(again.proof).open, "the app refuses its own newest proof"
+        assert again.press("again").open, f"a good proof no longer opens the app: {again.why!r}"
+        assert again.paste(again.proof).open, f"the app refuses its own newest proof: {again.why!r}"
         changed = again.proof[:-128] + ("00" if again.proof[-128:-126] != "00" else "01") + again.proof[-126:]
         again.paste(changed).locked("signature is invalid", "a proof with a changed signature")
 
@@ -611,15 +746,15 @@ def paid_path(case, chain):
         if not home.until(lambda: min(time.monotonic() - opened, time.time() - dated) >= 62):
             raise NoResult("this machine's clock does not go on")
         third.press("first").locked("has expired", "a proof older than a minute")
-        assert third.press("again").open, "a fresh proof is refused"
+        assert third.press("again").open, f"a fresh proof is refused: {third.why!r}"
 
         # 6. The item is sold while the app runs. The next check says so, and it does not start again.
-        chain.holders = set()
+        chain.gives()
         first.press("again").locked(denied, "an item that was lost")
         assert not first.proof, "Home signed a proof for a lost item"
         refused(home, cid, 403, denied, "a start after the item was lost")
-        chain.holders = {(holder.wallet, 7)}
-        assert first.press("again").open, "the item came back and the app stays locked"
+        chain.gives((holder.wallet, 7))
+        assert first.press("again").open, f"the item came back and the app stays locked: {first.why!r}"
 
         # 7. The item is sold after Home let the app start and before the app's own first check.
         chain.sell_after = one_check
@@ -629,13 +764,13 @@ def paid_path(case, chain):
         sold.locked(denied, "an item sold between the start and the first check")
         assert chain.sell_after == 0 and not sold.proof, "Home signed a proof for a sold item"
         chain.sell_after = None
-        assert sold.press("again").open, "the item came back and the app stays locked"
+        assert sold.press("again").open, f"the item came back and the app stays locked: {sold.why!r}"
 
         chain.new_block()
         # 8. The other way to start an app: a person clicks its icon in Home's launcher. It starts from its folder.
         icon = Screen(home, home.open_from_launcher(INSTALLED, INSTALLED))
         assert icon.open, f"the installed app did not accept its proof: {icon.why!r}"
-        chain.holders = set()
+        chain.gives()
         icon.press("again").locked(denied, "an item lost while the installed app runs")
 
     # An ordinary person, who runs nothing on this Home. The icon asks for the item and not for a role: without it the
@@ -645,13 +780,13 @@ def paid_path(case, chain):
     with ordinary:
         opened = open_installed(home)
         assert opened == ("failed", "access_not_held", None), f"the icon for an ordinary person without the item: {opened}"
-        chain.holders = {(ordinary.wallet, 7)}
+        chain.gives((ordinary.wallet, 7))
         # The item is there, so only the missing role can refuse this: this person does not run the Home.
         by_cid = home.launch(cid)
         assert by_cid.status == 403 and denied not in by_cid.text, f"a person without a role here starts by CID: {by_cid}"
         theirs = Screen(home, home.open_from_launcher(INSTALLED, INSTALLED))
         assert theirs.open and theirs.proof, f"an ordinary holder stays locked out: {theirs.why!r}"
-        chain.holders = set()
+        chain.gives()
         theirs.press("again").locked(denied, "an item that an ordinary person lost")
 
     with holder:
@@ -661,13 +796,13 @@ def paid_path(case, chain):
         # That is longer than every limit a single step ever had, and half of what Home gives one wallet.
         chain.wallets += new_wallets(home, 7)
         chain.new_block()
-        chain.order, began = [], time.monotonic()
-        refused(home, cid, 403, denied, "eight wallets without the item")
-        fixed = time.monotonic() - began  # what a check takes when the chain answers at once
+        chain.order = []
+        fixed = refused(home, cid, 403, denied, "eight wallets without the item")  # when the chain answers at once
         assert len(chain.order) == 8, f"Home asked about {len(chain.order)} of the holder's eight wallets"
-        chain.holders, chain.delay, began = {(chain.order[-1], 7)}, 0.5, time.monotonic()
-        refused(home, other, 403, denied, "eight wallets without the other item")
-        slow, took = 0.5 * (80 - fixed) / (time.monotonic() - began - fixed), []
+        chain.gives((chain.order[-1], 7))
+        chain.delay = 0.5
+        half = refused(home, other, 403, denied, "eight wallets without the other item")
+        slow, took = 0.5 * (80 - fixed) / (half - fixed), []
         if slow > 4.5:  # Home takes an answer after 5 seconds for none
             raise NoResult(f"the chain would have to take {slow:.1f} seconds for one answer")
 
@@ -758,31 +893,14 @@ class PaymentChain(LocalChain):
         return {"jsonrpc": "2.0", "id": query["id"], "result": result}
 
 
-# Wallet's own page code draws the review, on a page that only keeps the text. It prints [kind of element, text].
-DRAW = """import { readFileSync } from "node:fs";
-class Element { children = []; textContent = ""; constructor(tag) { this.tag = tag; } append(...nodes) { this.children.push(...nodes); } }
-globalThis.document = { createElement: (tag) => new Element(tag) };
-const { signingReview } = await import(process.argv[1]);
-const all = (node) => [node, ...node.children.flatMap(all)];
-const drawn = signingReview(JSON.parse(readFileSync(0, "utf8")));
-console.log(JSON.stringify(drawn ? all(drawn).map((node) => [node.tag, node.textContent]) : []));"""
-
-
-def on_screen(home, shown):
-    """What Wallet shows the person before they sign: {label: value}, drawn by the page of the installed Wallet."""
-    real = os.environ.get("V3_REAL_HOME", os.environ["HOME"])
-    node = shutil.which("node") or shutil.which("node", path=f"{real}/.local/bin:/opt/homebrew/bin")
-    if not node:
-        raise Outside("tool", "this machine has no node, so nobody saw what Wallet shows before a payment")
-    page = home.folder / "wallet-page"
-    shutil.copytree(home.data / "capsules/wallet/browser", page)
-    (page / "package.json").write_text('{"type": "module"}')
-    drawn = subprocess.run([node, "--input-type=module", "-e", DRAW, str(page / "wallet-signing-review.js")],
-                           input=json.dumps(shown), capture_output=True, text=True, timeout=LIMIT)
-    if drawn.returncode:
-        raise NoResult(f"Wallet's page did not draw the payment: {one_line(drawn.stderr)}")
-    rows = json.loads(drawn.stdout)
-    return {label: value for (kind, label), (_, value) in zip(rows, rows[1:]) if kind == "dt"}
+def on_screen(page):
+    """What Wallet shows the person before they pay, on its own screen: {label: value}."""
+    shown = {}
+    for id, element in page.windows[0]["elements"].items():
+        spans = element["body"].get("text", {}).get("spans", []) if isinstance(element["body"], dict) else []
+        if re.fullmatch(r"review\.\d+\.\d+", id) and len(spans) == 2 and spans[0]["text"].endswith(": "):
+            shown[spans[0]["text"][:-2]] = spans[1]["text"]
+    return shown
 
 
 def one_payment(home, chain):
@@ -794,34 +912,49 @@ def one_payment(home, chain):
     home.start()
     home.enrol()
     allow_chain(home)
-    pay(home, chain, home.open_app("wallet"))
+    pay(home, chain, Page(SimpleNamespace(home=home, name="The payer"), "wallet",
+                          home.ok("/api/apps/home/launch", {"target": "wallet", "query": {"home_origin": home.origin}})))
 
 
 def pay(home, chain, page):
-    wallet, coins = "/api/apps/wallet/wallet/", lambda units: f"{units // 10 ** 18}.{units % 10 ** 18:018}".rstrip("0") + " ETH"
-    made = home.app(wallet + "managed", {"chain_namespace": "eip155:8453"}, token=page)
-    assert made.status == 200, f"Wallet makes no account: {made}"
-    account, = [row for row in made.json["accounts"] if row["chain_namespace"] == "eip155:8453"]
-    asked = {"account_id": account["account_id"], "chain_namespace": "eip155:8453", "to": "0x" + "5e" * 20,
-             "amount": "0.012345678901234567"}
-    shown = home.app(wallet + "send/review", asked, token=page)
-    assert shown.status == 200, f"Wallet does not show the payment: {shown}"
-    screen = on_screen(home, shown.json)
-    assert screen.get("To") == asked["to"] and screen.get("Amount") == f"{asked['amount']} ETH", \
+    """On Wallet's screen, as a person: an address, the amount, the review, and yes to Home's own question."""
+    coins = lambda units: f"{units // 10 ** 18}.{units % 10 ** 18:018}".rstrip("0") + " ETH"
+    to, amount = "0x" + "5e" * 20, "0.012345678901234567"
+    page.say({"window_shown": "wide"})
+    page.see("Addresses")
+    page.does({"pressed": "create"}, "Your passkey protects both.")
+    page.does({"pressed": "create.evm"}, "Create an EVM address")
+    page.does({"form_sent": ["sheet.form", [{"id": "name", "value": {"text": "Main"}}]]},
+              "A Recovery Kit you saved before does not hold this address.")
+    page.does({"left": "told"})
+    main, = [row for row in page.rows("addresses") if page.line(row).startswith("Main |")]
+    page.does({"rows_chosen": ["addresses", [main["key"]]]})
+    page.does({"pressed": "send"}, "From", "Main")
+    if page.body("asset.0")[0]:  # the other chain does not answer here, so the coin is a choice
+        page.does({"pressed": "asset.0"})
+    page.see("Send ETH")
+    page.does({"form_sent": ["sheet.form", [{"id": "send.amount", "value": {"text": amount}},
+                                            {"id": "send.to", "value": {"text": to}}]]},
+              "Money you send cannot be called back.")
+    accounts = home.app("/api/apps/wallet/wallet/summary", token=page.token).json["wallet_accounts"]["accounts"]
+    payer, = {row["address"] for row in accounts if row["label"] == "Main"}
+    screen = on_screen(page)
+    assert screen.get("To") == to and screen.get("Amount") == f"{amount} ETH", \
         f"Wallet shows another payment than the person typed: {screen}"
+    page.does({"pressed": "pay"}, "do not send it again")
     assert not chain.paid, "the payment left before the person confirmed it"
-    asked["review_hash"] = shown.json["review_hash"]
-    sent = home.app(wallet + "send", dict(asked, step_up_token=home.step_up("wallet.send", asked, page)), token=page)
-    assert sent.status == 200 and sent.json["completion_status"] == "complete", f"the payment did not leave: {sent}"
+    answer(page, f"{amount} ETH", to)
+    page.see("Transaction sent")
     assert len(chain.paid) == 1, f"the chain got {len(chain.paid)} payments for one confirmation"
-    number, price, units, to, amount, instruction = (int.from_bytes(field, "big") for field in fields(chain.paid[0])[:6])
-    got = {"To": f"0x{to:040x}", "Amount": coins(amount),
+    number, price, units, paid_to, value, instruction = (int.from_bytes(field, "big") for field in fields(chain.paid[0])[:6])
+    got = {"To": f"0x{paid_to:040x}", "Amount": coins(value),
            "Highest fee, without Base's extra charge": f"{coins(units * price)} ({units} units at {price} wei)",
-           "From": account["address"], "Payment number": f"{number} (counted by Home for this address)"}
+           "From": payer, "Payment number": f"{number} (counted by Home for this address)"}
     other = {label: (screen.get(label), value) for label, value in got.items() if screen.get(label) != value}
     assert not other, f"Wallet showed another payment than the chain got, as (shown, got): {other}"
     assert not instruction, "the payment carries an instruction that Wallet did not show"
-    assert sent.json["transaction_hash"] == "0x" + keccak(chain.paid[0]).hex(), "Wallet names another payment"
+    # The name by which everybody finds this payment stands beside these words.
+    page.see("Transaction sent", "0x" + keccak(chain.paid[0]).hex())
     assert not chain.wrong, f"Home asked the chain something else: {chain.wrong[:2]}"
 
 
@@ -829,6 +962,7 @@ with Case("PAID-1") as case:
     with case.check("PAID-1") as proven:
         program = paid_path(case, LocalChain())
         case.homes[0].stop()
+        with_witnesses(case)
         without_rights(case.home("bare"), program)
         case.homes[-1].stop()
         one_payment(case.home("payer"), PaymentChain())
@@ -838,6 +972,8 @@ with Case("PAID-1") as case:
                "a holder opens the paid app by CID and by icon, and the app verifies the proof; others are refused and "
                "get no app; two chain servers that disagree are no yes; an ordinary person with the item opens it by "
                "icon; old, foreign and expired proofs and a sold item lock it; a slow check does not; "
+               "an app that names three other Homes opens when two of them find the pass, after the wallet said yes once, "
+               "and stays closed when only the person's own Home says so; "
                "a Home without a rights check runs free apps and refuses the paid one; "
                "a payment from Wallet reaches the chain once, with the address, amount and highest fee that Wallet showed; "
                "a Home with its own settings for Base gets a clear no from the real chain. "

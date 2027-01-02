@@ -10,7 +10,7 @@
 
 use std::path::{Path, PathBuf};
 
-use capsule_v1_host_test::{validate_component_imports, Bridge, ALLOWED_BUS_IMPORTS};
+use capsule_v1_host_test::{core_imports_for, validate_component_imports_for_manifest, Bridge};
 use elastos_common::CapsuleManifest;
 use serde_json::{json, Value};
 
@@ -21,9 +21,9 @@ const B: &str = "localhost://Users/self/Documents/todo.txt";
 const MAX_DOCUMENT_BYTES: usize = 16 * 1024;
 const MAX_SHELF_BYTES: usize = 4 * 1024;
 const MAX_SHELF_ITEMS: usize = 8;
-/// Between the old `json!` write (62.2% of the Runtime budget) and the
-/// straight writer (50.2%) for the worst shelf.
-const CHEAPER_WRITE_GATE: u64 = 56_000_000;
+/// The write of the dearest shelf uses 6,528,528 fuel; with a `json!` value
+/// per byte it used 15,960,605. The limit sits between the two.
+const CHEAPER_WRITE_GATE: u64 = 10_000_000;
 
 fn capsule_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
@@ -91,7 +91,7 @@ fn never_closed(size: usize) -> Vec<u8> {
 }
 
 /// `size` bytes of backtick runs that never close: each run has a length no
-/// other run has (Codex's probe).
+/// other run has.
 fn distinct_backticks(size: usize) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(size + 256);
     let mut run = 1;
@@ -138,7 +138,7 @@ fn pages(bridge: &Bridge) -> Value {
 }
 
 fn denied(err: &str) -> bool {
-    err.contains("Component capsule denied: BusError::Denied(")
+    err.starts_with("the app ended: denied: ")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -329,21 +329,24 @@ fn worst_case_shelves_stay_under_80_percent_of_the_runtime_fuel() {
     }
 }
 
-/// The write is cheaper, and that is what the rule is for: `json!` builds a
-/// `serde_json::Value` per byte and cost 62.2% of the Runtime budget for the
-/// worst shelf; the straight writer costs 50.2%. The limit sits between the
-/// two, so a return to the old serializer fails here even while the 80% gate
-/// still passes.
+/// The pages are written straight, not as a `serde_json::Value` per byte. Only
+/// the guest's work between its write grant and its write call is measured:
+/// the cost of the whole run moves with everything else that the app does, and
+/// a limit on it let the old writer pass. The 80% gate alone accepts either.
 #[test]
 fn the_worst_case_shelf_is_written_without_a_value_per_byte() {
     for (name, bridge) in worst_case_shelves() {
-        let (outcome, used) = measure::run(bridge, measure::RUNTIME_FUEL);
+        let (outcome, fuel) = measure::run_detailed(bridge, measure::RUNTIME_FUEL);
         outcome.unwrap_or_else(|err| panic!("{name}: {err}"));
-        println!("{name}: {used} fuel");
+        println!(
+            "{name}: {} total fuel, write steps {:?}",
+            fuel.total, fuel.write_steps
+        );
+        assert_eq!(fuel.write_steps.len(), 1, "{name}: {fuel:?}");
+        let used = fuel.write_steps[0];
         assert!(
-            used < CHEAPER_WRITE_GATE,
-            "{name} uses {used} fuel; the json! writer used 62.2% of {}",
-            measure::RUNTIME_FUEL
+            0 < used && used < CHEAPER_WRITE_GATE,
+            "{name}: write uses {used} fuel; gate {CHEAPER_WRITE_GATE}"
         );
     }
 }
@@ -356,26 +359,28 @@ fn component_imports_only_the_elastos_bus() {
     println!("imports: {imports:?}");
     println!("exports: {exports:?}");
     assert!(!imports.is_empty());
+    let core = core_imports_for(&manifest());
     for import in &imports {
         assert!(
-            ALLOWED_BUS_IMPORTS.contains(&import.as_str()),
-            "import {import} is outside elastos:bus@v1"
+            core.contains(import),
+            "import {import} is outside elastos:core@0.1"
         );
         assert!(!import.to_ascii_lowercase().contains("wasi"));
     }
-    assert_eq!(exports, vec!["elastos:bus/lifecycle@1.0.0".to_string()]);
+    assert_eq!(exports, vec!["elastos:core/lifecycle@0.1.0".to_string()]);
 }
 
 #[test]
 fn component_passes_the_runtime_admission_import_check() {
     let bytes = std::fs::read(component_path()).unwrap();
-    validate_component_imports(&bytes).expect("Runtime would admit these imports");
+    validate_component_imports_for_manifest(&bytes, &manifest())
+        .expect("Runtime would admit these imports");
 }
 
 #[test]
 fn the_runtime_admission_check_refuses_a_core_module() {
     // A plain core module (version 1, no component layer) is not admissible.
-    let err = validate_component_imports(b"\0asm\x01\0\0\0").unwrap_err();
+    let err = validate_component_imports_for_manifest(b"\0asm\x01\0\0\0", &manifest()).unwrap_err();
     assert!(err.contains("must be a WebAssembly component"), "{err}");
 }
 
@@ -386,9 +391,22 @@ mod measure {
     pub use capsule_v1_host_test::measure::RUNTIME_FUEL;
 
     /// Runs the built component once with `fuel`. Returns the outcome and the
-    /// fuel used.
+    /// fuel used, in all and for the write.
+    pub fn run_detailed(
+        bridge: Bridge,
+        fuel: u64,
+    ) -> (Result<(), String>, capsule_v1_host_test::measure::RunFuel) {
+        capsule_v1_host_test::measure::run_detailed(
+            bridge,
+            &super::component_path(),
+            "docs-viewer",
+            fuel,
+        )
+    }
+
     pub fn run(bridge: Bridge, fuel: u64) -> (Result<(), String>, u64) {
-        capsule_v1_host_test::measure::run(bridge, &super::component_path(), "docs-viewer", fuel)
+        let (outcome, used) = run_detailed(bridge, fuel);
+        (outcome, used.total)
     }
 }
 

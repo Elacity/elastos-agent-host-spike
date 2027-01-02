@@ -406,6 +406,23 @@ impl Document {
         &self.blocks
     }
 
+    /// Every right that this screen names.
+    #[doc(hidden)]
+    pub fn rights(&self) -> impl Iterator<Item = &str> {
+        crate::seen::every(&self.blocks).flat_map(|block| match block {
+            Block::Image { grant, .. } | Block::Picture { grant, .. } => vec![grant.as_str()],
+            Block::Button(control)
+            | Block::Composer(control)
+            | Block::FilePicker(control)
+            | Block::Choice { control, .. }
+            | Block::ModalConfirm(Confirmation(control, _)) => {
+                control.2.as_deref().into_iter().collect()
+            }
+            Block::Tabs { tabs } => tabs.iter().filter_map(|tab| tab.3.as_deref()).collect(),
+            _ => Vec::new(),
+        })
+    }
+
     /// The grant of the picture on this screen.
     pub(crate) fn picture_grant(&self) -> Option<&str> {
         self.blocks.iter().find_map(|block| match block {

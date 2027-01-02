@@ -9,7 +9,7 @@ const CASE = { timeout: 120_000 };
 // Between the passphrase and the open desktop the page loads again. The
 // landscape stays, says the name, and no moment of it is black.
 const STEPS = ["POST /api/auth/sessions/refresh", "GET /api/apps/home/summary", "POST /api/apps/home/launch",
-  "GET /apps/home-gui/", "GET /apps/home-gui/style.css", "GET /apps/home-gui/home-gui-shell.js"];
+  "GET /apps/home/gui/desk/here.js", "GET /apps/home/gui/desk/mount.js", "GET /apps/home/gui/style.css"];
 // The page asks its first questions before its style has come. A browser draws nothing before that.
 const styled = (page) => page.waitForFunction(() => document.readyState !== "loading"
   && [...document.querySelectorAll('link[rel="stylesheet"]')].every((link) => link.sheet));
@@ -57,15 +57,13 @@ describe("Welcome home, instead of a black screen", () => {
         assert.equal((await arrival.innerText()).replace(/\s+/g, " ").trim(), `M Welcome home, Maya ${kit}`, route);
         assert.ok(await brightness(page) > 60, `not black while Home waits for ${route}`);
         await fits(page, arrival.getByRole("heading"));
-        // The desktop's page asks for its style and its script at the same time.
-        for (const ahead of next === "GET /apps/home-gui/" ? STEPS.slice(index + 1) : next ? [next] : []) {
-          if (!gates.has(ahead)) gates.set(ahead, gate(home, ahead));
-        }
+        if (next && !gates.has(next)) gates.set(next, gate(home, next));
         held.open();
       }
-      await desktop.locator('body[data-home-status="ready"]').waitFor();
+      await desktop.locator('body[data-home-status="ready"] #desktop').waitFor();
       await arrival.waitFor({ state: "hidden" });
-      assert.ok(await brightness(page) > 60);
+      // The first question fills the middle of a phone.
+      assert.ok(await brightness(page, [0.18, 0.82, 0.86]) > 60);
       assert.equal(await page.evaluate(NOTE), null, "the note is read once");
       assert.equal(home.locked, false);
       assert.equal(await page.evaluate((secret) => JSON.stringify([{ ...localStorage }, { ...sessionStorage }]).includes(secret), phrase), false);
@@ -76,14 +74,14 @@ describe("Welcome home, instead of a black screen", () => {
       assert.equal(await arrival.isVisible(), false);
       assert.ok(await brightness(page) > 60, "the landscape stands there on every start");
       later.open();
-      await desktop.locator('body[data-home-status="ready"]').waitFor();
+      await desktop.locator('body[data-home-status="ready"] #desktop').waitFor();
       assert.deepEqual(errors, []);
     });
   }
 
   test("the colours of the landscape stand in while its picture is on the way", CASE, async (t) => {
     const { home, page } = await openDoor(t, browser, { registered: true, session: "auth:1", signIns: 1, kek: "passphrase-argon2id", kit: true, name: "Maya" });
-    const picture = gate(home, "GET /apps/home-gui/wallpaper.webp"), summary = gate(home, STEPS[1]);
+    const picture = gate(home, "GET /apps/home/gui/wallpaper.webp"), summary = gate(home, STEPS[1]);
     await page.reload({ waitUntil: "commit" });
     await summary.reached;
     await styled(page);
@@ -103,7 +101,7 @@ describe("Welcome home, instead of a black screen", () => {
     summary.open();
     await page.locator("#home-arrival").getByText("Welcome home, Maya").waitFor();
     assert.equal(await page.locator("#home-arrival-kit").isVisible(), false);
-    await desktop.locator('body[data-home-status="ready"]').waitFor();
+    await desktop.locator('body[data-home-status="ready"] #desktop').waitFor();
   });
 
   test("what went wrong is not covered, and a lock is no welcome", CASE, async (t) => {
@@ -135,9 +133,9 @@ describe("Whoever waits for Home reads what for, and after a while finds a way o
   after(() => browser?.close());
   const HERE = { registered: true, session: "auth:1", signIns: 1, kek: "passphrase-argon2id", kit: true, name: "Maya" };
 
-  for (const route of [...STEPS, "GET /apps/home-gui/shell-expose.js"]) test(`a visit waits for ${route}`, CASE, async (t) => {
+  for (const route of [...STEPS, "GET /apps/home/gui/screen/mount.js"]) test(`a visit waits for ${route}`, CASE, async (t) => {
     const { home, page, desktop, errors } = await openDoor(t, browser, HERE);
-    await desktop.locator('body[data-home-status="ready"]').waitFor();
+    await desktop.locator('body[data-home-status="ready"] #desktop').waitFor();
     await opening(page).waitFor({ state: "hidden" });
     const held = gate(home, route);
     await page.reload({ waitUntil: "commit" });
@@ -149,14 +147,14 @@ describe("Whoever waits for Home reads what for, and after a while finds a way o
     await fits(page, opening(page).getByRole("link", { name: "Reload" }));
     // Nothing was given up: the answer still opens Home, and the words go.
     held.open();
-    await desktop.locator('body[data-home-status="ready"]').waitFor();
+    await desktop.locator('body[data-home-status="ready"] #desktop').waitFor();
     await opening(page).waitFor({ state: "hidden" });
     assert.deepEqual(errors, []);
   });
 
   test("Reload asks Home again", CASE, async (t) => {
     const { home, page, desktop } = await openDoor(t, browser, HERE);
-    await desktop.locator('body[data-home-status="ready"]').waitFor();
+    await desktop.locator('body[data-home-status="ready"] #desktop').waitFor();
     const held = gate(home, STEPS[1]);
     await page.reload({ waitUntil: "commit" });
     await held.reached;
@@ -165,7 +163,7 @@ describe("Whoever waits for Home reads what for, and after a while finds a way o
     // Only this answer is lost. The next one comes.
     delete home.hold[STEPS[1]];
     await opening(page).getByRole("link", { name: "Reload" }).click();
-    await desktop.locator('body[data-home-status="ready"]').waitFor();
+    await desktop.locator('body[data-home-status="ready"] #desktop').waitFor();
     held.open();
   });
 
@@ -193,7 +191,7 @@ describe("Whoever waits for Home reads what for, and after a while finds a way o
     assert.equal(await saysAfter(page, 3), "", "the sign-in picture says it itself");
     assert.equal(await saysAfter(page, 21), LONG);
     signedIn.open();
-    await desktop.locator('body[data-home-status="ready"]').waitFor();
+    await desktop.locator('body[data-home-status="ready"] #desktop').waitFor();
     await opening(page).waitFor({ state: "hidden" });
     const summary = gate(home, STEPS[1]);
     await page.evaluate(() => sessionStorage.setItem("elastos.home.arrival/v1", JSON.stringify({ name: "Maya", at: Date.now() })));

@@ -1,3 +1,4 @@
+import "./words.js";
 const WHEEL_FLUSH_MS = 80;
 const MOUSE_DRAG_THRESHOLD_PX = 4;
 
@@ -45,6 +46,11 @@ export function bindBrowserInputSurface({
   showStatus,
   streamsPointerDrag = () => false,
   unlockRemoteAudioFromGesture,
+  // Beside other apps in one document: which element's keys are the page's,
+  // who takes what a phone's keyboard writes, and when all this ends.
+  keyScope = null,
+  takesText = false,
+  signal = undefined,
   requestAnimationFrameFn = globalThis.requestAnimationFrame?.bind(globalThis),
   cancelAnimationFrameFn = globalThis.cancelAnimationFrame?.bind(globalThis),
   // On a Mac, Option writes characters: "@" is Option+L on a German keyboard.
@@ -62,7 +68,10 @@ export function bindBrowserInputSurface({
   };
 
   function focusKeyboardCapture() {
-    focusKeyboardField(keyboardCapture || renderPanel);
+    const target = keyboardCapture || renderPanel;
+    // Somebody else takes what is written there, so nothing in it is cleared.
+    if (takesText) target.focus({ preventScroll: true });
+    else focusKeyboardField(target);
   }
 
   // The character that a key press writes, or "" for a shortcut.
@@ -78,8 +87,15 @@ export function bindBrowserInputSurface({
     return event.ctrlKey && event.altKey && !/^[a-z0-9 ]$/i.test(event.key) ? event.key : "";
   }
 
-  function sendText(text) {
-    sendBrowserInput({ type: "paste_text", text }, { history: "replace" }).catch((error) => {
+  function sendText(text, event) {
+    // Keep the ordered text request for older engines. Only a physical key
+    // can add a press. Option and AltGr produce text on the host.
+    const input = { type: "paste_text", text };
+    if (event?.code && event.code.length <= 16 && !event.altKey && !event.ctrlKey &&
+        !event.getModifierState?.("AltGraph") && text.length === 1 && !/\p{Extended_Pictographic}/u.test(text)) {
+      input.press = { code: event.code, shift: Boolean(event.shiftKey), repeat: Boolean(event.repeat) };
+    }
+    sendBrowserInput(input, { history: "replace" }).catch((error) => {
       showStatus(friendlyOpenError(error), { sticky: true });
     });
   }
@@ -127,7 +143,7 @@ export function bindBrowserInputSurface({
     readHostClipboardText()
       .then((text) => pasteHostClipboardIntoRemote(text))
       .catch(() => {
-        showStatus("Clipboard paste was cancelled or unavailable.", {
+        showStatus(say("browser.clipboard_paste_was_cancelled_or_unavailable"), {
           sticky: true,
         });
       });
@@ -137,6 +153,8 @@ export function bindBrowserInputSurface({
     if (!getCurrentPage() || isAddressInputTarget(event.target) || !isPasteChord(event)) {
       return false;
     }
+    // The browser's own paste follows, with the text in its event.
+    if (!readHostClipboardText) return false;
     unlockRemoteAudioFromGesture();
     event.preventDefault();
     event.stopPropagation();
@@ -524,14 +542,19 @@ export function bindBrowserInputSurface({
       }
     });
   }
+  // Another window of the same page has the keyboard now, so this one hears
+  // nothing more of the mouse: the button goes up over there too.
+  renderPanel.addEventListener("focusout", (event) => {
+    if (mouseDragState?.dragging && !renderPanel.contains(event.relatedTarget)) finishMouseDrag(null);
+  });
   // Losing the window or tab mid-drag must still release the guest button.
-  window.addEventListener("blur", () => finishMouseDrag(null));
-  window.addEventListener("pagehide", () => finishMouseDrag(null));
+  window.addEventListener("blur", () => finishMouseDrag(null), { signal });
+  window.addEventListener("pagehide", () => finishMouseDrag(null), { signal });
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "hidden") {
       finishMouseDrag(null);
     }
-  });
+  }, { signal });
 
   renderPanel.addEventListener(
     "wheel",
@@ -600,27 +623,16 @@ export function bindBrowserInputSurface({
     }
     if (character) {
       event.preventDefault();
-      sendText(character);
+      sendText(character, event);
       return;
     }
     if (event.ctrlKey || event.metaKey || event.altKey) {
       return;
     }
-    const allowed =
-      event.key === "Enter" ||
-      event.key === "Backspace" ||
-      event.key === "Delete" ||
-      event.key === "Escape" ||
-      event.key === "Tab" ||
-      event.key === "ArrowUp" ||
-      event.key === "ArrowDown" ||
-      event.key === "ArrowLeft" ||
-      event.key === "ArrowRight" ||
-      event.key === "Home" ||
-      event.key === "End" ||
-      event.key === "PageUp" ||
-      event.key === "PageDown";
-    if (!allowed) {
+    if (![
+      "Enter", "Backspace", "Delete", "Escape", "Tab", "ArrowUp", "ArrowDown",
+      "ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown",
+    ].includes(event.key)) {
       return;
     }
     event.preventDefault();
@@ -646,42 +658,44 @@ export function bindBrowserInputSurface({
     });
   });
 
-  keyboardCapture?.addEventListener("compositionstart", () => {
-    composingFields.add(keyboardCapture);
-  });
-  keyboardCapture?.addEventListener("compositionend", (event) => {
-    composingFields.delete(keyboardCapture);
-    afterDeadKey = false;
-    keyboardCapture.value = "";
-    if (event.data && getCurrentPage()) sendText(event.data);
-  });
-  // Text that no key press sent: an accented letter, or one from a picker.
-  keyboardCapture?.addEventListener("input", (event) => {
-    if (composingFields.has(keyboardCapture)) return;
-    const text = keyboardCapture.value;
-    keyboardCapture.value = "";
-    // The end of a composed word has sent this text already.
-    if (/Composition/.test(event.inputType || "")) return;
-    if (text && getCurrentPage()) sendText(text);
-  });
+  if (!takesText) {
+    keyboardCapture?.addEventListener("compositionstart", () => {
+      composingFields.add(keyboardCapture);
+    });
+    keyboardCapture?.addEventListener("compositionend", (event) => {
+      composingFields.delete(keyboardCapture);
+      afterDeadKey = false;
+      keyboardCapture.value = "";
+      if (event.data && getCurrentPage()) sendText(event.data);
+    });
+    // Text that no key press sent: an accented letter, or one from a picker.
+    keyboardCapture?.addEventListener("input", (event) => {
+      if (composingFields.has(keyboardCapture)) return;
+      const text = keyboardCapture.value;
+      keyboardCapture.value = "";
+      // The end of a composed word has sent this text already.
+      if (/Composition/.test(event.inputType || "")) return;
+      if (text && getCurrentPage()) sendText(text);
+    });
+  }
 
-  document.addEventListener(
+  (keyScope || document).addEventListener(
     "keydown",
     (event) => {
       updateHostModifierState(event, true);
       handlePasteChord(event);
     },
-    { capture: true },
+    { capture: true, signal },
   );
-  document.addEventListener(
+  (keyScope || document).addEventListener(
     "keyup",
     (event) => updateHostModifierState(event, false),
-    { capture: true },
+    { capture: true, signal },
   );
   window.addEventListener("blur", () => {
     hostModifierState.control = false;
     hostModifierState.meta = false;
-  });
+  }, { signal });
 
   renderPanel.addEventListener("copy", (event) => {
     if (!getCurrentPage()) {

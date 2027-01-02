@@ -48,30 +48,27 @@ async fn discard_staged_setup(
     Ok(())
 }
 
-/// Where Runtime starts the confined model provider with its hosted socket.
-const HOSTED_CONNECTIONS: bool = cfg!(any(target_os = "macos", target_os = "linux"));
-const HOSTED_EXTERNAL_HTTPS_PAUSED: &str =
-    "Hosted external HTTPS is paused until Runtime network authority is available.";
+/// The model service has no way out now, so nothing is set up and nothing leaves.
+const HOSTED_EXTERNAL_HTTPS_PAUSED: &str = say!("server.online_ai_models_are_off_because_their");
+/// Without a closed box for that service there is no safe way out at all.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const HOSTED_NO_CLOSED_BOX: &str = say!("server.online_ai_models_are_off_on_this_computer_its");
 #[cfg(any(test, target_os = "macos", target_os = "linux"))]
-const HOSTED_CONNECTION_PENDING: &str =
-    "Approve this hosted connection in Inbox, then check the key again.";
+const HOSTED_CONNECTION_PENDING: &str = say!("server.approve_this_hosted_connection_in_inbox_then");
 #[cfg(any(test, target_os = "macos", target_os = "linux"))]
-const HOSTED_CONNECTION_DENIED: &str =
-    "The hosted connection request was denied. Try again after the decision window.";
+const HOSTED_CONNECTION_DENIED: &str = say!("server.the_hosted_connection_request_was_denied_try");
 #[cfg(any(test, target_os = "macos", target_os = "linux"))]
-const HOSTED_ACCESS_CLOSED: &str = "Hosted access was denied or ended. Review Inbox.";
+const HOSTED_ACCESS_CLOSED: &str = say!("server.hosted_access_was_denied_or_ended_review");
 #[cfg(any(test, target_os = "macos", target_os = "linux"))]
-const HOSTED_CONNECTION_ENDED: &str =
-    "Hosted HTTPS was ended on this Home. Start a new connection check in Inbox.";
+const HOSTED_CONNECTION_ENDED: &str = say!("server.hosted_https_was_ended_on_this_home_start_a");
 #[cfg(any(test, target_os = "macos", target_os = "linux"))]
 const HOSTED_CONNECTION_ROUTE_BLOCKED: &str =
-    "Runtime blocked this hosted route. Review the connection configuration.";
+    say!("server.runtime_blocked_this_hosted_route_review_the");
 #[cfg(any(test, target_os = "macos", target_os = "linux"))]
-const HOSTED_CONNECTION_CHECK_FAILED: &str =
-    "This Home could not check the hosted connection. Try again.";
+const HOSTED_CONNECTION_CHECK_FAILED: &str = say!("server.this_home_could_not_check_the_hosted");
 #[cfg(any(test, target_os = "macos", target_os = "linux"))]
 const HOSTED_CONNECTION_NETWORK_FAILED: &str =
-    "Hosted HTTPS could not reach the host. Check the network and try again.";
+    say!("server.hosted_https_could_not_reach_the_host_try");
 
 #[cfg(any(test, target_os = "macos", target_os = "linux"))]
 fn hosted_transport_error(err: anyhow::Error) -> anyhow::Error {
@@ -79,10 +76,10 @@ fn hosted_transport_error(err: anyhow::Error) -> anyhow::Error {
     if let Some(reason) = err.downcast_ref::<crate::carrier_www::WwwRefusal>() {
         use crate::carrier_www::WwwRefusal::*;
         return ai_provider_request_error(match reason {
-            WwwOff => "www is off. Open System > Models > Web access.",
-            HostNotAllowed => "This host is not allowed. Open System > Models > Web access.",
+            WwwOff => say!("server.www_is_off_open_system_models_web_access"),
+            HostNotAllowed => say!("server.this_host_is_not_allowed_open_system_models"),
             PolicyUnavailable => {
-                "The www policy is unavailable. Open System > Models > Web access."
+                say!("server.the_www_policy_is_unavailable_open_system")
             }
         });
     }
@@ -144,6 +141,9 @@ pub(super) struct AiProviderSaveRequest {
     name: Option<String>,
     #[serde(default)]
     id: Option<String>,
+    /// At most this many requests in a day; 0 is no daily limit.
+    #[serde(default)]
+    daily_requests: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -694,6 +694,45 @@ pub(super) async fn system_approval_lens_revoke(
     }
 }
 
+/// Whether online models can be set up and used on this Home now. The model
+/// service must be registered, and Home must serve the one way out of its box.
+async fn hosted_setup_ready(state: &GatewayState) -> Result<(), &'static str> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        use crate::api::model_provider_egress::{broker_state, BrokerMissing};
+        let Some(registry) = &state.provider_registry else {
+            // Fixtures without a registry answer for the other side themselves.
+            return if cfg!(test) {
+                Ok(())
+            } else {
+                Err(HOSTED_EXTERNAL_HTTPS_PAUSED)
+            };
+        };
+        match broker_state(&state.data_dir) {
+            Err(BrokerMissing::NoBox) => return Err(HOSTED_NO_CLOSED_BOX),
+            Err(BrokerMissing::NotRunning) => return Err(HOSTED_EXTERNAL_HTTPS_PAUSED),
+            Ok(()) => {}
+        }
+        registry
+            .registration_for_uri("localhost://model/offers")
+            .await
+            .map(|_| ())
+            .ok_or(HOSTED_EXTERNAL_HTTPS_PAUSED)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = state;
+        Err(HOSTED_EXTERNAL_HTTPS_PAUSED)
+    }
+}
+
+async fn require_hosted_setup(state: &GatewayState, headers: &HeaderMap) -> anyhow::Result<()> {
+    let ready = hosted_setup_ready(state).await;
+    // That question can wait. Check the passkey again after it.
+    require_system_passkey_admin(&state.data_dir, headers)?;
+    ready.map_err(ai_provider_request_error)
+}
+
 /// The Inbox approval is one yes; the owner's list of web addresses is another.
 /// A Home from before that list has only the first one.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -754,26 +793,22 @@ pub(super) async fn system_ai_provider_get(
                         serde_json::json!(super::gateway_home_system::SHARED_MODELS_UNREADABLE);
                 }
             }
-            result["hosted_external_https"] = serde_json::json!(if HOSTED_CONNECTIONS {
+            let ready = hosted_setup_ready(&state).await;
+            let mode = if ready.is_ok() {
                 "consent_required"
             } else {
                 "paused"
-            });
-            result["hosted_external_https_reason"] = serde_json::json!(if HOSTED_CONNECTIONS {
-                "Approve each hosted connection in Inbox before its key check or model request."
-            } else {
-                HOSTED_EXTERNAL_HTTPS_PAUSED
-            });
+            };
+            result["hosted_external_https"] = serde_json::json!(mode);
+            result["hosted_external_https_reason"] = serde_json::json!(ready
+                .err()
+                .unwrap_or(say!("server.approve_each_hosted_connection_in_inbox")));
             if let Some(connections) = result
                 .get_mut("connections")
                 .and_then(serde_json::Value::as_array_mut)
             {
                 for connection in connections {
-                    connection["egress_state"] = serde_json::json!(if HOSTED_CONNECTIONS {
-                        "consent_required"
-                    } else {
-                        "paused"
-                    });
+                    connection["egress_state"] = serde_json::json!(mode);
                     let Some(id) = connection
                         .get("id")
                         .and_then(serde_json::Value::as_str)
@@ -781,6 +816,16 @@ pub(super) async fn system_ai_provider_get(
                     else {
                         continue;
                     };
+                    #[cfg(unix)]
+                    match crate::api::hosted_limits::allowance(&state.data_dir, &id) {
+                        Ok(Some(day)) => {
+                            connection["daily_requests"] = serde_json::json!(day.daily_requests);
+                            connection["requests_today"] = serde_json::json!(day.used);
+                            connection["daily_limit_reached"] = serde_json::json!(day.is_used_up());
+                        }
+                        Ok(None) => connection["daily_requests"] = serde_json::json!(0),
+                        Err(_) => connection["daily_limit_unreadable"] = serde_json::json!(true),
+                    }
                     #[cfg(any(target_os = "macos", target_os = "linux"))]
                     match crate::api::model_provider_egress::saved_connection_state(
                         &state.data_dir,
@@ -788,7 +833,7 @@ pub(super) async fn system_ai_provider_get(
                     ) {
                         Ok(egress_state) => {
                             connection["egress_approval_state"] = serde_json::json!(egress_state);
-                            if egress_state == "approved" {
+                            if ready.is_ok() && egress_state == "approved" {
                                 connection["egress_state"] = serde_json::json!(
                                     approved_connection_state(&state.data_dir, connection)
                                 );
@@ -861,9 +906,6 @@ pub(super) async fn system_ai_provider_validate(
         Ok(admin) => admin.proof_binding_id().map(str::to_string),
         Err(err) => return system_error_response(err),
     };
-    if !cfg!(test) && !HOSTED_CONNECTIONS {
-        return system_error_response(ai_provider_request_error(HOSTED_EXTERNAL_HTTPS_PAUSED));
-    }
     let provider = match parse_provider(&req.provider) {
         Ok(provider) => provider,
         Err(err) => return system_error_response(err),
@@ -873,7 +915,8 @@ pub(super) async fn system_ai_provider_validate(
         .clone()
         .unwrap_or_else(|| format!("model:hosted-{:032x}", rand::random::<u128>()));
     let _setup = hosted_setup_gate(&state.data_dir).lock_owned().await;
-    if let Err(err) = require_system_passkey_admin(&state.data_dir, &headers) {
+    // Before the key is stored: without a way out it could not be checked.
+    if let Err(err) = require_hosted_setup(&state, &headers).await {
         return system_error_response(err);
     }
     let api_key = match crate::api::model_provider_config::hosted_key_for_save(
@@ -924,9 +967,6 @@ pub(super) async fn system_ai_provider_save(
         Ok(admin) => admin.proof_binding_id().map(str::to_string),
         Err(err) => return system_error_response(err),
     };
-    if !cfg!(test) && !HOSTED_CONNECTIONS {
-        return system_error_response(ai_provider_request_error(HOSTED_EXTERNAL_HTTPS_PAUSED));
-    }
     let provider = match parse_provider(&req.provider) {
         Ok(provider) => provider,
         Err(err) => return system_error_response(err),
@@ -936,7 +976,7 @@ pub(super) async fn system_ai_provider_save(
         .clone()
         .unwrap_or_else(|| format!("model:hosted-{:032x}", rand::random::<u128>()));
     let _setup = hosted_setup_gate(&state.data_dir).lock_owned().await;
-    if let Err(err) = require_system_passkey_admin(&state.data_dir, &headers) {
+    if let Err(err) = require_hosted_setup(&state, &headers).await {
         return system_error_response(err);
     }
     let api_key = match if req.api_key.trim().is_empty() {
@@ -986,7 +1026,19 @@ pub(super) async fn system_ai_provider_save(
     if let Err(err) = require_system_passkey_admin(&state.data_dir, &headers) {
         return system_error_response(err);
     }
-    match crate::api::save_hosted_offer(
+    // The limit is there before the connection can send anything.
+    #[cfg(unix)]
+    let known = crate::api::model_provider_config::operator_has_hosted_offer(
+        &state.data_dir,
+        &connection_id,
+    );
+    #[cfg(unix)]
+    if let Err(err) = save_daily_limit(&state.data_dir, &connection_id, req.daily_requests, known) {
+        return system_error_response(err);
+    }
+    #[cfg(not(unix))]
+    let _ = req.daily_requests;
+    let saved = crate::api::save_hosted_offer(
         &state.data_dir,
         state.provider_registry.as_deref(),
         crate::api::model_provider_config::HostedOfferSave {
@@ -999,9 +1051,80 @@ pub(super) async fn system_ai_provider_save(
             instance_id: Some(&connection_id),
         },
     )
-    .await
-    {
+    .await;
+    match saved {
         Ok(status) => Json(status).into_response(),
+        Err(err) => {
+            // A connection that was not kept leaves no limit behind.
+            #[cfg(unix)]
+            if !crate::api::model_provider_config::operator_has_hosted_offer(
+                &state.data_dir,
+                &connection_id,
+            ) {
+                let _ = crate::api::hosted_limits::set(&state.data_dir, &connection_id, None);
+            }
+            system_error_response(err)
+        }
+    }
+}
+
+/// What the form's choice means. 0 is no daily limit. Without a choice a new
+/// connection gets the usual limit, and a saved one keeps what it has.
+#[cfg(unix)]
+fn save_daily_limit(
+    data_dir: &std::path::Path,
+    offer_id: &str,
+    choice: Option<u32>,
+    known: bool,
+) -> anyhow::Result<()> {
+    use crate::api::hosted_limits::{set, DEFAULT_DAILY_REQUESTS, MAX_DAILY_REQUESTS};
+    let limit = match choice {
+        None if known => return Ok(()),
+        None => Some(DEFAULT_DAILY_REQUESTS),
+        Some(0) => None,
+        Some(limit) if limit <= MAX_DAILY_REQUESTS => Some(limit),
+        Some(_) => return Err(ai_provider_request_error(INVALID_DAILY_LIMIT)),
+    };
+    set(data_dir, offer_id, limit)
+}
+
+#[cfg(unix)]
+const INVALID_DAILY_LIMIT: &str = say!("server.choose_a_daily_limit_of_at_most_100000");
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct AiProviderLimitRequest {
+    id: String,
+    daily_requests: u32,
+}
+
+/// The owner changes how many requests a connection may send in a day. It holds
+/// for the next request; the key is not checked again.
+pub(super) async fn system_ai_provider_limit(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Json(req): Json<AiProviderLimitRequest>,
+) -> Response {
+    if let Err(err) = require_system_passkey_admin(&state.data_dir, &headers) {
+        return system_error_response(err);
+    }
+    let _setup = hosted_setup_gate(&state.data_dir).lock_owned().await;
+    if let Err(err) = require_system_passkey_admin(&state.data_dir, &headers) {
+        return system_error_response(err);
+    }
+    if !crate::api::model_provider_config::operator_has_hosted_offer(&state.data_dir, &req.id) {
+        return system_error_response(ai_provider_request_error("hosted connection is required"));
+    }
+    #[cfg(unix)]
+    let saved = save_daily_limit(&state.data_dir, &req.id, Some(req.daily_requests), true);
+    #[cfg(not(unix))]
+    let saved: anyhow::Result<()> = {
+        let _ = req.daily_requests;
+        Err(ai_provider_request_error(HOSTED_EXTERNAL_HTTPS_PAUSED))
+    };
+    match saved {
+        Ok(()) => Json(serde_json::json!({ "id": req.id, "daily_requests": req.daily_requests }))
+            .into_response(),
         Err(err) => system_error_response(err),
     }
 }
@@ -1091,6 +1214,7 @@ async fn remove_ai_connection(
         Ok(removed) => removed,
         Err(err) => return system_error_response(err),
     };
+    super::gateway_model_service::end_open_runs(&state.data_dir).await;
     #[cfg(unix)]
     let _removal_end = if _end.is_none() {
         Some(
@@ -1150,7 +1274,7 @@ pub(super) async fn system_ai_provider_share(
         }
         // Lock order: model_share_gate write, then the Services mutation lock
         // inside stop_local_model_share. Same order as services_offer_update.
-        let _model_share_guard = super::gateway_model_service::model_share_gate()
+        let model_share_guard = super::gateway_model_service::model_share_gate()
             .write()
             .await;
         let data_dir = state.data_dir.clone();
@@ -1160,6 +1284,9 @@ pub(super) async fn system_ai_provider_share(
             crate::api::ai_provider_status(&data_dir)
         })
         .await;
+        // Also after an error: one account may have stopped, and another not.
+        drop(model_share_guard);
+        super::gateway_model_service::end_open_runs(&state.data_dir).await;
         return match stopped {
             Ok(Ok(status)) => Json(status).into_response(),
             Ok(Err(err)) => system_error_response(err),
@@ -1174,14 +1301,14 @@ pub(super) async fn system_ai_provider_share(
         Ok(offer_id) => offer_id,
         Err(err) => return system_error_response(err),
     };
-    let _model_share_guard = super::gateway_model_service::model_share_gate()
+    let model_share_guard = super::gateway_model_service::model_share_gate()
         .write()
         .await;
     let data_dir = state.data_dir.clone();
     let enabled = req.enabled;
     let terms_ack = req.terms_ack.clone();
     let hosted_offer_id = offer_id.clone();
-    match tokio::task::spawn_blocking(move || {
+    let changed = tokio::task::spawn_blocking(move || {
         require_system_passkey_admin(&data_dir, &headers)?;
         crate::api::set_hosted_offer_share(
             &data_dir,
@@ -1190,8 +1317,12 @@ pub(super) async fn system_ai_provider_share(
             terms_ack.as_deref(),
         )
     })
-    .await
-    {
+    .await;
+    drop(model_share_guard);
+    if !enabled {
+        super::gateway_model_service::end_open_runs(&state.data_dir).await;
+    }
+    match changed {
         Ok(Ok(status)) => Json(status).into_response(),
         Ok(Err(err)) => system_error_response(err),
         Err(_) => system_error_response(anyhow::anyhow!("Services state is unavailable")),

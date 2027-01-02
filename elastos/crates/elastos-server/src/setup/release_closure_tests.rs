@@ -753,7 +753,6 @@ async fn a_release_installs_the_six_carrier_capsules() {
         "wallet-provider",
         "ipfs-provider",
     ];
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capsules");
     let mut archives = Vec::new();
     for name in six
         .iter()
@@ -761,20 +760,21 @@ async fn a_release_installs_the_six_carrier_capsules() {
         .copied()
         .collect::<std::collections::BTreeSet<_>>()
     {
-        let bytes = fs::read(repo.join(name).join("capsule.json")).unwrap();
+        let source = crate::api::capsule_inventory::development_capsule_dir(name);
+        let bytes = fs::read(source.join("capsule.json")).unwrap();
         let manifest: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         let scratch = tempfile::tempdir().unwrap();
         let folder = scratch.path().join("pkg");
         fs::create_dir(&folder).unwrap();
         fs::write(folder.join("capsule.json"), &bytes).unwrap();
         for directory in ["browser", "icons"] {
-            let source = repo.join(name).join(directory);
-            if source.is_dir() {
-                copy_dir_recursive(&source, &folder.join(directory)).unwrap();
+            let assets = source.join(directory);
+            if assets.is_dir() {
+                copy_dir_recursive(&assets, &folder.join(directory)).unwrap();
             }
         }
+        let entrypoint = folder.join(manifest["entrypoint"].as_str().unwrap());
         if !providers.contains(&name) {
-            let entrypoint = folder.join(manifest["entrypoint"].as_str().unwrap());
             // A sealed app has its program, built from its source, and no page.
             if manifest["execution"] == "component" {
                 let (_, program) = crate::runtime::tests::shipped_guest(name);
@@ -1110,6 +1110,163 @@ async fn a_release_on_demand_install_materializes_its_dependency() {
         error.contains("bundle_release_bytes") && error.contains("dep"),
         "{error}"
     );
+}
+
+#[tokio::test]
+async fn home_media_installs_by_default_and_survives_the_change_from_optional() {
+    let manifest: ComponentsManifest =
+        serde_json::from_str(include_str!("../../../../../components.json")).unwrap();
+    let profile = resolve_components(&manifest, Some("home"), &[], &[]).unwrap();
+    let names = ["media-viewer", "gba-emulator", "gba-nonogram"];
+    assert!(!profile.iter().any(|name| name == "gba-ucity"));
+    let program = wat::parse_str(include_str!(
+        "../../../../tests/fixtures/components/v2-resident.wat"
+    ))
+    .unwrap();
+    let mut archives = Vec::new();
+    for name in names {
+        assert!(profile.iter().any(|item| item == name));
+        let root = crate::api::capsule_inventory::development_capsule_dir(name);
+        let card: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join("capsule.json")).unwrap()).unwrap();
+        let entry = card["entrypoint"].as_str().unwrap();
+        let archive = if name == "gba-nonogram" {
+            pack_tree(&root, "pkg")
+        } else {
+            pack_manifest(&card, &[(entry, &program)])
+        };
+        archives.push((name.to_owned(), archive));
+    }
+    let seed = Some([71; 32]);
+    let candidate = || {
+        signed_closure_with_paths(
+            &archives,
+            &[],
+            &names,
+            seed,
+            &[],
+            &[],
+            ClosureExtras {
+                home_profile: true,
+                ..ClosureExtras::default()
+            },
+        )
+    };
+    let (fresh, _, served) = candidate();
+    let check = |data: &Path| {
+        for name in names {
+            let folder = data.join("capsules").join(name);
+            verify_installed_release_capsule(data, name, &folder).unwrap();
+        }
+        assert!(!data.join("capsules/gba-ucity").exists());
+    };
+    transport::FILES
+        .scope(
+            served,
+            run_with_data_dir(fresh.data.clone(), None, vec![], vec![], false, false, None),
+        )
+        .await
+        .unwrap();
+    check(&fresh.data);
+    let rom = fs::read(fresh.data.join("capsules/gba-nonogram/nonogram.gba")).unwrap();
+    let game = hex::encode(sha2::Sha256::digest(&rom));
+    let owner = crate::auth::r4_fixture::HUMAN_ROOT;
+    let folder = format!("{owner}/.AppData/LocalHost/GBA/nonogram");
+    for optional in [false, true] {
+        let (new, next, served) = candidate();
+        let incoming = fs::read(new.data.join("components.json")).unwrap();
+        let (old, previous, files) = signed_closure_with_seed(&archives, &[], &[], seed);
+        let saves =
+            elastos_common::localhost::rooted_localhost_fs_path(&old.data, &folder).unwrap();
+        let progress = saves.join(format!("{game}.sav"));
+        let state = saves.join(format!("states/{game}.ss1"));
+        if optional {
+            let with = names.into_iter().map(String::from).collect();
+            transport::FILES
+                .scope(
+                    files,
+                    run_with_data_dir(old.data.clone(), None, with, vec![], false, false, None),
+                )
+                .await
+                .unwrap();
+            check(&old.data);
+            fs::create_dir_all(saves.join("states")).unwrap();
+            fs::write(&progress, b"progress").unwrap();
+            fs::write(&state, b"state").unwrap();
+        } else {
+            for name in names {
+                assert!(!old.data.join("capsules").join(name).exists());
+            }
+        }
+        let prior = fs::read(old.data.join("components.json")).unwrap();
+        let records = crate::capsule_record::UpdateRecords {
+            installed: previous.records().cloned(),
+            next,
+        };
+        transport::FILES
+            .scope(
+                served,
+                refresh_installed_components_for_update(
+                    &old.data,
+                    Some(&prior),
+                    &incoming,
+                    &detect_platform(),
+                    &records,
+                ),
+            )
+            .await
+            .unwrap();
+        check(&old.data);
+        if optional {
+            assert_eq!(fs::read(progress).unwrap(), b"progress");
+            assert_eq!(fs::read(state).unwrap(), b"state");
+        }
+    }
+}
+
+#[tokio::test]
+async fn each_released_game_installs_its_signed_emulator() {
+    let viewer: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../../capsules/gba-emulator/capsule.json"
+    ))
+    .unwrap();
+    // Home looks at every program of a release, so this one is a real component.
+    let program = wat::parse_str(include_str!(
+        "../../../../tests/fixtures/components/v2-resident.wat"
+    ))
+    .unwrap();
+    let emulator = pack_manifest(
+        &viewer,
+        &[(viewer["entrypoint"].as_str().unwrap(), program.as_slice())],
+    );
+    // The game that ships, and a second one that asks for the same emulator.
+    let ships = include_str!("../../../../../capsules/gba-nonogram/capsule.json");
+    let second = ships.replace("gba-nonogram", "gba-second");
+    for source in [ships, second.as_str()] {
+        let game: serde_json::Value = serde_json::from_str(source).unwrap();
+        let name = game["name"].as_str().unwrap();
+        let archive = pack_manifest(&game, &[(game["entrypoint"].as_str().unwrap(), b"rom")]);
+        let (home, _, served) = signed_closure_fixture(
+            &[
+                (name.into(), archive),
+                ("gba-emulator".into(), emulator.clone()),
+            ],
+            &[],
+            &[],
+        );
+        let installed = transport::FILES
+            .scope(
+                served,
+                ensure_capsule_component_for_home_launch(&home.data, name),
+            )
+            .await
+            .unwrap();
+        assert_eq!(installed.status, "materialized");
+        for member in [name, "gba-emulator"] {
+            let folder = home.data.join("capsules").join(member);
+            verify_installed_release_capsule(&home.data, member, &folder).unwrap();
+        }
+    }
 }
 
 /// A missing capsule's first Home launch is refused when the signed record's
@@ -1780,6 +1937,75 @@ async fn installed_launch_after_v2_cutover_accepts_a_symlinked_data_parent() {
     verify_installed_launch_closure(&data, "root")
         .await
         .expect("launch must find the same restart archives through a symlinked parent");
+}
+
+/// After an update Home fetches the archives before it starts anything, and holds
+/// them in its own process. The key keeper starts Wallet, the Library's files and
+/// the DID helper in another one, which finds what Home wrote down.
+#[tokio::test]
+async fn the_key_keeper_finds_the_archives_of_a_restart() {
+    use crate::release_closure::{archive_path, restart_copy, RestartArchives};
+    const KEEPER_OF: &str = "ELASTOS_TEST_KEEPER_OF_RESTARTED_HOME";
+    if let Some(data) = std::env::var_os(KEEPER_OF) {
+        crate::key_keeper::be_a_keeper_in_this_test_process();
+        verify_installed_launch_closure(Path::new(&data), "root")
+            .await
+            .expect("the keeper starts no helper");
+        return;
+    }
+
+    let (home, admission, served) = installed_without_archives().await;
+    let _held = transport::FILES
+        .scope(served, RestartArchives::prepare(&home.data))
+        .await
+        .unwrap();
+    let test = std::thread::current().name().unwrap().to_owned();
+    // `None`: the keeper would start the helper. Else what it says.
+    let keeper_refuses = || {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test, "--nocapture"])
+            .env(KEEPER_OF, &home.data)
+            .output()
+            .unwrap();
+        let said = [child.stdout, child.stderr].concat();
+        let said = String::from_utf8_lossy(&said).into_owned();
+        assert!(said.contains("running 1 test"), "{said}");
+        (!child.status.success()).then_some(said)
+    };
+    let pins = admission.pins.as_ref().unwrap();
+    let row = pins.resolve("dep", false).unwrap();
+    let path = archive_path(&home.data, &row).unwrap();
+    assert!(!path.exists() && restart_copy(&path).is_some());
+    assert_eq!(keeper_refuses(), None);
+
+    // Only the signed bytes count, whoever wrote the file, and a link is no file.
+    let kept = home
+        .data
+        .join("release-archives")
+        .join(path.file_name().unwrap());
+    let signed = fs::read(&kept).unwrap();
+    let mut changed = signed.clone();
+    changed[0] ^= 1;
+    // Another file in the same place: Home still holds the one it wrote.
+    fs::remove_file(&kept).unwrap();
+    fs::write(&kept, changed).unwrap();
+    let said = keeper_refuses().expect("changed bytes");
+    assert!(said.contains("Checksum mismatch"), "{said}");
+    let elsewhere = home.data.join("elsewhere");
+    fs::write(&elsewhere, &signed).unwrap();
+    fs::remove_file(&kept).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &kept).unwrap();
+    let said = keeper_refuses().expect("a link");
+    assert!(said.contains("dep: No such file"), "{said}");
+
+    // Home has moved them to their place, and nothing waits outside any more.
+    fs::remove_file(&kept).unwrap();
+    fs::write(&kept, &signed).unwrap();
+    RestartArchives::publish_for_runtime(&home.data)
+        .await
+        .unwrap();
+    assert!(path.exists() && !kept.exists());
+    assert_eq!(keeper_refuses(), None);
 }
 
 #[tokio::test]
@@ -2502,6 +2728,29 @@ async fn an_installed_launch_refuses_a_non_file_at_the_archive_path() {
             "{kind}: archive path was replaced"
         );
     }
+}
+
+/// Every file of these apps is the signed one; only the archives that Home keeps
+/// beside them are not there. A start without a connection cannot fetch them. It
+/// must not call an app damaged: nothing was read that shows it.
+#[tokio::test]
+async fn a_repair_that_cannot_fetch_does_not_call_a_whole_part_damaged() {
+    let (home, _, _) = installed_without_archives().await;
+    let source = installed_release_source(&home.data).unwrap().unwrap();
+    let repair = repair_installed_support(
+        &home.data,
+        Path::new(&source.install_path),
+        &source,
+        false,
+        CatalogueRepair::Optional,
+        FirstPartyCarrierContext::Setup,
+    );
+    let offline = HashMap::from([("offline".to_string(), Vec::new())]);
+    let error = transport::FILES.scope(offline, repair).await.unwrap_err();
+    let next = "Home could not fetch it again. Check that this computer is online and has free space, then start Home again.";
+    let expected =
+        ["dep", "root"].map(|name| format!("A part of Home is not ready: {name}. {next}"));
+    assert!(expected.contains(&error.to_string()), "{error:#}");
 }
 
 /// Repair with Carrier available keeps the archives that Home never had, and
@@ -3377,6 +3626,104 @@ async fn setup_replaces_a_capsule_whose_installed_bytes_changed() {
     verify_installed_launch_closure(&home.data, "root")
         .await
         .unwrap();
+}
+
+/// A model brought the local AI engine, and another release installed it. No profile
+/// names it, and this release refuses it. So the install command renews what lies
+/// there, and brings nothing that this Home did not have.
+#[tokio::test]
+async fn setup_renews_a_part_beside_the_profile_that_another_release_installed() {
+    let part = |name: &str| {
+        let manifest = closure_manifest(name, &[]);
+        let archive = pack_manifest(&manifest, &[("payload.bin", b"this release")]);
+        (name.to_string(), archive)
+    };
+    let engine = format!("libexec/llama.cpp/b1/{}", detect_platform());
+    let (home, admission, served) = signed_closure_with_paths(
+        &[part("root"), part("llama-server"), part("game")],
+        &[],
+        &["root"],
+        None,
+        &[("llama-server", &engine)],
+        &[],
+        ClosureExtras::default(),
+    );
+    let setup = |without: &[&str]| {
+        let without = without.iter().map(|name| name.to_string()).collect();
+        transport::FILES.scope(
+            served.clone(),
+            run_with_data_dir(
+                home.data.clone(),
+                Some("fixture".into()),
+                Vec::new(),
+                without,
+                false,
+                false,
+                None,
+            ),
+        )
+    };
+    let engine = home.data.join(engine);
+    fs::create_dir_all(&engine).unwrap();
+    fs::write(engine.join("payload.bin"), b"another release").unwrap();
+    write_artifact_sha256_receipt(&engine, &"0".repeat(64)).unwrap();
+    // The update in System stopped at the engine before, and left what it had unpacked.
+    let stopped = home.data.join(".tmpXN3Yla");
+    fs::create_dir_all(stopped.join("bin")).unwrap();
+    fs::create_dir_all(stopped.join("libexec/llama.cpp")).unwrap();
+    let manifest: ComponentsManifest =
+        serde_json::from_slice(&fs::read(home.data.join("components.json")).unwrap()).unwrap();
+    let info = resolve_platform_info(&manifest.external["llama-server"], &detect_platform());
+    assert!(admission.row("llama-server", info.unwrap()).is_ok());
+
+    setup(&["llama-server"]).await.unwrap();
+    let installed = || fs::read(engine.join("payload.bin")).unwrap();
+    assert_eq!(installed(), b"another release", "--without was ignored");
+    assert!(!stopped.exists());
+    setup(&[]).await.unwrap();
+    assert_eq!(installed(), b"this release");
+    assert!(home.data.join("capsules/root").exists());
+    assert!(!home.data.join("capsules/game").exists());
+    // It is this release's part now, so a second run leaves it alone.
+    fs::write(engine.join("kept"), b"").unwrap();
+    setup(&[]).await.unwrap();
+    assert!(engine.join("kept").exists());
+}
+
+#[tokio::test]
+async fn setup_reuses_the_list_from_before_replacement() {
+    let archive = pack_manifest(&closure_manifest("root", &[]), &[("payload.bin", b"app")]);
+    let (home, _, files) =
+        signed_closure_fixture(&[("root".into(), archive.clone())], &[], &["root"]);
+    let list = home.data.join("components.json");
+    let signed = fs::read(&list).unwrap();
+    let release = home.data.join("installation/release.json");
+    let sources = home.data.join("sources.json");
+    fs::write(&list, b"{}").unwrap();
+    let ask = || ask_source_before_replacing(&home.data, &sources, &release);
+    let bad = HashMap::from([(catalog_head_cid(&signed).unwrap(), b"wrong".to_vec())]);
+    assert!(transport::FILES.scope(bad, ask()).await.is_err());
+    let hash = hex::encode(sha2::Sha256::digest(&signed));
+    let path = crate::release_closure::digest_path(&home.data, &hash).unwrap();
+    assert!(!path.exists());
+    transport::FILES.scope(files, ask()).await.unwrap();
+    assert_eq!(fs::read(&list).unwrap(), b"{}");
+    assert_eq!(fs::read(&path).unwrap(), signed);
+    // Only the app is available in setup. A second request for the list fails.
+    let parts = HashMap::from([(catalog_head_cid(&archive).unwrap(), archive)]);
+    let setup = run_with_data_dir(
+        home.data.clone(),
+        Some("fixture".into()),
+        Vec::new(),
+        Vec::new(),
+        false,
+        false,
+        None,
+    );
+    transport::FILES.scope(parts, setup).await.unwrap();
+    assert_eq!(fs::read(list).unwrap(), signed);
+    let payload = home.data.join("capsules/root/payload.bin");
+    assert_eq!(fs::read(payload).unwrap(), b"app");
 }
 
 /// A download can bring every part of a release: the signed lists and the archives,
@@ -4333,6 +4680,18 @@ pub(crate) fn sign_installed_route_capsules(data: &Path, names: &[&str]) {
     crate::installed_release::tests::sign_recorded_test_install(data, Some(records));
 }
 
+/// Before the release is signed: the program of this test is the one of the
+/// release, so Home may start its app Runtime.
+pub(crate) fn install_this_program(data: &Path) {
+    let program = data.join("fixture-runtime-bin");
+    fs::copy(std::env::current_exe().unwrap(), &program).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(program, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
 /// Place a release-signed fixture on disk without a launch decision. The
 /// route tests own that decision, including refusal of missing requirements.
 pub(crate) fn install_browser_admission_fixture(
@@ -5282,6 +5641,99 @@ async fn browser_admission_refuses_changed_asset_bytes_after_admission() {
     assert!(text.contains("asset bytes differ"), "{text}");
 }
 
+/// Page files may take the check of another request that waited with them, but never one from
+/// before they came: a changed byte is seen by the next request. `one_check` has the order.
+#[tokio::test]
+async fn a_page_file_sees_a_byte_that_changed_before_it_was_asked_for() {
+    use std::os::unix::fs::FileExt;
+    let root = browser_archive(serde_json::json!([]));
+    let (home, admission, _) =
+        signed_closure_fixture(&[("browser".into(), root.clone())], &[], &[]);
+    install_row(&home, &admission, "browser", &root, true).await;
+    wait_until_browser_stamps_are_stable(&home.data);
+    let ask = || admit_browser_capsule_page(&home.data, "browser");
+    let (first, second) = tokio::join!(ask(), ask());
+    assert!(first.is_ok() && second.is_ok());
+
+    let page = home.data.join("capsules/browser/payload.bin");
+    let original = fs::read(&page).unwrap();
+    let file = fs::OpenOptions::new().write(true).open(&page).unwrap();
+    file.write_at(&[original[0] ^ 1], 0).unwrap();
+    let (first, second) = tokio::join!(ask(), ask());
+    assert!(first.is_err() && second.is_err());
+}
+
+/// Many requests at once: each gets the right bytes, and together they need fewer checks.
+#[tokio::test]
+async fn page_files_asked_for_at_once_each_get_their_bytes() {
+    let root = browser_archive(serde_json::json!([]));
+    let (home, admission, _) =
+        signed_closure_fixture(&[("browser".into(), root.clone())], &[], &[]);
+    install_row(&home, &admission, "browser", &root, true).await;
+    wait_until_browser_stamps_are_stable(&home.data);
+    let page = home.data.join("capsules/browser/payload.bin");
+    let bytes = fs::read(&page).unwrap();
+    let page = fs::canonicalize(page).unwrap();
+    let mut requests = tokio::task::JoinSet::new();
+    for _ in 0..12 {
+        let (data, page) = (home.data.clone(), page.clone());
+        requests.spawn(async move {
+            let admitted = admit_browser_capsule_page(&data, "browser").await;
+            admitted.unwrap().read_asset(page).await.unwrap()
+        });
+    }
+    while let Some(answer) = requests.join_next().await {
+        assert_eq!(answer.unwrap(), bytes);
+    }
+}
+
+/// A viewer that saves or reads its storage acts on the admission alone. It never takes the check
+/// of another request, not even of one that began after it came.
+#[tokio::test]
+async fn a_viewers_storage_always_has_a_check_of_its_own() {
+    let root = browser_archive(serde_json::json!([]));
+    let (home, admission, _) =
+        signed_closure_fixture(&[("browser".into(), root.clone())], &[], &[]);
+    install_row(&home, &admission, "browser", &root, true).await;
+    wait_until_browser_stamps_are_stable(&home.data);
+    let admitted = admit_browser_capsule_folder(&home.data, "browser");
+    let snapshot = admitted.await.unwrap().snapshot;
+    let count = || {
+        let checks = &snapshot.content_checks;
+        checks.load(std::sync::atomic::Ordering::SeqCst)
+    };
+    const AT_ONCE: usize = 24;
+    let before = count();
+    let asked = (0..AT_ONCE).map(|_| admit_browser_capsule_page(&home.data, "browser"));
+    let mut asked = std::pin::pin!(futures_util::future::join_all(asked));
+    // The first check cannot end before the others have asked. On a busy
+    // computer it was over each time before the next one came.
+    let key = (home.data.canonicalize().unwrap(), "browser".to_string());
+    let (held, holds) = std::sync::mpsc::channel();
+    let (go, waits) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        let _held = BROWSER_ADMISSION_CACHE[browser_admission_shard(&key)].lock();
+        held.send(()).unwrap();
+        let _ = waits.recv();
+    });
+    holds.recv().unwrap();
+    let early = tokio::time::timeout(std::time::Duration::from_secs(1), &mut asked).await;
+    assert!(early.is_err(), "nothing was checked");
+    go.send(()).unwrap();
+    holder.join().unwrap();
+    for page in asked.await {
+        page.unwrap();
+    }
+    let shared = count() - before;
+    assert!((1..AT_ONCE).contains(&shared), "{shared}");
+    let before = count();
+    let asked = (0..AT_ONCE).map(|_| admit_browser_capsule_folder(&home.data, "browser"));
+    for own in futures_util::future::join_all(asked).await {
+        own.unwrap();
+    }
+    assert_eq!(count() - before, AT_ONCE);
+}
+
 /// An archive-named browser capsule is larger than the folder walk, so its
 /// bundle id is the archive CID. The detached signature lives at
 /// `by-cid/<archive_cid>.sig.json`. After that file is cached, an in-place
@@ -5719,18 +6171,81 @@ async fn check_chain_replacement(
 /// the content capsule.
 #[cfg(unix)]
 pub(crate) async fn installed_signed_gba_viewer() -> crate::installed_release::tests::Fixture {
-    signed_gba_home(|_| None).await
+    signed_home_with_games(false, |_| None).await
+}
+
+/// The same Home with the viewer of games as a sealed app. It has the manifest
+/// that ships and stand-in bytes for its program.
+#[cfg(unix)]
+pub(crate) async fn signed_sealed_gba_home() -> crate::installed_release::tests::Fixture {
+    let viewer = include_bytes!("../../../../../capsules/gba-emulator/capsule.json");
+    let told: serde_json::Value = serde_json::from_slice(viewer).unwrap();
+    let program = told["entrypoint"].as_str().unwrap().to_owned();
+    let viewer = vec![
+        ("capsule.json".to_string(), viewer.to_vec()),
+        (program, b"\0asm".to_vec()),
+    ];
+    let content = include_bytes!("../../../../../capsules/gba-nonogram/capsule.json");
+    let mut game = vec![
+        ("capsule.json".to_string(), content.to_vec()),
+        ("nonogram.gba".to_string(), b"rom".to_vec()),
+    ];
+    for side in [32, 64, 128, 256] {
+        game.push((format!("icons/icon-{side}.png"), b"icon".to_vec()));
+    }
+    signed_home_of(&[("gba-emulator", &viewer), ("gba-nonogram", &game)]).await
+}
+
+/// The files of one package, each by its place in it.
+#[cfg(unix)]
+pub(crate) type PackageFiles = Vec<(String, Vec<u8>)>;
+
+/// A Home whose signed release has these packages, each installed from its
+/// archive as a person's Home installs it. `capsule.json` is one of the files.
+#[cfg(unix)]
+pub(crate) async fn signed_home_of(
+    packages: &[(&str, &PackageFiles)],
+) -> crate::installed_release::tests::Fixture {
+    let packed: Vec<(String, Vec<u8>)> = packages
+        .iter()
+        .map(|(name, files)| {
+            let is_manifest = |file: &&(String, Vec<u8>)| file.0 == "capsule.json";
+            let manifest = files.iter().find(is_manifest).unwrap();
+            let manifest = serde_json::from_slice(&manifest.1).unwrap();
+            let others = files.iter().filter(|file| !is_manifest(file));
+            let others: Vec<_> = others
+                .map(|(path, bytes)| (path.as_str(), bytes.as_slice()))
+                .collect();
+            (name.to_string(), pack_manifest(&manifest, &others))
+        })
+        .collect();
+    let (home, admission, _) = signed_closure_fixture(&packed, &[], &[]);
+    for (name, archive) in &packed {
+        install_row(&home, &admission, name, archive, true).await;
+        let dest = home.data.join("capsules").join(name);
+        crate::setup::record_install_cid(&home.data, &dest, &dest);
+    }
+    home
 }
 
 #[cfg(unix)]
 pub(crate) async fn signed_gba_home(
     viewer_pin: impl FnOnce(String) -> Option<String>,
 ) -> crate::installed_release::tests::Fixture {
+    signed_home_with_games(true, viewer_pin).await
+}
+
+/// `sealed`: the viewer as it ships. Else it is a page of an earlier kind.
+#[cfg(unix)]
+async fn signed_home_with_games(
+    sealed: bool,
+    viewer_pin: impl FnOnce(String) -> Option<String>,
+) -> crate::installed_release::tests::Fixture {
     let provider = pack_manifest(
         &closure_manifest("object-provider", &[]),
         &[("payload.bin", b"object-provider")],
     );
-    let viewer = serde_json::json!({
+    let mut viewer = serde_json::json!({
         "schema": "elastos.capsule/v1",
         "name": "gba-emulator",
         "version": "0.1.0",
@@ -5741,7 +6256,21 @@ pub(crate) async fn signed_gba_home(
         "entrypoint": "index.html",
         "requires": [{"name": "object-provider", "kind": "capsule"}]
     });
-    let viewer_archive = pack_manifest(&viewer, &[("index.html", b"<!doctype html>")]);
+    let program = crate::runtime::tests::quiet_component();
+    let mut file: (&str, &[u8]) = ("index.html", b"<!doctype html>");
+    if sealed {
+        let pin = |id: &str| elastos_common::wit_interface_sha256(id);
+        viewer["type"] = "wasm".into();
+        viewer["runtime_abi"] = "elastos.component/v1".into();
+        viewer["execution"] = "component".into();
+        viewer["entrypoint"] = "gba-emulator.wasm".into();
+        viewer["wit_interfaces"] = serde_json::json!({
+            "elastos:core@0.1": pin("elastos:core@0.1"),
+            "elastos:ui@0.3": pin("elastos:ui@0.3")
+        });
+        file = ("gba-emulator.wasm", &program);
+    }
+    let viewer_archive = pack_manifest(&viewer, &[file]);
     let mut content = serde_json::json!({
         "schema": "elastos.capsule/v1",
         "name": "gba-nonogram",
@@ -5870,17 +6399,16 @@ async fn a_start_does_not_keep_the_install_reserve() {
     assert!(error.contains("not enough free space"), "{error}");
 }
 
-fn core_capsule_archive(name: &str) -> Vec<u8> {
+// A Home from before release records still has the Library page and its dependency.
+fn pre_records_library_archive() -> Vec<u8> {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../capsules")
-        .join(name);
+        .join("../../../scripts/fixtures/former-pages/library");
     let bytes = fs::read(repo.join("capsule.json")).unwrap();
     let manifest: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert!(
-        manifest["requires"]
-            .as_array()
-            .is_some_and(|items| !items.is_empty()),
-        "{name} has no requires"
+    assert_eq!(manifest["name"], "library");
+    assert_eq!(
+        manifest["requires"],
+        serde_json::json!([{"name": "object-provider", "kind": "capsule"}])
     );
     let scratch = tempfile::tempdir().unwrap();
     let folder = scratch.path().join("pkg");
@@ -6034,8 +6562,7 @@ async fn a_pre_records_home_updates_to_v2_records_without_launching_old_capsules
 
 #[tokio::test]
 async fn a_pre_records_home_repair_requires_an_update() {
-    let archive = core_capsule_archive("library");
-    let (home, served, source) = pre_records_home("library", &archive);
+    let (home, served, source) = pre_records_home("library", &pre_records_library_archive());
     let before = tree_snapshot(&home.data);
     let error = transport::FILES
         .scope(
@@ -6060,8 +6587,7 @@ async fn a_pre_records_home_repair_requires_an_update() {
 
 #[tokio::test]
 async fn a_pre_records_home_jit_launch_requires_an_update() {
-    let archive = core_capsule_archive("library");
-    let (home, served, _) = pre_records_home("library", &archive);
+    let (home, served, _) = pre_records_home("library", &pre_records_library_archive());
     // The writer lock is a persistent coordination file, not capsule state.
     drop(crate::install_transaction::InstallationGuard::acquire(&home.data).unwrap());
     let before = tree_snapshot(&home.data);

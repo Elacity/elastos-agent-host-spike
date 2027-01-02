@@ -1,0 +1,2 @@
+delta = -55
+reason = "The joined core has fewer core lines than the budgets of its parts allow together: 20,882 measured with scripts/core-size.py --check, 205 more than the main that this change goes into. The room that is free cannot be spent again."

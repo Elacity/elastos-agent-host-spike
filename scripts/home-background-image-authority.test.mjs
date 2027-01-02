@@ -2,12 +2,13 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import vm from "node:vm";
+import { spoken } from "./words.mjs";
 
-const source = await readFile(new URL("../capsules/home/browser/shell-core.js", import.meta.url), "utf8");
+const source = spoken(await readFile(new URL("../capsules/home/browser/shell-core.js", import.meta.url), "utf8"));
 const session = { principal_id: "alice", session_id: "session-a", proof_binding_id: "proof-a" };
 
 function fixture(fetch) {
-  return vm.runInNewContext(`${source.replace(/^export /gm, "")}\n({ setHomeAuthorityToken, clearHomeAuthorityToken, createHomeBackgroundImageReader })`, {
+  return vm.runInNewContext(`${source.replace(/^import .*\n/gm, "").replace(/^export /gm, "")}\n({ setHomeAuthorityToken, clearHomeAuthorityToken, createHomeBackgroundImageReader })`, {
     document: { querySelector: () => null }, fetch, AbortSignal,
   });
 }

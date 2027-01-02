@@ -4,12 +4,13 @@ import assert from "node:assert/strict";
 import { recoveryKitKind } from "../capsules/home/browser/recovery-kit-file.js";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { spoken } from "./words.mjs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const read = (path) => readFileSync(resolve(repo, path), "utf8");
+const read = (path) => spoken(readFileSync(resolve(repo, path), "utf8"));
 
 export function trackedDocumentationPaths() {
   const tracked = execFileSync("git", ["ls-files", "-z"], { cwd: repo })
@@ -141,7 +142,7 @@ const STORAGE_TABLE_ROWS = [
   },
   {
     name: "Browser profile:",
-    encrypted: "No",
+    encrypted: "Yes, from the first unlock with a Home passphrase; until then plain, and until Home has sealed the disk that it finds",
     recovery: "Omitted",
   },
   {
@@ -151,18 +152,23 @@ const STORAGE_TABLE_ROWS = [
   },
   {
     name: "Model provider credentials:",
-    encrypted: "No; files restricted to the host account",
+    encrypted: "Yes, from the first unlock with a Home passphrase; until then plain in files restricted to the host account",
     recovery: "Omitted",
   },
   {
     name: "Publisher key and app catalog:",
-    encrypted: "No; files restricted to the host account",
-    recovery: "Omitted; without this key you can never update or withdraw your apps. Copy the whole folder after each publish or withdrawal",
+    encrypted: "The key, from the first unlock with a Home passphrase; until then plain. The signed catalog is plain",
+    recovery: "Omitted; without this key you can never update or withdraw your apps. Copy the whole folder after each publish or withdrawal, and write down the passphrase of that day",
+  },
+  {
+    name: "Key for shared links:",
+    encrypted: "From the first unlock with a Home passphrase; until then plain",
+    recovery: "Omitted",
   },
   {
     name: "Home settings:",
     encrypted:
-      "Settings Home writes after protection exists use principal-root protection, including `preferences.json`; same in-place limits as Documents; the Browser profile disk stays plain",
+      "Settings Home writes after protection exists use principal-root protection, including `preferences.json`; same in-place limits as Documents; the Browser profile disk has a row of its own",
     recovery: "Data key; files separate",
   },
 ];
@@ -314,19 +320,24 @@ test("Security storage path parts occur in source literals (not a write or encry
     ["Home recovery authority", "auth.rs"],
     ["Wallet sign-in authority", "auth/wallet_signin.rs"],
     ["Assistant conversations", "api/gateway_assistant_workspace_v2.rs"],
-    ["Direct messages", "collaboration_direct_messages.rs"],
+    ["Direct messages", "collaboration_direct_messages.rs", "collaboration_direct_messages/notes.rs",
+      "collaboration_direct_messages/files.rs"],
+    ["App messages", "collaboration_direct_messages/app_inbox/kept.rs"],
     ["Community history", "collaboration_core.rs"],
     ["Contacts and Profile", "collaboration_contact_store.rs", "collaboration_profile_authority.rs"],
+    ["Exchanged keys of others", "collaboration_contact_store/identity_keys.rs", "known_identity_keys.rs"],
     ["Documents:", "documents.rs", "../../../../capsules/ipfs-provider/src/main.rs"],
     ["Library files", "library.rs", "../../../../capsules/ipfs-provider/src/main.rs"],
     ["Spaces:", "../../../../capsules/webspace-provider/src/main.rs"],
+    ["List for Search", "library/search.rs"],
     ["Notifications:", "notifications.rs"],
     ["Built-in Wallet", "../../../../capsules/wallet-provider/src/main.rs"],
     ["Browser profile", "api/gateway_browser.rs"],
     ["Model run records", "api/model_provider_config.rs"],
     ["Model provider credentials", "api/model_provider_config.rs"],
     ["Publisher key and app catalog", "publisher_key.rs"],
-    ["Home settings", "api/gateway_home_system.rs"],
+    ["Key for shared links", "shares.rs"],
+    ["Home settings", "api/gateway_home_system.rs", "api/gateway_home_desktop_objects.rs", "api/gateway_home_layout_targets.rs"],
   ];
   const table = securityTableSlice(security);
   const rows = table.split("\n").filter((line) => /^\| [A-Z]/.test(line));
@@ -360,12 +371,12 @@ function checkBrowserRow(document) {
   const profilePath = browser.match(/let profile_uri = format!\("\{principal_root\}([^"\n]+)"\)/)?.[1];
   assert.ok(profilePath, "find the Browser profile path in its launch descriptor");
   assert.ok(data.includes(`\`Users/<person>${profilePath}\``), "document the path used by Browser launch");
-  for (const flag of ["encrypted", "recoverable"]) {
-    assert.match(browser, new RegExp(`\\b${flag}: false,`),
-      `Browser ${flag} changed; review the storage table`);
-  }
-  assert.equal(encrypted, "No", "match the Browser encrypted flag");
-  assert.equal(key, "None", "the unencrypted Browser disk has no storage key");
+  assert.match(browser, /\brecoverable: false,/, "Browser recovery changed; review the storage table");
+  // The launch says "encrypted" exactly when it brings the key of the disk.
+  const lock = read("elastos/crates/elastos-server/src/api/gateway_browser_profile_lock.rs");
+  assert.match(lock, /sealed_disk::key_for_launch\([\s\S]{0,200}profile\["encrypted"\] = key\.is_some\(\)\.into\(\);/);
+  assert.equal(encrypted, "Yes, from the first unlock with a Home passphrase; until then plain, and until Home has sealed the disk that it finds", "match the Browser encrypted flag");
+  assert.equal(key, "Made from the key in `recovery-archive.key.enc` and a salt in the disk's first MiB", "name the key of the Browser disk");
   assert.equal(recovery, "Omitted", "match Browser recovery exclusion");
   assert.match(read("elastos/crates/elastos-server/src/api/auth_gateway.rs"),
     /BrowserProfiles are VM lifecycle artifacts[\s\S]*?Neither is a principal-root protected object/);
@@ -377,7 +388,7 @@ test("the storage check rejects false Browser path, encryption, and recovery cla
   const row = security.split("\n").find((line) => line.startsWith("| Browser profile:"));
   for (const falseRow of [
     row.replace("profile.ext4", "missing.ext4"),
-    row.replace("| No |", "| Yes |"),
+    row.replace("; until then plain", ""),
     row.replace("Omitted", "Data key; files separate"),
   ]) {
     assert.throws(() => checkBrowserRow(security.replace(row, falseRow)));
@@ -469,9 +480,10 @@ test("the storage table check rejects false encrypted and recovery cells", () =>
 });
 
 test("Security Recovery Kit export markers, product name, and storage table cells", () => {
-  const system = read("capsules/system/browser/system.js");
+  const system = read("capsules/home/browser/settings/system.js");
   const gateway = read("elastos/crates/elastos-server/src/api/gateway.rs");
-  const auth = read("elastos/crates/elastos-server/src/api/auth_gateway.rs");
+  const auth = read("elastos/crates/elastos-server/src/api/auth_gateway.rs")
+    + read("elastos/crates/elastos-server/src/api/auth_gateway/root_readiness.rs");
   assert.match(system, /setRecoveryButton\("Download Recovery Kit", false\)/);
   assert.match(system, /fetchJson\("\/api\/auth\/recovery\/full-export"/);
   assert.match(system, /const kind = recoveryKitKind\(imported\)/);
@@ -486,7 +498,7 @@ test("Security Recovery Kit export markers, product name, and storage table cell
     "full export must not claim Community history in the bundle object");
   assert.match(
     auth,
-    /download_password[\s\S]*?filter\(\|value\| !value\.is_empty\(\)\)[\s\S]*?None => bundle,/,
+    /download_password[\s\S]*?filter\(\|value\| !value\.is_empty\(\)\);[\s\S]*?hand_over\([^)]*, password\)[\s\S]*?fn sealed_for_person\([\s\S]*?None => Ok\(record\),/,
     "empty Kit password writes plain JSON",
   );
   assert.match(

@@ -6,6 +6,8 @@ pub enum LocalLlamaFault {
     Failed,
     /// The engine could not be spawned or exited before it became ready.
     StartFailed,
+    /// The owner still holds the previous generation for cleanup.
+    StopUnconfirmed,
     /// Linux host policy refused the namespaces required for engine isolation.
     UserNamespacesRestricted {
         apparmor: bool,
@@ -69,14 +71,16 @@ impl std::fmt::Display for StartRefusal {
 }
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
 const MIB: u64 = 1024 * 1024;
 const MAX_METADATA_BYTES: u64 = 64 * MIB;
-// The engine is launched with these bounds; llama.cpp defaults are larger.
+// CPU launch bounds, including a virtual Mac.
 pub const BATCH_SIZE: u64 = 128;
 pub const UBATCH_SIZE: u64 = 128;
+// Graphics uses this width for both the batch and the microbatch.
+const GRAPHICS_BATCH_SIZE: u64 = 4 * UBATCH_SIZE;
 const BASE_SCRATCH: u64 = 512 * MIB;
 const MIN_HEADROOM: u64 = 1024 * MIB;
 
@@ -84,6 +88,87 @@ pub use crate::host_memory::{in_virtual_mac, HostMemory, MemoryPressure};
 
 fn fits(host: HostMemory, required: u64) -> bool {
     required <= host.available && host.pressure != MemoryPressure::Critical
+}
+
+/// On a Mac, the graphics compiler can stall before the socket opens.
+/// A slow machine gets the full interval after one retry, until a quick start.
+#[derive(Default)]
+pub struct Startup {
+    silent: Option<std::time::Duration>,
+    fallback: Option<std::time::Duration>,
+    patient: bool,
+}
+
+impl Startup {
+    pub fn begin(&mut self, limit: Option<std::time::Duration>, retry_with_copy: bool) {
+        self.silent = limit.map(|time| time * 2 / 3);
+        // Only a second silent start with kept code can trigger a fallback.
+        // Reserve half the remaining time for starting without the copy.
+        self.fallback = limit.filter(|_| retry_with_copy).map(|time| time / 2);
+    }
+
+    pub fn hung(&self, remaining: std::time::Duration) -> bool {
+        self.fallback
+            .is_some_and(|threshold| remaining <= threshold)
+    }
+
+    pub fn retry(&mut self, remaining: std::time::Duration, listening: bool) -> bool {
+        let Some(threshold) = self.silent else {
+            return false;
+        };
+        if listening {
+            self.silent = None;
+            self.fallback = None;
+            self.patient &= remaining <= threshold;
+        } else if !self.patient && remaining <= threshold && !remaining.is_zero() {
+            self.patient = true;
+            return true;
+        }
+        false
+    }
+}
+
+/// The closed set of requests to release or retain a local model.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Release {
+    reason: ReleaseReason,
+}
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReleaseReason {
+    Stop,
+    Idle,
+    Rest,
+    Pressure,
+    Shutdown,
+    Switch,
+    Fault,
+}
+pub fn release_reason(body: &[u8]) -> io::Result<ReleaseReason> {
+    let release: Release = serde_json::from_slice(body)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid release reason"))?;
+    Ok(release.reason)
+}
+
+/// Only the process hosting Home can confirm it is still open.
+static HOME_OPEN: std::sync::OnceLock<fn(&Path) -> bool> = std::sync::OnceLock::new();
+
+pub fn set_home_open_check(check: fn(&Path) -> bool) {
+    let _ = HOME_OPEN.set(check);
+}
+
+fn room_for_idle_model(memory: Result<HostMemory, LocalLlamaFault>) -> bool {
+    memory.is_ok_and(|host| {
+        matches!(
+            host.pressure,
+            MemoryPressure::Normal | MemoryPressure::NotReported
+        ) && host.available >= (host.total / 5).max(2 * MIN_HEADROOM)
+    })
+}
+
+pub fn may_keep_model(home: &Path, memory: Result<HostMemory, LocalLlamaFault>) -> bool {
+    HOME_OPEN.get().is_some_and(|open| open(home)) && room_for_idle_model(memory)
 }
 
 pub type HostMemoryReader = fn() -> Result<HostMemory, LocalLlamaFault>;
@@ -138,17 +223,23 @@ pub fn admit(
 ) -> Result<(), LocalLlamaFault> {
     let host = read_host()?;
     let mut file = std::fs::File::open(model).map_err(|_| LocalLlamaFault::Failed)?;
-    admit_opened(host, &mut file, context, parallel)
+    admit_opened(host, &mut file, context, parallel, 0)
 }
 
 /// Admit the held model inode, retaining the caller's ownership through launch.
 pub fn admit_file(
     file: &mut std::fs::File,
-    context: u32,
-    parallel: u32,
+    settings: &Settings,
+    virtual_mac: bool,
     read_host: HostMemoryReader,
 ) -> Result<(), LocalLlamaFault> {
-    admit_opened(read_host()?, file, context, parallel)
+    admit_opened(
+        read_host()?,
+        file,
+        settings.context_size,
+        settings.parallel,
+        settings.layers(virtual_mac),
+    )
 }
 
 fn admit_opened(
@@ -156,11 +247,12 @@ fn admit_opened(
     file: &mut std::fs::File,
     context: u32,
     parallel: u32,
+    gpu_layers: u32,
 ) -> Result<(), LocalLlamaFault> {
     let weights = file.metadata().map_err(|_| LocalLlamaFault::Failed)?.len();
     file.seek(SeekFrom::Start(0))
         .map_err(|_| LocalLlamaFault::Failed)?;
-    let plan = memory_plan(file, weights, context, parallel, host.total)?;
+    let plan = memory_plan(file, weights, context, parallel, host.total, gpu_layers)?;
     // A plan too large to add up never fits.
     let required = plan.required().unwrap_or(u64::MAX);
     if fits(host, required) {
@@ -181,6 +273,7 @@ fn memory_plan(
     context: u32,
     parallel: u32,
     total: u64,
+    gpu_layers: u32,
 ) -> Result<MemoryPlan, LocalLlamaFault> {
     let fail = LocalLlamaFault::Failed;
     let Metadata {
@@ -242,21 +335,22 @@ fn memory_plan(
         .and_then(|n| n.checked_mul(padded_context))
         .and_then(|n| n.checked_mul(2))
         .ok_or(fail)?;
-    // f32 attention scores, logits and per-layer activations for one ubatch.
+    // Attention and activations use the microbatch. Logits use the full batch.
+    let (batch, ubatch) = batch_sizes(gpu_layers);
     // Weights are counted once, in `weights`: Metal and mmap share the pages.
     let attention = padded_context
-        .checked_mul(UBATCH_SIZE)
+        .checked_mul(ubatch)
         .and_then(|n| n.checked_mul(heads))
         .and_then(|n| n.checked_mul(4 * 4))
         .ok_or(fail)?;
     let logits = vocabulary
-        .checked_mul(BATCH_SIZE)
+        .checked_mul(batch)
         .and_then(|n| n.checked_mul(4))
         .ok_or(fail)?;
     let activation = (heads * key.max(value))
         .max(embedding)
         .checked_add(feed_forward)
-        .and_then(|n| n.checked_mul(UBATCH_SIZE))
+        .and_then(|n| n.checked_mul(ubatch))
         .and_then(|n| n.checked_mul(4 * 16))
         .ok_or(fail)?;
     let scratch = BASE_SCRATCH
@@ -545,9 +639,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_virtual_mac_runs_the_engine_on_its_processor() {
-        let settings = Settings {
+    fn mac_settings() -> Settings {
+        Settings {
             context_size: 4096,
             parallel: 1,
             threads: 1,
@@ -556,14 +649,28 @@ mod tests {
             health_timeout_ms: 1000,
             shutdown_timeout_ms: 1000,
             enable_thinking: false,
-        };
+        }
+    }
+
+    #[test]
+    fn a_virtual_mac_runs_the_engine_on_its_processor() {
+        let settings = mac_settings();
         let (weight, socket) = (Path::new("model.gguf"), Path::new("engine.sock"));
         let real = settings.launch_arguments(false, weight, socket, "alias");
         assert_eq!(real, settings.arguments(weight, socket, "alias"));
         let mut expected = real.clone();
-        let layers = real.iter().position(|arg| arg == "--gpu-layers").unwrap() + 1;
-        assert_eq!(expected[layers], "99");
-        expected[layers] = "0".into();
+        for (flag, gpu, cpu) in [
+            ("--gpu-layers", "99", "0"),
+            ("--batch-size", "512", "128"),
+            ("--ubatch-size", "512", "128"),
+        ] {
+            let at = real.iter().position(|arg| arg == flag).unwrap() + 1;
+            assert_eq!(real[at], gpu);
+            expected[at] = cpu.into();
+        }
+        assert!(real
+            .windows(2)
+            .any(|args| args[0] == "--fit" && args[1] == "off"));
         expected.extend(["--device".into(), "none".into()]);
         assert_eq!(
             settings.launch_arguments(true, weight, socket, "alias"),
@@ -653,11 +760,11 @@ mod tests {
         std::fs::remove_file(&model).unwrap();
         std::fs::write(&model, b"invalid replacement").unwrap();
         assert_eq!(
-            admit_file(&mut file, 4096, 1, unavailable),
+            admit_file(&mut file, &mac_settings(), false, unavailable),
             Err(LocalLlamaFault::MemoryObservationUnavailable)
         );
         assert_eq!(file.stream_position().unwrap(), bytes.len() as u64);
-        assert_eq!(admit_file(&mut file, 4096, 1, room), Ok(()));
+        assert_eq!(admit_file(&mut file, &mac_settings(), false, room), Ok(()));
         file.rewind().unwrap();
         read.clear();
         file.read_to_end(&mut read).unwrap();
@@ -670,18 +777,123 @@ mod tests {
         // Qwen2.5-1.5B-Instruct geometry: 28 layers, 1536 wide, 12/2 heads.
         let gguf = fake_gguf(28, 1536, 12, 2, 8960, 1000);
         let weights = 1_117_320_736;
-        let plan = memory_plan(gguf.as_slice(), weights, 4096, 1, 16 * GIB).unwrap();
+        let plan = memory_plan(gguf.as_slice(), weights, 4096, 1, 16 * GIB, 0).unwrap();
         assert_eq!(plan.weights, weights);
         assert_eq!(plan.kv_cache, 112 * MIB);
         assert!(plan.scratch >= BASE_SCRATCH && plan.scratch < weights);
         assert_eq!(plan.headroom, 16 * GIB / 10);
         // Small RAM still keeps the 1 GiB floor.
-        let small = memory_plan(gguf.as_slice(), weights, 4096, 1, 4 * GIB).unwrap();
+        let small = memory_plan(gguf.as_slice(), weights, 4096, 1, 4 * GIB, 0).unwrap();
         assert_eq!(small.headroom, GIB);
         // A longer context needs more.
-        let long = memory_plan(gguf.as_slice(), weights, 8192, 1, 16 * GIB).unwrap();
+        let long = memory_plan(gguf.as_slice(), weights, 8192, 1, 16 * GIB, 0).unwrap();
         assert_eq!(long.kv_cache, 2 * plan.kv_cache);
         assert!(long.required() > plan.required());
+    }
+
+    #[test]
+    fn plan_covers_graphics_batches_without_fused_attention() {
+        for (layers, width, heads, feed, vocab) in [
+            (28, 1536, 12, 8960, 151_936_u64),
+            (32, 4096, 32, 12_288, 248_320),
+            (30, 576, 9, 1536, 49_152),
+        ] {
+            let gguf = fake_gguf(layers, width, heads, heads, feed, vocab);
+            let plan = memory_plan(gguf.as_slice(), GIB, 4096, 1, 16 * GIB, 99).unwrap();
+            // Keep the same margin per token for both kinds of engine.
+            let scores = 4 * u64::from(4096 * heads);
+            let activations = 16 * u64::from(width + feed);
+            assert_eq!(
+                plan.scratch - BASE_SCRATCH,
+                512 * 4 * (scores + activations + vocab)
+            );
+        }
+    }
+
+    #[test]
+    fn admission_uses_the_batch_launched_on_this_mac() {
+        fn room() -> Result<HostMemory, LocalLlamaFault> {
+            Ok(HostMemory {
+                total: 16 * GIB,
+                available: 5 * GIB,
+                pressure: MemoryPressure::Normal,
+            })
+        }
+        let bytes = fake_gguf(32, 4096, 32, 32, 12_288, 248_320);
+        let mut file = tempfile::tempfile().unwrap();
+        std::io::Write::write_all(&mut file, &bytes).unwrap();
+        let settings = mac_settings();
+        assert_eq!(admit_file(&mut file, &settings, true, room), Ok(()));
+        assert!(matches!(admit_file(&mut file, &settings, false, room),
+            Err(LocalLlamaFault::MemoryUnavailable { available, required }) if available == 5 * GIB && required > available));
+    }
+
+    #[test]
+    fn only_a_second_silent_copy_can_trigger_fallback() {
+        use std::time::Duration;
+        let seconds = Duration::from_secs;
+        let mut startup = Startup::default();
+        startup.begin(Some(seconds(9)), false);
+        assert!(startup.retry(seconds(6), false));
+        assert!(!startup.hung(seconds(6)));
+        startup.begin(Some(seconds(6)), true);
+        assert!(!startup.hung(seconds(4)));
+        assert!(startup.hung(seconds(3)));
+        assert!(!startup.retry(seconds(3), true));
+        assert!(!startup.hung(seconds(1)));
+        // A quick start re-enables the normal retry. An engine without
+        // graphics must still get its full interval.
+        startup.begin(Some(seconds(9)), false);
+        assert!(!startup.retry(seconds(8), true));
+        startup.begin(None, false);
+        assert!(!startup.retry(seconds(1), false));
+        assert!(!startup.hung(seconds(1)));
+    }
+
+    #[test]
+    fn only_one_silent_start_is_retried_until_a_fast_connection() {
+        use std::time::Duration;
+        let mut startup = Startup::default();
+        let probe = |startup: &mut Startup, seconds, listening| {
+            startup.retry(Duration::from_secs(seconds), listening)
+        };
+        startup.begin(Some(Duration::from_secs(9)), false);
+        assert!(!probe(&mut startup, 7, false));
+        assert!(probe(&mut startup, 6, false));
+        startup.begin(Some(Duration::from_secs(9)), false);
+        assert!(!probe(&mut startup, 5, false));
+        assert!(!probe(&mut startup, 4, true));
+        startup.begin(Some(Duration::from_secs(9)), false);
+        assert!(!probe(&mut startup, 5, false));
+        startup.begin(Some(Duration::from_secs(9)), false);
+        assert!(!probe(&mut startup, 8, true));
+        // A server still loading its weights once it listened gets all its time.
+        assert!(!probe(&mut startup, 4, false));
+        startup.begin(Some(Duration::from_secs(9)), false);
+        assert!(probe(&mut startup, 5, false));
+    }
+
+    #[test]
+    fn keeping_an_idle_model_requires_memory_to_spare() {
+        for total in [8 * GIB, 16 * GIB] {
+            let minimum = (total / 5).max(2 * GIB);
+            let mut memory = HostMemory {
+                total,
+                available: minimum,
+                pressure: MemoryPressure::Normal,
+            };
+            assert!(room_for_idle_model(Ok(memory)));
+            memory.available -= 1;
+            assert!(!room_for_idle_model(Ok(memory)));
+            memory.available = total;
+            for pressure in [MemoryPressure::Warning, MemoryPressure::Critical] {
+                memory.pressure = pressure;
+                assert!(!room_for_idle_model(Ok(memory)));
+            }
+        }
+        assert!(!room_for_idle_model(Err(
+            LocalLlamaFault::MemoryObservationUnavailable
+        )));
     }
 
     #[test]
@@ -719,7 +931,7 @@ mod tests {
             b"healthy".to_vec(),
         ] {
             assert_eq!(
-                memory_plan(gguf.as_slice(), MIB, 4096, 1, 16 * GIB),
+                memory_plan(gguf.as_slice(), MIB, 4096, 1, 16 * GIB, 0),
                 Err(LocalLlamaFault::Failed)
             );
         }
@@ -808,7 +1020,23 @@ pub struct Settings {
     pub enable_thinking: bool,
 }
 
+fn batch_sizes(gpu_layers: u32) -> (u64, u64) {
+    if gpu_layers == 0 {
+        (BATCH_SIZE, UBATCH_SIZE)
+    } else {
+        (GRAPHICS_BATCH_SIZE, GRAPHICS_BATCH_SIZE)
+    }
+}
+
 impl Settings {
+    fn layers(&self, virtual_mac: bool) -> u32 {
+        if virtual_mac {
+            0
+        } else {
+            self.gpu_layers
+        }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if !(1..=32768).contains(&self.context_size)
             || !(1..=64).contains(&self.parallel)
@@ -835,23 +1063,12 @@ impl Settings {
         socket: &Path,
         alias: &str,
     ) -> Vec<std::ffi::OsString> {
-        if !virtual_mac {
-            return self.arguments(weight, socket, alias);
-        }
-        let processor_only = Self {
-            gpu_layers: 0,
-            ..self.clone()
-        };
-        let mut arguments = processor_only.arguments(weight, socket, alias);
-        arguments.extend(["--device".into(), "none".into()]);
-        arguments
-    }
-
-    pub fn arguments(&self, weight: &Path, socket: &Path, alias: &str) -> Vec<std::ffi::OsString> {
+        let gpu_layers = self.layers(virtual_mac);
         let available = std::thread::available_parallelism()
             .map(|n| n.get() as u32)
             .unwrap_or(1);
-        vec![
+        let (batch, ubatch) = batch_sizes(gpu_layers);
+        let mut arguments = vec![
             "-m".into(),
             weight.into(),
             "--host".into(),
@@ -862,9 +1079,9 @@ impl Settings {
             "--parallel".into(),
             self.parallel.to_string().into(),
             "--batch-size".into(),
-            BATCH_SIZE.to_string().into(),
+            batch.to_string().into(),
             "--ubatch-size".into(),
-            UBATCH_SIZE.to_string().into(),
+            ubatch.to_string().into(),
             // Admission covers the live context only, without cached prompts.
             "--cache-ram".into(),
             "0".into(),
@@ -873,17 +1090,48 @@ impl Settings {
             "--threads-batch".into(),
             self.batch_threads.min(available).to_string().into(),
             "--gpu-layers".into(),
-            self.gpu_layers.to_string().into(),
+            gpu_layers.to_string().into(),
+            // Runtime has already checked the model, context size and layer count.
+            "--fit".into(),
+            "off".into(),
             "--alias".into(),
             alias.into(),
-        ]
+        ];
+        if virtual_mac {
+            arguments.extend(["--device".into(), "none".into()]);
+        }
+        arguments
     }
+
+    pub fn arguments(&self, weight: &Path, socket: &Path, alias: &str) -> Vec<std::ffi::OsString> {
+        self.launch_arguments(false, weight, socket, alias)
+    }
+}
+
+/// The checked launch arguments in the form used by the local process.
+#[cfg(unix)]
+pub fn engine_args(
+    offer: &Offer,
+    socket: &Path,
+    virtual_mac: bool,
+) -> Result<Vec<std::ffi::CString>, String> {
+    use std::os::unix::ffi::OsStrExt;
+    offer
+        .settings
+        .launch_arguments(virtual_mac, &offer.weight.path, socket, &offer.alias)
+        .iter()
+        .map(|arg| {
+            std::ffi::CString::new(arg.as_bytes())
+                .map_err(|_| "engine start refused: invalid argv".to_string())
+        })
+        .collect()
 }
 
 #[cfg(unix)]
 mod admission;
 #[cfg(unix)]
 pub mod graphics;
+pub mod processor;
 #[cfg(all(unix, feature = "test-hooks"))]
 pub use admission::test_hooks::{install_admission_hash_chunk_hook, AdmissionHashChunkHook};
 #[cfg(unix)]

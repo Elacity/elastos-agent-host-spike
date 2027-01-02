@@ -2,6 +2,7 @@
 //! the capsule owns the new document shape. Adoption never dispatches a run.
 use super::*;
 use crate::auth::ResolvedPrincipalRoot;
+use anyhow::Context as _;
 use serde_json::Value;
 use std::path::Path;
 #[cfg(not(unix))]
@@ -15,7 +16,7 @@ const MIGRATED: &str = "assistant_workspace_migrated";
 const CONFLICT: &str = "assistant_workspace_revision_conflict";
 const SOURCE_CONFLICT: &str = "assistant_workspace_migration_conflict";
 const FULL: &str = "assistant_workspace_full";
-const TOO_LARGE: &str = "All chats together are larger than Assistant can save. Delete a chat you no longer need, then save again.";
+const TOO_LARGE: &str = say!("server.all_chats_together_are_larger_than_assistant");
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -36,6 +37,12 @@ pub(super) struct PutRequest {
     document: Value,
     #[serde(default)]
     migration_revision: Option<String>,
+    /// The fields that stay as revision `if_revision` has them. The document
+    /// leaves them out. With it, `[first, last]` among the chats stands for the
+    /// saved chats from one id to the other. So a changed word does not send
+    /// every chat again, also from a phone on a data plan.
+    #[serde(default)]
+    kept: Option<Vec<String>>,
 }
 
 // Unix locks the existing Home directory itself. Its inode survives each
@@ -135,9 +142,9 @@ pub(super) fn migration_error_response(error: &anyhow::Error) -> Option<Response
                 "schema": "elastos.assistant.workspace.error/v1",
                 "code": code,
                 "message": if code == MIGRATED {
-                    "This workspace is now owned by Assistant. Reopen Assistant to continue."
+                    say!("server.this_workspace_is_now_owned_by_assistant")
                 } else {
-                    "The saved workspace changed. Keep local work and reload before saving."
+                    say!("server.the_saved_workspace_changed_keep_local_work")
                 }
             })),
         )
@@ -204,17 +211,42 @@ impl GatewayState {
 
     /// The id of the model that this person chose in Assistant. `None` when
     /// they never chose one.
-    pub(crate) fn chosen_model(
+    pub(crate) async fn chosen_model(
         data_dir: &Path,
         principal_id: &str,
-    ) -> anyhow::Result<Option<String>> {
+        registry: &ProviderRegistry,
+    ) -> Result<Option<String>, &'static str> {
+        let unreadable = say!("server.home_could_not_read_which_model_you_chose");
         let auth_dir = home_launch_auth_data_dir(data_dir);
-        let root = ResolvedPrincipalRoot::resolve(data_dir, &auth_dir, principal_id)?;
-        let saved = load(data_dir, &root)?;
-        let chosen = saved
-            .as_ref()
-            .and_then(|saved| saved.document["liveOfferId"].as_str());
-        Ok(chosen.filter(|id| !id.is_empty()).map(str::to_string))
+        let root = ResolvedPrincipalRoot::resolve(data_dir, &auth_dir, principal_id)
+            .map_err(|_| unreadable)?;
+        let Some(saved) = load(data_dir, &root).map_err(|_| unreadable)? else {
+            return Ok(None);
+        };
+        let field = |key: &str| saved.document[key].as_str().filter(|s| !s.is_empty());
+        let live = field("liveOfferId");
+        let Some(cid) = field("selectedModelCid") else {
+            return Ok(live.map(str::to_owned));
+        };
+        #[cfg(unix)]
+        {
+            let runtime = crate::api::capsule_inventory::preparation::model_runtime_for_principal(
+                data_dir,
+                Some(registry),
+                &root,
+                cid,
+                None,
+            )
+            .await;
+            if runtime["dispatch_ready"] == true {
+                if let Some(id) = runtime["offer_id"].as_str().filter(|id| !id.is_empty()) {
+                    return Ok(Some(id.to_owned()));
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = (registry, cid);
+        Err(say!("server.the_model_you_chose_in_assistant_is_not_ready"))
     }
 
     // The Bus has already checked the manifest and spent the capability.
@@ -227,7 +259,7 @@ impl GatewayState {
             (
                 StatusCode::FORBIDDEN,
                 "principal_context_required",
-                "Open Assistant from your Home to use this workspace.".to_owned(),
+                say!("server.open_assistant_from_your_home_to_use_this").to_owned(),
             )
         };
         let (dir, id) = data_dir.zip(principal).ok_or_else(context_required)?;
@@ -251,16 +283,16 @@ impl GatewayState {
         let root =
             ResolvedPrincipalRoot::resolve(dir, &auth_dir, id).map_err(|_| context_required())?;
         let unavailable = if put.is_some() {
-            "Assistant cannot save the workspace. Keep your draft and try again."
+            say!("server.assistant_cannot_save_the_workspace_keep_your")
         } else {
-            "Assistant cannot read the saved workspace."
+            say!("server.assistant_cannot_read_the_saved_workspace")
         };
         let result = if let Some(body) = put {
             let request: PutRequest = serde_json::from_value(body).map_err(|_| {
                 (
                     StatusCode::BAD_REQUEST,
                     "invalid_workspace",
-                    "Check the workspace fields and revision.".to_owned(),
+                    say!("server.check_the_workspace_fields_and_revision").to_owned(),
                 )
             })?;
             validate_document(&request.schema, &request.document)
@@ -281,9 +313,9 @@ impl GatewayState {
                 )
             } else if let Some(code) = migration_code(&error) {
                 let message = if code == SOURCE_CONFLICT {
-                    "The original conversations changed. Reload them before saving."
+                    say!("server.the_original_conversations_changed_reload")
                 } else {
-                    "The saved workspace changed. Keep your draft and reload before saving."
+                    say!("server.the_saved_workspace_changed_keep_your_draft")
                 };
                 (StatusCode::CONFLICT, code, message.to_owned())
             } else if error.to_string() == TOO_LARGE {
@@ -313,6 +345,33 @@ fn object_location(
     let path = rooted_localhost_fs_path(data_dir, &uri)
         .ok_or_else(|| anyhow::anyhow!("invalid Assistant workspace object root"))?;
     Ok((uri, path))
+}
+
+/// A save replaces this person's workspace atomically. Home can notice that
+/// replacement without reading conversations on every poll.
+pub(super) fn event_stamp(data_dir: &Path, context: &ResolvedPrincipalRoot) -> String {
+    let metadata = object_location(data_dir, context, RELATIVE_PATH)
+        .ok()
+        .and_then(|(_, path)| std::fs::symlink_metadata(path).ok());
+    let Some(file) = metadata.filter(|file| file.is_file()) else {
+        return String::new();
+    };
+    let modified = file
+        .modified()
+        .ok()
+        .and_then(|at| at.duration_since(UNIX_EPOCH).ok())
+        .unwrap_or_default()
+        .as_nanos();
+    // An atomic replacement can have the same length and modification time.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        format!("{}:{modified}:{}:{}", file.len(), file.dev(), file.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        format!("{}:{modified}", file.len())
+    }
 }
 
 fn optional_object(
@@ -479,6 +538,11 @@ fn save(
     if revision != request.if_revision {
         anyhow::bail!(CONFLICT);
     }
+    let document = match (request.kept, &current) {
+        (None, _) => request.document,
+        (Some(kept), Some(current)) => whole(request.document, kept, &current.document)?,
+        (Some(_), None) => anyhow::bail!(CONFLICT),
+    };
     let (legacy, source_revision) = if let Some(current) = current {
         (current.legacy, current.migration_revision)
     } else {
@@ -495,7 +559,7 @@ fn save(
         revision: revision
             .checked_add(1)
             .ok_or_else(|| anyhow::anyhow!("Assistant workspace revision overflow"))?,
-        document: request.document,
+        document,
         legacy,
         migration_revision: source_revision,
     };
@@ -507,6 +571,45 @@ fn save(
         data_dir, context, &uri, &path, &bytes,
     )?;
     Ok(response(&stored))
+}
+
+/// The complete document of a save that names what stays as `saved` has it.
+/// A name that `saved` does not have, or a chat that comes twice, refuses all.
+fn whole(mut document: Value, kept: Vec<String>, saved: &Value) -> anyhow::Result<Value> {
+    let fields = document.as_object_mut().context(CONFLICT)?;
+    for name in kept {
+        let value = saved.get(&name).context(CONFLICT)?.clone();
+        anyhow::ensure!(fields.insert(name, value).is_none(), CONFLICT);
+    }
+    let Some(Value::Array(chats)) = fields.get_mut("sessions") else {
+        return Ok(document);
+    };
+    let before = saved["sessions"].as_array().map_or(&[][..], Vec::as_slice);
+    let place = |id: &Value| {
+        before
+            .iter()
+            .position(|chat| id.is_string() && chat["id"] == *id)
+    };
+    let mut all = Vec::with_capacity(before.len());
+    for chat in std::mem::take(chats) {
+        let Value::Array(run) = &chat else {
+            all.push(chat);
+            continue;
+        };
+        let [first, last] = run.as_slice() else {
+            anyhow::bail!(CONFLICT);
+        };
+        let (first, last) = place(first).zip(place(last)).context(CONFLICT)?;
+        anyhow::ensure!(first <= last, CONFLICT);
+        all.extend_from_slice(&before[first..=last]);
+    }
+    let mut seen = std::collections::HashSet::new();
+    anyhow::ensure!(
+        all.iter().all(|chat| seen.insert(chat["id"].as_str())),
+        CONFLICT
+    );
+    *chats = all;
+    Ok(document)
 }
 
 fn validate_document(schema: &str, document: &Value) -> anyhow::Result<()> {
@@ -642,6 +745,7 @@ mod r3_tests {
         let request = PutRequest {
             schema: "elastos.assistant.workspace/v2".into(),
             if_revision: 0,
+            kept: None,
             document: serde_json::json!({"draft":"agent draft"}),
             migration_revision: Some(initial["migration_revision"].as_str().unwrap().into()),
         };
@@ -668,6 +772,7 @@ mod r3_tests {
         let request = PutRequest {
             schema: "elastos.assistant.workspace/v2".into(),
             if_revision: 0,
+            kept: None,
             document: serde_json::json!({"draft":"human draft"}),
             migration_revision: Some(initial["migration_revision"].as_str().unwrap().into()),
         };
@@ -729,6 +834,7 @@ mod r3_tests {
         let request = PutRequest {
             schema: SCHEMA.into(),
             if_revision: 7,
+            kept: None,
             document: serde_json::json!({"draft":"replacement"}),
             migration_revision: None,
         };
@@ -755,6 +861,7 @@ mod r3_tests {
         let request = PutRequest {
             schema: SCHEMA.into(),
             if_revision: 0,
+            kept: None,
             document: serde_json::json!({"draft":"protected parent"}),
             migration_revision: Some(initial["migration_revision"].as_str().unwrap().into()),
         };

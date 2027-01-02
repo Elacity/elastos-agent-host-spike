@@ -2,61 +2,59 @@
 //! Hosted agent rows for one admitted agent.
 //!
 //! These rows compile only when the crate is built with `prototype-agents`.
-//! A Studio receipt of
 //! `cargo test --locked -p elastos-server --lib --features prototype-agents`
-//! on a Mac runs the eight rows. The default Studio receipt builds the
-//! featureless library, so cargo lists `hosted_agent_rows_are_not_compiled`
-//! as ignored and the eight rows are absent. CI job `test-elastos-agents`
-//! (ubuntu-24.04), step "cargo test with prototype-agents", runs
-//! `hosted_agent_rows_stay_in_the_agents_build` and does not contain the
-//! eight rows, because each row is `target_os = "macos"`. Job
-//! `source-home-macos`, step "hosted agent rows", runs these eight after
-//! merge and requires 8 passed.
+//! runs the eight rows on a Mac and on Linux. The default Mac receipt
+//! builds the featureless library, so cargo lists
+//! `hosted_agent_rows_are_not_compiled` as ignored and the eight rows are
+//! absent. CI job `test-elastos-agents` (ubuntu-24.04), step "cargo test with
+//! prototype-agents", runs them on Linux, with
+//! `hosted_agent_rows_stay_in_the_agents_build`. Job `source-home-macos`, step
+//! "hosted agent rows", runs these eight after merge and requires 8 passed.
 //!
 //! A row that reaches the egress broker takes its provider identity from
 //! `ProviderBridge::spawn_confined_model`. That spawn starts the existing
 //! hosted-effect probe as a real child and stores the child's pid and birth.
 //! A row that refuses before dispatch does not name a provider process.
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use super::{
     bridge_context, model_input_hash, model_invoke, Action, AgentKey, BridgeContext, ModelBudget,
     ModelDispatchBudget, RunKey, RuntimeCreateBinding, RUNTIME_CREATE_BINDING_SCHEMA,
 };
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::api::model_provider_egress::hosted_forward::{
     forward_hosted_text_for_test, prepare_hosted_probe, with_hosted_broker_timeout,
     HOSTED_ROW_TIMEOUT,
 };
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use elastos_runtime::provider::{Provider, ProviderError, ResourceRequest, ResourceResponse};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::sync::Arc;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const HOSTED_OFFER: &str = "model:openrouter";
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const HOSTED_CAPSULE: &str = "capsule-agent";
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const HOSTED_INPUT_LIMIT: u64 = 100;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const HOSTED_INLINE_LIMIT: u64 = 128;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const HOSTED_SECRET: &str = "fixture-hosted-secret";
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn hosted_offer_tokens() -> u64 {
     HOSTED_INPUT_LIMIT + 1024 + (HOSTED_INLINE_LIMIT / 4).max(1)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 struct BrokerModel {
     data_dir: Arc<tempfile::TempDir>,
     creates: Arc<std::sync::atomic::AtomicUsize>,
     reply: Arc<std::sync::Mutex<String>>,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[async_trait::async_trait]
 impl Provider for BrokerModel {
     async fn handle(&self, _: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
@@ -129,7 +127,7 @@ impl Provider for BrokerModel {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 struct HostedHome {
     ctx: BridgeContext,
     creates: Arc<std::sync::atomic::AtomicUsize>,
@@ -146,7 +144,7 @@ struct HostedHome {
     _temp: Arc<tempfile::TempDir>,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn enroll_hosted_owner(dir: &std::path::Path) -> (String, String) {
     let mut identity = elastos_identity::IdentityManager::new(dir.to_path_buf()).unwrap();
     let secret = crate::auth::random_secret_hex();
@@ -194,7 +192,7 @@ fn enroll_hosted_owner(dir: &std::path::Path) -> (String, String) {
     (principal.principal_id, principal.proof_binding_id)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn hosted_owner_caller<'a>(owner_id: &'a str, proof: &'a str) -> crate::agents::Caller<'a> {
     crate::agents::Caller {
         principal_id: owner_id,
@@ -203,7 +201,7 @@ fn hosted_owner_caller<'a>(owner_id: &'a str, proof: &'a str) -> crate::agents::
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn write_hosted_fixture(path: &std::path::Path, bytes: &[u8]) {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
@@ -212,7 +210,7 @@ fn write_hosted_fixture(path: &std::path::Path, bytes: &[u8]) {
     options.open(path).unwrap().write_all(bytes).unwrap();
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn hosted_input() -> serde_json::Value {
     serde_json::json!({
         "schema": elastos_model_contract::TEXT_INPUT_V1_SCHEMA,
@@ -220,7 +218,7 @@ fn hosted_input() -> serde_json::Value {
     })
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn hosted_run_id(agent_id: &str, request_id: &str) -> String {
     let input = hosted_input();
     let binding = RuntimeCreateBinding {
@@ -237,7 +235,7 @@ fn hosted_run_id(agent_id: &str, request_id: &str) -> String {
     elastos_model_contract::model_run_id(&binding)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 async fn hosted_agent_home(ceiling: u64) -> HostedHome {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -414,7 +412,7 @@ async fn hosted_agent_home(ceiling: u64) -> HostedHome {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 async fn hosted_runs_create(ctx: &BridgeContext, request_id: &str) -> serde_json::Value {
     model_invoke(
         ctx,
@@ -430,7 +428,7 @@ async fn hosted_runs_create(ctx: &BridgeContext, request_id: &str) -> serde_json
     .await
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn demote_hosted_owner(data_dir: &std::path::Path, owner_id: &str) {
     let mut state = crate::auth::load_auth_state(data_dir).unwrap();
     for principal in &mut state.principals {
@@ -445,7 +443,7 @@ fn demote_hosted_owner(data_dir: &std::path::Path, owner_id: &str) {
 /// a hosted secret. The guest result and the broker reply carry no Authorization.
 /// This row names the hosted-effect probe, a real child, through
 /// `spawn_confined_model`.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[tokio::test]
 async fn agent_hosted_run_reaches_the_egress_broker_once() {
     let mut home = hosted_agent_home(hosted_offer_tokens()).await;
@@ -533,7 +531,7 @@ async fn agent_hosted_run_reaches_the_egress_broker_once() {
 
 /// An agent whose stored owner is not an admin keeps the hosted refusal.
 /// This row does not name a provider process. The refusal is before dispatch.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[tokio::test]
 async fn agent_hosted_run_without_admin_owner_is_refused() {
     let home = hosted_agent_home(hosted_offer_tokens()).await;
@@ -574,7 +572,7 @@ async fn agent_hosted_run_without_admin_owner_is_refused() {
 
 /// A run that does not fit the signed ceiling is refused before dispatch.
 /// This row does not name a provider process.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[tokio::test]
 async fn agent_hosted_run_over_its_ceiling_is_refused_before_dispatch() {
     let home = hosted_agent_home(hosted_offer_tokens() - 1).await;
@@ -601,7 +599,7 @@ async fn agent_hosted_run_over_its_ceiling_is_refused_before_dispatch() {
 /// The capsule signs a ceiling sized for two hosted runs: two creates fit and
 /// a third is refused before dispatch. The refused create does not name a
 /// provider process.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[tokio::test]
 async fn agent_hosted_two_run_ceiling_admits_two_creates_and_refuses_a_third() {
     let home = hosted_agent_home(2 * hosted_offer_tokens()).await;
@@ -629,7 +627,7 @@ async fn agent_hosted_two_run_ceiling_admits_two_creates_and_refuses_a_third() {
 /// not fit and is refused before dispatch. The first create names the
 /// hosted-effect probe through `spawn_confined_model`. The refused create
 /// does not name a provider process.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[tokio::test]
 async fn spent_total_survives_a_new_runtime_and_blocks_the_next_create() {
     let mut home = hosted_agent_home(hosted_offer_tokens()).await;
@@ -669,7 +667,7 @@ async fn spent_total_survives_a_new_runtime_and_blocks_the_next_create() {
 
 /// A record that does not parse is refused by that name before dispatch.
 /// This row does not name a provider process.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[tokio::test]
 async fn unreadable_agent_record_refuses_the_create_by_name() {
     let home = hosted_agent_home(hosted_offer_tokens()).await;
@@ -696,7 +694,7 @@ async fn unreadable_agent_record_refuses_the_create_by_name() {
 /// Another Runtime fills the store. This Runtime's memory is still zero,
 /// and the create is refused from the stored total before dispatch.
 /// This row does not name a provider process.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[tokio::test]
 async fn two_runtimes_refuse_from_the_stored_total_before_dispatch() {
     let home = hosted_agent_home(hosted_offer_tokens()).await;
@@ -744,7 +742,7 @@ async fn two_runtimes_refuse_from_the_stored_total_before_dispatch() {
 /// is allowed on the Bus path that reserves. The context is injected.
 /// This row does not name a provider process. The HTTP gate and the Bus
 /// path do not spawn one.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[tokio::test]
 async fn http_caller_with_an_agent_principal_is_refused() {
     let home = hosted_agent_home(hosted_offer_tokens()).await;

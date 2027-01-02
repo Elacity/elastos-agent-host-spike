@@ -243,7 +243,7 @@ fn test_vz_transport_launch(generation: &str) -> VzTransportLaunchContext {
     }
 }
 
-fn test_browser_profile() -> BrowserProfileDescriptor {
+pub(super) fn test_browser_profile() -> BrowserProfileDescriptor {
     BrowserProfileDescriptor {
         schema: "elastos.browser.profile/v1".to_string(),
         scope: "active_principal".to_string(),
@@ -4280,6 +4280,155 @@ fn webrtc_answer_validator_rejects_provider_errors() {
     );
 }
 
+/// Home was stopped while a website opened, and started again: it found the
+/// service of before, which ended a little later, and no website opened any more.
+#[test]
+fn readiness_starts_a_control_service_that_ended_after_the_start() {
+    let ready = json!({"schema":BROWSER_ENGINE_READINESS_SCHEMA, "readiness":{"state":"ready"}});
+    let started = spawn_status_socket_with_path(move |_| ready.clone());
+    let place = format!("{started}.service");
+    // The first call finds the old service, the second starts a new one.
+    let script = r#"[ ! -e "$PLACE.once" ] || mv "$STARTED" "$PLACE"; : > "$PLACE.once"
+        printf '%s\n' '{"schema":"elastos.browser.vm-engine-prewarm/v1","ok":true,"network_mode":"runtime_net_only","direct_network":false}'"#;
+    let mut provider = BrowserEngineAdapter::new();
+    let init = serde_json::to_value(provider.init(json!({"adapters":[{
+        "id":"test-host", "kind":"chromium_microvm", "display_modes":["webrtc_remote_display"],
+        "supervisor":{"program":"/bin/sh", "args":["-c", script], "control_socket_path":place,
+            "timeout_ms":5000,
+            "env":{"ELASTOS_BROWSER_VM_PREWARM_CONTROL_SERVICE":"1", "PLACE":place, "STARTED":started}}
+    }]})))
+    .unwrap();
+    assert_eq!(init["data"]["prewarm_results"][0]["status"], "ok", "{init}");
+    let answer = serde_json::to_value(provider.readiness("test-host", None)).unwrap();
+    assert_eq!(answer["data"]["readiness"]["state"], "ready", "{answer}");
+    for path in [place.clone(), format!("{place}.once")] {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// A provider whose control service answered at the start and then ended. The
+/// second question for one brings back what listens at `place`.
+fn provider_whose_service_ended(place: &str) -> BrowserEngineAdapter {
+    std::fs::rename(place, format!("{place}.away")).unwrap();
+    let script = r#"[ ! -e "$PLACE.once" ] || mv "$PLACE.away" "$PLACE"; : > "$PLACE.once"
+        printf '%s\n' '{"schema":"elastos.browser.vm-engine-prewarm/v1","ok":true,"network_mode":"runtime_net_only","direct_network":false}'"#;
+    let mut provider = BrowserEngineAdapter::new();
+    let init = serde_json::to_value(provider.init(json!({"adapters":[{
+        "id":"browser-vm-product", "kind":"chromium_microvm", "display_modes":["webrtc_remote_display"],
+        "supervisor":{"program":"/bin/sh", "args":["-c", script], "control_socket_path":place,
+            "timeout_ms":5000,
+            "env":{"ELASTOS_BROWSER_VM_PREWARM_CONTROL_SERVICE":"1", "PLACE":place}}
+    }]})))
+    .unwrap();
+    assert_eq!(init["data"]["prewarm_results"][0]["status"], "ok", "{init}");
+    provider
+}
+
+/// Home was stopped while a website opened. What is left of that opening keeps
+/// the next one waiting, so nobody asked whether Browser is ready any more.
+#[test]
+fn an_opening_of_before_is_settled_after_its_control_service_ended() {
+    let (generation, stream) = ("sha256:ended-service", "stream:ended-service");
+    let place = spawn_status_socket_with_path(|place| {
+        durable_vm_launch_reconciliation(
+            place,
+            "browser-vm-product",
+            generation,
+            stream,
+            "page:ended-service",
+        )
+    });
+    let mut provider = provider_whose_service_ended(&place);
+    let answer = serde_json::to_value(provider.reconcile_launch(
+        Some("person:local:test".to_string()),
+        generation,
+        stream,
+        Some("browser-vm-product"),
+        None,
+    ))
+    .unwrap();
+    assert_eq!(answer["data"]["state"], "effect_acquired", "{answer}");
+    let _ = std::fs::remove_file(format!("{place}.once"));
+}
+
+/// The same for a website that stood in the window when Home was stopped.
+#[test]
+fn a_page_of_before_is_closed_after_its_control_service_ended() {
+    let place = format!(
+        "/tmp/elastos-browser-ended-close-{}.sock",
+        std::process::id()
+    );
+    let _ = std::fs::remove_file(&place);
+    let listener = UnixListener::bind(&place).unwrap();
+    let mut provider = provider_whose_service_ended(&place);
+    listener.set_nonblocking(true).unwrap();
+    let service = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(_) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                Err(_) => return,
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        let (mut request, mut buffer) = (Vec::new(), [0_u8; 256]);
+        while !http_request_is_complete(&request) {
+            let size = stream.read(&mut buffer).unwrap();
+            request.extend_from_slice(&buffer[..size]);
+        }
+        let body = typed_supervisor_cleanup_receipt(&String::from_utf8_lossy(&request));
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        )
+        .unwrap();
+    });
+    provider.page_control_sessions.insert(
+        "page:ended-close".to_string(),
+        PageControlSession {
+            display_attachment: BrowserDisplayAttachment::default(),
+            generation: "sha256:test-generation".to_string(),
+            stream_id: "stream:proof:test".to_string(),
+            socket_path: "/tmp/elastos-browser-ended-close-not-used.sock".to_string(),
+            shutdown_socket_path: Some(place.clone()),
+            adapter_id: "browser-vm-product".to_string(),
+            principal_id: Some("person:local:test".to_string()),
+            engine: AdapterKind::ChromiumMicrovm,
+            display_mode: BrowserDisplayMode::WebrtcRemoteDisplay,
+            guarantee_level: BrowserGuaranteeLevel::MechanismMicrovm,
+            isolated_session: true,
+            isolation_session_dir: Some("/tmp/evzl/bvm-ended-close-test".to_string()),
+            isolation_kind: Some("per_launch_vm_target".to_string()),
+            control_service: Some(test_control_service_identity_typed(&place)),
+            process: Some(test_host_process_binding()),
+            transport_authority: None,
+            transport_receipt: None,
+        },
+    );
+    let cleanup = cleanup_binding_for(&provider, "page:ended-close");
+    let answer = serde_json::to_value(provider.close_page(
+        "page:ended-close",
+        Some("person:local:test".to_string()),
+        cleanup,
+        None,
+    ))
+    .unwrap();
+    for path in [
+        place.clone(),
+        format!("{place}.once"),
+        format!("{place}.away"),
+    ] {
+        let _ = std::fs::remove_file(path);
+    }
+    assert_eq!(answer["data"]["terminal"], true, "{answer}");
+    service.join().unwrap();
+}
+
 #[test]
 fn readiness_uses_the_typed_host_contract_without_acquiring_a_page() {
     for (host_readiness, expected) in [
@@ -4365,6 +4514,212 @@ fn bounded_control_exchange_accepts_complete_response() {
         ),
         Ok(expected)
     );
+}
+
+/// It takes each question and never answers, as a program that is frozen does.
+#[test]
+fn a_browser_service_that_stands_still_ends_every_question_and_keeps_its_page() {
+    let path = format!("/tmp/evst-{}.sock", std::process::id());
+    let _ = std::fs::remove_file(&path);
+    let _silent = UnixListener::bind(&path).unwrap();
+    assert_every_question_ends_and_keeps_the_page(&path);
+    let _ = std::fs::remove_file(path);
+}
+
+/// It has stood still for so long that its queue takes no question any more.
+#[test]
+fn a_browser_service_with_a_full_queue_ends_every_question_and_is_not_started_again() {
+    let path = format!("/tmp/evfull-{}.sock", std::process::id());
+    let starts = format!("{path}.starts");
+    let _ = std::fs::remove_file(&starts);
+    let (_full, listener) = full_queue(&path);
+    assert_every_question_ends_and_keeps_the_page(&path);
+
+    let mut provider = BrowserEngineAdapter::new();
+    let script = r#"echo start >> "$STARTS"
+        printf '%s\n' '{"schema":"elastos.browser.vm-engine-prewarm/v1","ok":true,"network_mode":"runtime_net_only","direct_network":false}'"#;
+    let init = serde_json::to_value(provider.init(json!({"adapters":[{
+        "id":"test-host", "kind":"chromium_microvm", "display_modes":["webrtc_remote_display"],
+        "supervisor":{"program":"/bin/sh", "args":["-c", script], "control_socket_path":path,
+            "timeout_ms":5000,
+            "env":{"ELASTOS_BROWSER_VM_PREWARM_CONTROL_SERVICE":"1", "STARTS":starts}}
+    }]})))
+    .unwrap();
+    assert_eq!(init["data"]["prewarm_results"][0]["status"], "ok", "{init}");
+    let supervisor = provider.select_adapter(None).unwrap().supervisor.unwrap();
+    let (done, wait) = std::sync::mpsc::channel();
+    let started = |text: String| text.lines().count();
+    std::thread::spawn(move || {
+        replace_ended_control_service(&supervisor);
+        drop(listener);
+        let _ = done.send(started(std::fs::read_to_string(&starts).unwrap()));
+        // Now it has ended, and its file is still there.
+        soon(|| {
+            replace_ended_control_service(&supervisor);
+            started(std::fs::read_to_string(&starts).unwrap()) > 1
+        });
+        let _ = done.send(started(std::fs::read_to_string(&starts).unwrap()));
+        let _ = std::fs::remove_file(&starts);
+    });
+    let look = || wait.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert_eq!(look(), 1, "a service that stands still was started again");
+    assert_eq!(look(), 2, "a service that has ended was not started again");
+    let _ = std::fs::remove_file(path);
+}
+
+/// The page stays while the service does not say otherwise and has not ended.
+#[test]
+fn a_page_is_lost_only_when_its_service_says_so_or_has_ended() {
+    let path = format!("/tmp/evlost-{}.sock", std::process::id());
+    let _ = std::fs::remove_file(&path);
+    let listener = UnixListener::bind(&path).unwrap();
+    let service = std::thread::spawn(move || {
+        for status in ["500 Internal Server Error", "200 OK"] {
+            // Whoever only looks whether somebody is there asks nothing.
+            let mut stream = loop {
+                let (mut stream, _) = listener.accept().unwrap();
+                if stream.read(&mut [0; 4096]).unwrap() > 0 {
+                    break stream;
+                }
+            };
+            let body = json!({"error":"busy", "page_ids":["page:other"]}).to_string();
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+    assert!(!control_service_lost_page(&path, "page:attach"));
+    assert!(control_service_lost_page(&path, "page:attach"));
+    // It has ended, and left its file.
+    service.join().unwrap();
+    assert!(soon(|| control_service_lost_page(&path, "page:attach")));
+    std::fs::remove_file(&path).unwrap();
+    assert!(control_service_lost_page(&path, "page:attach"));
+}
+
+/// A few bytes now and then are no answer.
+#[test]
+fn a_question_ends_also_when_the_service_sends_a_little_now_and_then() {
+    let path = format!("/tmp/evtrick-{}.sock", std::process::id());
+    let _ = std::fs::remove_file(&path);
+    let listener = UnixListener::bind(&path).unwrap();
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let until = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < until && stream.write_all(b" ").is_ok() {
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    });
+    let provider = display_attach_adapter(path.clone(), None);
+    let started = Instant::now();
+    let answer = provider.page_status("page:attach", Some("person:owner".to_string()), false);
+    assert_eq!(error_code(answer), "engine_process_unavailable");
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "each byte gave the question new time"
+    );
+    let _ = std::fs::remove_file(path);
+}
+
+/// Whether it becomes so. A program that another test is just starting has a copy
+/// of every open file until it runs, so what is closed here ends a moment later.
+fn soon(mut is_so: impl FnMut() -> bool) -> bool {
+    let end = Instant::now() + Duration::from_secs(10);
+    while !is_so() {
+        if Instant::now() >= end {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    true
+}
+
+/// A listener that takes nothing, with questions of people who went away in every
+/// place of its queue.
+fn full_queue(path: &str) -> (Vec<socket2::Socket>, socket2::Socket) {
+    let _ = std::fs::remove_file(path);
+    let address = socket2::SockAddr::unix(path).unwrap();
+    let new = || socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None).unwrap();
+    let listener = new();
+    listener.bind(&address).unwrap();
+    listener.listen(1).unwrap();
+    let mut waiting = Vec::new();
+    loop {
+        let socket = new();
+        socket.set_nonblocking(true).unwrap();
+        if socket.connect(&address).is_err() {
+            break;
+        }
+        waiting.push(socket);
+        assert!(waiting.len() < 64, "the queue does not get full");
+    }
+    (waiting, listener)
+}
+
+fn assert_every_question_ends_and_keeps_the_page(path: &str) {
+    let ways: [fn(&mut BrowserEngineAdapter) -> Option<Response>; 7] = [
+        |it| Some(it.page_status("page:attach", owner(), false)),
+        |it| Some(it.diagnostics("page:attach", owner())),
+        |it| Some(it.input("page:attach", json!({"type":"pointer_move"}), owner())),
+        |it| {
+            let signal = json!({"schema":"elastos.browser.webrtc-end-of-candidates/v1",
+                "type":"end_of_candidates"});
+            Some(it.webrtc_signal("page:attach", signal, None, owner()))
+        },
+        |it| {
+            let cleanup = cleanup_binding_for(it, "page:attach");
+            Some(it.close_page("page:attach", owner(), cleanup, None))
+        },
+        |it| {
+            isolate(it);
+            let cleanup = cleanup_binding_for(it, "page:attach");
+            Some(it.close_page("page:attach", owner(), cleanup, None))
+        },
+        |it| {
+            isolate(it);
+            assert_eq!(it.reconcile_page_control_sessions(), 0);
+            None
+        },
+    ];
+    let ended = ways.map(|way| {
+        let (done, wait) = std::sync::mpsc::channel();
+        let socket = path.to_string();
+        std::thread::spawn(move || {
+            let mut provider = display_attach_adapter(socket, None);
+            let code = way(&mut provider).map(error_code);
+            let kept = provider.page_control_sessions.contains_key("page:attach");
+            let _ = done.send((code, kept));
+        });
+        wait
+    });
+    for (place, wait) in ended.into_iter().enumerate() {
+        let (code, kept) = wait
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap_or_else(|_| panic!("question {place} did not end"));
+        assert!(kept, "question {place} gave the page up");
+        if let Some(code) = code {
+            assert_eq!(code, "engine_process_unavailable", "question {place}");
+        }
+    }
+
+    fn owner() -> Option<String> {
+        Some("person:owner".to_string())
+    }
+    fn isolate(provider: &mut BrowserEngineAdapter) {
+        let session = provider
+            .page_control_sessions
+            .get_mut("page:attach")
+            .unwrap();
+        session.isolated_session = true;
+        session.shutdown_socket_path = Some(session.socket_path.clone());
+        session.isolation_kind = Some("per_launch_vm_target".to_string());
+        session.isolation_session_dir = Some("/tmp/elastos-browser-vm-sessions/still".to_string());
+        session.control_service = Some(test_control_service_identity_typed(&session.socket_path));
+        session.process = Some(test_host_process_binding());
+    }
 }
 
 #[test]

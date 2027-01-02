@@ -73,10 +73,10 @@ pub async fn provider_proxy(
         ));
     }
     // This route has no person to send as, so messages stay on the app bridge.
-    if scheme.eq_ignore_ascii_case("messaging") {
+    if scheme.eq_ignore_ascii_case("messaging") || scheme.eq_ignore_ascii_case("connections") {
         return Err((
             StatusCode::FORBIDDEN,
-            "messages are sent and read by apps only".into(),
+            "only apps reach the apps of other people".into(),
         ));
     }
     // In a process that Home started, an app reads this Home's identity on the
@@ -573,7 +573,13 @@ mod tests {
                     registry: registry.clone(),
                     capability_manager: None,
                 });
-            for scheme in ["exit:01-02", "EXIT%3A01-02", "messaging", "Messaging"] {
+            for scheme in [
+                "exit:01-02",
+                "EXIT%3A01-02",
+                "messaging",
+                "Messaging",
+                "connections",
+            ] {
                 let response = app
                     .clone()
                     .oneshot(

@@ -8301,7 +8301,7 @@ mod tests {
         );
     }
 
-    /// F6 (Rong's table) on the stand-in path: `end_one_live_grant` runs the
+    /// F6 on the stand-in path: `end_one_live_grant` runs the
     /// `end_live_grant` step `revoke_live` runs, which ends the grant's
     /// ledger binding through `Verifier::end_grant` and keeps the hold the
     /// grant opened before the end. The hold comes from `admit_effect`, the
@@ -8463,7 +8463,7 @@ mod tests {
         }
     }
 
-    /// Finding 3 of the Cursor review: `create_storage` and
+    /// `create_storage` and
     /// `confirm_storage` name no Home. Each takes the one Home `set_home`
     /// named, so after `set_home(A)` no caller can create a file under `B`,
     /// and the file lands under `A` with `B` left empty.

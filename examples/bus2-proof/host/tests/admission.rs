@@ -1,4 +1,4 @@
-//! Proof 5: only elastos:bus/*@2.0.0 imports are admitted.
+//! Proof 5: only the interfaces of the named packages are admitted.
 mod common;
 
 use bus2_host::admission::{admit, check_imports, V2_INTERFACES};
@@ -16,11 +16,7 @@ fn the_real_guest_imports_only_bus_v2() {
     let imports = check_imports(&bytes).unwrap();
     assert!(!imports.is_empty());
     for name in &imports {
-        let interface = name
-            .strip_prefix("elastos:bus/")
-            .and_then(|rest| rest.strip_suffix("@2.0.0"))
-            .unwrap_or_else(|| panic!("{name}"));
-        assert!(V2_INTERFACES.contains(&interface), "{name}");
+        assert!(V2_INTERFACES.contains(&name.as_str()), "{name}");
     }
     admit(&engine, &bytes).unwrap();
     admit(&engine, &common::fixture("bus-only.wat")).unwrap();
@@ -100,15 +96,16 @@ fn bytes_that_do_not_parse_are_refused() {
 #[test]
 fn a_modules_import_is_admitted() {
     assert!(
-        V2_INTERFACES.contains(&"modules"),
-        "product-capsule-v2 admits the modules interface"
+        V2_INTERFACES.contains(&"elastos:modules/modules@0.1.0"),
+        "a guest may import the modules interface"
     );
     let bytes = common::fixture("modules-import.wat");
-    let imports = check_imports(&bytes).expect("elastos:bus/modules@2.0.0 is a world interface");
+    let imports = check_imports(&bytes)
+        .expect("elastos:modules/modules@0.1.0 is an interface of its package");
     assert!(
         imports
             .iter()
-            .any(|name| name == "elastos:bus/modules@2.0.0"),
+            .any(|name| name == "elastos:modules/modules@0.1.0"),
         "{imports:?}"
     );
     let engine = bus2_host::engine().unwrap();

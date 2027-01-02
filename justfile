@@ -57,7 +57,7 @@ test-capsules:
     # on each workspace's default target dir or process tests spawn stale
     # binary paths.
     failed=0
-    for lock in capsules/*/Cargo.lock; do
+    for lock in capsules/*/Cargo.lock capsules/*/sealed/Cargo.lock capsules/*/app/Cargo.lock capsules/_next/*/Cargo.lock; do
         capsule="$(dirname "$lock")"
         echo "== linting $capsule =="
         (cd "$capsule" && cargo clippy --all-targets -- -D warnings) || failed=1
@@ -127,7 +127,7 @@ ci-test-capsules:
         useradd -m ci && chown -R ci:ci /w && \
         su -s /bin/bash ci -c "export PATH=/usr/local/cargo/bin:\$PATH RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/home/ci/.cargo RUSTFLAGS=\"-D warnings\" && cd /w && \
         failed=0; \
-        for lock in capsules/*/Cargo.lock; do \
+        for lock in capsules/*/Cargo.lock capsules/*/sealed/Cargo.lock capsules/*/app/Cargo.lock capsules/_next/*/Cargo.lock; do \
             capsule=\$(dirname \$lock); \
             echo \"== linting \$capsule ==\"; \
             (cd \$capsule && cargo clippy --all-targets -- -D warnings) || failed=1; \
@@ -179,10 +179,10 @@ verify:
     node scripts/check-elastos-bus-wit.mjs
     node scripts/check-capsule-templates.mjs
     ./scripts/vendor-ui-tokens.sh --check
+    node scripts/run-node-tests.mjs scripts/check-notices.test.mjs
     node scripts/carrier-dependency-generation-check.mjs
     just product-ui-source
     node scripts/run-node-tests.mjs scripts/browser-window-close-handshake.test.mjs
-    node scripts/run-node-tests.mjs scripts/home-assistant-mark.test.mjs
     node scripts/run-node-tests.mjs scripts/assistant-markdown.test.mjs
     node scripts/run-node-tests.mjs scripts/assistant-any-language.test.mjs
     node scripts/run-node-tests.mjs scripts/letter-forms.test.mjs
@@ -192,24 +192,26 @@ verify:
     node scripts/run-node-tests.mjs scripts/home-two-runtime-acceptance.test.mjs
     node scripts/run-node-tests.mjs scripts/system-hosted-save.test.mjs
     node scripts/run-node-tests.mjs scripts/system-connection.test.mjs
+    node scripts/run-node-tests.mjs scripts/system-storage.test.mjs
+    node scripts/run-node-tests.mjs scripts/system-identity-key.test.mjs
     node scripts/run-node-tests.mjs scripts/app-rights.test.mjs
     node scripts/run-node-tests.mjs scripts/app-rights-browser.test.mjs
     node scripts/run-node-tests.mjs scripts/home-form-factor.test.mjs
     node scripts/run-node-tests.mjs scripts/home-keyboard-inset.test.mjs
     node scripts/run-node-tests.mjs scripts/home-capsule-layout.test.mjs
-    node scripts/run-node-tests.mjs scripts/home-phone-dock.test.mjs
-    node scripts/run-node-tests.mjs scripts/home-state-save-order.test.mjs
     node scripts/run-node-tests.mjs scripts/home-phone-stage.test.mjs
     node scripts/run-node-tests.mjs scripts/home-sheet-handle.test.mjs
     node scripts/run-node-tests.mjs scripts/home-link-status.test.mjs
-    node scripts/run-node-tests.mjs scripts/home-notification-text.test.mjs
     node scripts/run-node-tests.mjs scripts/home-app-refusal-window.test.mjs
+    node scripts/run-node-tests.mjs scripts/sealed-assistant-screens.test.mjs
+    node capsules/assistant/sealed/tests/legacy.mjs --check
     node scripts/run-node-tests.mjs scripts/inbox-refusal-text.test.mjs
-    node scripts/run-node-tests.mjs scripts/home-touch-long-press.test.mjs
-    node scripts/run-node-tests.mjs scripts/home-fullscreen-toggle.test.mjs
-    node scripts/run-node-tests.mjs scripts/home-phone-home.test.mjs
     node scripts/run-node-tests.mjs scripts/chat-room-enter.test.mjs
-    node scripts/run-node-tests.mjs capsules/library/browser/src/*.test.mjs
+    node scripts/run-node-tests.mjs capsules/home/browser/home-media-player.test.mjs
+    node scripts/run-node-tests.mjs scripts/chat-guest-page.test.mjs scripts/chat-app-package.test.mjs
+    python3 -I scripts/home-icon/package-test.py
+    node scripts/run-node-tests.mjs scripts/home-search.test.mjs
+    node scripts/run-node-tests.mjs scripts/fixtures/former-pages/*/browser/*.test.mjs scripts/fixtures/former-pages/*/browser/src/*.test.mjs
     node scripts/run-node-tests.mjs capsules/creator/browser/*.test.mjs
     node scripts/run-node-tests.mjs capsules/system/browser/*.test.mjs
     node scripts/run-node-tests.mjs capsules/custody/browser/*.test.mjs
@@ -233,9 +235,13 @@ verify:
 verify-ci: ci-test-capsules ci-test-elastos    
 
 product-ui-source:
-    node scripts/home-shell-regression-smoke.mjs
     node scripts/home-shell-bridge-smoke.mjs
     node scripts/home-shell-recovery-smoke.mjs
+    node scripts/home-navigation-consumers-smoke.mjs
+    node scripts/home-shell-no-hint-boot-smoke.mjs
+    node scripts/home-shell-stale-hint-boot-smoke.mjs
+    node scripts/home-shell-switchback-recovery-smoke.mjs
+    node scripts/home-shell-system-switch-smoke.mjs
     node scripts/run-node-tests.mjs scripts/home-people-frame.test.mjs
     node scripts/inbox-product-behavior-smoke.mjs
     node scripts/marketplace-product-behavior-smoke.mjs

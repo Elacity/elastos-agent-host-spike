@@ -35,7 +35,7 @@ const TRUSTED: &str = "elastos/trusted-code.json";
 /// Only a deliberate change here can take a file out of the review. A file leaves when it
 /// leaves the code, never because the record grew too large: then the record gets shorter
 /// words or more room.
-const REVIEWED: &str = "493c0c925e17423fa3664b01915cf0388e21539e72330dfa3f0c788c440f561a";
+const REVIEWED: &str = "d9e6e6631b10e1cfd7321c76249094dec945d9379dae68ad2a1255762e699109";
 /// Decision files that trusted-code.json cannot list, because they use `include!`.
 const DECISIONS: [&str; 2] = [
     "elastos/crates/elastos-server/src/api/capsule_inventory/preparation.rs",
@@ -651,36 +651,55 @@ fn coverage(
     // Crate prefixes omit elastos/crates/elastos-. Keep this policy independent of SCOPE.json.
     let prefixes: [&str; 6] = [
         "bundle-identity runtime/src/signature/ server/src/bundle_admission
-         server/src/release_closure server/src/installed_release server/src/provider_install
+         server/src/release_closure server/src/release_program server/src/installed_release
+         server/src/provider_install
          server/src/bundle_revocation server/src/api/gateway_home_publisher_trust
          server/src/provider_claims server/src/stage_cmd
          server/src/agent_admission server/src/runtime.rs server/src/loader_census
+         server/src/runtime_activation_end.rs server/src/runtime_retention.rs server/src/api/gateway_home_apps.rs
          server/src/app_catalog server/src/app_install server/src/third_party_install
+         server/src/app_update_news server/src/api/gateway_app_news
          server/src/marketplace_capsule server/src/carrier_bundle_transfer
          server/src/connection_module server/src/carrier_module server/src/api/gateway_home_connection
+         server/src/connection_lines server/src/carrier_lines
+         server/src/connection_addresses server/src/connection_pass direct-line/
          server/src/api/gateway_marketplace_capsules",
-        "runtime/src/provider/ provider-fence/ component-worker/ common/src/worker_load
+        "runtime/src/provider/ provider-fence/ component-worker/ compile-threads/ common/src/worker_load
+         common/src/local_engine
          compute/src/providers/component/worker.rs server/src/server_infra
-         compute/src/providers/component/app_bus.rs server/src/worker_
+         compute/src/providers/component/app_bus.rs compute/src/providers/component/app_bus/ server/src/worker_
+         compute/src/providers/space_program.rs server/src/built_webspaces/
          server/src/confine_helper",
         "module-record/ elastos/tests/fixtures/module-record-guest/",
         "server/src/enclave/ server/src/home_key_custody server/src/wallet_key_custody
+         server/src/home_key_slot server/src/home_key_store
+         server/src/home_secrets server/src/home_opens_itself server/src/api/browser_profile_reset/
+         server/src/key_keeper/
          server/src/api/gateway_guest_saves",
         "protected-content- server/src/protected_content_ server/src/access_gate
-         server/src/runtime.rs compute/src/providers/component/access.rs",
+         server/src/runtime.rs server/src/runtime_activation_end.rs server/src/runtime_retention.rs
+         compute/src/providers/component/access.rs
+         server/src/paid_witness server/src/api/gateway_paid_witness",
         "identity/ auth/ runtime/src/capability/ runtime/src/session/ runtime/src/auth
          server/src/auth server/src/home_audit server/src/audit_record server/src/crypto server/src/signature_envelope
          server/src/update server/src/api/auth_ server/src/api/recovery_kit_password server/src/api/middleware
+         server/src/recovery_kit_transfer server/src/api/gateway_local_control
          server/src/api/gateway_passkey_ server/src/api/gateway_wallet_signin
-         server/src/api/gateway_walletconnect server/src/api/routes.rs
+         server/src/api/gateway_walletconnect server/src/api/gateway_phone_wallet phone-wallet/
+         server/src/api/routes.rs server/src/api/routes/
          server/src/capsule_record server/src/setup.rs server/src/setup/ common/src/localhost.rs
          server/src/provider_resource server/src/resource_bridge
          server/src/api/gateway_home_system.rs server/src/api/handlers/provider
+         server/src/api/gateway_home_desktop_objects.rs server/src/api/gateway_home_layout_targets.rs
          server/src/api/handlers/storage server/src/api/handlers/namespace
-         server/src/api/home_lock_gateway server/src/api/gateway_home_token
-         server/src/api/gateway_home_session_cookies
-         server/src/api/gateway_home_cli_mint server/src/api/gateway_frontdoor
-         server/src/api/gateway_home_update server/src/api/handlers/capability
+         server/src/api/home_lock_gateway server/src/api/home_key_store_gateway
+         server/src/api/gateway_home_token server/src/api/gateway_home_device_grant
+         server/src/api/gateway_home_session_cookies server/src/api/gateway_home_signed_in
+         server/src/api/gateway_home_known_homes
+         server/src/api/gateway_home_cli_mint server/src/api/gateway_home_key_command
+         server/src/api/gateway_frontdoor
+         server/src/api/gateway_home_update server/src/api/gateway_update_notice
+         server/src/api/handlers/capability
          server/src/api/handlers/settle server/src/api/handlers/attach
          server/src/principal_did server/src/app_grant_id",
     ];
@@ -910,6 +929,7 @@ fn check_record(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::signature_envelope::sign_envelope;
     use elastos_identity::encode_signing_key_did as did;
     use serde_json::{json, Value};
     use std::fs;
@@ -1689,6 +1709,62 @@ mod scope_tests {
             coverage(root, &scope.unwrap().bytes, &trusted.bytes),
             Ok(())
         );
+    }
+
+    /// scripts/trusted-code.py cannot follow gateway.rs to its parts, so this notices a new
+    /// part that decides what only the owner may do.
+    #[test]
+    fn a_part_of_the_gateway_that_asks_for_the_owner_is_on_both_lists() {
+        // These only choose what a person sees on a screen.
+        const SHOWS: [&str; 3] = [
+            "gateway_catalog_service.rs",
+            "gateway_owned_copies.rs",
+            "gateway_system_app.rs",
+        ];
+        // Every way in which api/ asks whether a person is the owner.
+        const ASKS: [&str; 7] = [
+            "admin(",
+            "admin_context",
+            "admin_principal",
+            "admin_signin_principal",
+            "owner_passkey",
+            "owner_with_passkey",
+            "owner_setup_completed",
+        ];
+        const API: &str = "elastos/crates/elastos-server/src/api";
+        let list = |path| String::from_utf8(read(repo(), path).unwrap().bytes).unwrap();
+        let (scope, trusted) = (list(SCOPE), list(TRUSTED));
+        let mut folders = vec![API.to_owned()];
+        let (mut asks, mut wrong) = (0, Vec::new());
+        while let Some(folder) = folders.pop() {
+            for part in std::fs::read_dir(repo().join(&folder)).unwrap() {
+                let part = part.unwrap();
+                let name = part.file_name().into_string().unwrap();
+                let path = format!("{folder}/{name}");
+                if part.file_type().unwrap().is_dir() {
+                    if !name.ends_with("tests") {
+                        folders.push(path);
+                    }
+                    continue;
+                }
+                if !name.ends_with(".rs") || name.ends_with("tests.rs") {
+                    continue;
+                }
+                let text = std::fs::read_to_string(part.path()).unwrap();
+                if !ASKS.iter().any(|ask| text.contains(ask)) {
+                    continue;
+                }
+                asks += 1;
+                let quoted = format!("\"{path}\"");
+                let counted = trusted.contains(&quoted) || DECISIONS.contains(&&*path);
+                let decides = !SHOWS.contains(&&*name);
+                if scope.contains(&quoted) != decides || counted != decides {
+                    wrong.push(path);
+                }
+            }
+        }
+        assert_eq!(wrong, Vec::<String>::new());
+        assert!(asks > SHOWS.len());
     }
 
     /// The longest texts that this repository gives a finding: a heading of SECURITY.md with a

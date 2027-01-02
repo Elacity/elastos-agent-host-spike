@@ -106,9 +106,9 @@ test('R5: direct guards reject every escaped source break',async t=>{
   ['K1 rejected becomes expired',s=>s.replace("?'request-dismissed':'request-rejected'","?'request-dismissed':'request-expired'"),rejectedGuard],
   ['Runtime approval time lost',s=>s.replace("summary.status==='rejected'&&Number.isSafeInteger(summary.approved_at)","false&&summary.status==='rejected'&&Number.isSafeInteger(summary.approved_at)"),rejectedGuard],
   ['K6 live selection replaces signer',s=>s.replace('const account = accountDisplay(input.account, window, requestScreen?summary:null);','const account = accountDisplay(input.account, window, requestScreen?summary:null);if(account&&currentSelection){account.accounts[0].address=currentSelection.address;account.accounts[0].networks=[currentSelection.network];}'),accountGuard],
-  ['K8 actor map replaces app label',s=>s.replace("? summary.requesting_app_name : 'Requesting app'","? ({browser:'Browser',notes:'Notes'}[summary.capsule_id]||summary.requesting_app_name) : 'Requesting app'"),nameGuard],
+  ['K8 actor map replaces app label',s=>s.replace('? summary.requesting_app_name : "Requesting app"',"? ({browser:'Browser',notes:'Notes'}[summary.capsule_id]||summary.requesting_app_name) : 'Requesting app'"),nameGuard],
   ['K21 rejected transaction becomes recovery',s=>s.replace("queued.filter(r=>r.status==='approved'&&r.transaction)","queued.filter(r=>['approved','rejected'].includes(r.status)&&r.transaction)"),queueGuard],
-  ['unknown title diverges',s=>s.replace("requestTitles[summary.intent]:'Review request'","requestTitles[summary.intent]:'Approval request'"),titleGuard],
+  ['unknown title diverges',s=>s.replace('requestTitles[summary.intent]:"Review request"',"requestTitles[summary.intent]:'Approval request'"),titleGuard],
  ];
  for(const[name,mutate,guard]of mutations)await t.test(name,()=>withTestView({mutateSource:source=>{const changed=mutate(source);assert.notEqual(changed,source,'source break applies');return changed;}},async api=>{await assert.rejects(async()=>guard(api),assert.AssertionError);t.diagnostic(name+': CAUGHT');}));
 });
@@ -128,5 +128,5 @@ test('R5: a dismissed record retains a subsequently supplied known transaction r
 
 test('R5: common recovery and neutral-identity guards reject broken screen definitions',async()=>{
  for(const [editScreens,guard]of [[s=>{s.unisat['request-wallet-error'].notice='Start a different request.';},commonGuard],[s=>{s.unisat['extension-missing'].paymentSafeNotice='Enable UniSat in this browser.';},neutralGuard]])await withTestView({editScreens},api=>assert.throws(()=>guard(api),assert.AssertionError));
- await withTestView({mutateSource:s=>s.replace("'com.brave.wallet': 'Brave Wallet'","'com.brave.wallet': 'MetaMask'")},api=>assert.throws(()=>neutralGuard(api),assert.AssertionError));
+ await withTestView({mutateSource:s=>s.replace("'com.brave.wallet': \"Brave Wallet\"","'com.brave.wallet': 'MetaMask'")},api=>assert.throws(()=>neutralGuard(api),assert.AssertionError));
 });

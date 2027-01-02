@@ -60,7 +60,10 @@ fn engine_library_staging_uses_verified_bytes_and_regular_aliases() {
     use sha2::{Digest, Sha256};
     let (_temp, inputs) = fixture();
     let source = inputs.weight.clone();
-    let digest = format!("sha256:{:x}", Sha256::digest(fs::read(&source).unwrap()));
+    let digest = format!(
+        "sha256:{}",
+        hex::encode(Sha256::digest(fs::read(&source).unwrap()))
+    );
     let staged = StagedLibraries {
         files: vec![(fs::File::open(&source).unwrap(), digest)],
         entries: vec![("libprobe.so.0".into(), 0), ("libprobe.so.0.1".into(), 0)],
@@ -86,21 +89,50 @@ fn engine_library_staging_uses_verified_bytes_and_regular_aliases() {
 #[test]
 fn macos_has_checked_the_libraries_of_an_engine_before_it_starts() {
     use elastos_common::first_check::{new_program, starts_held};
+    use elastos_common::test_process::TestCommand as _;
     use sha2::{Digest, Sha256};
     let (temp, inputs) = fixture();
-    let staging = temp.path().join("private-libraries");
+    let programs = elastos_common::ProgramDir::new().unwrap();
+    let staging = programs.path().join("private-libraries");
     fs::create_dir(&staging).unwrap();
     let library = |name: &str| {
         let built = temp.path().join(name);
         new_program(&built);
-        let digest = format!("sha256:{:x}", Sha256::digest(fs::read(&built).unwrap()));
+        let digest = format!(
+            "sha256:{}",
+            hex::encode(Sha256::digest(fs::read(&built).unwrap()))
+        );
         (fs::File::open(built).unwrap(), digest)
     };
+    let real = temp.path().join("real.dylib");
+    let source = temp.path().join("real.c");
+    fs::write(&source, "int real(void) { return 1; }\n").unwrap();
+    let built = std::process::Command::new("/usr/bin/cc")
+        .args(["-dynamiclib", "-o"])
+        .args([&real, &source])
+        .test_status();
+    assert!(built.unwrap().success(), "cc did not build a library");
+    let digest = format!(
+        "sha256:{}",
+        hex::encode(Sha256::digest(fs::read(&real).unwrap()))
+    );
     let staged = StagedLibraries {
-        files: vec![library("one"), library("two")],
-        entries: vec![("libone.dylib".into(), 0), ("libtwo.dylib".into(), 1)],
+        files: vec![
+            library("one"),
+            library("two"),
+            (fs::File::open(real).unwrap(), digest),
+        ],
+        entries: vec![
+            ("libone.dylib".into(), 0),
+            ("libtwo.dylib".into(), 1),
+            ("libreal.dylib".into(), 2),
+        ],
     };
     with_copy(&inputs, &inputs.copy, &staging, &staged).unwrap();
+    assert!(
+        elastos_common::first_check::was_checked(&staging.join("libreal.dylib")),
+        "macOS was not asked to check the library"
+    );
     let mut held = vec!["libone.dylib", "libtwo.dylib"];
     held.retain(|name| starts_held(&mut std::process::Command::new(staging.join(name))));
     assert!(held.is_empty(), "macOS still had to check {held:?}");
@@ -126,7 +158,7 @@ fn engine_library_staging_keeps_installed_binary_separate() {
     let staged = StagedLibraries {
         files: vec![(
             fs::File::open(&inputs.weight).unwrap(),
-            format!("sha256:{:x}", Sha256::digest(b"weight A")),
+            format!("sha256:{}", hex::encode(Sha256::digest(b"weight A"))),
         )],
         entries: vec![("libprobe.so".into(), 0)],
     };
@@ -280,7 +312,7 @@ fn one_authority_owns_distinct_provider_and_engine_plans() {
     ] {
         assert!(engine.contains(rule), "missing baseline: {rule}");
     }
-    // Round 3 keeps fork authority in the watcher; the payload only creates threads.
+    // Fork authority stays in the watcher; the payload only creates threads.
     assert!(!engine.contains("(allow process-fork)"));
     assert!(!engine.contains("signal"));
 }
@@ -407,6 +439,7 @@ fn writable_bind_parent_is_refused_before_directory_creation() {
 #[cfg(target_os = "macos")]
 #[test]
 fn host_engine_plan_binds_only_its_fixed_socket() {
+    use elastos_common::test_process::TestCommand as _;
     use std::{
         io::{Read, Write},
         os::unix::net::{UnixListener, UnixStream},
@@ -430,7 +463,7 @@ fn host_engine_plan_binds_only_its_fixed_socket() {
         .arg(&source)
         .arg("-o")
         .arg(&inputs.copy)
-        .output()
+        .test_output()
         .unwrap();
     assert!(
         build.status.success(),
@@ -438,6 +471,8 @@ fn host_engine_plan_binds_only_its_fixed_socket() {
         String::from_utf8_lossy(&build.stderr)
     );
     fs::remove_file(source).unwrap();
+    // A failed wait ends it and removes its folder, so macOS checks it first.
+    elastos_common::first_check::let_macos_check([inputs.copy.clone()]);
     let profile = render_macos(&authority(), &inputs, &inputs.weight).unwrap();
     let socket = inputs.bind_dir.join("engine.sock");
     let second = inputs.bind_dir.join("second.sock");
@@ -512,7 +547,8 @@ fn host_engine_plan_binds_only_its_fixed_socket() {
             stream.read_exact(&mut answer).unwrap();
             assert_eq!(&answer, b"answer");
         }
-        let output = child.0.take().unwrap().wait_with_output().unwrap();
+        let mut process = child.0.take().unwrap();
+        let output = elastos_common::test_process::finish(&mut process, None).unwrap();
         assert!(
             output.status.success(),
             "Seatbelt bind probe {path:?}: {}\n{}",
@@ -609,7 +645,7 @@ fn engine_linux_plan_pins_weight_without_provider_storage() {
     let (_temp, inputs) = fixture();
     let artifact = Artifact {
         path: inputs.weight.clone(),
-        digest: format!("sha256:{:x}", Sha256::digest(b"weight A")),
+        digest: format!("sha256:{}", hex::encode(Sha256::digest(b"weight A"))),
     };
     let weight = artifact.held().unwrap();
     let original = weight.metadata().unwrap();

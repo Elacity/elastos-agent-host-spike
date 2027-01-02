@@ -250,17 +250,22 @@ pub(super) fn prune_store(mut store: WalletStore, now: u64) -> WalletStore {
     }
     store
         .approval_requests
-        .sort_by_key(|request| request.created_at);
+        .sort_by_key(|request| (history_time(request), request.created_at));
     store.approval_requests.reverse();
     let mut retained_resolved_by_principal = std::collections::HashMap::new();
     store.approval_requests.retain(|request| {
         if approval_authority_is_active(request, now) {
             return true;
         }
-        // Counted for itself: no other history takes the place of a payment
-        // that the chain has not confirmed.
+        // Each counted for itself: no other history takes the place of a payment
+        // that the chain has not confirmed, or whose hash can still come.
         let retained = retained_resolved_by_principal
-            .entry((request.principal_id.clone(), unconfirmed_payment(request)))
+            .entry((
+                request.principal_id.clone(),
+                unconfirmed_payment(request),
+                keeps_late_receipt(request, now),
+                sent_after_given_up(request) && request.validated_chain_outcome.is_none(),
+            ))
             .or_insert(0usize);
         if *retained >= MAX_RESOLVED_APPROVAL_HISTORY_PER_PRINCIPAL {
             return false;
@@ -308,8 +313,77 @@ pub(super) fn approval_authority_is_active(request: &WalletApprovalRequest, now:
 /// A payment that was signed and that the chain can still confirm.
 fn unconfirmed_payment(request: &WalletApprovalRequest) -> bool {
     signed_without_outcome(request)
-        && request.rejection_reason.as_deref()
-            != Some(elastos_wallet_contract::TRANSACTION_NUMBER_USED_REASON)
+        && !request
+            .rejection_reason
+            .as_deref()
+            .is_some_and(elastos_wallet_contract::signed_payment_is_over)
+}
+
+/// The second under which a new request, or the answer to one, stands in the
+/// person's Activity: behind all that happened before. A clock that is put back
+/// a little, as computers do by themselves, does not change that, and until it
+/// has caught up each has a second of its own. How long a request lasts goes by
+/// the clock alone.
+pub(super) fn placed_after_the_last(store: &WalletStore, principal: &str, now: u64) -> u64 {
+    const MOST_AHEAD_SECS: u64 = 30;
+    let own = |request: &&WalletApprovalRequest| request.principal_id == principal;
+    let times: Vec<_> = store
+        .approval_requests
+        .iter()
+        .filter(own)
+        .map(history_time)
+        .collect();
+    // Each of them can have gone two seconds further: when it came, and when it
+    // was answered.
+    let most = now.saturating_add(MOST_AHEAD_SECS + 2 * times.len() as u64);
+    let near = times.into_iter().filter(|last| (now..=most).contains(last));
+    near.max().map_or(now, |last| last + 1)
+}
+
+/// The latest time this request changed, so a late dismissal or confirmation
+/// stays ahead of older history.
+fn history_time(request: &WalletApprovalRequest) -> u64 {
+    let confirmed = request
+        .validated_chain_outcome
+        .as_ref()
+        .map(|outcome| outcome.confirmed_at)
+        .unwrap_or(0);
+    request
+        .created_at
+        .max(request.resolved_at.unwrap_or(0))
+        .max(request.completed_at.unwrap_or(0))
+        .max(request.approved_at.unwrap_or(0))
+        .max(confirmed)
+}
+
+/// The outside wallet sent a payment that it got in time: later than the request
+/// lasts, or after its owner gave it up here. The hash is the only thing that
+/// says so, and it is never refused for that. History keeps such a payment and
+/// the completion takes its hash by this one rule.
+pub(super) fn keeps_late_receipt(request: &WalletApprovalRequest, now: u64) -> bool {
+    let given_up = elastos_wallet_contract::payment_given_up_here(
+        request.rejection_reason.as_deref(),
+        request.wallet_outcome.is_some(),
+    );
+    (request.status == ApprovalStatus::Expired
+        || request.status == ApprovalStatus::Rejected && given_up)
+        && request.approved_at.is_some()
+        && request.intent == "transaction_intent"
+        && request.connector_id.is_some()
+        && request.signed_result.is_none()
+        && request.expires_at.saturating_add(
+            elastos_wallet_contract::WALLETCONNECT_TRANSACTION_COMPLETION_GRACE_SECS,
+        ) > now
+}
+
+/// The outside wallet sent this payment after its owner gave it up here. The
+/// request stays dismissed, and what the chain says of the hash is recorded.
+pub(super) fn sent_after_given_up(request: &WalletApprovalRequest) -> bool {
+    request.status == ApprovalStatus::Rejected
+        && request.intent == "transaction_intent"
+        && request.connector_id.is_some()
+        && request.approved_at.is_some()
+        && request.signed_result.is_some()
 }
 
 /// A payment that is signed, and the chain's answer is not recorded here.
@@ -354,22 +428,26 @@ pub(super) fn reject_pre_v2_pending_approvals(store: &mut WalletStore, now: u64)
 /// its way, so it ends as a dismissal, which still records a late receipt.
 pub(super) fn end_requests_of_removed_accounts(store: &mut WalletStore, now: u64) -> usize {
     let mut changed = 0;
-    for request in &mut store.approval_requests {
+    for index in 0..store.approval_requests.len() {
+        let request = &store.approval_requests[index];
         let sending = awaiting_external_transaction(request);
         let open = matches!(
             request.status,
             ApprovalStatus::Pending | ApprovalStatus::Approved
         );
-        let removed = store.accounts.iter().any(|account| {
+        // Older stores can contain a revoked row before the recreated account.
+        let active = store.accounts.iter().any(|account| {
             account.principal_id == request.principal_id
                 && account.account_id == request.account_id
-                && account.revoked_at.is_some()
+                && account.revoked_at.is_none()
         });
-        if !removed || !(open || sending) {
+        if active || !(open || sending) {
             continue;
         }
+        let ended_at = placed_after_the_last(store, &request.principal_id, now);
+        let request = &mut store.approval_requests[index];
         request.status = ApprovalStatus::Rejected;
-        request.resolved_at = Some(now);
+        request.resolved_at = Some(ended_at);
         request.rejection_reason = Some(
             if sending {
                 elastos_wallet_contract::WALLETCONNECT_DISMISSAL_REASON
@@ -723,7 +801,7 @@ mod uf_tests {
 
     /// `prune_store` keeps the newest resolved history, then answers oldest
     /// first: the final `reverse` at the end of the function is what puts the
-    /// kept list back in `created_at` order.
+    /// kept list back in time order.
     ///
     /// Falsifier: drop the final `reverse`, and the answer becomes newest first;
     /// drop the `sort_by_key`, and the answer keeps the input order.
@@ -745,6 +823,175 @@ mod uf_tests {
             .map(|request| request.created_at)
             .collect::<Vec<_>>();
         assert_eq!(order, vec![1, 20, 50]);
+    }
+
+    #[test]
+    fn a_clock_that_is_put_back_puts_no_request_below_the_ones_before() {
+        let mut store = WalletStore::default();
+        let mut signed = sample_request(1, "person:local:alice", 100);
+        signed.completed_at = Some(102);
+        store.approval_requests.push(signed);
+        let place =
+            |store: &WalletStore, now| placed_after_the_last(store, "person:local:alice", now);
+        assert_eq!(place(&store, 102), 103, "each has a second of its own");
+        assert_eq!(place(&store, 101), 103);
+        assert_eq!(place(&store, 72), 103, "as far as clocks are set right");
+        assert_eq!(place(&store, 69), 69, "and no further");
+        assert_eq!(place(&store, 103), 103);
+        assert_eq!(place(&store, 200), 200);
+        assert_eq!(placed_after_the_last(&store, "person:local:bob", 101), 101);
+        // The next answer at that limit still stands behind.
+        store.approval_requests[0].completed_at = Some(103);
+        assert_eq!(placed_after_the_last(&store, "person:local:alice", 72), 104);
+    }
+
+    fn fill_newer_history(store: &mut WalletStore, principal: &str, start: u64) {
+        for index in 0..MAX_RESOLVED_APPROVAL_HISTORY_PER_PRINCIPAL {
+            let mut newer = sample_request(1000 + index as u64, principal, start + index as u64);
+            newer.status = ApprovalStatus::Rejected;
+            newer.expires_at = start;
+            newer.resolved_at = Some(start + index as u64);
+            store.approval_requests.push(newer);
+        }
+    }
+
+    /// A dismissed WalletConnect send still waits for a late hash. A hundred
+    /// newer resolved requests must not erase it during that grace.
+    #[test]
+    fn prune_keeps_a_dismissed_send_until_its_late_receipt_can_arrive() {
+        let principal = "person:local:alice";
+        let mut store = WalletStore::default();
+        let mut dismissed = sample_request(1, principal, 1);
+        dismissed.status = ApprovalStatus::Rejected;
+        dismissed.intent = "transaction_intent".into();
+        dismissed.connector_id = Some("wallet-walletconnect".into());
+        dismissed.approved_at = Some(2);
+        dismissed.expires_at = 10;
+        dismissed.resolved_at = Some(20);
+        dismissed.rejection_reason =
+            Some(elastos_wallet_contract::WALLETCONNECT_DISMISSAL_REASON.into());
+        store.approval_requests.push(dismissed);
+        fill_newer_history(&mut store, principal, 30);
+        let kept = prune_store(store, 20);
+        assert!(
+            kept.approval_requests
+                .iter()
+                .any(|request| request.request_id == "req-1"),
+            "a dismissed send must stay while a late receipt can still arrive"
+        );
+    }
+
+    /// An outside wallet of any kind can send a payment that expired here or
+    /// that its owner gave up, and say so late.
+    fn late_send(id: u64, connector: &str, given_up: bool) -> WalletApprovalRequest {
+        let mut send = sample_request(id, "person:local:alice", 1);
+        send.intent = "transaction_intent".into();
+        send.connector_id = Some(connector.into());
+        send.approved_at = Some(2);
+        send.expires_at = 10;
+        send.resolved_at = Some(20);
+        send.status = ApprovalStatus::Expired;
+        if given_up {
+            send.status = ApprovalStatus::Rejected;
+            send.wallet_outcome = Some(WalletOutcome::Declined);
+            send.rejection_reason =
+                Some(elastos_wallet_contract::OWNER_SAYS_NOT_SENT_REASON.into());
+        }
+        send
+    }
+
+    /// Falsifier: name one connector in `keeps_late_receipt`, and the payment of
+    /// every other wallet is gone before its hash comes.
+    #[test]
+    fn prune_keeps_a_late_send_of_every_outside_wallet() {
+        let principal = "person:local:alice";
+        for connector in ["wallet-metamask", "wallet-walletconnect"] {
+            for given_up in [false, true] {
+                let mut store = WalletStore::default();
+                store
+                    .approval_requests
+                    .push(late_send(1, connector, given_up));
+                fill_newer_history(&mut store, principal, 30);
+                let kept = prune_store(store, 200).approval_requests;
+                assert!(
+                    kept.iter().any(|request| request.request_id == "req-1"),
+                    "{connector}, given up {given_up}: a late hash still finds its payment"
+                );
+                assert_eq!(kept.len(), MAX_RESOLVED_APPROVAL_HISTORY_PER_PRINCIPAL + 1);
+            }
+        }
+    }
+
+    /// Its hash came after its owner gave it up. Home's purchase still needs
+    /// that record, so newer history does not take its place.
+    #[test]
+    fn prune_keeps_a_payment_that_was_sent_after_it_was_given_up() {
+        let principal = "person:local:alice";
+        let mut store = WalletStore::default();
+        let mut send = late_send(1, "wallet-walletconnect", true);
+        send.completed_at = Some(21);
+        send.signed_result = Some(serde_json::json!({ "transaction_hash": "0xaa" }));
+        store.approval_requests.push(send);
+        fill_newer_history(&mut store, principal, 30);
+        let kept = prune_store(store, 200).approval_requests;
+        assert!(kept.iter().any(|request| request.request_id == "req-1"));
+        assert_eq!(kept.len(), MAX_RESOLVED_APPROVAL_HISTORY_PER_PRINCIPAL + 1);
+    }
+
+    /// The payments that wait for a late hash have a list of their own with the
+    /// same room as the other history: the newest stay.
+    #[test]
+    fn prune_bounds_the_late_sends_of_one_person() {
+        let limit = MAX_RESOLVED_APPROVAL_HISTORY_PER_PRINCIPAL as u64;
+        let mut store = WalletStore::default();
+        for index in 0..limit + 5 {
+            let mut send = late_send(index, "wallet-walletconnect", true);
+            send.resolved_at = Some(20 + index);
+            store.approval_requests.push(send);
+        }
+        let kept = prune_store(store, 500).approval_requests;
+        assert_eq!(kept.len() as u64, limit);
+        assert_eq!(kept[0].request_id, "req-5", "the oldest leave first");
+    }
+
+    /// Confirming an old payment is later activity. A hundred newer resolved
+    /// requests must not erase it from history.
+    #[test]
+    fn prune_keeps_a_payment_just_confirmed_after_newer_history() {
+        let principal = "person:local:alice";
+        let mut store = WalletStore::default();
+        let mut payment = sample_request(1, principal, 1);
+        payment.status = ApprovalStatus::Completed;
+        payment.intent = "transaction_intent".into();
+        payment.expires_at = 10;
+        payment.completed_at = Some(11);
+        payment.signed_result = Some(serde_json::json!({ "signed_transaction": "0x02f8" }));
+        payment.validated_chain_outcome = Some(
+            serde_json::from_value(serde_json::json!({
+                "schema": "elastos.wallet.validated-chain-outcome/v1",
+                "approval_request_id": "req-1",
+                "account_id": "wallet:eip155:20:req",
+                "chain_namespace": "eip155:20",
+                "network": "esc-mainnet",
+                "binding": {
+                    "kind": "managed_signed",
+                    "signed_transaction_sha256": format!("sha256:{}", "a".repeat(64))
+                },
+                "transaction_hash": format!("0x{}", "b".repeat(64)),
+                "chain_observation": {},
+                "confirmed_at": 500
+            }))
+            .expect("the sample chain outcome must decode"),
+        );
+        store.approval_requests.push(payment);
+        fill_newer_history(&mut store, principal, 30);
+        let kept = prune_store(store, 500);
+        assert!(
+            kept.approval_requests
+                .iter()
+                .any(|request| request.request_id == "req-1"),
+            "a just-confirmed payment must stay in the history"
+        );
     }
 
     /// Falsifier: stamp `resolved_at` on every call instead of only when the

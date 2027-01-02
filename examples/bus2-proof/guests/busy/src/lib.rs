@@ -1,12 +1,21 @@
 //! A guest that never yields: its `run` loops forever without awaiting.
 
-wit_bindgen::generate!({ path: "../../wit", world: "product-capsule-v2" });
+wit_bindgen::generate!({
+    path: [
+        "../../../../elastos/wit/packages-earlier/core-0.1",
+        "../../../../elastos/wit/packages-earlier/ui-0.2",
+        "../../../../elastos/wit/packages-earlier/modules-0.1",
+        "../../wit",
+    ],
+    world: "elastos:bus2-proof/proof",
+    generate_all,
+});
 
-use elastos::bus::types::{BusError, Event};
+use elastos::core::types::{BusError, Event};
 
 struct Busy;
 
-impl exports::elastos::bus::lifecycle::Guest for Busy {
+impl exports::elastos::core::lifecycle::Guest for Busy {
     async fn run(_events: wit_bindgen::StreamReader<Event>) -> Result<(), BusError> {
         let mut count: u64 = 0;
         loop {

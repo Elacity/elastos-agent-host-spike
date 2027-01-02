@@ -115,19 +115,11 @@ try {
       run.phase = 'home';
       assert.equal((await page.goto(`${options.origin}/apps/home/`, {timeout:10000})).status(), 200);
       run.phase = 'capsule';
-      const document = page.waitForResponse(response => response.url() === `${options.origin}/apps/wallet-walletconnect/wc-real.html`, {timeout:10000});
-      await page.evaluate(origin => {
-        const frame = window.document.createElement('iframe');
-        frame.id = 'wc-real-preflight';
-        frame.style = 'position:fixed;inset:0;width:100%;height:100%;z-index:2147483647';
-        frame.sandbox = 'allow-downloads allow-forms allow-modals allow-pointer-lock allow-scripts';
-        frame.src = `${origin}/apps/wallet-walletconnect/wc-real.html`;
-        window.document.body.append(frame);
-      }, options.origin);
-      run.csp = (await (await document).allHeaders())['content-security-policy'];
+      // Home's page holds no frame. The document has its box from its own header, so it stands in a page of its own.
+      const document = await page.goto(`${options.origin}/apps/wallet-walletconnect/wc-real.html`, {timeout:10000});
+      run.csp = (await document.allHeaders())['content-security-policy'];
       assert.equal(run.csp, expectedCsp);
-      frame = await (await page.waitForSelector('#wc-real-preflight', {timeout:10000})).contentFrame();
-      assert.ok(frame);
+      frame = page.mainFrame();
       run.phase = 'qr-render';
       await frame.waitForFunction(() => {
         if (window.failed) return true;

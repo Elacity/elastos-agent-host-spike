@@ -1,8 +1,52 @@
 use super::*;
 
+#[cfg(unix)]
+mod kit_and_clock;
 mod recovery_kit_roundtrip;
+#[cfg(all(
+    feature = "passphrase-unlock",
+    not(elastos_unsupported_os_check),
+    any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
+mod wallets_after_the_update;
 #[cfg(unix)]
 mod what_a_kit_gave;
+
+#[cfg(unix)]
+#[test]
+fn protected_library_write_keeps_recovery_and_startup_ready() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = "did:key:z6MkLibraryRecovery";
+    let root = crate::auth::store_test_principal_root_protection(dir.path(), id).localhost_root;
+    let saved = crate::library::test_object_request(
+        dir.path(),
+        &json!({
+            "op": "write", "principal_id": id,
+            "uri": format!("{root}/Documents/note.txt"), "data": "eA=="
+        }),
+    );
+    assert_eq!(saved["status"], "ok", "{saved}");
+    let status = crate::api::auth_gateway::principal_root_recovery_status_for_verified_principal(
+        dir.path(),
+        id,
+        &root,
+    )
+    .unwrap();
+    let notices =
+        crate::api::auth_gateway::verify_configured_principal_roots_ready(dir.path()).unwrap();
+    assert!(
+        status.root_encrypted,
+        "{:?}, {notices:?}",
+        status.required_actions
+    );
+    assert!(notices.is_empty(), "{notices:?}");
+}
 
 fn decode_recorded_wallet_requests(requests: &[serde_json::Value]) -> Vec<WalletProviderRequestV2> {
     requests
@@ -896,7 +940,7 @@ async fn full_recovery_import_rebuilds_profile_contexts_without_restart() {
             "{body}"
         );
         // This is the tester's first failure after System reports success.
-        for target in ["home-gui", "people"] {
+        for target in [INBOX_CAPSULE_ID, "people"] {
             let (status, body) = home_test_post_json(
                 &app,
                 "/api/apps/home/launch",
@@ -990,7 +1034,7 @@ async fn full_recovery_import_rebuilds_profile_contexts_without_restart() {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        for target in ["home-gui", "people"] {
+        for target in [INBOX_CAPSULE_ID, "people"] {
             let (status, body) = home_test_post_json(
                 &app,
                 "/api/apps/home/launch",
@@ -1690,6 +1734,14 @@ fn kit_lacks_a_wallet_key() -> (Value, Vec<String>) {
     )
 }
 
+/// Home has no list of what the last kit holds, so the person reads that it asks once, and
+/// not that something was made since.
+fn kit_has_no_list() -> (Value, Vec<String>) {
+    let (readiness, mut actions) = kit_lacks_a_wallet_key();
+    actions.push("name_wallet_keys_of_recovery_kit".to_string());
+    (readiness, actions)
+}
+
 /// The rows Wallet keeps for its keys: whose, made or imported when, deleted when.
 #[cfg(unix)]
 fn write_wallet_keys(dir: &std::path::Path, keys: &[(&str, u64, Option<u64>)]) {
@@ -1779,10 +1831,7 @@ async fn a_kit_saved_without_a_profile_is_not_ready_beside_a_wallet_key() {
     crate::auth::store_test_principal_root_protection(dir.path(), &authority.principal_id);
     assert_eq!(kit_answers(&app, &authority).await, kit_ready());
     write_wallet_keys(dir.path(), &[(&authority.principal_id, 1, None)]);
-    assert_eq!(
-        kit_answers(&app, &authority).await,
-        kit_lacks_a_wallet_key()
-    );
+    assert_eq!(kit_answers(&app, &authority).await, kit_has_no_list());
 }
 
 fn recovery_unfinished() -> (Value, Vec<String>) {
@@ -2121,11 +2170,6 @@ async fn a_kit_without_a_part_is_saved_only_when_the_person_agrees() {
 
     // Everything can be read again: the next kit is whole, and the current one.
     std::fs::write(&contacts, whole).unwrap();
-    // Home knows the order of two kits by their second.
-    let poorer = now_ts();
-    while now_ts() <= poorer {
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
     let (status, kit) = save(home.app.clone(), json!({"leave_out": ["contacts"]})).await;
     assert_eq!(status, StatusCode::OK, "{kit}");
     assert!(
@@ -2307,10 +2351,6 @@ async fn an_address_made_after_the_kit_asks_for_a_new_kit() {
     assert_eq!(status, StatusCode::OK, "{made}");
     assert_eq!(kit_answers(&app, &owner).await, kit_lacks_a_wallet_key());
 
-    let made_at = made["accounts"][0]["linked_at"].as_u64().unwrap();
-    while now_ts() <= made_at {
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
     assert_eq!(save_kit().await.status(), StatusCode::OK);
     assert_eq!(kit_answers(&app, &owner).await, kit_ready());
     crate::test_support::on_provider_runtime(running.bridge.shutdown())
@@ -2648,10 +2688,9 @@ async fn home_and_its_apps_open_with_a_damaged_profile_and_discovery_on() {
     let bus = Arc::new(TokioMutex::new(FakePeerBus::default()));
     let _runtime = start_fake_runtime(dir, bus, "damaged-profile").await;
     let mut opened = std::collections::BTreeMap::new();
-    // Inbox is a page of Home itself. The other two start a program.
     for (target, reads, started) in [
         ("people", "/api/apps/people/summary", json!("launched")),
-        ("inbox", "/api/apps/inbox/summary", Value::Null),
+        ("inbox", "/api/apps/inbox/summary", json!("launched")),
         ("system", "/api/auth/recovery/status", json!("launched")),
     ] {
         let (status, launched) = home_test_post_json(
@@ -2664,9 +2703,9 @@ async fn home_and_its_apps_open_with_a_damaged_profile_and_discovery_on() {
         .await;
         assert_eq!(status, StatusCode::OK, "{target}: {launched}");
         assert_eq!(launched["launch_status"], started, "{target}: {launched}");
-        let route = launched["route"].as_str().unwrap();
-        assert!(!route.is_empty(), "{target}: {launched}");
-        let token = test_launch_token_from_route(route);
+        // Home draws the screen of the program it started, and it has no address.
+        assert_eq!(launched["route"], "", "{target}: {launched}");
+        let token = home_system::launched_or_issued(&launched, dir, target, &owner);
         let payload = decode_home_launch_token_payload_for_test(&token);
         assert!(payload["principal_did"].is_null(), "{target}: {payload}");
         // The page works with exactly what this launch gave it.
@@ -2779,9 +2818,12 @@ async fn home_and_its_inbox_open_with_damaged_notifications_or_chat_files() {
     ] {
         let path = file(name);
         let whole = std::fs::read(&path).unwrap();
-        std::fs::write(&path, b"{").unwrap();
-        assert_eq!(opened().await, [announced, announced], "{name}");
-        assert_eq!(std::fs::read(&path).unwrap(), b"{", "{name} is left alone");
+        for damage in ["{", ""] {
+            std::fs::write(&path, damage).unwrap();
+            assert_eq!(opened().await, [announced, announced], "{name}");
+            let left = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(left, damage, "{name} is left alone");
+        }
         std::fs::write(&path, whole).unwrap();
         assert_eq!(opened().await, [true, true], "{name} is whole again");
     }
@@ -2872,10 +2914,9 @@ async fn the_next_person_opens_apps_when_every_message_place_is_taken() {
     for target in ["people", "inbox", "system"] {
         let (status, launched) = open(target).await;
         assert_eq!(status, StatusCode::OK, "{target}: {launched}");
-        assert!(
-            !launched["route"].as_str().unwrap().is_empty(),
-            "{target}: {launched}"
-        );
+        // Home draws the screen of the program it started.
+        assert_eq!(launched["route"], "", "{target}: {launched}");
+        assert!(!launched["capsule_id"].is_null(), "{target}: {launched}");
     }
     assert_eq!(has_a_place(), [false, false]);
 

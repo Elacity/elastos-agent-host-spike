@@ -138,7 +138,7 @@ required = {
     "credentialless is absent": result.get("topology", {}).get("credentialless") is False,
     "parent cannot read frame": result.get("topology", {}).get("parent_can_read_frame") is False,
     "negative control is readable": result.get("topology", {}).get("negative_control_readable") is True,
-    "selected object": result.get("topology", {}).get("selected_resource") == "gba-ucity",
+    "selected object": result.get("topology", {}).get("selected_resource") == "gba-nonogram",
     "executable actor": result.get("topology", {}).get("executable_actor") == "gba-emulator",
     "opaque API origin": bool(result.get("topology", {}).get("api_origins")) and set(result["topology"]["api_origins"]) == {"null"},
     "trusted keydown": result.get("trusted_input", {}).get("keydown_trusted") is True,
@@ -186,7 +186,7 @@ print(
     f"pixel_hashes={len(result['initial']['renderActivity']['distinct_pixel_hashes'])} "
     f"audio_callbacks={result['initial']['audioOutput']['script_processor_callbacks']} "
     f"nonzero_audio_samples={result['initial']['audioOutput']['nonzero_samples']} "
-    "topology=opaque-frame object=gba-ucity actor=gba-emulator "
+    "topology=opaque-frame object=gba-nonogram actor=gba-emulator "
     "render=pixel-changing input=trusted audio=nonzero-output save_state=ok reload=ok cleanup=ephemeral"
 )
 PY

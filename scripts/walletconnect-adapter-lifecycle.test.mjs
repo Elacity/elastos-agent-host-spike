@@ -77,7 +77,7 @@ for (const reason of ['expiry','permission']) test(`pairing closes with its ${re
   try {
     const {connectWalletConnectEvm} = await import('./walletconnect/adapter.mjs');
     const pending = connectWalletConnectEvm({contextKey:reason,chains:[1,20,8453,11155111],api:async()=>({}),signal:controller.signal});
-    const message = reason === 'expiry' ? 'The QR code expired. Select Connect wallet for a new one.' : 'Internet access for WalletConnect was turned off. Select Connect wallet to ask again.';
+    const message = reason === 'expiry' ? 'The QR code expired. Select Connect wallet for a new one.' : 'Web access for WalletConnect was turned off. Select Connect wallet to ask again.';
     const rejected = assert.rejects(pending,{message});
     for(let i=0;i<10;i++) await Promise.resolve();
     assert.deepEqual(options.chains,[]);assert.deepEqual(options.optionalChains,[1,20,8453,11155111]);

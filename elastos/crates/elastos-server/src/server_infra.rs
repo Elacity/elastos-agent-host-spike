@@ -25,11 +25,13 @@ use elastos_server::carrier::configured_carrier_bind_addr;
 use elastos_server::content::ContentProvider;
 use elastos_server::documents::DocumentsProvider;
 use elastos_server::sources::{default_data_dir, local_session_owner};
+use elastos_server::speed::start_part;
 use elastos_server::{api, collaboration_startup, fetcher, library, local_apps, ownership};
 use elastos_wallet_contract::WALLET_PROTOCOL_VERSION;
 use serde::{Deserialize, Serialize};
 
 mod home_startup;
+mod second_start;
 
 pub(crate) struct ServerInfrastructure {
     pub(crate) audit_log: Arc<primitives::audit::AuditLog>,
@@ -120,7 +122,11 @@ fn model_provider_journal_dir(data_dir: &Path) -> PathBuf {
     model_provider_root_dir(data_dir).join("journal")
 }
 
+#[cfg(unix)]
+use elastos_server::key_keeper::Helper;
+#[cfg(test)]
 use elastos_server::protected_content_runtime::derive_protected_content_runtime_issuer;
+use elastos_server::protected_content_runtime::runtime_operation_issuer;
 
 fn chain_provider_bridge_config_without_protected_network(
     runtime_operation_issuer: &elastos_protected_content_contracts::RuntimeOperationIssuerKeyV1,
@@ -263,7 +269,7 @@ async fn register_browser_engine_provider(
     browser_engine_provider: Arc<dyn provider::Provider>,
 ) -> anyhow::Result<()> {
     if registry
-        .registration_for_uri("elastos://browser-engine/status")
+        .registration_for_uri("localhost://browser-engine/status")
         .await
         .is_some()
     {
@@ -484,10 +490,9 @@ fn prepare_wallet_storage_parent(wallet_root: &Path) -> anyhow::Result<()> {
 /// The helper receives no signing key. A missing DID refuses the spawn.
 fn object_provider_bridge_config(
     data_dir: &Path,
-    device_key: &[u8; 32],
+    did: &str,
 ) -> anyhow::Result<provider::BridgeProviderConfig> {
-    let (_, did) = elastos_identity::derive_did(device_key);
-    if elastos_identity::decode_did_key(&did).is_err() {
+    if elastos_identity::decode_did_key(did).is_err() {
         anyhow::bail!("no public runtime DID");
     }
     Ok(provider::BridgeProviderConfig {
@@ -495,7 +500,7 @@ fn object_provider_bridge_config(
         allowed_paths: file_backed_prefixes(),
         read_only: false,
         encryption_key: String::new(),
-        extra: elastos_server::library::object_helper_init_extra(data_dir, &did)?,
+        extra: elastos_server::library::object_helper_init_extra(data_dir, did)?,
     })
 }
 
@@ -523,6 +528,36 @@ async fn start_wallet_provider(
     provider_registry: &provider::ProviderRegistry,
     status_timeout: Duration,
 ) -> anyhow::Result<Option<Arc<provider::ProviderBridge>>> {
+    #[cfg(unix)]
+    if let Some(bridge) = kept::helper(data_dir, Helper::Wallet).await {
+        let bridge = bridge?;
+        kept::start_wallet(
+            data_dir,
+            Arc::clone(&bridge),
+            provider_registry,
+            status_timeout,
+        )
+        .await?;
+        return Ok(Some(bridge));
+    }
+    let Some((admitted, confined)) = spawn_wallet_provider(data_dir).await? else {
+        return Ok(None);
+    };
+    let bridge = Arc::clone(confined.bridge());
+    start_wallet_provider_v2(data_dir, provider_registry, confined, status_timeout).await?;
+    #[cfg(unix)]
+    elastos_server::remember_wallet_bridge(data_dir, Arc::clone(&bridge));
+    tracing::info!(
+        "wallet-provider v2 capsule from {}",
+        admitted.path().display()
+    );
+    Ok(Some(bridge))
+}
+
+/// The admitted Wallet, started closed.
+async fn spawn_wallet_provider(
+    data_dir: &Path,
+) -> anyhow::Result<Option<(binaries::AdmittedProvider, provider::Confined)>> {
     let Some(admitted) = binaries::AdmittedProvider::admit(data_dir, "wallet-provider")? else {
         return Ok(None);
     };
@@ -545,16 +580,8 @@ async fn start_wallet_provider(
         wallet_config,
     )
     .await
-    .map_err(|err| anyhow::anyhow!("Failed to spawn wallet-provider: {err}"))?;
-    let bridge = Arc::clone(confined.bridge());
-    start_wallet_provider_v2(data_dir, provider_registry, confined, status_timeout).await?;
-    #[cfg(unix)]
-    elastos_server::remember_wallet_bridge(data_dir, Arc::clone(&bridge));
-    tracing::info!(
-        "wallet-provider v2 capsule from {}",
-        admitted.path().display()
-    );
-    Ok(Some(bridge))
+    .map_err(|err| anyhow::anyhow!(say!("cli.failed_to_spawn_wallet_provider_err"), err = err))?;
+    Ok(Some((admitted, confined)))
 }
 
 async fn request_model_provider_status(
@@ -628,6 +655,18 @@ async fn spawn_allow_listed_provider(
     ))
 }
 
+/// Why the AI helper did not start, for the log. An answer that Home could not
+/// read, or that names an error, can repeat the person's private settings.
+fn why_no_model_provider(error: &provider::bridge::BridgeError) -> String {
+    use provider::bridge::BridgeError::{InitFailed, Provider, Refused, Serde};
+    match error {
+        InitFailed(reason) | Refused(reason) => reason.clone(),
+        Serde(_) => "serialization error".into(),
+        Provider { code, .. } => format!("provider error [{code}]"),
+        other => other.to_string(),
+    }
+}
+
 async fn start_model_provider(
     registry: &provider::ProviderRegistry,
     bridge: Arc<provider::ProviderBridge>,
@@ -682,14 +721,17 @@ async fn request_media_provider_status(
     .map_err(|_| anyhow::anyhow!("media-provider status request failed"))
 }
 
+/// `others_started` ends when no other helper of this start is under way.
 async fn register_installed_home_media(
     registry: &provider::ProviderRegistry,
     data_dir: &Path,
+    others_started: impl std::future::Future,
 ) -> anyhow::Result<()> {
     if binaries::resolve_verified_native_provider_binary(MEDIA_PROVIDER_ID)?.is_none() {
         return Ok(());
     }
     elastos_server::setup::prepare_installed_home_media(data_dir).await?;
+    others_started.await;
     if elastos_server::protected_content_runtime::protected_content_enabled(data_dir) {
         if let (Some(path), Some(config)) = (
             binaries::resolve_verified_native_provider_binary(MEDIA_PROVIDER_ID)?,
@@ -785,7 +827,7 @@ async fn register_model_provider(
     model_provider: Arc<dyn provider::Provider>,
 ) -> anyhow::Result<()> {
     if registry
-        .registration_for_uri("elastos://model/offers")
+        .registration_for_uri("localhost://model/offers")
         .await
         .is_some()
     {
@@ -829,16 +871,17 @@ struct LocalhostCheckTask {
     task: tokio::task::JoinHandle<()>,
 }
 
+/// Without a key the key keeper of this Home does the steps that need one.
 async fn lc_check(
     registry: &Arc<provider::ProviderRegistry>,
     data_dir: &Path,
-    device_key: &[u8; 32],
+    device_key: impl Into<Option<&[u8; 32]>>,
     helper: Option<provider::CheckedExecutable>,
 ) {
     refuse_localhost(
         registry,
         data_dir,
-        device_key,
+        device_key.into(),
         crate::localhost_file_migration::LOCALHOST_FILES_CHECKING.to_string(),
         helper,
     )
@@ -848,7 +891,7 @@ async fn lc_check(
 async fn refuse_localhost(
     registry: &Arc<provider::ProviderRegistry>,
     data_dir: &Path,
-    device_key: &[u8; 32],
+    device_key: Option<&[u8; 32]>,
     sentence: String,
     helper: Option<provider::CheckedExecutable>,
 ) {
@@ -874,7 +917,8 @@ async fn refuse_localhost(
         return;
     }
     let (registry, data_dir) = (registry.clone(), data_dir.to_path_buf());
-    let device_key = zeroize::Zeroizing::new(*device_key);
+    let kept = device_key.is_none();
+    let device_key = device_key.map(|key| zeroize::Zeroizing::new(*key));
     #[cfg(all(test, unix))]
     let (waiting_tx, waiting) = tokio::sync::mpsc::unbounded_channel();
     let task = tokio::spawn(async move {
@@ -926,12 +970,8 @@ async fn refuse_localhost(
                                 registry,
                                 data_dir,
                                 format!(
-                                    "localhost-provider did not start ({}). Restart Home.",
-                                    concat!(
-                                        "Home does not start without localhost-provider. ",
-                                        "When the helper is missing, ",
-                                        "run `elastos setup --with localhost-provider`."
-                                    )
+                                    say!("cli.localhost_provider_did_not_start_value"),
+                                    value = say!("cli.home_does_not_start_without_localhost_2")
                                 ),
                             )
                             .await;
@@ -941,7 +981,10 @@ async fn refuse_localhost(
                             say(
                                 registry,
                                 data_dir,
-                                format!("localhost-provider did not start ({err}). Restart Home."),
+                                format!(
+                                    say!("cli.localhost_provider_did_not_start_err_restart"),
+                                    err = err
+                                ),
                             )
                             .await;
                             return;
@@ -952,9 +995,18 @@ async fn refuse_localhost(
                         data_dir,
                         Some(LOCALHOST_FILES_CHECKING.to_string()),
                     );
-                    let started =
-                        spawn_allow_listed_provider("localhost-provider", helper, data_dir, config)
-                            .await;
+                    #[cfg(unix)]
+                    let kept = kept::helper(data_dir, Helper::LocalApps).await;
+                    #[cfg(not(unix))]
+                    let kept: Option<
+                        anyhow::Result<Arc<provider::ProviderBridge>>,
+                    > = None;
+                    let own =
+                        spawn_allow_listed_provider("localhost-provider", helper, data_dir, config);
+                    let started = match kept {
+                        Some(started) => started,
+                        None => own.await.map_err(Into::into),
+                    };
                     match started {
                         Ok(bridge) => {
                             claims::replace_builtin(
@@ -969,7 +1021,10 @@ async fn refuse_localhost(
                             return;
                         }
                         Err(err) => {
-                            format!("localhost-provider did not start ({err}). Restart Home.")
+                            format!(
+                                say!("cli.localhost_provider_did_not_start_err_restart"),
+                                err = err
+                            )
                         }
                     }
                 }
@@ -980,12 +1035,13 @@ async fn refuse_localhost(
         let mut said = false;
         // The first check uses the key this start already loaded. A later tick
         // reads identity/device.key. The task does not keep the key while it sleeps.
-        let mut passed_key = Some(device_key);
+        let mut passed_key = device_key;
         loop {
             let key = match passed_key.take() {
-                Some(key) => key,
+                Some(key) => Some(key),
+                None if kept => None,
                 None => match elastos_identity::load_or_create_device_key(&data_dir) {
-                    Ok(key) => key,
+                    Ok(key) => Some(key),
                     Err(_) => {
                         apply(
                             &registry,
@@ -1002,13 +1058,18 @@ async fn refuse_localhost(
                 },
             };
             let dir = data_dir.clone();
-            let bringup =
-                match tokio::task::spawn_blocking(move || localhost_bringup(&dir, &key)).await {
-                    Ok(b) => b,
-                    Err(err) => Bringup::Refuse(format!(
-                        "The local app file move stopped ({err}). Restart Home."
-                    )),
-                };
+            let bringup = match tokio::task::spawn_blocking(move || match key {
+                Some(key) => localhost_bringup(&dir, &key),
+                None => crate::localhost_file_migration::kept_bringup(&dir),
+            })
+            .await
+            {
+                Ok(b) => b,
+                Err(err) => Bringup::Refuse(format!(
+                    say!("cli.the_local_app_file_move_stopped_err_restart"),
+                    err = err
+                )),
+            };
             if !matches!(&bringup, Bringup::Refuse(s) if s == LOCALHOST_FILES_PENDING_UPDATE) {
                 let starting = matches!(bringup, Bringup::Start(_));
                 if starting {
@@ -1059,6 +1120,9 @@ fn startup_data_dir() -> PathBuf {
 mod managed;
 #[cfg(all(test, unix))]
 mod managed_tests;
+
+#[cfg(unix)]
+pub(crate) mod kept;
 
 // Each composition exposes a small Send future. The startup implementation,
 // including model refresh settlement, proves Send once at this boundary.
@@ -1220,7 +1284,7 @@ fn ipfs_peering_list(data_dir: &Path) -> anyhow::Result<Vec<IpfsPeeringEntry>> {
         .collect())
 }
 
-/// Spawn the ipfs-provider capsule and register `elastos://ipfs`, the block
+/// Spawn the ipfs-provider capsule and register `localhost://ipfs`, the block
 /// backend the content plane pins imported objects through.
 ///
 /// The capsule is handed this host's peering list at init so kubo comes up
@@ -1284,7 +1348,12 @@ async fn register_ipfs_provider_plane_with_role(
     provider_registry
         .register_sub_provider("ipfs", ipfs_provider)
         .await
-        .map_err(|err| anyhow::anyhow!("failed to register elastos://ipfs sub-provider: {err}"))?;
+        .map_err(|err| {
+            anyhow::anyhow!(
+                say!("cli.failed_to_register_elastos_ipfs_sub_provider"),
+                value = err
+            )
+        })?;
     if !peering_is_empty {
         ensure_ipfs_started(provider_registry).await;
     }
@@ -1495,7 +1564,7 @@ pub(crate) async fn register_chain_provider_plane(
 /// invocations can route over Carrier.
 pub(crate) async fn start_carrier_plane(
     provider_registry: &Arc<provider::ProviderRegistry>,
-    signing_key: &ed25519_dalek::SigningKey,
+    signing_key: impl Into<elastos_identity::DidSigner>,
     did: &str,
     data_dir: &Path,
     bind_addr: Option<std::net::SocketAddr>,
@@ -1579,6 +1648,38 @@ async fn start_did_provider(
     provider_registry: &provider::ProviderRegistry,
     device_key: &[u8; 32],
 ) -> anyhow::Result<Option<Arc<provider::ProviderBridge>>> {
+    let Some((admitted, confined)) = spawn_did_provider(data_dir, device_key).await? else {
+        return Ok(None);
+    };
+    let bridge = Arc::clone(confined.bridge());
+    let provider: Arc<dyn provider::Provider> =
+        Arc::new(provider::CapsuleProvider::from_confined(confined, "did"));
+    if let Err(registration_error) = provider_registry
+        .register_sub_provider("did", provider)
+        .await
+    {
+        let shutdown_error = bridge.shutdown().await.err();
+        if let Some(shutdown_error) = shutdown_error {
+            anyhow::bail!(
+                say!("cli.failed_to_register_elastos_did_sub_provider"),
+                registration_error = registration_error,
+                shutdown_error = shutdown_error
+            );
+        }
+        anyhow::bail!(
+            say!("cli.failed_to_register_elastos_did_sub_provider_2"),
+            registration_error = registration_error
+        );
+    }
+    tracing::info!("did-provider capsule from {}", admitted.path().display());
+    Ok(Some(bridge))
+}
+
+/// The admitted DID helper, with this Home's signing seed.
+async fn spawn_did_provider(
+    data_dir: &Path,
+    device_key: &[u8; 32],
+) -> anyhow::Result<Option<(binaries::AdmittedProvider, provider::Confined)>> {
     // Refuse a symlink root before admission reads the signed release through it.
     if std::fs::symlink_metadata(data_dir).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
         anyhow::bail!("provider start is refused: the storage root's parent is a symlink");
@@ -1615,24 +1716,8 @@ async fn start_did_provider(
         did_config,
     )
     .await
-    .map_err(|err| anyhow::anyhow!("Failed to spawn did-provider: {err}"))?;
-    let bridge = Arc::clone(confined.bridge());
-    let provider: Arc<dyn provider::Provider> =
-        Arc::new(provider::CapsuleProvider::from_confined(confined, "did"));
-    if let Err(registration_error) = provider_registry
-        .register_sub_provider("did", provider)
-        .await
-    {
-        let shutdown_error = bridge.shutdown().await.err();
-        if let Some(shutdown_error) = shutdown_error {
-            anyhow::bail!(
-                "Failed to register elastos://did sub-provider: {registration_error}; shutdown failed: {shutdown_error}"
-            );
-        }
-        anyhow::bail!("Failed to register elastos://did sub-provider: {registration_error}");
-    }
-    tracing::info!("did-provider capsule from {}", admitted.path().display());
-    Ok(Some(bridge))
+    .map_err(|err| anyhow::anyhow!(say!("cli.failed_to_spawn_did_provider_err"), err = err))?;
+    Ok(Some((admitted, confined)))
 }
 
 async fn start_did_provider_for_server(
@@ -1667,15 +1752,41 @@ fn owner_allowed_chain(
     }
 }
 
+/// Checking a helper reads all of its program. Each check has a thread of its
+/// own, so that helpers that start side by side do not stand in line for it.
+async fn checked_beside<T: Send + 'static>(
+    check: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> anyhow::Result<T> {
+    match tokio::task::spawn_blocking(check).await {
+        Ok(checked) => checked,
+        Err(error) => Err(anyhow::anyhow!("the check of its program stopped: {error}")),
+    }
+}
+
+fn localhost_provider_cid(mut program: impl std::io::Read) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    std::io::copy(&mut program, &mut digest)?;
+    Ok(format!("sha256:{}", hex::encode(digest.finalize())))
+}
+
 async fn setup_server_infrastructure_impl(
     spawn_host_providers: bool,
     ipfs_role: elastos_server::ipfs::IpfsHostRole,
     runtime: Option<&elastos_server::runtime::Runtime>,
 ) -> anyhow::Result<ServerInfrastructure> {
     let data_dir = startup_data_dir();
-    let device_key = elastos_identity::load_or_create_device_key(&data_dir).map_err(|_| {
-        anyhow::anyhow!("identity/device.key cannot be read. Make it readable, or restore it with the identity/credentials.json it belongs to, then restart.")
-    })?;
+    // With a key keeper this process signs through it, and the keeper starts the
+    // helpers that work with a key.
+    #[cfg(unix)]
+    let kept = elastos_identity::key_holder(&data_dir).is_some();
+    #[cfg(not(unix))]
+    let kept = false;
+    let device_key = (!kept)
+        .then(|| elastos_identity::load_or_create_device_key(&data_dir))
+        .transpose()
+        .map_err(|_| anyhow::anyhow!(say!("cli.identity_device_key_cannot_be_read_make_it")))?;
+    let home_signer = elastos_identity::runtime_signer(&data_dir)?;
     // Before ensure_file_backed_roots recreates AppCapsules, ElastOS, Local,
     // Users, and UsersAI. Gateway calls the same function before its auth lock.
     crate::localhost_file_migration::prepare_localhost_files(&data_dir)?;
@@ -1697,12 +1808,22 @@ async fn setup_server_infrastructure_impl(
         .await;
     let metrics = Arc::new(primitives::metrics::MetricsManager::new());
     let capability_store = serve_capability_store(&data_dir).await?;
-    let capability_manager = Arc::new(capability::CapabilityManager::load_or_generate(
+    let (store, audit, measured) = (capability_store.clone(), audit_log.clone(), metrics.clone());
+    // With a key keeper it has this key too, and signs each permission.
+    #[cfg(unix)]
+    let by_keeper = elastos_server::key_keeper::permissions(
         &data_dir,
-        capability_store.clone(),
-        audit_log.clone(),
-        metrics.clone(),
-    )?);
+        store.clone(),
+        audit.clone(),
+        measured.clone(),
+    );
+    #[cfg(not(unix))]
+    let by_keeper: Option<anyhow::Result<capability::CapabilityManager>> = None;
+    let capability_manager = match by_keeper {
+        Some(manager) => manager?,
+        None => capability::CapabilityManager::load_or_generate(&data_dir, store, audit, measured)?,
+    };
+    let capability_manager = Arc::new(capability_manager);
     let pending_store = Arc::new(capability::pending::PendingRequestStore::new(
         audit_log.clone(),
     ));
@@ -1741,6 +1862,7 @@ async fn setup_server_infrastructure_impl(
     // the same check skips Auth until the marker is rewritten.
     elastos_server::gateway_cmd::verify_auth_audit_after_prepare(&data_dir)?;
     elastos_server::protected_content_runtime::log_unresolved_runtime_releases(&data_dir);
+    elastos_server::speed::start_step("own records");
     let provider_registry = Arc::new(provider::ProviderRegistry::new());
     let mut managed_host_processes = Vec::new();
     let mut external_availability_registered = false;
@@ -1792,7 +1914,7 @@ async fn setup_server_infrastructure_impl(
     {
         tracing::warn!("Failed to register elastos://inspect sub-provider: {}", err);
     }
-    let protected_content_runtime_issuer = derive_protected_content_runtime_issuer(&device_key)?;
+    let protected_content_runtime_issuer = runtime_operation_issuer(home_signer.did())?;
     let mut provider_cid = "sha256:unavailable".to_string();
     let verify_provider_binary = |name: &str, path: &std::path::Path| -> anyhow::Result<()> {
         let checksum = crate::setup::verify_installed_component_binary(&data_dir, name, path)?;
@@ -1804,26 +1926,28 @@ async fn setup_server_infrastructure_impl(
         Ok(())
     };
 
-    let _ = start_did_provider_for_server(&data_dir, &provider_registry, &device_key).await;
+    elastos_server::speed::start_step("content plane");
+    match &device_key {
+        Some(device_key) => {
+            let _ = start_did_provider_for_server(&data_dir, &provider_registry, device_key).await;
+        }
+        #[cfg(unix)]
+        None => kept::start_did(&data_dir, &provider_registry).await,
+        #[cfg(not(unix))]
+        None => {}
+    }
+    elastos_server::speed::start_step("did-provider");
 
     if spawn_host_providers {
         let binary_path = binaries::resolve_verified_native_provider_binary("localhost-provider")?
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "Home does not start without localhost-provider. When the helper is missing, run `elastos setup --with localhost-provider`."
-                )
-            })?;
+            .ok_or_else(|| anyhow::anyhow!(say!("cli.home_does_not_start_without_localhost_2")))?;
 
-        let provider_bytes = std::fs::read(binary_path.path())?;
-        provider_cid = format!(
-            "sha256:{}",
-            hex::encode(elastos_runtime::signature::hash_content(&provider_bytes))
-        );
+        provider_cid = localhost_provider_cid(fs::File::open(binary_path.path())?)?;
 
         lc_check(
             &provider_registry,
             &data_dir,
-            &device_key,
+            device_key.as_deref(),
             Some(binary_path),
         )
         .await;
@@ -1859,132 +1983,171 @@ async fn setup_server_infrastructure_impl(
             }
         }
     } else {
-        lc_check(&provider_registry, &data_dir, &device_key, None).await;
+        lc_check(&provider_registry, &data_dir, device_key.as_deref(), None).await;
     }
 
-    match binaries::resolve_verified_native_provider_binary("content-block-graph-provider") {
-        Ok(Some(path)) => {
-            let block_graph_config = provider::BridgeProviderConfig {
-                base_path: data_dir.to_string_lossy().to_string(),
-                extra: serde_json::json!({
-                    "backend": "kubo_coord"
-                }),
-                ..Default::default()
-            };
-            match provider::ProviderBridge::spawn_content_block_graph(&path, block_graph_config)
-                .await
-            {
-                Ok(bridge) => {
-                    let block_graph_provider =
-                        provider::CapsuleProvider::with_scheme(Arc::new(bridge), "block-graph");
-                    let block_graph_provider = elastos_server::graph_storage::GraphWithStorage::new(
-                        Arc::new(block_graph_provider),
-                        &provider_registry,
-                    );
-                    if let Err(e) = provider_registry
-                        .register_sub_provider("block-graph", Arc::new(block_graph_provider))
-                        .await
-                    {
-                        tracing::warn!(
-                            "Failed to register elastos://block-graph sub-provider: {}",
-                            e
-                        );
-                    }
-                    tracing::info!(
-                        "content-block-graph-provider capsule from {}",
-                        path.display()
-                    );
-                }
-                Err(e) => tracing::warn!("Failed to spawn content-block-graph-provider: {}", e),
-            }
-        }
-        // Not in the 0.8.0 Home profile; `setup --with` adds it.
-        Ok(None) => {
-            tracing::debug!(
-                "content-block-graph-provider binary is not installed; arbitrary DAG repair will fail closed"
-            );
-        }
-        Err(e) => tracing::warn!(
-            "Skipping content-block-graph-provider due to verification failure: {}",
-            e
-        ),
-    }
+    elastos_server::speed::start_step("localhost-provider");
 
-    if elastos_server::local_apps::refusal_leaves_elastos_unmade(&data_dir) {
-        tracing::info!("object-provider stays stopped while a refused prepare left ElastOS unmade");
-    } else {
-        elastos_server::library::clear_cut_saves_at_start(&data_dir);
-        match binaries::resolve_verified_native_provider_binary("object-provider") {
-            Ok(Some(path)) => match object_provider_bridge_config(&data_dir, &device_key) {
-                Err(err) => tracing::error!("object helper spawn refused: {err}"),
-                Ok(object_config) => {
-                    let start_again = object_helper_start(&data_dir, &object_config);
-                    // The loader census names this call.
-                    let object_bridge = spawn_allow_listed_provider(
-                        "object-provider",
-                        &path,
-                        &data_dir,
-                        object_config,
-                    );
-                    let first = match object_bridge.await {
-                        Ok(bridge) => {
-                            tracing::info!("object-provider capsule from {}", path.display());
-                            Some(Some(bridge))
-                        }
-                        Err(provider::bridge::BridgeError::NoPublicRuntimeDid) => {
-                            tracing::error!("object helper spawn refused: no public runtime DID");
-                            None
-                        }
-                        Err(e) => {
-                            tracing::warn!("Failed to spawn object-provider: {e}");
-                            // It did not come up in time. Only a refusal is final.
-                            matches!(e, provider::bridge::BridgeError::InitFailed(_))
-                                .then_some(None)
-                        }
-                    };
-                    if let Some(first) = first {
-                        let helper = elastos_server::own_helper::OwnHelper::new(
-                            "object",
-                            first,
-                            start_again,
-                        );
-                        let object_provider =
-                            elastos_server::library::installed_object_provider_through(
-                                Arc::new(helper.await),
-                                &data_dir,
+    // Each of these helpers is a program of its own, and none asks another one
+    // while it starts. So they start side by side, and Home is ready after the
+    // slowest of them instead of after all of them in a row. What needs an
+    // order keeps it: the exits come before the Browser engine, and the model
+    // helper reuses the registered IPFS one.
+    //
+    // The IPFS helper comes after all these, and the media helper after the last
+    // one of all. They run beside programs of their own from copies that are
+    // written for their start, and Linux runs no file that a program still has open for writing. A
+    // child that is just being started has everything open that Home has, so
+    // nothing else may start while such a copy is written.
+    let block_graph = start_part("content-block-graph-provider", async {
+        match checked_beside(|| {
+            binaries::resolve_verified_native_provider_binary("content-block-graph-provider")
+        })
+        .await
+        {
+            Ok(Some(path)) => {
+                let block_graph_config = provider::BridgeProviderConfig {
+                    base_path: data_dir.to_string_lossy().to_string(),
+                    extra: serde_json::json!({
+                        "backend": "kubo_coord"
+                    }),
+                    ..Default::default()
+                };
+                match provider::ProviderBridge::spawn_content_block_graph(&path, block_graph_config)
+                    .await
+                {
+                    Ok(bridge) => {
+                        let block_graph_provider =
+                            provider::CapsuleProvider::with_scheme(Arc::new(bridge), "block-graph");
+                        let block_graph_provider =
+                            elastos_server::graph_storage::GraphWithStorage::new(
+                                Arc::new(block_graph_provider),
+                                &provider_registry,
                             );
                         if let Err(e) = provider_registry
-                            .register_sub_provider("object", object_provider)
+                            .register_sub_provider("block-graph", Arc::new(block_graph_provider))
                             .await
                         {
                             tracing::warn!(
-                                "Failed to register elastos://object sub-provider: {}",
+                                "Failed to register elastos://block-graph sub-provider: {}",
                                 e
                             );
                         }
+                        tracing::info!(
+                            "content-block-graph-provider capsule from {}",
+                            path.display()
+                        );
                     }
+                    Err(e) => tracing::warn!("Failed to spawn content-block-graph-provider: {}", e),
                 }
-            },
+            }
             Ok(None) => {
-                report_missing_home_provider(
-                    &data_dir,
-                    "object-provider",
-                    "Library object operations will fail closed",
+                tracing::debug!(
+                    "content-block-graph-provider binary is not installed; arbitrary DAG repair will fail closed"
                 );
             }
             Err(e) => tracing::warn!(
-                "Skipping object-provider due to verification failure: {}",
+                "Skipping content-block-graph-provider due to verification failure: {}",
                 e
             ),
         }
-    }
-
-    if elastos_server::local_apps::refusal_leaves_elastos_unmade(&data_dir) {
-        tracing::info!(
-            "webspace-provider stays stopped while a refused prepare left ElastOS unmade"
-        );
-    } else {
-        match binaries::resolve_verified_native_provider_binary("webspace-provider") {
+    });
+    let object = start_part("object-provider", async {
+        if elastos_server::local_apps::refusal_leaves_elastos_unmade(&data_dir) {
+            tracing::info!(
+                "object-provider stays stopped while a refused prepare left ElastOS unmade"
+            );
+        } else {
+            elastos_server::library::clear_cut_saves_at_start(&data_dir);
+            match checked_beside(|| {
+                binaries::resolve_verified_native_provider_binary("object-provider")
+            })
+            .await
+            {
+                #[cfg(unix)]
+                Ok(Some(path)) if kept => {
+                    kept::start_files(&data_dir, &provider_registry).await;
+                    tracing::info!("object-provider capsule from {}", path.display());
+                }
+                Ok(Some(path)) => match object_provider_bridge_config(&data_dir, home_signer.did())
+                {
+                    Err(err) => tracing::error!("object helper spawn refused: {err}"),
+                    Ok(object_config) => {
+                        let start_again = object_helper_start(&data_dir, &object_config);
+                        // The loader census names this call.
+                        let object_bridge = spawn_allow_listed_provider(
+                            "object-provider",
+                            &path,
+                            &data_dir,
+                            object_config,
+                        );
+                        let first = match object_bridge.await {
+                            Ok(bridge) => {
+                                tracing::info!("object-provider capsule from {}", path.display());
+                                Some(Some(bridge))
+                            }
+                            Err(provider::bridge::BridgeError::NoPublicRuntimeDid) => {
+                                tracing::error!(
+                                    "object helper spawn refused: no public runtime DID"
+                                );
+                                None
+                            }
+                            Err(e) => {
+                                tracing::warn!("Failed to spawn object-provider: {e}");
+                                // It did not come up in time. Only a refusal is final.
+                                matches!(e, provider::bridge::BridgeError::InitFailed(_))
+                                    .then_some(None)
+                            }
+                        };
+                        if let Some(first) = first {
+                            let helper = elastos_server::own_helper::OwnHelper::new(
+                                "object",
+                                first,
+                                start_again,
+                            );
+                            let object_provider =
+                                elastos_server::library::installed_object_provider_through(
+                                    Arc::new(helper.await),
+                                    &data_dir,
+                                );
+                            if let Err(e) = provider_registry
+                                .register_sub_provider("object", object_provider)
+                                .await
+                            {
+                                tracing::warn!(
+                                    "Failed to register elastos://object sub-provider: {}",
+                                    e
+                                );
+                            }
+                        }
+                    }
+                },
+                Ok(None) => {
+                    report_missing_home_provider(
+                        &data_dir,
+                        "object-provider",
+                        "Library object operations will fail closed",
+                    );
+                }
+                Err(e) => tracing::warn!(
+                    "Skipping object-provider due to verification failure: {}",
+                    e
+                ),
+            }
+        }
+    });
+    let webspace = start_part("webspace-provider", async {
+        if elastos_server::local_apps::refusal_leaves_elastos_unmade(&data_dir) {
+            tracing::info!(
+                "webspace-provider stays stopped while a refused prepare left ElastOS unmade"
+            );
+            return;
+        }
+        match checked_beside(|| {
+            binaries::resolve_verified_native_provider_binary("webspace-provider")
+        })
+        .await
+        {
             Ok(Some(path)) => {
                 let webspace_config = provider::BridgeProviderConfig {
                     base_path: data_dir.to_string_lossy().to_string(),
@@ -2016,474 +2179,525 @@ async fn setup_server_infrastructure_impl(
                 e
             ),
         }
-    }
-
+    });
+    // Goes with the end of this function, however it ends.
+    let (_others_start, others_started) = tokio::sync::oneshot::channel::<()>();
     if elastos_server::protected_content_runtime::protected_content_enabled(&data_dir) {
         let registry = provider_registry.clone();
         let data_dir = data_dir.clone();
-        // A restart controller keeps the installation writer until Home is ready.
+        // A restart controller keeps the installation writer until Home is ready,
+        // so nobody here waits for the media helper.
         tokio::spawn(async move {
-            if let Err(error) = register_installed_home_media(&registry, &data_dir).await {
+            let media = register_installed_home_media(&registry, &data_dir, others_started);
+            if let Err(error) = media.await {
                 tracing::warn!("Could not prepare media-provider: {error}");
             }
         });
     }
-
-    match binaries::resolve_verified_native_provider_binary("ipfs-provider") {
-        Ok(Some(path)) => {
-            match register_ipfs_provider_plane_with_role(
-                &provider_registry,
-                &path,
-                ipfs_role,
-                &data_dir,
-            )
-            .await
-            {
-                Ok(()) => tracing::info!("ipfs-provider capsule from {}", path.display()),
-                Err(e) => tracing::warn!("ipfs-provider unavailable: {}", e),
-            }
-        }
-        Ok(None) => {
-            tracing::warn!(
-                "ipfs-provider binary is not installed; elastos://content publish/fetch will fail closed"
-            );
-        }
-        Err(e) => tracing::warn!("Skipping ipfs-provider due to verification failure: {}", e),
-    }
-
-    // Admitted model startup reuses the registered native IPFS verifier.
-    match binaries::resolve_verified_native_provider_binary("model-provider") {
-        Ok(Some(path)) => {
-            match model_provider_startup_config(&data_dir, &provider_registry).await {
-                Ok((mut model_config, worker)) => {
-                    // Refuse before any spawn when this OS has no confinement backend.
-                    let confinement =
-                        model_provider_confinement(std::env::consts::OS).and_then(|()| {
-                            let admitted =
-                                binaries::AdmittedProvider::admit(&data_dir, "model-provider")
-                                    .map_err(|error| {
-                                        tracing::warn!("The signed release does not admit the installed model-provider: {error:#}");
-                                        provider::bridge::BridgeError::Refused(error.to_string())
-                                    })?
-                                    .ok_or_else(|| {
-                                        provider::bridge::BridgeError::Refused(
-                                            "model signed authority unavailable".into(),
-                                        )
-                                    })?;
-                            model_config.extra["runtime_provider_authority"] =
-                                serde_json::to_value(admitted.authority()).map_err(|error| {
-                                    provider::bridge::BridgeError::Refused(error.to_string())
-                                })?;
-                            Ok(())
-                        });
-                    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-                    let bridge_result: Result<
-                        (provider::ProviderBridge, Option<()>, _, Option<()>),
-                        provider::bridge::BridgeError,
-                    > = match confinement {
-                        Ok(()) => unreachable!(
-                            "model_provider_confinement refuses every OS without a confinement backend"
-                        ),
-                        Err(refusal) => Err(refusal),
-                    };
-                    #[cfg(any(target_os = "macos", target_os = "linux"))]
-                    let bridge_result = match confinement {
-                        Ok(()) => {
-                            #[cfg(target_os = "macos")]
-                            let started = provider::ProviderBridge::spawn_confined_model(
-                                &path,
-                                model_config.clone(),
-                            );
-                            #[cfg(target_os = "linux")]
-                            let started = provider::ProviderBridge::spawn_confined_model_linux(
-                                &path,
-                                model_config.clone(),
-                            );
-                            started
-                                .await
-                                .map(|(bridge, sockets, vacant, config, listener)| {
-                                    (bridge, Some((sockets, vacant)), config, Some(listener))
-                                })
-                        }
-                        Err(refusal) => Err(refusal),
-                    };
-                    match bridge_result {
-                        Ok((bridge, local_sockets, confined_config, hosted_listener)) => {
-                            #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
-                            MODEL_PROVIDER_SPAWNS
-                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            #[cfg(unix)]
-                            let projection_changed =
-                                model_config.extra["offers"] != confined_config.extra["offers"];
-                            model_config = confined_config;
-                            #[cfg(any(target_os = "macos", target_os = "linux"))]
-                            if let Some((sockets, vacant)) = local_sockets {
-                                provider_registry
-                                    .set_local_model_sockets(sockets, vacant)
-                                    .await;
-                                bridge
-                                    .register_local_model_ownership(&provider_registry)
-                                    .await;
-                                if let Some(socket) =
-                                    model_config.extra["runtime_hosted_socket"].as_str()
-                                {
-                                    provider_registry
-                                        .set_hosted_model_socket(socket.to_owned())
-                                        .await;
-                                }
-                            }
-                            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-                            let _ = (local_sockets, model_config, hosted_listener);
-                            let bridge = Arc::new(bridge);
-                            #[cfg(any(target_os = "macos", target_os = "linux"))]
-                            if let Some(listener) = hosted_listener {
-                                if let Err(error) = api::model_provider_egress::start(
-                                    listener,
-                                    bridge.clone(),
-                                    data_dir.clone(),
-                                ) {
-                                    tracing::warn!(%error, "model hosted egress broker unavailable");
-                                }
-                            }
-                            let startup =
-                                settle_model_startup(&bridge, &provider_registry, async {
-                                    #[cfg(unix)]
-                                    if projection_changed {
-                                        api::publish_model_offer_projection(
-                                            &data_dir,
-                                            model_config.extra["offers"].as_array().ok_or_else(
-                                                || anyhow::anyhow!("model offers unavailable"),
-                                            )?,
-                                        )?;
-                                    }
-
-                                    #[cfg(unix)]
-                                    api::settle_pending_model_startup(
-                                        &data_dir,
-                                        &bridge,
-                                        &provider_registry,
-                                        &model_config,
-                                        worker.as_ref(),
-                                    )
-                                    .await?;
-                                    start_model_provider(
-                                        &provider_registry,
-                                        bridge.clone(),
-                                        MODEL_PROVIDER_STATUS_TIMEOUT,
-                                    )
-                                    .await
-                                })
-                                .await;
-                            match startup {
-                                Ok(()) => {
-                                    #[cfg(unix)]
-                                    if let Err(error) = api::complete_admitted_model_startup(
-                                        &data_dir,
-                                        &provider_registry,
-                                        worker.as_ref(),
-                                    )
-                                    .await
-                                    {
-                                        tracing::warn!(%error, "model startup activation receipt pending");
-                                    }
-                                    tracing::info!("model-provider capsule from {}", path.display())
-                                }
-                                Err(_) => {
-                                    tracing::warn!("Skipping model-provider because startup failed")
-                                }
-                            }
-                        }
-                        Err(provider::bridge::BridgeError::InitFailed(reason)) => {
-                            tracing::warn!("Skipping model-provider: {}", reason)
-                        }
-                        Err(provider::bridge::BridgeError::Refused(reason)) => {
-                            tracing::warn!("Skipping model-provider: {}", reason)
-                        }
-                        Err(_) => tracing::warn!("Skipping model-provider because startup failed"),
-                    }
-                    drop(worker);
-                }
-                Err(_) => {
-                    tracing::warn!(
-                        "Skipping model-provider due to invalid private model configuration"
-                    )
-                }
-            }
-        }
-        Ok(None) => {}
-        Err(e) => tracing::warn!("Skipping model-provider due to verification failure: {}", e),
-    }
-
-    match binaries::resolve_verified_native_provider_binary("chain-provider") {
-        Ok(Some(path)) => {
-            match elastos_server::protected_content_config::ensure_default_chain_provider_config(
-                &data_dir,
-            ) {
-                Ok(true) => tracing::info!(
-                    "Installed the default Base protected-content Chain configuration"
-                ),
-                Ok(false) => {}
-                Err(error) => tracing::warn!(
-                    error = %error,
-                    "Default protected-content Chain configuration could not be installed; protected operations remain unavailable"
-                ),
-            }
-            // A Home that serves a pool owner as its custody node settles that
-            // owner's releases, so its Chain plane trusts the owner's issuer.
-            let chain_runtime_issuer =
-                elastos_server::protected_content_runtime::chain_plane_runtime_issuer(&data_dir)
-                    .unwrap_or_else(|error| {
-                        tracing::warn!(
-                            error = %format!("{error:#}"),
-                            "Chain plane trusts this Home's own issuer; its custody state is unreadable"
-                        );
-                        protected_content_runtime_issuer
-                    });
-            let protected_chain_config =
-                chain_provider_protected_startup_config(&data_dir, &chain_runtime_issuer);
-            let generic_chain_config =
-                chain_provider_bridge_config_without_protected_network(&chain_runtime_issuer);
-            // The chain provider starts only inside its path-allow fence, and
-            // the protected config follows through the fenced bridge (provider
-            // read 1: never an unfenced bridge start here).
-            let chain_config = generic_chain_config;
-            match spawn_allow_listed_provider("chain-provider", &path, &data_dir, chain_config)
-                .await
-            {
-                Ok(bridge) => {
-                    let mut transport_ready = true;
-                    let protected_network = protected_chain_config
-                        .as_ref()
-                        .map(|config| config.extra["protected_content_network"].clone());
-                    if let Some(config) = protected_chain_config {
-                        match apply_following_chain_init(&bridge, config).await {
-                            Ok(provider::bridge::ProviderResponse::Ok { .. }) => {}
-                            Ok(provider::bridge::ProviderResponse::Error { .. }) => {
-                                tracing::warn!(
-                                    "Protected-content Chain configuration was rejected; protected operations remain unavailable"
-                                );
-                            }
-                            Err(err) => {
-                                if err.to_string() == "chain_resolver_changed" {
-                                    tracing::warn!("chain_resolver_changed");
-                                } else {
-                                    tracing::warn!(
-                                        "Chain provider transport failed while applying protected-content configuration"
-                                    );
-                                }
-                                let _ = bridge.shutdown().await;
-                                transport_ready = false;
-                            }
-                        }
-                    }
-                    if transport_ready {
-                        let chain_provider =
-                            owner_allowed_chain(bridge, &data_dir, protected_network.as_ref());
-                        if let Err(e) = provider_registry
-                            .register_sub_provider("chain", chain_provider)
-                            .await
-                        {
-                            tracing::warn!(
-                                "Failed to register elastos://chain sub-provider: {}",
-                                e
-                            );
-                        }
-                        tracing::info!("chain-provider capsule from {}", path.display());
-                    }
-                }
-                Err(e) => tracing::warn!("Failed to spawn chain-provider: {}", e),
-            }
-        }
-        Ok(None) => {
-            report_missing_home_provider(
-                &data_dir,
-                "chain-provider",
-                "Chain operations will fail closed",
-            );
-        }
-        Err(e) => tracing::warn!("Skipping chain-provider due to verification failure: {}", e),
-    }
-
-    match binaries::resolve_verified_native_provider_binary("net-provider") {
-        Ok(Some(path)) => {
-            match provider::ProviderBridge::spawn_stdio(&path, Default::default()).await {
-                Ok(bridge) => {
-                    let net_provider: Arc<dyn provider::Provider> = Arc::new(
-                        provider::CapsuleProvider::with_scheme(Arc::new(bridge), "net"),
-                    );
-                    if let Err(e) = provider_registry
-                        .register_sub_provider("net", net_provider)
-                        .await
-                    {
-                        tracing::warn!("Failed to register elastos://net sub-provider: {}", e);
-                    }
-                    tracing::info!("net-provider capsule from {}", path.display());
-                }
-                Err(e) => tracing::warn!("Failed to spawn net-provider: {}", e),
-            }
-        }
-        Ok(None) => {}
-        Err(e) => tracing::warn!("Skipping net-provider due to verification failure: {}", e),
-    }
-
-    // Retained Browser helpers from an earlier release stay stopped where
-    // Browser is unavailable.
-    let platform = elastos_server::setup::detect_platform();
-    let browser_available = elastos_server::setup::browser_available(&platform);
-    let walletconnect_exit =
-        elastos_server::setup::walletconnect::local_exit_async(&data_dir, &platform).await;
-    let browser_exit = browser_available
-        .then(|| browser_local_exit_config_from_env(&data_dir))
-        .flatten();
-    let mut browser_exit_running = false;
-    for (name, config) in [
-        ("browser-local-exit", browser_exit),
-        (
-            "walletconnect-local-exit",
-            walletconnect_exit
-                .as_ref()
-                .map(|(helper, _)| helper.clone()),
-        ),
-    ] {
-        let Some(local_exit_config) = config else {
-            continue;
-        };
-        // Both helpers run the browser-local-exit binary. Each start holds
-        // its own checked executable: the signed digest is checked again at
-        // spawn and the helper runs the checked bytes (provider read 2).
-        if let Some(path) = crate::find_installed_provider_binary("browser-local-exit") {
-            if let Err(e) = verify_provider_binary("browser-local-exit", &path) {
-                tracing::warn!(
-                    "Skipping browser-local-exit due to verification failure: {}",
-                    e
-                );
-            } else {
-                let executable = checked_native_provider_with_data_dir(&data_dir, &path);
-                match spawn_browser_local_exit(&executable, &local_exit_config, &data_dir) {
-                    Ok(child) => {
-                        if name == "browser-local-exit" {
-                            browser_exit_running = true;
-                        }
-                        tracing::info!("{name} helper from {}", path.display());
-                        managed_host_processes.push(api::server::HostHelperProcess { name, child });
-                    }
-                    Err(e) => tracing::warn!("Failed to spawn {name}: {}", e),
-                }
-            }
-        } else {
-            tracing::warn!(
-                "Browser local Exit configured but browser-local-exit binary is not installed"
-            );
-        }
-    }
-
-    match binaries::resolve_verified_native_provider_binary("exit-provider") {
-        Ok(Some(path)) => {
-            let existing_exit =
-                exit_provider_config_from_env(&data_dir).unwrap_or(serde_json::Value::Null);
-            match elastos_server::setup::walletconnect::runtime_exit_config(
-                &data_dir,
-                existing_exit,
-                walletconnect_exit.as_ref().map(|(_, provider)| provider),
-                browser_exit_running,
-            ) {
-                Ok(extra) => {
-                    let exit_config = provider::BridgeProviderConfig {
-                        extra,
-                        ..Default::default()
-                    };
-                    match provider::ProviderBridge::spawn_exit(&path, exit_config).await {
-                        Ok(bridge) => {
-                            let exit_provider: Arc<dyn provider::Provider> = Arc::new(
-                                provider::CapsuleProvider::with_scheme(Arc::new(bridge), "exit"),
-                            );
-                            if let Err(e) = provider_registry
-                                .register_sub_provider("exit", exit_provider)
-                                .await
-                            {
-                                tracing::warn!(
-                                    "Failed to register elastos://exit sub-provider: {}",
-                                    e
-                                );
-                            }
-                            tracing::info!("exit-provider capsule from {}", path.display());
-                        }
-                        Err(e) => tracing::warn!("Failed to spawn exit-provider: {}", e),
-                    }
-                }
-                Err(error) => tracing::warn!(
-                    "Skipping exit-provider because its configuration was refused: {}",
-                    error
-                ),
-            }
-        }
-        Ok(None) => {}
-        Err(e) => tracing::warn!("Skipping exit-provider due to verification failure: {}", e),
-    }
-
-    let browser_engine_adapter = if browser_available {
-        binaries::resolve_verified_native_provider_binary("browser-engine-adapter").and_then(
-            |adapter| {
-                // Init starts the Browser control service from the installed
-                // files, with the selection checked here.
-                adapter
-                    .map(|adapter| {
-                        elastos_server::setup::admit_browser_host_programs(&data_dir, &platform)
-                            .map(|selection| (adapter, selection))
-                    })
-                    .transpose()
-            },
-        )
-    } else {
-        Ok(None)
-    };
-    match browser_engine_adapter {
-        Ok(Some((path, selection))) => {
-            let mut selection = selection.unwrap_or(serde_json::Value::Null);
-            elastos_server::setup::upgrade_vm_control_paths(&data_dir, &mut selection);
-            let browser_engine_config = provider::BridgeProviderConfig {
-                extra: selection,
-                ..Default::default()
-            };
-            match provider::ProviderBridge::spawn_browser_engine(&path, browser_engine_config).await
-            {
-                Ok(bridge) => {
-                    let bridge = Arc::new(bridge);
-                    match start_browser_engine_provider(
+    let ipfs_and_model = async {
+        start_part("ipfs-provider", async {
+            match checked_beside(|| binaries::resolve_verified_native_provider_binary("ipfs-provider")).await {
+                Ok(Some(path)) => {
+                    match register_ipfs_provider_plane_with_role(
                         &provider_registry,
-                        bridge,
-                        BROWSER_ENGINE_PROVIDER_STATUS_TIMEOUT,
+                        &path,
+                        ipfs_role,
+                        &data_dir,
                     )
                     .await
                     {
-                        Ok(()) => {
-                            tracing::info!("browser-engine-adapter capsule from {}", path.display())
+                        Ok(()) => tracing::info!("ipfs-provider capsule from {}", path.display()),
+                        Err(e) => tracing::warn!("ipfs-provider unavailable: {}", e),
+                    }
+                }
+                Ok(None) => {
+                    tracing::warn!(
+                        "ipfs-provider binary is not installed; elastos://content publish/fetch will fail closed"
+                    );
+                }
+                Err(e) => tracing::warn!("Skipping ipfs-provider due to verification failure: {}", e),
+            }
+        }).await;
+        start_part("model-provider", async {
+            // `true`: it did not start, and another start may go better.
+            let start = || async {
+            // Admitted model startup reuses the registered native IPFS verifier.
+            match checked_beside(|| binaries::resolve_verified_native_provider_binary("model-provider")).await {
+                Ok(Some(path)) => {
+                    match model_provider_startup_config(&data_dir, &provider_registry).await {
+                        Ok((mut model_config, worker)) => {
+                            // Refuse before any spawn when this OS has no confinement backend.
+                            let confinement =
+                                model_provider_confinement(std::env::consts::OS).and_then(|()| {
+                                    let admitted =
+                                        binaries::AdmittedProvider::admit(&data_dir, "model-provider")
+                                            .map_err(|error| {
+                                                tracing::warn!("The signed release does not admit the installed model-provider: {error:#}");
+                                                provider::bridge::BridgeError::Refused(error.to_string())
+                                            })?
+                                            .ok_or_else(|| {
+                                                provider::bridge::BridgeError::Refused(
+                                                    "model signed authority unavailable".into(),
+                                                )
+                                            })?;
+                                    model_config.extra["runtime_provider_authority"] =
+                                        serde_json::to_value(admitted.authority()).map_err(|error| {
+                                            provider::bridge::BridgeError::Refused(error.to_string())
+                                        })?;
+                                    Ok(())
+                                });
+                            let admitted = confinement.is_ok();
+                            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                            let bridge_result: Result<
+                                (provider::ProviderBridge, (), (), provider::BridgeProviderConfig, ()),
+                                provider::bridge::BridgeError,
+                            > = match confinement {
+                                Ok(()) => unreachable!(
+                                    "model_provider_confinement refuses every OS without a confinement backend"
+                                ),
+                                Err(refusal) => Err(refusal),
+                            };
+                            #[cfg(any(target_os = "macos", target_os = "linux"))]
+                            let bridge_result = match confinement {
+                                Ok(()) => {
+                                    provider::ProviderBridge::spawn_confined_model(
+                                        &path,
+                                        model_config.clone(),
+                                    )
+                                    .await
+                                }
+                                Err(refusal) => Err(refusal),
+                            };
+                            let again = match bridge_result {
+                                Ok((bridge, sockets, vacant, confined_config, hosted_listener)) => {
+                                    #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+                                    MODEL_PROVIDER_SPAWNS
+                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    #[cfg(unix)]
+                                    let projection_changed =
+                                        model_config.extra["offers"] != confined_config.extra["offers"];
+                                    model_config = confined_config;
+                                    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                                    let _ = (sockets, vacant, hosted_listener);
+                                    #[cfg(not(unix))]
+                                    let _ = model_config;
+                                    let bridge = Arc::new(bridge);
+                                    let startup =
+                                        settle_model_startup(&bridge, &provider_registry, async {
+                                            #[cfg(any(target_os = "macos", target_os = "linux"))]
+                                            {
+                                                provider_registry
+                                                    .set_local_model_sockets(sockets, vacant)
+                                                    .await;
+                                                bridge
+                                                    .register_local_model_ownership(&provider_registry)
+                                                    .await;
+                                                let socket = model_config.extra["runtime_hosted_socket"]
+                                                    .as_str()
+                                                    .context("hosted socket unavailable")?;
+                                                provider_registry
+                                                    .set_hosted_model_socket(socket.to_owned())
+                                                    .await;
+                                                // Without it online models stay off, and local ones go on.
+                                                if let Err(error) = api::model_provider_egress::start(
+                                                    hosted_listener,
+                                                    bridge.clone(),
+                                                    data_dir.clone(),
+                                                ) {
+                                                    tracing::warn!(%error, "model hosted egress broker unavailable");
+                                                }
+                                            }
+                                            #[cfg(unix)]
+                                            if projection_changed {
+                                                api::publish_model_offer_projection(
+                                                    &data_dir,
+                                                    model_config.extra["offers"].as_array().ok_or_else(
+                                                        || anyhow::anyhow!("model offers unavailable"),
+                                                    )?,
+                                                )?;
+                                            }
+
+                                            #[cfg(unix)]
+                                            api::settle_pending_model_startup(
+                                                &data_dir,
+                                                &bridge,
+                                                &provider_registry,
+                                                &model_config,
+                                                worker.as_ref(),
+                                            )
+                                            .await?;
+                                            start_model_provider(
+                                                &provider_registry,
+                                                bridge.clone(),
+                                                MODEL_PROVIDER_STATUS_TIMEOUT,
+                                            )
+                                            .await
+                                        })
+                                        .await;
+                                    match startup {
+                                        Ok(()) => {
+                                            #[cfg(unix)]
+                                            if let Err(error) = api::complete_admitted_model_startup(
+                                                &data_dir,
+                                                &provider_registry,
+                                                worker.as_ref(),
+                                            )
+                                            .await
+                                            {
+                                                tracing::warn!(%error, "model startup activation receipt pending");
+                                            }
+                                            tracing::info!("model-provider capsule from {}", path.display());
+                                            false
+                                        }
+                                        Err(error) => {
+                                            tracing::warn!("Skipping model-provider because startup failed: {error:#}");
+                                            second_start::did_not_hang(&format!("{error:#}"))
+                                        }
+                                    }
+                                }
+                                Err(error) => {
+                                    // System says it where this computer has no closed box.
+                                    #[cfg(any(target_os = "macos", target_os = "linux"))]
+                                    let admitted = !api::model_provider_egress::provider_refused(
+                                        &data_dir,
+                                        &error.to_string(),
+                                    ) && admitted;
+                                    let why = why_no_model_provider(&error);
+                                    tracing::warn!("Skipping model-provider: {why}");
+                                    admitted && second_start::did_not_hang(&why)
+                                }
+                            };
+                            drop(worker);
+                            again
                         }
-                        Err(e) => {
-                            tracing::warn!("Failed to start browser-engine-adapter: {}", e)
+                        Err(_) => {
+                            tracing::warn!(
+                                "Skipping model-provider due to invalid private model configuration"
+                            );
+                            false
                         }
                     }
                 }
-                Err(e) => tracing::warn!("Failed to spawn browser-engine-adapter: {}", e),
+                Ok(None) => false,
+                Err(e) => {
+                    tracing::warn!("Skipping model-provider due to verification failure: {}", e);
+                    false
+                }
+            }
+            };
+            second_start::start_or_once_more(start).await;
+        }).await;
+    };
+    let chain = start_part("chain-provider", async {
+        match checked_beside(|| binaries::resolve_verified_native_provider_binary("chain-provider"))
+            .await
+        {
+            Ok(Some(path)) => {
+                match elastos_server::protected_content_config::ensure_default_chain_provider_config(
+                    &data_dir,
+                ) {
+                    Ok(true) => tracing::info!(
+                        "Installed the default Base protected-content Chain configuration"
+                    ),
+                    Ok(false) => {}
+                    Err(error) => tracing::warn!(
+                        error = %error,
+                        "Default protected-content Chain configuration could not be installed; protected operations remain unavailable"
+                    ),
+                }
+                // A Home that serves a pool owner as its custody node settles that
+                // owner's releases, so its Chain plane trusts the owner's issuer.
+                let chain_runtime_issuer =
+                    elastos_server::protected_content_runtime::chain_plane_runtime_issuer(&data_dir)
+                        .unwrap_or_else(|error| {
+                            tracing::warn!(
+                                error = %format!("{error:#}"),
+                                "Chain plane trusts this Home's own issuer; its custody state is unreadable"
+                            );
+                            protected_content_runtime_issuer
+                        });
+                let protected_chain_config =
+                    chain_provider_protected_startup_config(&data_dir, &chain_runtime_issuer);
+                let generic_chain_config =
+                    chain_provider_bridge_config_without_protected_network(&chain_runtime_issuer);
+                // The chain provider starts only inside its path-allow fence, and
+                // the protected config follows through the fenced bridge (provider
+                // read 1: never an unfenced bridge start here).
+                let chain_config = generic_chain_config;
+                match spawn_allow_listed_provider("chain-provider", &path, &data_dir, chain_config)
+                    .await
+                {
+                    Ok(bridge) => {
+                        let mut transport_ready = true;
+                        let protected_network = protected_chain_config
+                            .as_ref()
+                            .map(|config| config.extra["protected_content_network"].clone());
+                        if let Some(config) = protected_chain_config {
+                            match apply_following_chain_init(&bridge, config).await {
+                                Ok(provider::bridge::ProviderResponse::Ok { .. }) => {}
+                                Ok(provider::bridge::ProviderResponse::Error { .. }) => {
+                                    tracing::warn!(
+                                        "Protected-content Chain configuration was rejected; protected operations remain unavailable"
+                                    );
+                                }
+                                Err(err) => {
+                                    if err.to_string() == "chain_resolver_changed" {
+                                        tracing::warn!("chain_resolver_changed");
+                                    } else {
+                                        tracing::warn!(
+                                            "Chain provider transport failed while applying protected-content configuration"
+                                        );
+                                    }
+                                    let _ = bridge.shutdown().await;
+                                    transport_ready = false;
+                                }
+                            }
+                        }
+                        if transport_ready {
+                            let chain_provider =
+                                owner_allowed_chain(bridge, &data_dir, protected_network.as_ref());
+                            if let Err(e) = provider_registry
+                                .register_sub_provider("chain", chain_provider)
+                                .await
+                            {
+                                tracing::warn!(
+                                    "Failed to register elastos://chain sub-provider: {}",
+                                    e
+                                );
+                            }
+                            tracing::info!("chain-provider capsule from {}", path.display());
+                        }
+                    }
+                    Err(e) => tracing::warn!("Failed to spawn chain-provider: {}", e),
+                }
+            }
+            Ok(None) => {
+                report_missing_home_provider(
+                    &data_dir,
+                    "chain-provider",
+                    "Chain operations will fail closed",
+                );
+            }
+            Err(e) => tracing::warn!("Skipping chain-provider due to verification failure: {}", e),
+        }
+    });
+    let net = start_part("net-provider", async {
+        match checked_beside(|| binaries::resolve_verified_native_provider_binary("net-provider"))
+            .await
+        {
+            Ok(Some(path)) => {
+                match provider::ProviderBridge::spawn_stdio(&path, Default::default()).await {
+                    Ok(bridge) => {
+                        let net_provider: Arc<dyn provider::Provider> = Arc::new(
+                            provider::CapsuleProvider::with_scheme(Arc::new(bridge), "net"),
+                        );
+                        if let Err(e) = provider_registry
+                            .register_sub_provider("net", net_provider)
+                            .await
+                        {
+                            tracing::warn!("Failed to register elastos://net sub-provider: {}", e);
+                        }
+                        tracing::info!("net-provider capsule from {}", path.display());
+                    }
+                    Err(e) => tracing::warn!("Failed to spawn net-provider: {}", e),
+                }
+            }
+            Ok(None) => {}
+            Err(e) => tracing::warn!("Skipping net-provider due to verification failure: {}", e),
+        }
+    });
+    let exits_and_browser = start_part("exits and Browser engine", async {
+        // Retained Browser helpers from an earlier release stay stopped where
+        // Browser is unavailable.
+        let platform = elastos_server::setup::detect_platform();
+        let browser_available = elastos_server::setup::browser_available(&platform);
+        // Reading every file of Browser's tools takes a moment. It goes on while the
+        // helpers just before the adapter start, so that Home does not wait for it.
+        let browser_tools = browser_available.then(|| {
+            let (data_dir, platform) = (data_dir.clone(), platform.clone());
+            tokio::task::spawn_blocking(move || {
+                elastos_server::setup::admit_browser_host_programs(
+                    &data_dir,
+                    &platform,
+                    &Default::default(),
+                )
+            })
+        });
+        let walletconnect_exit =
+            elastos_server::setup::walletconnect::local_exit_async(&data_dir, &platform).await;
+        let browser_exit = browser_available
+            .then(|| browser_local_exit_config_from_env(&data_dir))
+            .flatten();
+        let mut browser_exit_running = false;
+        for (name, config) in [
+            ("browser-local-exit", browser_exit),
+            (
+                "walletconnect-local-exit",
+                walletconnect_exit
+                    .as_ref()
+                    .map(|(helper, _)| helper.clone()),
+            ),
+        ] {
+            let Some(local_exit_config) = config else {
+                continue;
+            };
+            // Both helpers run the browser-local-exit binary. Each start holds
+            // its own checked executable: the signed digest is checked again at
+            // spawn and the helper runs the checked bytes (provider read 2).
+            if let Some(path) = crate::find_installed_provider_binary("browser-local-exit") {
+                if let Err(e) = verify_provider_binary("browser-local-exit", &path) {
+                    tracing::warn!(
+                        "Skipping browser-local-exit due to verification failure: {}",
+                        e
+                    );
+                } else {
+                    let executable = checked_native_provider_with_data_dir(&data_dir, &path);
+                    match spawn_browser_local_exit(&executable, &local_exit_config, &data_dir) {
+                        Ok(child) => {
+                            if name == "browser-local-exit" {
+                                browser_exit_running = true;
+                            }
+                            tracing::info!("{name} helper from {}", path.display());
+                            managed_host_processes
+                                .push(api::server::HostHelperProcess { name, child });
+                        }
+                        Err(e) => tracing::warn!("Failed to spawn {name}: {}", e),
+                    }
+                }
+            } else {
+                tracing::warn!(
+                    "Browser local Exit configured but browser-local-exit binary is not installed"
+                );
             }
         }
-        Ok(None) => {}
-        Err(e) => tracing::warn!(
-            "Skipping browser-engine-adapter due to verification failure: {}",
-            e
-        ),
-    }
 
-    if let Err(err) = start_wallet_provider(
-        &data_dir,
-        &provider_registry,
-        WALLET_PROVIDER_STATUS_TIMEOUT,
-    )
-    .await
-    {
-        tracing::warn!("Skipping wallet-provider: {}", err);
-    }
+        match checked_beside(|| binaries::resolve_verified_native_provider_binary("exit-provider"))
+            .await
+        {
+            Ok(Some(path)) => {
+                let existing_exit =
+                    exit_provider_config_from_env(&data_dir).unwrap_or(serde_json::Value::Null);
+                match elastos_server::setup::walletconnect::runtime_exit_config(
+                    &data_dir,
+                    existing_exit,
+                    walletconnect_exit.as_ref().map(|(_, provider)| provider),
+                    browser_exit_running,
+                ) {
+                    Ok(extra) => {
+                        let exit_config = provider::BridgeProviderConfig {
+                            extra,
+                            ..Default::default()
+                        };
+                        match provider::ProviderBridge::spawn_exit(&path, exit_config).await {
+                            Ok(bridge) => {
+                                let exit_provider: Arc<dyn provider::Provider> =
+                                    Arc::new(provider::CapsuleProvider::with_scheme(
+                                        Arc::new(bridge),
+                                        "exit",
+                                    ));
+                                if let Err(e) = provider_registry
+                                    .register_sub_provider("exit", exit_provider)
+                                    .await
+                                {
+                                    tracing::warn!(
+                                        "Failed to register elastos://exit sub-provider: {}",
+                                        e
+                                    );
+                                }
+                                tracing::info!("exit-provider capsule from {}", path.display());
+                            }
+                            Err(e) => tracing::warn!("Failed to spawn exit-provider: {}", e),
+                        }
+                    }
+                    Err(error) => tracing::warn!(
+                        "Skipping exit-provider because its configuration was refused: {}",
+                        error
+                    ),
+                }
+            }
+            Ok(None) => {}
+            Err(e) => tracing::warn!("Skipping exit-provider due to verification failure: {}", e),
+        }
 
+        let browser_engine_adapter = match browser_tools {
+            None => Ok(None),
+            Some(checked) => {
+                match binaries::resolve_verified_native_provider_binary("browser-engine-adapter") {
+                    // Init starts the Browser control service from the installed
+                    // files, with the selection checked here.
+                    Ok(Some(adapter)) => checked
+                        .await
+                        .map_err(anyhow::Error::from)
+                        .and_then(|checked| checked)
+                        .map(|selection| Some((adapter, selection))),
+                    Ok(None) => Ok(None),
+                    Err(error) => Err(error),
+                }
+            }
+        };
+        match browser_engine_adapter {
+            Ok(Some((path, selection))) => {
+                let mut selection = selection.unwrap_or(serde_json::Value::Null);
+                elastos_server::setup::upgrade_vm_control_paths(&data_dir, &mut selection);
+                let browser_engine_config = provider::BridgeProviderConfig {
+                    extra: selection,
+                    ..Default::default()
+                };
+                match provider::ProviderBridge::spawn_browser_engine(&path, browser_engine_config)
+                    .await
+                {
+                    Ok(bridge) => {
+                        let bridge = Arc::new(bridge);
+                        match start_browser_engine_provider(
+                            &provider_registry,
+                            bridge,
+                            BROWSER_ENGINE_PROVIDER_STATUS_TIMEOUT,
+                        )
+                        .await
+                        {
+                            Ok(()) => {
+                                tracing::info!(
+                                    "browser-engine-adapter capsule from {}",
+                                    path.display()
+                                )
+                            }
+                            Err(e) => {
+                                tracing::warn!("Failed to start browser-engine-adapter: {}", e)
+                            }
+                        }
+                    }
+                    Err(e) => tracing::warn!("Failed to spawn browser-engine-adapter: {}", e),
+                }
+            }
+            Ok(None) => {}
+            Err(e) => tracing::warn!(
+                "Skipping browser-engine-adapter due to verification failure: {:#}",
+                e
+            ),
+        }
+    });
+    let wallet = start_part("wallet-provider", async {
+        if let Err(err) = start_wallet_provider(
+            &data_dir,
+            &provider_registry,
+            WALLET_PROVIDER_STATUS_TIMEOUT,
+        )
+        .await
+        {
+            tracing::warn!("Skipping wallet-provider: {}", err);
+        }
+    });
+    tokio::join!(
+        block_graph,
+        object,
+        webspace,
+        chain,
+        net,
+        exits_and_browser,
+        wallet,
+    );
+    ipfs_and_model.await;
+    elastos_server::speed::start_step("helpers");
     // A stop part way through Remove or Include is finished before this
     // Home's custody provider starts. Cleanup stays available when protected
     // content is off. The providers below do not start.
@@ -2621,39 +2835,58 @@ async fn setup_server_infrastructure_impl(
     // Built-in Carrier node — ALWAYS starts, not conditional on spawn_host_providers.
     // Carrier is fundamental infrastructure: gossip, content, identity.
     // Identity is DID (derived from device_key), not raw device_key.
+    elastos_server::speed::start_step("custody");
     let bootstrap_node_ids = collaboration_configuration.community_bootstrap_node_ids();
     let start_carrier = async {
-        let (carrier_signing_key, carrier_did) = elastos_identity::derive_did(&device_key);
         let mut collaboration_carrier_provider: Option<Arc<dyn provider::Provider>> = None;
         // The owner's own choice, or the built-in connection. Never both.
-        let module = if elastos_server::connection_module::is_chosen(&data_dir) {
-            let own = carrier_signing_key.verifying_key().to_bytes();
+        tracing::info!("collaboration startup: starting Carrier");
+        let start = |module| {
+            start_carrier_plane(
+                &provider_registry,
+                home_signer.clone(),
+                home_signer.did(),
+                &data_dir,
+                carrier_bind_addr,
+                &bootstrap_node_ids,
+                module,
+            )
+        };
+        let started = if elastos_server::connection_module::is_chosen(&data_dir) {
+            let own = home_signer.verifying_key().to_bytes();
             let made;
             let runtime = match runtime {
                 Some(runtime) => Ok(runtime),
                 None => {
                     made = crate::create_runtime(data_dir.join("storage")).await;
-                    made.as_ref()
-                        .map_err(|error| anyhow::anyhow!("Home cannot check the module: {error}"))
+                    made.as_ref().map_err(|error| {
+                        anyhow::anyhow!(
+                            say!("cli.home_cannot_check_the_module_error"),
+                            error = error
+                        )
+                    })
                 }
             };
-            Some(elastos_server::connection_module::open_chosen(runtime, &data_dir, own).await)
+            elastos_server::connection_module::connect_chosen(runtime, &data_dir, own, |link| {
+                start(Some(link))
+            })
+            .await
         } else {
-            None
+            start(None).await
         };
-        tracing::info!("collaboration startup: starting Carrier");
-        match start_carrier_plane(
-            &provider_registry,
-            &carrier_signing_key,
-            &carrier_did,
-            &data_dir,
-            carrier_bind_addr,
-            &bootstrap_node_ids,
-            module,
-        )
-        .await
-        {
-            Ok(carrier_node) => {
+        match started {
+            Ok(mut carrier_node) => {
+                if elastos_server::connection_lines::is_on(&data_dir) {
+                    let lines = elastos_server::connection_lines::start(
+                        &mut carrier_node,
+                        home_signer.clone(),
+                        &data_dir,
+                        &provider_registry,
+                    );
+                    if let Err(error) = lines.await {
+                        tracing::warn!("Home uses one connection: {error:#}");
+                    }
+                }
                 let gossip_provider: Arc<dyn provider::Provider> =
                     Arc::new(elastos_server::carrier::CarrierGossipProvider::new(
                         carrier_node.gossip_state.clone(),
@@ -2665,32 +2898,27 @@ async fn setup_server_infrastructure_impl(
                 {
                     tracing::warn!("Failed to register Carrier gossip provider: {}", e);
                 }
+                let availability_state = carrier_node.gossip_state.clone();
+                let mut service = elastos_server::carrier::CarrierRuntimeService::new(carrier_node);
                 if !external_availability_registered {
                     let availability_provider = Arc::new(
                             elastos_server::carrier::CarrierAvailabilityProvider::with_provider_registry_data_dir_and_peer_attestation_exchange_config(
-                            carrier_node.gossip_state.clone(),
+                            availability_state,
                             Arc::downgrade(&provider_registry),
                             data_dir.clone(),
                             carrier_peer_attestation_exchange_config_from_env(),
                         ));
-                    tracing::info!("collaboration startup: restoring local holder announcements");
-                    availability_provider
-                        .restore_persisted_local_holder_announcements()
-                        .await;
+                    // Reconcile pins before making any announcements possible.
+                    availability_provider.reconcile_member_copies().await;
                     if let Err(e) = provider_registry
-                        .register_sub_provider("availability", availability_provider)
+                        .register_sub_provider("availability", availability_provider.clone())
                         .await
                     {
                         tracing::warn!("Failed to register Carrier availability provider: {}", e);
                     }
-                    if let Some(content) = content_plane.as_ref() {
-                        tracing::info!("collaboration startup: restoring complete local objects");
-                        content.restore_complete_local_objects().await;
-                    }
+                    service.restore_later(availability_provider, content_plane.clone());
                 }
-                carrier_service = Some(elastos_server::carrier::CarrierRuntimeService::new(
-                    carrier_node,
-                ));
+                carrier_service = Some(service);
                 tracing::info!("Carrier node online (P2P + gossip)");
                 elastos_server::protected_content_runtime::flush_deferred_boot_pool_closes(
                     &provider_registry,
@@ -2698,13 +2926,13 @@ async fn setup_server_infrastructure_impl(
                 .await;
             }
             Err(e) if carrier_bind_addr.is_some() => {
-                return Err(e).context("Configured Carrier listener could not start");
+                return Err(e).context(say!("cli.configured_carrier_listener_could_not_start"));
             }
             Err(e) => {
                 tracing::warn!("Carrier node failed: {:#}", e);
             }
         }
-        Ok((carrier_signing_key, collaboration_carrier_provider))
+        Ok((home_signer.clone(), collaboration_carrier_provider))
     };
     let collaboration_service = home_startup::setup_home_services(
         &data_dir,
@@ -2719,6 +2947,10 @@ async fn setup_server_infrastructure_impl(
     {
         collaboration.configure_browser_exit_carrier(carrier).await;
     }
+    #[cfg(unix)]
+    {
+        elastos_server::person_move::wire_up(&data_dir, &provider_registry).await?;
+    }
     let mut collaboration_context = collaboration_service
         .as_ref()
         .map(|service| service.gateway_context())
@@ -2728,6 +2960,7 @@ async fn setup_server_infrastructure_impl(
         .as_ref()
         .and_then(|service| service.endpoint());
 
+    elastos_server::speed::start_step("messages between people");
     maybe_spawn_content_repair_scheduler(provider_registry.clone());
 
     let namespace_path = data_dir.join("namespaces");
@@ -3053,9 +3286,8 @@ fn check_existing_browser_local_exit_socket(path: &Path) -> anyhow::Result<()> {
         while browser_local_exit_socket_has_listener(path) {
             if Instant::now() >= deadline {
                 anyhow::bail!(
-                    "browser-local-exit relay socket {} is still served by a live helper; \
-                     stop the ElastOS host that owns it before starting another",
-                    path.display()
+                    say!("cli.browser_local_exit_relay_socket_path_is_still"),
+                    path = path.display()
                 );
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -3083,261 +3315,37 @@ fn browser_local_exit_socket_has_listener(path: &Path) -> bool {
     }
 }
 
-pub(crate) fn availability_provider_config_from_env() -> Option<serde_json::Value> {
-    if let Ok(raw) = std::env::var("ELASTOS_AVAILABILITY_PROVIDER_CONFIG") {
-        match serde_json::from_str::<serde_json::Value>(&raw) {
-            Ok(value) => return Some(value),
-            Err(err) => {
-                tracing::warn!(
-                    "Ignoring invalid ELASTOS_AVAILABILITY_PROVIDER_CONFIG JSON: {}",
-                    err
-                );
-                return None;
-            }
-        }
-    }
-
-    let ensure_url = std::env::var("ELASTOS_AVAILABILITY_ENSURE_URL")
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())?;
-    let mut target = serde_json::json!({
-        "id": std::env::var("ELASTOS_AVAILABILITY_PROVIDER_ID")
-            .ok()
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| "configured-supernode".to_string()),
-        "ensure_url": ensure_url,
-    });
-    if let Ok(value) = std::env::var("ELASTOS_AVAILABILITY_AUTHORIZATION") {
-        let value = value.trim();
-        if !value.is_empty() {
-            target["authorization"] = serde_json::Value::String(value.to_string());
-        }
-    }
-
-    Some(serde_json::json!({
-        "targets": [target]
-    }))
-}
-
-fn carrier_peer_attestation_exchange_config_from_env() -> Option<serde_json::Value> {
-    if let Ok(raw) = std::env::var("ELASTOS_CARRIER_PEER_ATTESTATION_EXCHANGE_CONFIG") {
-        match serde_json::from_str::<serde_json::Value>(&raw) {
-            Ok(value) => return Some(value),
-            Err(err) => {
-                tracing::warn!(
-                    "Ignoring invalid ELASTOS_CARRIER_PEER_ATTESTATION_EXCHANGE_CONFIG JSON: {}",
-                    err
-                );
-                return None;
-            }
-        }
-    }
-
-    let url = std::env::var("ELASTOS_CARRIER_PEER_ATTESTATION_EXCHANGE_URL")
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())?;
-    let mut config = serde_json::json!({ "url": url });
-    if let Ok(value) = std::env::var("ELASTOS_CARRIER_PEER_ATTESTATION_EXCHANGE_AUTHORIZATION") {
-        let value = value.trim();
-        if !value.is_empty() {
-            config["authorization"] = serde_json::Value::String(value.to_string());
-        }
-    }
-    if let Ok(value) = std::env::var("ELASTOS_CARRIER_PEER_ATTESTATION_EXCHANGE_TIMEOUT_SECS") {
-        if let Ok(timeout_secs) = value.trim().parse::<u64>() {
-            config["timeout_secs"] = serde_json::Value::from(timeout_secs);
-        }
-    }
-    Some(config)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ContentRepairSchedulerConfig {
-    interval_secs: u64,
-    limit: u64,
-    max_attempts: u64,
-    failure_budget: u64,
-    include_healthy_check: bool,
-}
-
-fn content_repair_scheduler_config_from_env() -> Option<ContentRepairSchedulerConfig> {
-    if !env_flag_enabled(CONTENT_REPAIR_SCHEDULER_ENV) {
-        return None;
-    }
-    Some(ContentRepairSchedulerConfig {
-        interval_secs: env_u64(
-            CONTENT_REPAIR_SCHEDULER_INTERVAL_ENV,
-            CONTENT_REPAIR_SCHEDULER_DEFAULT_INTERVAL_SECS,
-        )
-        .max(CONTENT_REPAIR_SCHEDULER_MIN_INTERVAL_SECS),
-        limit: env_u64(
-            CONTENT_REPAIR_SCHEDULER_LIMIT_ENV,
-            CONTENT_REPAIR_SCHEDULER_DEFAULT_LIMIT,
-        )
-        .clamp(1, 100),
-        max_attempts: env_u64(
-            CONTENT_REPAIR_SCHEDULER_MAX_ATTEMPTS_ENV,
-            CONTENT_REPAIR_SCHEDULER_DEFAULT_MAX_ATTEMPTS,
-        )
-        .clamp(1, 25),
-        failure_budget: env_u64(
-            CONTENT_REPAIR_SCHEDULER_FAILURE_BUDGET_ENV,
-            CONTENT_REPAIR_SCHEDULER_DEFAULT_FAILURE_BUDGET,
-        )
-        .clamp(1, 100),
-        include_healthy_check: env_flag_enabled(CONTENT_REPAIR_SCHEDULER_INCLUDE_HEALTHY_ENV),
-    })
-}
-
-fn env_flag_enabled(name: &str) -> bool {
-    std::env::var(name)
-        .map(|value| {
-            matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
-        .unwrap_or(false)
-}
-
-fn env_u64(name: &str, default: u64) -> u64 {
-    std::env::var(name)
-        .ok()
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .unwrap_or(default)
-}
-
-fn maybe_spawn_content_repair_scheduler(registry: Arc<provider::ProviderRegistry>) {
-    let Some(config) = content_repair_scheduler_config_from_env() else {
-        tracing::debug!(
-            "{} is disabled; content repair worker remains manual/operator-triggered",
-            CONTENT_REPAIR_SCHEDULER_ENV
-        );
-        return;
-    };
-    tracing::info!(
-        "content repair scheduler enabled: interval={}s limit={} max_attempts={} failure_budget={} include_healthy_check={}",
-        config.interval_secs,
-        config.limit,
-        config.max_attempts,
-        config.failure_budget,
-        config.include_healthy_check,
-    );
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(config.interval_secs));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            interval.tick().await;
-            match invoke_content_repair_worker(&registry, config).await {
-                Ok(response) => {
-                    let data = response.get("data").unwrap_or(&response);
-                    tracing::debug!(
-                        "content repair scheduler run completed: checked={} repaired={} failed={} skipped={}",
-                        data.get("checked")
-                            .and_then(|value| value.as_u64())
-                            .unwrap_or(0),
-                        data.get("repaired")
-                            .and_then(|value| value.as_u64())
-                            .unwrap_or(0),
-                        data.get("failed")
-                            .and_then(|value| value.as_u64())
-                            .unwrap_or(0),
-                        data.get("skipped")
-                            .and_then(|value| value.as_u64())
-                            .unwrap_or(0),
-                    );
-                }
-                Err(err) => {
-                    tracing::warn!("content repair scheduler run failed: {}", err);
-                }
-            }
-        }
-    });
-}
-
-async fn invoke_content_repair_worker(
-    registry: &provider::ProviderRegistry,
-    config: ContentRepairSchedulerConfig,
-) -> Result<serde_json::Value, provider::ProviderError> {
-    registry
-        .invoke_provider(ProviderInvocation {
-            source: "content-provider".to_string(),
-            target: "content".to_string(),
-            op: "repair_worker".to_string(),
-            request: serde_json::json!({
-                "op": "repair_worker",
-                "force": false,
-                "include_healthy_check": config.include_healthy_check,
-                "limit": config.limit,
-                "max_attempts": config.max_attempts,
-                "failure_budget": config.failure_budget,
-            }),
-            transfer: ProviderTransfer::Json,
-            range: None,
-            progress: None,
-            transport: ProviderInvocationTransport::Local,
-        })
-        .await
-}
-
-fn exit_provider_config_from_env(data_dir: &std::path::Path) -> Option<serde_json::Value> {
-    let mut config = provider_config_from_env_or_file(
-        data_dir,
-        "ELASTOS_EXIT_PROVIDER_CONFIG",
-        "exit-provider.json",
-    )?;
-    elastos_server::setup::upgrade_local_exit_paths(data_dir, &mut config);
-    Some(config)
-}
-
-fn browser_local_exit_config_from_env(data_dir: &std::path::Path) -> Option<serde_json::Value> {
-    let mut config = provider_config_from_env_or_file(
-        data_dir,
-        "ELASTOS_BROWSER_LOCAL_EXIT_CONFIG",
-        "browser-local-exit.json",
-    )?;
-    elastos_server::setup::upgrade_local_exit_paths(data_dir, &mut config);
-    Some(config)
-}
-
-fn provider_config_from_env_or_file(
-    data_dir: &std::path::Path,
-    env_name: &str,
-    file_name: &str,
-) -> Option<serde_json::Value> {
-    if let Ok(raw) = std::env::var(env_name) {
-        return match serde_json::from_str::<serde_json::Value>(&raw) {
-            Ok(value) => Some(value),
-            Err(err) => {
-                tracing::warn!("Ignoring invalid {} JSON: {}", env_name, err);
-                None
-            }
-        };
-    }
-    let path = data_dir.join("config").join(file_name);
-    let raw = std::fs::read_to_string(&path).ok()?;
-    match serde_json::from_str::<serde_json::Value>(&raw) {
-        Ok(value) => Some(value),
-        Err(err) => {
-            tracing::warn!(
-                "Ignoring invalid provider config {}: {}",
-                path.display(),
-                err
-            );
-            None
-        }
-    }
-}
-
-#[cfg(all(test, unix))]
-pub(crate) use tests::sign_test_home;
+mod from_environment;
+pub(crate) use from_environment::*;
 
 #[cfg(unix)]
 #[cfg(test)]
 pub(crate) mod tests {
+    #[test]
+    fn provider_cid_streams_every_byte_and_propagates_read_errors() {
+        use std::io::{self, Read};
+
+        struct Program<'a>(&'a [u8], bool);
+        impl Read for Program<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                assert!(buf.len() <= 64 * 1024);
+                if self.0.is_empty() && self.1 {
+                    return Err(io::Error::other("provider read failed"));
+                }
+                Read::read(&mut self.0, buf)
+            }
+        }
+
+        let mut bytes = vec![0x42; 1024 * 1024];
+        bytes.push(0xff);
+        let whole = elastos_runtime::signature::hash_content(&bytes);
+        assert_eq!(
+            super::localhost_provider_cid(Program(&bytes, false)).unwrap(),
+            format!("sha256:{}", hex::encode(whole))
+        );
+        assert!(super::localhost_provider_cid(Program(&bytes, true)).is_err());
+    }
+
     #[test]
     fn configured_carrier_listener_is_optional_and_strict() {
         let dir = tempfile::tempdir().unwrap();
@@ -3549,11 +3557,14 @@ pub(crate) mod tests {
             "a Windows spawn refusal stays in the bringup sentence"
         );
         assert!(
-            production.contains("Home does not start without localhost-provider"),
+            production.contains("say!(\"cli.home_does_not_start_without_localhost_2\")"),
             "localhost's refusal stops Home and names that fact"
         );
+        let words = include_str!("../../../../words/en/cli.json");
         assert!(
-            production.contains("elastos setup --with localhost-provider"),
+            words.contains(
+                "\"cli.home_does_not_start_without_localhost_2\": \"Home does not start without localhost-provider. When the helper is missing, run `elastos setup --with localhost-provider`.\""
+            ),
             "the message names the remedy"
         );
         let first = production
@@ -3974,11 +3985,16 @@ pub(crate) mod tests {
     }
 
     fn fence_grant_free_home() -> (TempDir, PathBuf, PathBuf, PathBuf) {
-        use std::os::unix::fs::PermissionsExt;
         let scratch = TempDir::new().unwrap();
-        fs::set_permissions(scratch.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        let home = scratch.path().join("home");
-        let xdg = scratch.path().join("xdg");
+        let (home, xdg, data) = home_folders(scratch.path());
+        (scratch, home, xdg, data)
+    }
+
+    fn home_folders(scratch: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(scratch, fs::Permissions::from_mode(0o700)).unwrap();
+        let home = scratch.join("home");
+        let xdg = scratch.join("xdg");
         fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(&xdg).unwrap();
         for directory in [&home, &xdg] {
@@ -3996,7 +4012,7 @@ pub(crate) mod tests {
                 fs::set_permissions(home.join(part), fs::Permissions::from_mode(0o700)).unwrap();
             }
         }
-        (scratch, home, xdg, data)
+        (home, xdg, data)
     }
 
     #[tokio::test]
@@ -4225,7 +4241,9 @@ pub(crate) mod tests {
         )
     ))]
     fn own_helpers() -> Vec<libc::pid_t> {
-        let listed = std::process::Command::new("ps")
+        // The whole path: for each folder of PATH without a `ps`, macOS makes a
+        // child that ends at once and is listed.
+        let listed = std::process::Command::new("/bin/ps")
             .args(["-A", "-o", "pid=", "-o", "ppid=", "-o", "comm="])
             .output()
             .unwrap();
@@ -4260,7 +4278,9 @@ pub(crate) mod tests {
         let product = include_str!("server_infra.rs")
             .split("mod tests")
             .next()
-            .unwrap();
+            .unwrap()
+            .to_owned()
+            + include_str!("server_infra/from_environment.rs");
         for gone in [
             "fn library_ready_map",
             "fn arm_library_after_pending",
@@ -4275,7 +4295,7 @@ pub(crate) mod tests {
             .find("verify_auth_audit_after_prepare(&data_dir)")
             .expect("auth check");
         let object = product
-            .find("spawn_allow_listed_provider(\n                        \"object-provider\"")
+            .find("spawn_allow_listed_provider(\n                            \"object-provider\"")
             .expect("object helper");
         assert!(
             auth < object,
@@ -5111,9 +5131,10 @@ fn main() {
             return;
         }
         let _heavy = crate::test_support::enter_heavy_test_blocking();
-        let (scratch, home, xdg, data) = fence_grant_free_home();
+        let folder = elastos_common::ProgramDir::new().unwrap();
+        let (home, xdg, data) = home_folders(folder.path());
         let data = fs::canonicalize(data).unwrap();
-        let scratch = fs::canonicalize(scratch.path()).unwrap();
+        let scratch = fs::canonicalize(folder.path()).unwrap();
         let program = data.join("runtime");
         crate::test_support::copy_program(&std::env::current_exe().unwrap(), &program, 0o755);
         install_did_probe(&scratch, &data);
@@ -6811,6 +6832,9 @@ exec /usr/bin/python3 '{scripts}/{driver}' --provider \"$workdir\"
                 vec![],
             )
             .await;
+        registry
+            .set_hosted_model_socket("/hosted.sock".into())
+            .await;
         let (bridge, process) =
             test_provider_bridge(serde_json::json!({"status":"ok"}), Duration::ZERO);
         let result = settle_model_startup(&bridge, &registry, async {
@@ -6843,6 +6867,15 @@ exec /usr/bin/python3 '{scripts}/{driver}' --provider \"$workdir\"
             config.extra, original,
             "failed startup retained socket ownership"
         );
+        // A replacement pool must not expose the failed launch's path.
+        registry
+            .set_local_model_sockets(Default::default(), vec!["spare".into()])
+            .await;
+        registry
+            .apply_local_model_sockets(&mut config)
+            .await
+            .unwrap();
+        assert!(config.extra.get("runtime_hosted_socket").is_none());
         assert!(registry
             .registration_for_uri("elastos://model/offers")
             .await
@@ -7330,6 +7363,35 @@ exec /usr/bin/python3 '{scripts}/{driver}' --provider \"$workdir\"
         assert!(!model_provider_config_path(tempdir.path()).exists());
     }
 
+    #[test]
+    fn the_log_says_why_the_model_provider_did_not_start() {
+        use provider::bridge::BridgeError;
+        let full = std::io::Error::other("no space");
+        for (error, why) in [
+            (BridgeError::Timeout, "provider request timed out"),
+            (
+                BridgeError::ProcessExited,
+                "provider process exited unexpectedly",
+            ),
+            (
+                BridgeError::Spawn(full),
+                "failed to spawn provider: no space",
+            ),
+            (BridgeError::InitFailed("no offers".into()), "no offers"),
+        ] {
+            assert_eq!(why_no_model_provider(&error), why);
+        }
+        let private = serde_json::from_str::<u64>("\"private-key\"").unwrap_err();
+        assert!(private.to_string().contains("private-key"));
+        let answer = BridgeError::Provider {
+            code: "invalid".into(),
+            message: "private-key".into(),
+        };
+        for error in [BridgeError::Serde(private), answer] {
+            assert!(!why_no_model_provider(&error).contains("private-key"));
+        }
+    }
+
     #[tokio::test]
     async fn model_provider_startup_config_keeps_operator_offers_without_admission() {
         let tempdir = TempDir::new().unwrap();
@@ -7467,7 +7529,8 @@ exec /usr/bin/python3 '{scripts}/{driver}' --provider \"$workdir\"
         assert!(region.contains("object_provider_bridge_config("));
         assert!(!region.contains("device_key_hex"));
         assert!(!region.contains("encryption_key:"));
-        let config = object_provider_bridge_config(temp.path(), &device_key).unwrap();
+        let own = elastos_identity::derive_did(&device_key).1;
+        let config = object_provider_bridge_config(temp.path(), &own).unwrap();
         let did = config.extra["runtime_did"].as_str().unwrap();
         assert!(did.starts_with("did:key:z"), "{did}");
         assert_init_omits_device_key(config, &device_key);
@@ -13003,7 +13066,7 @@ exec /usr/bin/python3 '{scripts}/{driver}' --provider \"$workdir\"
         assert_envelope_opens_with_exactly_one_key(&note, b"kept", &device_key, &file_key);
     }
 
-    /// Codex's event: a real v1 file sits at `Users/note.bin` and another real
+    /// A real v1 file sits at `Users/note.bin` and another real
     /// v1 file sits at the old beside-file temp name. Neither file is deleted.
     #[test]
     fn a_v1_file_at_the_old_temp_name_is_kept() {
@@ -15394,9 +15457,13 @@ exec /usr/bin/python3 '{scripts}/{driver}' --provider \"$workdir\"
 
         let data_dir = crate::sources::default_data_dir();
         let platform = elastos_server::setup::detect_platform();
-        let config = elastos_server::setup::admit_browser_host_programs(&data_dir, &platform)
-            .unwrap()
-            .unwrap();
+        let config = elastos_server::setup::admit_browser_host_programs(
+            &data_dir,
+            &platform,
+            &Default::default(),
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(config["adapters"][0]["id"], "linux-proof");
         assert_eq!(config["adapters"][0]["kind"], "contract_proof");
         assert_eq!(
@@ -17056,8 +17123,26 @@ exec /usr/bin/python3 '{scripts}/{driver}' --provider \"$workdir\"
 
             fn main() {
                 let mut stdout = io::stdout().lock();
+                let (mut fails, mut hangs) = (false, false);
                 for line in io::stdin().lock().lines() {
                     let line = line.unwrap();
+                    if let Some((_, rest)) = line.split_once("\"journal_dir\"") {
+                        // As in the probe for Linux.
+                        let journal = std::path::Path::new(rest.split('"').nth(1).unwrap());
+                        if let Ok(wish) = std::fs::read_to_string(journal.join("fail_starts")) {
+                            let (count, at) = wish.trim().split_once(' ').unwrap();
+                            let starts = journal.join("starts");
+                            let all = std::fs::read_to_string(&starts).unwrap_or_default() + "start\n";
+                            fails = all.lines().count() <= count.parse().unwrap();
+                            std::fs::write(&starts, all).unwrap();
+                            if fails && at == "init" { return; }
+                            hangs = at == "hang";
+                        }
+                    }
+                    if fails && line.contains("\"status\"") {
+                        if hangs { continue; }
+                        return;
+                    }
                     writeln!(stdout, "{}", r#"{"status":"ok","data":{"provider":"model-provider","protocol_version":"elastos.model-provider/v1"}}"#).unwrap();
                     stdout.flush().unwrap();
                     if line.contains("shutdown") { break; }
@@ -17279,6 +17364,121 @@ exec /usr/bin/python3 '{scripts}/{driver}' --provider \"$workdir\"
         }
     }
 
+    /// A real helper in its box that ends before its first answer, or before it
+    /// says what it is. Once: Home has it after the second start. Always: there
+    /// is no third start, and Home opens without it.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn an_ai_helper_that_did_not_start_is_started_once_more() {
+        const ANSWER: &str = "ELASTOS_TEST_MODEL_SECOND_START";
+        if let Some(answer) = std::env::var_os(ANSWER) {
+            elastos_server::tls_provider::install_process_provider().unwrap();
+            let log = tracing_subscriber::fmt().with_writer(std::io::stderr);
+            log.with_max_level(tracing::Level::WARN).init();
+            let mut infra = setup_gateway_infrastructure().await.unwrap();
+            let registry = &infra.provider_registry;
+            let found = registry.registration_for_uri("elastos://model/offers");
+            let there = found.await.is_some_and(|found| found.route == "model");
+            if there {
+                registry.unregister_sub_provider("model").await.unwrap();
+            }
+            if let Some(carrier) = infra.carrier_service.as_mut() {
+                carrier.shutdown().await.unwrap();
+            }
+            fs::write(answer, there.to_string()).unwrap();
+            return;
+        }
+        let _heavy = crate::test_support::enter_heavy_test().await;
+        let probe = staged_model_probe().await;
+        let journal = model_provider_journal_dir(&probe.root);
+        fs::create_dir(&journal).unwrap();
+        set_scratch_mode(&journal, 0o700);
+        let (starts, answer) = (journal.join("starts"), probe.scratch.path().join("answer"));
+        for (wish, there, begun) in [
+            ("0 init", "true", 1),
+            ("1 init", "true", 2),
+            ("1 status", "true", 2),
+            ("9 init", "false", 2),
+            ("9 status", "false", 2),
+            ("9 hang", "false", 1),
+            // Last: another program than the one of the release has no start, and no
+            // second one.
+            ("0 refused", "false", 0),
+        ] {
+            if begun == 0 {
+                fs::write(probe.root.join("bin/model-provider"), "another").unwrap();
+            }
+            fs::write(journal.join("fail_starts"), wish).unwrap();
+            let home = tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "--nocapture"])
+                .arg(std::thread::current().name().unwrap())
+                .env(ANSWER, &answer)
+                .env_remove("ELASTOS_ALLOW_SUBORDINATE_RUNTIME_HOST")
+                .env("HOME", probe.scratch.path())
+                .env("XDG_DATA_HOME", probe.scratch.path().join("data"))
+                .env("ELASTOS_CAPSULE_BIN_DIR", probe.root.join("bin"))
+                .kill_on_drop(true)
+                .output();
+            let home = tokio::time::timeout(Duration::from_secs(60), home);
+            let home = home.await.expect("Home did not start").unwrap();
+            assert!(home.status.success(), "{wish}: {home:?}");
+            assert_eq!(fs::read_to_string(&answer).unwrap(), there, "{wish}");
+            let count = fs::read_to_string(&starts).unwrap_or_default();
+            assert_eq!(count.lines().count(), begun, "{wish}");
+            let log = String::from_utf8_lossy(&home.stderr);
+            let again = log.matches("Starting model-provider once more").count();
+            assert_eq!(again, usize::from(begun == 2), "{wish}: {log}");
+            assert_eq!(
+                log.contains("Skipping model-provider"),
+                wish != "0 init",
+                "{log}"
+            );
+            fs::remove_file(&answer).unwrap();
+            let _ = fs::remove_file(&starts);
+        }
+    }
+
+    /// The pause, no third start, and none for a Home that is to stop: before the
+    /// pause or during it.
+    #[tokio::test(start_paused = true)]
+    async fn the_second_start_comes_after_a_pause_and_only_when_it_helps() {
+        const STOPS: &str = "ELASTOS_TEST_SECOND_START_STOPS";
+        let starts = |fails: bool, takes: u64| async move {
+            let (begun, at) = (tokio::time::Instant::now(), std::sync::Mutex::new(vec![]));
+            second_start::start_or_once_more(|| async {
+                at.lock().unwrap().push(begun.elapsed().as_secs());
+                tokio::time::sleep(Duration::from_secs(takes)).await;
+                fails
+            })
+            .await;
+            let at = at.into_inner().unwrap();
+            (at, begun.elapsed().as_secs())
+        };
+        if let Some(stops) = std::env::var_os(STOPS) {
+            // A stop is for the whole process, so this one has it alone.
+            let stops = stops.to_str().unwrap().parse().unwrap();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(stops)).await;
+                elastos_server::stop_request::note_stop();
+            });
+            assert_eq!(starts(true, 1).await, (vec![0], stops.max(1)));
+            return;
+        }
+        assert_eq!(starts(false, 1).await, (vec![0], 1));
+        assert_eq!(starts(true, 0).await, (vec![0, 2], 2));
+        assert_eq!(starts(true, 4).await, (vec![0, 6], 10));
+        // As slow as its checks may be.
+        assert_eq!(starts(true, 60).await, (vec![0, 62], 122));
+        for stops in ["0", "2"] {
+            let own = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(STOPS, stops)
+                .output()
+                .unwrap();
+            assert!(own.status.success(), "{stops}: {own:?}");
+        }
+    }
+
     #[cfg(target_os = "linux")]
     async fn model_probe_report(root: &Path) -> String {
         // The fixture publishes here from Init's journal_dir before its ACK.
@@ -17420,12 +17620,52 @@ exec /usr/bin/python3 '{scripts}/{driver}' --provider \"$workdir\"
             .parse()
             .unwrap();
         let kernel_status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
-        // Stopping the model target shuts the recorded child down.
-        infrastructure
-            .provider_registry
-            .unregister_sub_provider("model")
+        let hosted = report
+            .lines()
+            .find_map(|line| line.strip_prefix("hosted_socket="))
+            .unwrap();
+        let registry = &infrastructure.provider_registry;
+        let mut config = model_provider_bridge_config(&data_dir).unwrap();
+        assert!(config.extra.get("runtime_hosted_socket").is_none());
+        let refreshed = registry
+            .refresh_local_model_configuration(&config, false)
             .await
             .unwrap();
+        assert!(refreshed.extra["runtime_local_aliases"].is_object());
+        assert_eq!(refreshed.extra["runtime_hosted_socket"], hosted);
+        assert_eq!(model_probe_report(&data_dir).await, report);
+
+        // A listener alone can queue a connection. The broker must accept and
+        // close one of another program before reading any request bytes.
+        let program = "import socket, sys\nclient = socket.socket(socket.AF_UNIX)\nclient.settimeout(3)\nclient.connect(sys.argv[1])\nsys.exit(len(client.recv(1)))";
+        let stranger = tokio::process::Command::new("python3")
+            .args(["-c", program, hosted])
+            .kill_on_drop(true)
+            .status();
+        assert!(stranger.await.unwrap().success());
+        // Home opens the provider's connections itself. One of its own is
+        // heard, and what no provider would send is refused.
+        let mut own = tokio::net::UnixStream::connect(hosted).await.unwrap();
+        tokio::io::AsyncWriteExt::write_all(&mut own, b"GET / HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut answer = String::new();
+        let read = tokio::io::AsyncReadExt::read_to_string(&mut own, &mut answer);
+        tokio::time::timeout(Duration::from_secs(3), read)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(answer.starts_with("HTTP/1.1 403 Forbidden"), "{answer}");
+        registry.unregister_sub_provider("model").await.unwrap();
+        assert!(!Path::new(hosted).exists());
+        registry
+            .set_local_model_sockets(Default::default(), vec![])
+            .await;
+        registry
+            .apply_local_model_sockets(&mut config)
+            .await
+            .unwrap();
+        assert!(config.extra.get("runtime_hosted_socket").is_none());
         if let Some(carrier) = infrastructure.carrier_service.as_mut() {
             carrier.shutdown().await.unwrap();
         }

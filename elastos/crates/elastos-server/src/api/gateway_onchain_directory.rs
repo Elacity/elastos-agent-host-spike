@@ -61,6 +61,13 @@ pub(in crate::api::gateway) struct LegacyOnchainDirectoryPolicy {
     pub file: &'static str,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The index that one test plays on its own thread.
+    pub(in crate::api::gateway) static INDEX_FOR_TEST: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 impl OnchainDirectory {
     /// Whether this directory may be read at all: a source configured, and the
     /// person's approval for it. Checked before any request leaves this Home.
@@ -133,6 +140,10 @@ impl OnchainDirectory {
     /// is a confusing way to fail, so the override is stated rather than
     /// derived from a chain id.
     pub(in crate::api::gateway) fn endpoint(&self) -> String {
+        #[cfg(test)]
+        if let Some(index) = INDEX_FOR_TEST.with_borrow(Clone::clone) {
+            return index;
+        }
         std::env::var(ONCHAIN_GRAPHQL_URL_ENV)
             .ok()
             .map(|value| value.trim().to_string())
@@ -220,26 +231,31 @@ impl OnchainDirectory {
             .user_agent(self.user_agent)
             .build()
             .map_err(|error| OnchainDirectoryFailure::Other(error.into()))?;
-        let response = client
+        let mut response = client
             .post(endpoint)
             .json(body)
             .send()
             .await
             .map_err(OnchainDirectoryFailure::from_request)?;
         let status = response.status();
+        let read = outside_answer(&mut response).await;
         if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
+            let (body, _) = read.unwrap_or_default();
             return Err(OnchainDirectoryFailure::Other(anyhow::anyhow!(
                 "{} returned {}: {}",
                 self.subject,
                 status,
-                bounded_http_error_body(&body)
+                bounded_http_error_body(&String::from_utf8_lossy(&body))
             )));
         }
-        response
-            .json::<serde_json::Value>()
-            .await
-            .map_err(OnchainDirectoryFailure::from_request)
+        let (body, more) = read.map_err(OnchainDirectoryFailure::from_request)?;
+        if more {
+            return Err(OnchainDirectoryFailure::Other(anyhow::anyhow!(
+                "{} answered with more than Home reads",
+                self.subject
+            )));
+        }
+        serde_json::from_slice(&body).map_err(|error| OnchainDirectoryFailure::Other(error.into()))
     }
 
     /// The `data.<field>.data` list from a GraphQL answer.
@@ -381,10 +397,8 @@ impl OnchainDirectory {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let temp = path.with_extension("json.tmp");
-        std::fs::write(&temp, serde_json::to_vec_pretty(&policy)?)?;
-        std::fs::rename(temp, path)?;
-        Ok(())
+        let bytes = serde_json::to_vec_pretty(&policy)?;
+        Ok(elastos_common::durable_file::replace(&path, &bytes, None)?)
     }
 
     /// Whether an Inbox action belongs to this directory's refusal.
@@ -556,6 +570,26 @@ impl OnchainDirectoryTimeouts {
 /// more after a transport failure.
 const ONCHAIN_DIRECTORY_ATTEMPTS: u32 = 2;
 const ONCHAIN_DIRECTORY_ERROR_BODY_MAX_CHARS: usize = 256;
+
+/// The most that Home reads of one answer from outside. The largest one, a
+/// page of 60 items, is far smaller.
+pub(in crate::api::gateway) const OUTSIDE_ANSWER_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+/// The body of `response`, read piece by piece up to that bound, and whether
+/// there is more of it.
+pub(in crate::api::gateway) async fn outside_answer(
+    response: &mut reqwest::Response,
+) -> reqwest::Result<(Vec<u8>, bool)> {
+    let mut body = Vec::new();
+    while let Some(piece) = response.chunk().await? {
+        let room = OUTSIDE_ANSWER_MAX_BYTES - body.len();
+        body.extend_from_slice(&piece[..piece.len().min(room)]);
+        if piece.len() > room {
+            return Ok((body, true));
+        }
+    }
+    Ok((body, false))
+}
 
 pub(super) fn bounded_http_error_body(body: &str) -> String {
     let sanitized = body

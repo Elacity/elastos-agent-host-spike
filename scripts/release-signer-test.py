@@ -749,6 +749,54 @@ class SignerTests(unittest.TestCase):
         self.assertEqual(set(S.parse_json(prepared.release)["platforms"]),
                          {"aarch64-darwin", "x86_64-linux", "aarch64-linux"})
 
+    def second_linux_runtime(self, name="elastos-x86_64-linux-glibc"):
+        data = b"program for the system's C library"
+        (self.root / name).write_bytes(data)
+        self.manifest["files"][name] = {"sha256": S.sha256(data), "size": len(data), "cid": S.raw_cid(data)}
+        return self.manifest["files"][name]
+
+    def test_signer_signs_the_second_linux_runtime_with_its_oldest_c_library(self):
+        platform = self.manifest["release"]["platforms"]["x86_64-linux"]
+        platform["glibc"] = {"min_version": "2.35", "binary": copy.deepcopy(self.second_linux_runtime())}
+        self.approve_manifest()
+        signed = S.parse_json(self.prepare().release)["platforms"]["x86_64-linux"]
+        self.assertEqual(signed["glibc"], platform["glibc"])
+        self.assertTrue((self.snapshot / "elastos-x86_64-linux-glibc").is_file())
+
+    def test_a_wrong_second_linux_runtime_is_refused(self):
+        record = self.second_linux_runtime()
+        original = copy.deepcopy(self.manifest)
+        good = {"min_version": "2.35", "binary": record}
+        for reason, value in {
+            "platform fields refused": {**good, "note": "text"},
+            "platform fields refused ": {"binary": record},
+            "platform fields refused  ": {**good, "min_version": 2},
+            "platform fields refused   ": {**good, "min_version": "2.035"},
+            "release Runtime differs from attested platform": {**good, "binary": original["files"]["elastos-x86_64-linux"]},
+            "artifact descriptor size differs": {**good, "binary": {**record, "size": record["size"] + 1}},
+            "unbound artifact in approved snapshot": None,
+        }.items():
+            with self.subTest(reason=reason):
+                self.manifest = copy.deepcopy(original)
+                if value is not None:
+                    self.manifest["release"]["platforms"]["x86_64-linux"]["glibc"] = copy.deepcopy(value)
+                self.approve_manifest()
+                with self.assertRaisesRegex(ValueError, reason.strip()):
+                    self.prepare()
+                for path in self.snapshot.iterdir():
+                    path.unlink()
+
+    def test_only_a_linux_platform_has_a_second_runtime(self):
+        platform = copy.deepcopy(self.manifest["release"]["platforms"]["x86_64-linux"])
+        self.manifest["files"]["elastos-aarch64-darwin"] = copy.deepcopy(self.manifest["files"]["elastos-x86_64-linux"])
+        (self.root / "elastos-aarch64-darwin").write_bytes(self.binary)
+        record = self.second_linux_runtime("elastos-aarch64-darwin-glibc")
+        platform["glibc"] = {"min_version": "2.35", "binary": copy.deepcopy(record)}
+        self.manifest["release"]["platforms"]["aarch64-darwin"] = platform
+        self.approve_manifest()
+        with self.assertRaisesRegex(ValueError, "platform fields refused"):
+            self.prepare()
+
     def test_annotated_tag_and_identical_main_are_supported(self):
         prefix = f"/repos/{S.REPOSITORY}"
         self.policy["tag_oid"] = TAG

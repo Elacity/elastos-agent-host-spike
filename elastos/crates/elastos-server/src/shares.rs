@@ -95,7 +95,7 @@ pub fn derive_share_id(path: &std::path::Path, explicit: Option<&str>) -> anyhow
     if let Some(raw) = explicit {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
-            anyhow::bail!("Channel name cannot be empty");
+            anyhow::bail!(say!("cli.channel_name_cannot_be_empty"));
         }
         return Ok(trimmed.to_string());
     }
@@ -114,7 +114,12 @@ pub fn derive_share_id(path: &std::path::Path, explicit: Option<&str>) -> anyhow
     .and_then(|s| s.to_str())
     .map(str::trim)
     .filter(|s| !s.is_empty())
-    .ok_or_else(|| anyhow::anyhow!("Cannot derive share channel from {}", path.display()))?;
+    .ok_or_else(|| {
+        anyhow::anyhow!(
+            say!("cli.cannot_derive_share_channel_from_path"),
+            path = path.display()
+        )
+    })?;
 
     Ok(name.to_string())
 }
@@ -135,7 +140,7 @@ fn write_markdown_file(
 
 pub fn compute_content_digest(files: &[(String, Vec<u8>)]) -> anyhow::Result<String> {
     if files.is_empty() {
-        anyhow::bail!("No markdown files to share");
+        anyhow::bail!(say!("cli.no_markdown_files_to_share"));
     }
 
     let mut sorted = files.to_vec();
@@ -472,14 +477,17 @@ fn copy_share_markdown(
     bundle_dir: &std::path::Path,
 ) -> anyhow::Result<Vec<(String, String)>> {
     if !input_path.exists() {
-        anyhow::bail!("Share path not found: {}", input_path.display());
+        anyhow::bail!(
+            say!("cli.share_path_not_found_input_path"),
+            input_path = input_path.display()
+        );
     }
     let mut markdown_paths = Vec::new();
     if input_path.is_file() {
         if !markdown_extension(input_path) {
             anyhow::bail!(
-                "Single-file share supports Markdown files only (.md). Got: {}",
-                input_path.display()
+                say!("cli.single_file_share_supports_markdown_files"),
+                input_path = input_path.display()
             );
         }
         let name = std::path::Path::new(input_path.file_name().context("no file name")?);
@@ -497,13 +505,16 @@ fn copy_share_markdown(
     }
     markdown_paths.sort();
     if markdown_paths.is_empty() {
-        anyhow::bail!("No Markdown files found in {}", input_path.display());
+        anyhow::bail!(
+            say!("cli.no_markdown_files_found_in_input_path"),
+            input_path = input_path.display()
+        );
     }
     let mut copied = Vec::with_capacity(markdown_paths.len());
     for rel in markdown_paths {
         let bytes = std::fs::read(bundle_dir.join(&rel))?;
         let text = String::from_utf8(bytes)
-            .map_err(|_| anyhow::anyhow!("Markdown is not valid UTF-8: {rel}"))?;
+            .map_err(|_| anyhow::anyhow!(say!("cli.markdown_is_not_valid_utf_8_rel"), rel = rel))?;
         copied.push((rel, text));
     }
     Ok(copied)
@@ -569,7 +580,10 @@ pub fn build_share_bundle(
     author_did: Option<&str>,
 ) -> anyhow::Result<(tempfile::TempDir, ShareMeta)> {
     if !input_path.exists() {
-        anyhow::bail!("Share path not found: {}", input_path.display());
+        anyhow::bail!(
+            say!("cli.share_path_not_found_input_path"),
+            input_path = input_path.display()
+        );
     }
     let bundle_dir = tempfile::Builder::new()
         .prefix("elastos-share-")
@@ -597,7 +611,10 @@ pub fn build_share_bundle_with_viewer_dir(
     viewer_dir: &std::path::Path,
 ) -> anyhow::Result<(tempfile::TempDir, ShareMeta)> {
     if !input_path.exists() {
-        anyhow::bail!("Share path not found: {}", input_path.display());
+        anyhow::bail!(
+            say!("cli.share_path_not_found_input_path"),
+            input_path = input_path.display()
+        );
     }
     let bundle_dir = tempfile::Builder::new()
         .prefix("elastos-share-")
@@ -656,7 +673,7 @@ pub async fn lock_share_catalog() -> anyhow::Result<ShareCatalogLock> {
             Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
         }
         if !told {
-            eprintln!("Another command is changing your shares. This one goes on after it.");
+            tell_error!("cli.another_command_is_changing_your_shares_this");
             told = true;
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -664,27 +681,15 @@ pub async fn lock_share_catalog() -> anyhow::Result<ShareCatalogLock> {
 }
 
 pub fn save_share_catalog(catalog: &ShareCatalog) -> anyhow::Result<()> {
-    let path = share_catalog_path();
+    save_share_catalog_at(&share_catalog_path(), catalog)
+}
+
+fn save_share_catalog_at(path: &std::path::Path, catalog: &ShareCatalog) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let json = serde_json::to_string_pretty(catalog)?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, &json)?;
-    // Atomic replace: write to tmp then rename
-    if cfg!(windows) && path.exists() {
-        let bak = path.with_extension("json.bak");
-        let _ = std::fs::remove_file(&bak);
-        std::fs::rename(&path, &bak)?;
-        if let Err(e) = std::fs::rename(&tmp, &path) {
-            let _ = std::fs::rename(&bak, &path);
-            return Err(e.into());
-        }
-        let _ = std::fs::remove_file(&bak);
-    } else {
-        std::fs::rename(&tmp, &path)?;
-    }
-    Ok(())
+    let json = serde_json::to_vec_pretty(catalog)?;
+    Ok(elastos_common::durable_file::replace(path, &json, None)?)
 }
 
 // --- Share signing key management ---
@@ -708,22 +713,26 @@ pub fn load_or_create_share_key_at(
         "share signing key custody is unsupported on Windows",
     ))?;
     if std::fs::symlink_metadata(path).is_ok() {
-        let hex_str = read_owner_only(path)?;
-        let bytes = hex::decode(hex_str.trim())
-            .map_err(|e| anyhow::anyhow!("Invalid share signing key: {}", e))?;
+        let stored = read_owner_only(path)?.into_bytes();
+        let (secret, from_elsewhere) = opened_share_key(path, stored)?;
+        let bytes = zeroize::Zeroizing::new(hex::decode(secret.trim_ascii()).map_err(|e| {
+            anyhow::anyhow!(say!("cli.invalid_share_signing_key_value"), value = e)
+        })?);
         let arr: [u8; 32] = bytes
+            .as_slice()
             .try_into()
-            .map_err(|_| anyhow::anyhow!("Share signing key must be 32 bytes"))?;
+            .map_err(|_| anyhow::anyhow!(say!("cli.share_signing_key_must_be_32_bytes")))?;
+        if from_elsewhere {
+            let content = share_key_content(path, &secret)?;
+            staged_share_key(path, &content)?.persist(path)?;
+        }
         Ok(signature::SigningKey::from_bytes(&arr))
     } else {
         let parent = path.parent().context("share signing key has no folder")?;
         std::fs::create_dir_all(parent)?;
         let (signing_key, verifying_key) = signature::generate_keypair();
-        // The temporary file is the owner's alone from its first byte. It gets
-        // its name when the whole key is on disk, and never replaces a key.
-        let mut file = tempfile::NamedTempFile::new_in(parent)?;
-        std::io::Write::write_all(&mut file, hex::encode(signing_key.to_bytes()).as_bytes())?;
-        file.as_file().sync_all()?;
+        let secret = zeroize::Zeroizing::new(hex::encode(signing_key.to_bytes()));
+        let file = staged_share_key(path, &share_key_content(path, secret.as_bytes())?)?;
         if let Err(error) = file.persist_noclobber(path) {
             anyhow::ensure!(
                 error.error.kind() == std::io::ErrorKind::AlreadyExists,
@@ -731,9 +740,127 @@ pub fn load_or_create_share_key_at(
             );
             return load_or_create_share_key_at(path);
         }
-        eprintln!("Generated share signing key: {}", path.display());
-        eprintln!("  DID: {}", encode_did_key(&verifying_key)?);
+        tell_error!(
+            "cli.generated_share_signing_key_path",
+            path = path.display()
+        );
+        tell_error!(
+            "cli.did_verifying_key",
+            verifying_key = encode_did_key(&verifying_key)?
+        );
         Ok(signing_key)
+    }
+}
+
+/// The temporary file is the owner's alone from its first byte. It gets its name
+/// when the whole key is on disk.
+fn staged_share_key(
+    path: &std::path::Path,
+    content: &[u8],
+) -> anyhow::Result<tempfile::NamedTempFile> {
+    let parent = path.parent().context("share signing key has no folder")?;
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    std::io::Write::write_all(&mut file, content)?;
+    file.as_file().sync_all()?;
+    Ok(file)
+}
+
+/// `<data folder>/shares/signing.key`: the Home whose lock covers the key.
+#[cfg(unix)]
+fn home_of_share_key(path: &std::path::Path) -> anyhow::Result<&std::path::Path> {
+    let home = path.ancestors().nth(2);
+    home.context("share signing key has no folder")
+}
+
+#[cfg(unix)]
+const SHARE_KEY_FILE: &str = "signing.key";
+
+/// The key's text. `true` when the file is a copy from another Home.
+fn opened_share_key(
+    path: &std::path::Path,
+    stored: Vec<u8>,
+) -> anyhow::Result<(zeroize::Zeroizing<Vec<u8>>, bool)> {
+    #[cfg(unix)]
+    {
+        use crate::home_secrets::{open_signing_key, LINK_SIGNING_KEY};
+        open_signing_key(
+            home_of_share_key(path)?,
+            LINK_SIGNING_KEY,
+            SHARE_KEY_FILE,
+            stored,
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok((zeroize::Zeroizing::new(stored), false))
+    }
+}
+
+/// What the file holds for this key: sealed once this Home has a passphrase.
+fn share_key_content(path: &std::path::Path, secret: &[u8]) -> anyhow::Result<Vec<u8>> {
+    #[cfg(unix)]
+    {
+        use crate::home_secrets::{signing_key_content, LINK_SIGNING_KEY};
+        signing_key_content(
+            home_of_share_key(path)?,
+            LINK_SIGNING_KEY,
+            SHARE_KEY_FILE,
+            secret,
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(secret.to_vec())
+    }
+}
+
+/// After an unlock: a readable key goes under the lock of Home, and one whose
+/// copy still opens with an earlier passphrase is sealed again.
+#[cfg(unix)]
+pub(crate) fn seal_key_file(data_dir: &std::path::Path) -> anyhow::Result<()> {
+    use crate::home_secrets::{seal_signing_key, wipe_after, LINK_SIGNING_KEY};
+    let path = data_dir.join("shares").join(SHARE_KEY_FILE);
+    match std::fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        found => found?,
+    };
+    remove_unfinished_keys(&data_dir.join("shares"));
+    let stored = zeroize::Zeroizing::new(read_owner_only(&path)?);
+    let sealed = seal_signing_key(
+        data_dir,
+        LINK_SIGNING_KEY,
+        SHARE_KEY_FILE,
+        stored.as_bytes(),
+    )?;
+    let Some(sealed) = sealed else {
+        return Ok(());
+    };
+    let (secret, _) = opened_share_key(&path, sealed.clone())?;
+    let held = opened_share_key(&path, stored.as_bytes().to_vec())?.0;
+    anyhow::ensure!(*secret == *held, "the sealed key differs from the key");
+    let staged = staged_share_key(&path, &sealed)?;
+    let mut write = std::fs::OpenOptions::new();
+    std::os::unix::fs::OpenOptionsExt::custom_flags(write.write(true), libc::O_NOFOLLOW);
+    wipe_after(write.open(&path)?, || {
+        staged.persist(&path)?;
+        crate::auth_state_files::sync_parent_directory(&path)
+    })
+}
+
+/// A command that was stopped can have left a readable key under a random name.
+#[cfg(unix)]
+fn remove_unfinished_keys(folder: &std::path::Path) {
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let unfinished = name.to_str().is_some_and(|name| name.starts_with(".tmp"));
+        let key = |text: String| text.len() == 64 && hex::decode(text).is_ok();
+        if unfinished && read_owner_only(&entry.path()).is_ok_and(key) {
+            if let Err(error) = std::fs::remove_file(entry.path()) {
+                tracing::warn!(%error, "an unfinished signing key stays on the disk");
+            }
+        }
     }
 }
 
@@ -830,19 +957,26 @@ pub fn verify_provenance(prov_bytes: &[u8], expected_cid: &str) -> anyhow::Resul
     let prov: Provenance = serde_json::from_slice(prov_bytes)?;
 
     if prov.payload.schema != "elastos.share.provenance/v1" {
-        anyhow::bail!("Unknown provenance schema: {}", prov.payload.schema);
+        anyhow::bail!(
+            say!("cli.unknown_provenance_schema_schema"),
+            schema = prov.payload.schema
+        );
     }
 
     // Semantic CID comparison: parse both to handle CIDv0/v1 representation differences
-    let subject_parsed = cid::Cid::try_from(prov.payload.subject_cid.as_str())
-        .map_err(|e| anyhow::anyhow!("Invalid subject_cid in provenance: {}", e))?;
+    let subject_parsed = cid::Cid::try_from(prov.payload.subject_cid.as_str()).map_err(|e| {
+        anyhow::anyhow!(
+            say!("cli.invalid_subject_cid_in_provenance_value"),
+            value = e
+        )
+    })?;
     let expected_parsed = cid::Cid::try_from(expected_cid)
-        .map_err(|e| anyhow::anyhow!("Invalid expected CID: {}", e))?;
+        .map_err(|e| anyhow::anyhow!(say!("cli.invalid_expected_cid_value"), value = e))?;
     if subject_parsed != expected_parsed {
         anyhow::bail!(
-            "Provenance subject_cid ({}) does not match expected CID ({})",
-            prov.payload.subject_cid,
-            expected_cid
+            say!("cli.provenance_subject_cid_subject_cid_does_not"),
+            subject_cid = prov.payload.subject_cid,
+            expected_cid = expected_cid
         );
     }
 
@@ -851,13 +985,13 @@ pub fn verify_provenance(prov_bytes: &[u8], expected_cid: &str) -> anyhow::Resul
 
     let verifying_key = decode_did_key(&prov.payload.builder_did)?;
     let sig_bytes = hex::decode(&prov.signature)
-        .map_err(|e| anyhow::anyhow!("Invalid signature hex: {}", e))?;
+        .map_err(|e| anyhow::anyhow!(say!("cli.invalid_signature_hex_value"), value = e))?;
     let sig = ed25519_dalek::Signature::from_slice(&sig_bytes)
-        .map_err(|e| anyhow::anyhow!("Invalid Ed25519 signature: {}", e))?;
+        .map_err(|e| anyhow::anyhow!(say!("cli.invalid_ed25519_signature_value"), value = e))?;
 
     verifying_key
         .verify_strict(&digest, &sig)
-        .map_err(|_| anyhow::anyhow!("Signature verification failed"))?;
+        .map_err(|_| anyhow::anyhow!(say!("cli.signature_verification_failed")))?;
 
     Ok(prov)
 }
@@ -951,21 +1085,30 @@ pub fn verify_channel_head(head_bytes: &[u8]) -> anyhow::Result<ChannelHead> {
     let head: ChannelHead = serde_json::from_slice(head_bytes)?;
 
     if head.payload.schema != "elastos.share.head/v1" {
-        anyhow::bail!("Unknown head schema: {}", head.payload.schema);
+        anyhow::bail!(
+            say!("cli.unknown_head_schema_schema"),
+            schema = head.payload.schema
+        );
     }
 
     // Validate embedded CIDs
     if !is_valid_cid(&head.payload.latest_cid) {
-        anyhow::bail!("Invalid latest_cid in head: {}", head.payload.latest_cid);
+        anyhow::bail!(
+            say!("cli.invalid_latest_cid_in_head_latest_cid"),
+            latest_cid = head.payload.latest_cid
+        );
     }
     if let Some(ref pcid) = head.payload.provenance_cid {
         if !is_valid_cid(pcid) {
-            anyhow::bail!("Invalid provenance_cid in head: {}", pcid);
+            anyhow::bail!(say!("cli.invalid_provenance_cid_in_head_pcid"), pcid = pcid);
         }
     }
     if let Some(ref phcid) = head.payload.prev_head_cid {
         if !is_valid_cid(phcid) {
-            anyhow::bail!("Invalid prev_head_cid in head: {}", phcid);
+            anyhow::bail!(
+                say!("cli.invalid_prev_head_cid_in_head_phcid"),
+                phcid = phcid
+            );
         }
     }
 
@@ -974,13 +1117,13 @@ pub fn verify_channel_head(head_bytes: &[u8]) -> anyhow::Result<ChannelHead> {
 
     let verifying_key = decode_did_key(&head.payload.signer_did)?;
     let sig_bytes = hex::decode(&head.signature)
-        .map_err(|e| anyhow::anyhow!("Invalid signature hex: {}", e))?;
+        .map_err(|e| anyhow::anyhow!(say!("cli.invalid_signature_hex_value"), value = e))?;
     let sig = ed25519_dalek::Signature::from_slice(&sig_bytes)
-        .map_err(|e| anyhow::anyhow!("Invalid Ed25519 signature: {}", e))?;
+        .map_err(|e| anyhow::anyhow!(say!("cli.invalid_ed25519_signature_value"), value = e))?;
 
     verifying_key
         .verify_strict(&digest, &sig)
-        .map_err(|_| anyhow::anyhow!("Head signature verification failed"))?;
+        .map_err(|_| anyhow::anyhow!(say!("cli.head_signature_verification_failed")))?;
 
     Ok(head)
 }
@@ -1025,7 +1168,7 @@ pub async fn publish_channel_head_via_provider(
     ) {
         Ok(b) => b,
         Err(e) => {
-            eprintln!("Warning: head creation failed: {}", e);
+            tell_error!("cli.warning_head_creation_failed_value", value = e);
             return None;
         }
     };
@@ -1039,11 +1182,11 @@ pub async fn publish_channel_head_via_provider(
     .await
     {
         Ok(hcid) => {
-            println!("  Head:       elastos://{}", hcid);
+            tell!("cli.head_elastos_hcid", hcid = hcid);
             Some(hcid)
         }
         Err(e) => {
-            eprintln!("Warning: head publish failed: {}", e);
+            tell_error!("cli.warning_head_publish_failed_value", value = e);
             None
         }
     }
@@ -1059,22 +1202,30 @@ pub async fn publish_channel_head_via_provider(
 pub fn parse_share_uri(uri: &str) -> anyhow::Result<String> {
     let trimmed = uri.trim().trim_end_matches('/');
     if trimmed.is_empty() {
-        anyhow::bail!("Empty URI");
+        anyhow::bail!(say!("cli.empty_uri"));
     }
     // elastos:// protocol
     if let Some(cid_str) = trimmed.strip_prefix("elastos://") {
         if cid_str.is_empty() {
-            anyhow::bail!("Empty CID in elastos:// URI");
+            anyhow::bail!(say!("cli.empty_cid_in_elastos_uri"));
         }
         if !is_valid_cid(cid_str) {
-            anyhow::bail!("Invalid CID in elastos:// URI: {}", cid_str);
+            anyhow::bail!(
+                say!("cli.invalid_cid_in_elastos_uri_cid_str"),
+                cid_str = cid_str
+            );
         }
         return Ok(cid_str.to_string());
     }
     // HTTP(S) gateway URLs
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        let parsed = url::Url::parse(trimmed)
-            .map_err(|e| anyhow::anyhow!("Invalid URL: {}: {}", trimmed, e))?;
+        let parsed = url::Url::parse(trimmed).map_err(|e| {
+            anyhow::anyhow!(
+                say!("cli.invalid_url_trimmed_value"),
+                trimmed = trimmed,
+                value = e
+            )
+        })?;
         // Path-based: https://ipfs.io/ipfs/<cid>/...
         let path = parsed.path();
         if let Some(rest) = path.strip_prefix("/ipfs/") {
@@ -1092,16 +1243,15 @@ pub fn parse_share_uri(uri: &str) -> anyhow::Result<String> {
                 }
             }
         }
-        anyhow::bail!("URL does not contain a valid CID: {}", uri);
+        anyhow::bail!(say!("cli.url_does_not_contain_a_valid_cid_uri"), uri = uri);
     }
     // Bare CID
     if is_valid_cid(trimmed) {
         return Ok(trimmed.to_string());
     }
     anyhow::bail!(
-        "Cannot parse '{}' as a share URI.\n\
-         Expected: elastos://<cid>, bare CID, or https://gateway/ipfs/<cid>/",
-        uri
+        say!("cli.cannot_parse_uri_as_a_share_uri_expected"),
+        uri = uri
     );
 }
 
@@ -1114,6 +1264,31 @@ mod tests {
     // Real IPFS CIDs that pass cid crate validation
     const TEST_CIDV0: &str = "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG";
     const TEST_CIDV1: &str = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
+
+    /// `docs/SHARE_VERSIONING.md` promises that the links outlast a power cut.
+    #[test]
+    fn the_list_of_shares_is_the_old_or_the_new_one_after_a_power_cut() {
+        use elastos_common::durable_file::stop_after;
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("shares/catalog.json");
+        let of = |schema: &str| ShareCatalog {
+            schema: schema.to_string(),
+            ..Default::default()
+        };
+        save_share_catalog_at(&path, &of("old")).unwrap();
+        for steps in 0.. {
+            let done = stop_after(steps, || save_share_catalog_at(&path, &of("new")));
+            let there = std::fs::read(&path).unwrap();
+            let there: ShareCatalog = serde_json::from_slice(&there).unwrap();
+            assert!(["old", "new"].contains(&&*there.schema), "step {steps}");
+            if let Some(done) = done {
+                done.unwrap();
+                assert!(steps > 0, "the list was not brought to the disk");
+                assert_eq!(there.schema, "new");
+                break;
+            }
+        }
+    }
 
     fn viewer_with_entrypoint(entrypoint: &str) -> tempfile::TempDir {
         let viewer = tempfile::tempdir().unwrap();

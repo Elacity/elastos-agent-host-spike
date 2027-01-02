@@ -314,12 +314,8 @@ fn node(now: u64) -> Node {
     let (key, did) = elastos_identity::load_existing_did(&data_dir).unwrap();
     let ticket = ticket_for(&key.verifying_key());
     let outbox = Arc::new(RecordingOutbox::default());
-    let handler_ticket = ticket.clone();
-    let handler = NodeConsentHandler::new(
-        outbox.clone(),
-        Arc::new(move || Some(handler_ticket.clone())),
-    )
-    .resuming_decisions(data_dir.clone());
+    let handler = NodeConsentHandler::new(outbox.clone(), NodeTicket::Fixed(ticket.clone()))
+        .resuming_decisions(data_dir.clone());
     Node {
         _dir: dir,
         data_dir,
@@ -443,10 +439,14 @@ impl Node {
             now,
             expires_at,
         );
-        self.handler.on_request(
-            &self.inbound(owner, principal_id, &envelope, &message, now),
-            &request,
-        )
+        use futures_util::FutureExt as _;
+        self.handler
+            .on_request(
+                &self.inbound(owner, principal_id, &envelope, &message, now),
+                &request,
+            )
+            .now_or_never()
+            .expect("the fixture has a fixed ticket")
     }
 
     fn receive(&self, owner: &Owner, seed: u8, now: u64) -> Result<(), WireRefusal> {
@@ -736,7 +736,7 @@ async fn the_offer_needs_labels_and_stays_on_for_a_home_with_custody_state() {
     }
     assert!(!offer_path(&node.data_dir).exists());
 
-    // Plan B T2.2 (removal approved 2026-11-12 10:35): a Home that holds
+    // Plan B T2.2: a Home that holds
     // custody, here its own pool, may still offer below eight roots.
     {
         use std::os::unix::fs::DirBuilderExt as _;
@@ -996,7 +996,7 @@ async fn chain_issuer_is_not_repointed() {
         .await
         .unwrap();
     assert!(approved.needs_restart);
-    // Plan B T2.2 (S2-Q4, removal approved 2026-11-12 10:35): no live
+    // Plan B T2.2 (S2-Q4): no live
     // re-point; boot reads the `inactive` root's issuer.
     assert!(chain.trusted_issuers().is_empty());
     let serving = crate::custody_pool_setup::summary(&node.data_dir, Some(&registry), None, None)
@@ -1627,7 +1627,7 @@ async fn a_request_id_repeated_to_another_profile_is_refused() {
         ..node.inbound(&olivia, &node.admin.principal_id, &envelope, &message, now)
     };
     assert_eq!(
-        node.handler.on_request(&inbound, &request),
+        node.handler.on_request(&inbound, &request).await,
         Err(WireRefusal::REFUSED)
     );
     assert_eq!(node.records().len(), 1);
@@ -1757,6 +1757,58 @@ async fn the_served_owner_comes_from_the_custody_root_alone() {
         [format!("{DECISION_OUTBOX_PREFIX}{}", request_id(3))]
     );
     assert_eq!(node.records().len(), 3);
+}
+
+#[tokio::test]
+async fn startup_custody_repeat_waits_before_sending_the_served_card() {
+    let now = crate::auth::now_ts();
+    let node = node(now);
+    node.offer(true).await.unwrap();
+    let owner = Owner::new("Olivia", now);
+    node.installs_provider_for(&owner.issuer(), 0x49);
+    node.receive(&owner, 1, now).unwrap();
+    node.approve(1, now).await.unwrap();
+    node.outbox.clear();
+
+    let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .secret_key(iroh::SecretKey::from_bytes(
+            &node.admin.device_key.to_bytes(),
+        ))
+        .bind()
+        .await
+        .unwrap();
+    let handler = NodeConsentHandler::new(
+        node.outbox.clone(),
+        NodeTicket::Carrier(Some(endpoint.clone())),
+    );
+    let request = CustodyNodeRequestPayload {
+        request_id: request_id(2),
+        signing_key_fingerprint_full: owner.pool_fingerprint(),
+        term_days: 365,
+    };
+    let (envelope, message) = node.verified(
+        &owner,
+        &CustodyPayload::NodeRequest(request.clone()),
+        CustodyMessageType::NodeRequest,
+        now,
+        now + DAY,
+    );
+    let inbound = node.inbound(&owner, &node.admin.principal_id, &envelope, &message, now);
+    tokio::time::pause();
+    crate::carrier::start_relay_wait(&endpoint);
+    let mut repeat = handler.on_request(&inbound, &request);
+    assert!(futures_util::poll!(&mut repeat).is_pending());
+    assert!(node.outbox.decisions().is_empty());
+    tokio::time::advance(std::time::Duration::from_secs(10)).await;
+    repeat.await.unwrap();
+    tokio::time::resume();
+    let decisions = node.outbox.decisions();
+    assert_eq!(decisions.len(), 1);
+    assert_eq!(
+        approved_card(&decisions[0]).node_bytes,
+        node.descriptor_bytes()
+    );
+    endpoint.close().await;
 }
 
 #[tokio::test]
@@ -1898,6 +1950,7 @@ async fn the_inbox_and_the_step_up_show_exactly_the_recorded_request() {
 #[derive(Default)]
 struct DecisionsSeen(Mutex<Vec<CustodyNodeDecisionPayload>>);
 
+#[async_trait::async_trait]
 impl CustodyMessageHandler for DecisionsSeen {
     fn on_offer_query(
         &self,
@@ -1906,7 +1959,7 @@ impl CustodyMessageHandler for DecisionsSeen {
         Err(WireRefusal::NOT_OFFERING)
     }
 
-    fn on_request(
+    async fn on_request(
         &self,
         _inbound: &CustodyInbound<'_>,
         _request: &CustodyNodeRequestPayload,
@@ -1997,7 +2050,7 @@ async fn an_approved_request_brings_the_node_card_to_its_owner_over_carrier() {
     let ticket = crate::carrier::local_carrier_connect_ticket(&endpoint);
     node.set_handler(Arc::new(NodeConsentHandler::new(
         Arc::new(node.downgrade()),
-        Arc::new(move || Some(crate::carrier::local_carrier_connect_ticket(&endpoint))),
+        NodeTicket::Carrier(Some(endpoint)),
     )));
     let owner_profile = pair.identity_a.profile.document().profile_did.clone();
     let node_profile = pair.identity_b.profile.document().profile_did.clone();
@@ -5424,6 +5477,23 @@ async fn guard_a_reservation_waits_for_an_admitted_share_write() {
     );
 }
 
+/// Copies that come in side by side are all charged, and each ends its own charge.
+#[tokio::test]
+async fn guard_every_copy_on_its_way_in_is_charged() {
+    let (_dir, data_dir) = member_host(1_000);
+    let first = MemberCopyStaging::reserve(&data_dir, 300, || false)
+        .await
+        .unwrap();
+    let second = MemberCopyStaging::reserve(&data_dir, 400, || false)
+        .await
+        .unwrap();
+    assert_eq!(member_copy_staging_bytes(&data_dir).unwrap(), 700);
+    drop(first);
+    assert_eq!(member_copy_staging_bytes(&data_dir).unwrap(), 400);
+    drop(second);
+    assert_eq!(member_copy_staging_bytes(&data_dir).unwrap(), 0);
+}
+
 /// PR2-F1: after a restart, a leftover staging folder stays charged until
 /// it is removed; one without its charge keeps the host refusing storage.
 #[test]
@@ -7572,9 +7642,12 @@ fn feature_off_delivery_pass_preserves_minter_copy_admissions() {
     let metadata = std::fs::metadata(&path).unwrap();
     let first = reconcile_minter_copy_admissions_when_due(&data_dir);
     let retry = reconcile_minter_copy_admissions_when_due(&data_dir);
-    NodeConsentHandler::new(Arc::new(RecordingOutbox::default()), Arc::new(|| None))
-        .resuming_decisions(data_dir.clone())
-        .before_delivery_pass(1_000);
+    NodeConsentHandler::new(
+        Arc::new(RecordingOutbox::default()),
+        NodeTicket::Carrier(None),
+    )
+    .resuming_decisions(data_dir.clone())
+    .before_delivery_pass(1_000);
     let (key, _) = elastos_identity::derive_did(&[0xed; 32]);
     let settlement = settle_accepted_pool_share(
         &data_dir,

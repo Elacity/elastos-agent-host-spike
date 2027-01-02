@@ -559,6 +559,7 @@ fn stored_agent(owner: &str, id: &str) -> StoredAgent {
         active: true,
         model_tokens_spent: 0,
         agent_did: Some(test_agent_did_for(id)),
+        signing_key: None,
     }
 }
 
@@ -1161,6 +1162,28 @@ fn only_the_listed_operations_change_the_file() {
         file.agents[0].record.updated_at = 9;
     };
     assert!(permits(Operation::RenewHost, &before, &next(renew_first)));
+    let exchange_first = |file: &mut AgentRecordsFile| {
+        file.agents[0].signing_key = Some(AgentSigningKey {
+            did: test_agent_did_for("another key"),
+            exchanges: 1,
+        });
+        file.agents[0].record.updated_at = 9;
+    };
+    let exchanged = next(exchange_first);
+    assert!(permits(Operation::ExchangeKey, &before, &exchanged));
+    assert!(!permits(Operation::Rename, &before, &exchanged));
+    // Not back to the first key, not the same number, not the identity itself.
+    let mut back = exchanged.clone();
+    back.sequence += 1;
+    back.agents[0].signing_key = None;
+    assert!(!permits(Operation::ExchangeKey, &exchanged, &back));
+    let mut same_number = exchanged.clone();
+    same_number.sequence += 1;
+    same_number.agents[0].signing_key.as_mut().unwrap().did = test_agent_did_for("a third key");
+    assert!(!permits(Operation::ExchangeKey, &exchanged, &same_number));
+    let mut identity = exchanged.clone();
+    identity.agents[0].agent_did = Some(test_agent_did_for("another identity"));
+    assert!(!permits(Operation::ExchangeKey, &before, &identity));
     let mut enabled_again = disabled.clone();
     enabled_again.sequence += 1;
     enabled_again.enabled = before.enabled.clone();
@@ -1386,7 +1409,8 @@ fn person_with_the_owners_data_key(home: &Home, principal_id: &str) -> Principal
     )
     .unwrap();
     kit.wrapped_data_key =
-        crate::auth::encrypt_aes256_gcm_bytes(&wrapping[..], &nonce, &data_key[..]).unwrap();
+        crate::auth::encrypt_aes256_gcm_bytes(&wrapping[..], &nonce, &data_key.here().unwrap()[..])
+            .unwrap();
     let descriptor = json!({
         "schema": "elastos.principal.root-descriptor/v1",
         "principal_id": kit.principal_id.clone(),
@@ -1396,7 +1420,7 @@ fn person_with_the_owners_data_key(home: &Home, principal_id: &str) -> Principal
     });
     let descriptor_nonce = [3u8; 12];
     let sealed = crate::auth::encrypt_aes256_gcm_bytes(
-        &data_key[..],
+        &data_key.here().unwrap()[..],
         &descriptor_nonce,
         &serde_json::to_vec(&descriptor).unwrap(),
     )
@@ -1601,6 +1625,20 @@ fn a_sign_in_file_holding_an_owner_root_wrap_refuses_that_protection_only() {
         &other.localhost_root,
     );
     assert_eq!(theirs.unwrap(), Some(other));
+}
+
+fn wrap_data_key(
+    wrap_key: &[u8; 32],
+    data_key: &[u8; 32],
+) -> anyhow::Result<PrincipalRootProtectorEnvelopeV1> {
+    let (nonce, wrapped_data_key) = crate::auth::wrap_agent_data_key(wrap_key, data_key)?;
+    Ok(PrincipalRootProtectorEnvelopeV1 {
+        cipher: DEFAULT_PRINCIPAL_ROOT_CIPHER.to_string(),
+        kdf: OWNER_ROOT_KDF.to_string(),
+        salt: OWNER_ROOT_ENVELOPE_SALT.to_string(),
+        nonce: crate::auth::b64_url(&nonce),
+        wrapped_data_key,
+    })
 }
 
 #[test]
@@ -2001,7 +2039,9 @@ fn a_waiter_does_not_hold_a_removed_agents_lock() {
         "the waiter and a second process hold the agents lock together (same={same}, second={second_took_it}, waiter={dev}:{ino})"
     );
     std::fs::write(&release, b"go").unwrap();
-    let status = child.0.wait().expect("waiter");
+    let status = elastos_common::test_process::finish(&mut child.0, None)
+        .unwrap_or_else(|error| panic!("waiter: {error}"))
+        .status;
     assert!(status.success(), "waiter failed: {status}");
 }
 
@@ -2458,7 +2498,7 @@ fn sign_agent_envelope_refuses_without_the_feature() {
     assert_eq!(error.to_string(), FEATURE_OFF);
 }
 
-/// Failing-first (plan Unit 1): symbols that exist on `spike/agent-host` only.
+/// Check the symbols required by the agent implementation.
 /// On the parent, `agent_did` is Null and `signing-key.json` is absent, so the
 /// assertions fail; this body does not name Unit 1 modules or accessors.
 #[cfg(feature = "prototype-agents")]
@@ -2605,6 +2645,143 @@ fn admitted_agent_actor_did_matches_and_signs() {
         crate::signature_envelope::verify_envelope(&signature, domain, &policy).unwrap();
     assert_eq!(verified_payload, payload);
     assert_eq!(signer_did, agent_did);
+
+    // After an exchange a run has the same identity, and another key signs.
+    exchange_key(
+        home.path(),
+        &home.caller(),
+        &created.agent_id,
+        11,
+        || Ok(()),
+    )
+    .unwrap();
+    let admitted = admit_walked(
+        home.path(),
+        home.path(),
+        host.path(),
+        Some(OWNER_ID),
+        Some(created.agent_id.as_str()),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(admitted.into_parts().5.identity().1, agent_did);
+    let signature = crate::agent_signing_key::sign_agent_envelope(
+        home.path(),
+        OWNER_ID,
+        &created.agent_id,
+        domain,
+        payload,
+    )
+    .unwrap();
+    let (_, signer_did) =
+        crate::signature_envelope::verify_envelope(&signature, domain, &policy).unwrap();
+    assert_ne!(signer_did, agent_did);
+    assert_eq!(
+        live_agent_signing_did(home.path(), OWNER_ID, &created.agent_id).unwrap(),
+        Some(signer_did)
+    );
+}
+
+/// An owner exchanges a stolen key of an agent. The agent stays the same one,
+/// and the stolen key opens and signs nothing more for it.
+#[cfg(feature = "prototype-agents")]
+#[test]
+fn an_agent_keeps_its_identity_when_its_key_is_exchanged() {
+    let home = Home::new();
+    turn_on(&home);
+    let created = create_one(&home, "request-exchange");
+    let other = create_one(&home, "request-other");
+    let key_file = |number: &str| {
+        let root =
+            crate::auth::principal_kind_localhost_root(&created.agent_id, PrincipalKind::Agent);
+        elastos_common::localhost::rooted_localhost_fs_path(
+            home.path(),
+            &format!("{root}/.AppData/ElastOS/Agent/signing-key{number}.json"),
+        )
+        .unwrap()
+    };
+    let verified = |stored: &StoredAgent| {
+        let key = crate::auth::open_agent_root_data_key(home.path(), &stored.protection).unwrap();
+        crate::agent_signing_key::verify_agent_signing_key(home.path(), stored, &key)
+    };
+    let before = stored_created(&home, &created.agent_id);
+    assert!(!String::from_utf8(home.agent_bytes())
+        .unwrap()
+        .contains("signing_key"));
+    let stolen = std::fs::read(key_file("")).unwrap();
+    let exchange = |at: u64| {
+        exchange_key_in_any_build(
+            home.path(),
+            &home.caller(),
+            &created.agent_id,
+            at,
+            || Ok(()),
+        )
+    };
+
+    let shown = exchange(20).unwrap();
+    assert_eq!(shown.agent_did, created.agent_did);
+    assert_eq!(shown.key_exchanges, 1);
+    let after = stored_created(&home, &created.agent_id);
+    assert_eq!(after.agent_did, before.agent_did);
+    assert_eq!(after.protection, before.protection);
+    assert_ne!(after.signing_did(), before.signing_did());
+    assert_eq!(verified(&after).unwrap(), before.agent_did.clone().unwrap());
+    assert_eq!(
+        live_agent_did(home.path(), OWNER_ID, &created.agent_id).unwrap(),
+        before.agent_did
+    );
+    assert_eq!(
+        live_agent_signing_did(home.path(), OWNER_ID, &created.agent_id)
+            .unwrap()
+            .as_deref(),
+        after.signing_did()
+    );
+    assert!(!key_file("").exists(), "the stolen key is gone here");
+    assert!(verified(&before).is_err());
+
+    // The thief puts the old file in the place of the new one.
+    let kept = std::fs::read(key_file("-1")).unwrap();
+    std::fs::write(key_file("-1"), &stolen).unwrap();
+    assert!(verified(&after).is_err());
+    std::fs::write(key_file("-1"), kept).unwrap();
+
+    // A no of the owner leaves the key that is there.
+    let bytes = home.agent_bytes();
+    let no = || anyhow::bail!("the owner said no");
+    assert!(
+        exchange_key_in_any_build(home.path(), &home.caller(), &created.agent_id, 21, no).is_err()
+    );
+    assert_eq!(home.agent_bytes(), bytes);
+    assert!(!key_file("-2").exists());
+
+    exchange(21).unwrap();
+    let twice = stored_created(&home, &created.agent_id);
+    assert_eq!(twice.signing_key.as_ref().unwrap().exchanges, 2);
+    assert_eq!(verified(&twice).unwrap(), before.agent_did.unwrap());
+    assert!(!key_file("-1").exists());
+
+    // Another person's agent, an unknown one and a retired one are refused.
+    let stranger = Caller {
+        principal_id: "person:local:stranger",
+        ..home.caller()
+    };
+    assert!(
+        exchange_key_in_any_build(home.path(), &stranger, &created.agent_id, 22, || Ok(()))
+            .is_err()
+    );
+    assert!(
+        exchange_key_in_any_build(home.path(), &home.caller(), "agent:v2:none", 22, || Ok(()))
+            .is_err()
+    );
+    retire_in_any_build(home.path(), &home.caller(), &created.agent_id, 23).unwrap();
+    let bytes = home.agent_bytes();
+    assert!(exchange(24).is_err());
+    assert_eq!(home.agent_bytes(), bytes);
+    assert_eq!(
+        stored_created(&home, &other.agent_id).agent_did,
+        other.agent_did
+    );
 }
 
 /// The key file is written by the one principal-root envelope writer. Every
@@ -3283,7 +3460,7 @@ fn verify_agent_signing_key_refuses_a_bundle_that_collides_with_the_device_did()
     let created = create_one(&home, "request-sign-device-did");
     rewrite_signing_bundle(&home, &created.agent_id, |bundle| {
         bundle["agent_did"] = json!(device_did);
-        bundle["signing_seed_hex"] = json!(hex::encode(device_key.to_bytes()));
+        bundle["signing_seed_hex"] = json!(hex::encode(device_key.key_here().unwrap().to_bytes()));
     });
     let mut stored = stored_created(&home, &created.agent_id);
     let key = crate::auth::open_agent_root_data_key(home.path(), &stored.protection).unwrap();
@@ -4046,6 +4223,23 @@ fn a_crash_before_the_signed_stop_row_settles_once_after_restart() {
     }
     assert_eq!(signed_rows(&home, "stopping"), 1);
     assert_eq!(signed_rows(&home, "ok"), 1);
+    assert!(crate::agents::owed_stop_rows(home.path()).is_empty());
+}
+
+/// In a person's Home another process keeps the keys and signs only what names
+/// the person it is asked for. Home notes a stop in its own list in nobody's
+/// name, and that is signed too, so an agent there can be stopped and retired.
+/// A build that opens no Home with a passphrase has no such process.
+#[cfg(feature = "passphrase-unlock")]
+#[test]
+fn a_stop_is_noted_and_signed_while_another_process_keeps_the_keys() {
+    let home = Home::new();
+    let _kept = crate::key_keeper::tests::keep(home.path());
+    for (id, result) in [("kept-1", "stopping"), ("kept-2", "ok")] {
+        let row = stop_plant(&home, id, "agent.stopped", result);
+        crate::agent_record_audit::append_agent_row(home.path(), row).unwrap();
+        assert_eq!(signed_rows(&home, result), 1);
+    }
     assert!(crate::agents::owed_stop_rows(home.path()).is_empty());
 }
 
@@ -5210,10 +5404,15 @@ fn a_direct_demote_with_no_agents_does_not_run_a_stop() {
 fn the_agent_files_name_no_owner_key_function_and_read_no_environment() {
     let sources = [
         ("agents.rs", include_str!("../agents.rs")),
+        ("key_exchange.rs", include_str!("key_exchange.rs")),
         ("agent_admission.rs", include_str!("../agent_admission.rs")),
         (
             "gateway_agents.rs",
             include_str!("../api/gateway_agents.rs"),
+        ),
+        (
+            "gateway_agent_identity.rs",
+            include_str!("../api/gateway_agent_identity.rs"),
         ),
     ];
     // Every function of `auth` that returns the owner's key, a key that
@@ -5263,12 +5462,15 @@ fn the_agent_files_name_no_owner_key_function_and_read_no_environment() {
             assert!(!source.contains(forbidden), "{name} names `{forbidden}`");
         }
     }
-    // The one key function they may call returns a derived key only.
-    let calls: Vec<usize> = sources
-        .iter()
-        .map(|(_, source)| source.matches("owner_root_wrap_key(").count())
-        .collect();
-    assert_eq!(calls, [1, 0, 0]);
+    // The one key function they may call gives a new agent its key and the wrap.
+    let calls = |name: &str| -> Vec<usize> {
+        sources
+            .iter()
+            .map(|(_, source)| source.matches(name).count())
+            .collect()
+    };
+    assert_eq!(calls("new_agent_data_key("), [1, 0, 0, 0, 0]);
+    assert_eq!(calls("owner_root_wrap_key("), [0, 0, 0, 0, 0]);
 }
 
 #[derive(Serialize, Deserialize)]
@@ -5832,7 +6034,7 @@ fn an_agent_launch_needs_its_launcher_and_its_own_home() {
 /// The capsule a launch would load must walk to the Agent Host bytes the agent
 /// was created for. A different name, different bytes, a missing receipt, and a
 /// forged receipt that claims the stored CID are all refused by name, and
-/// admit no actor. The forged receipt is the round-2 case: the folder writes
+/// admit no actor. In the forged receipt the folder writes
 /// the stored CID itself, and only the Runtime's own walk decides.
 #[cfg(feature = "prototype-agents")]
 #[test]
@@ -6088,7 +6290,7 @@ fn an_owner_root_protection_the_agent_file_does_not_store_opens_nothing() {
     // The stored protection opens the key the record names.
     let key = crate::auth::open_agent_root_data_key(home.path(), &stored).unwrap();
     assert_eq!(
-        crate::auth::principal_data_key_id(&key[..]),
+        crate::auth::principal_data_key_id(key.here().unwrap().as_slice()),
         stored.data_key_id.as_str()
     );
 }
@@ -7155,4 +7357,55 @@ fn an_unreadable_sign_in_file_is_named_where_the_agents_file_opens() {
     let err = charge_model_spend(dir.path(), &owner, &agent, (0, 0), 1, 100, None).unwrap_err();
     assert_named(err, SIGN_IN_CANNOT_READ);
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+/// An agent is renamed while a change of the sign-in file runs: both are saved.
+/// A change that itself touches an agent is refused as before.
+#[cfg(feature = "prototype-agents")]
+#[test]
+fn a_sign_in_change_is_saved_while_an_agent_is_renamed() {
+    let home = Home::new();
+    turn_on(&home);
+    let agent = create_one(&home, "request-1");
+    let before = home.agent_bytes();
+    let (path, caller) = (home.path(), home.caller());
+    let name_of = |state: &crate::auth::AuthState| -> Vec<String> {
+        let agents = state.principals.iter();
+        let agents = agents.filter(|record| record.principal_id == agent.agent_id);
+        agents.map(|record| record.display_name.clone()).collect()
+    };
+    std::thread::scope(|scope| {
+        crate::auth::mutate_auth_state_for_test(path, |state| {
+            assert_eq!(name_of(state), [agent.display_name.as_str()]);
+            state.guest_registration_enabled = true;
+            // The rename writes the agent file, and then its row waits for this
+            // change to end.
+            scope.spawn(|| {
+                rename_in_any_build(path, &caller, &agent.agent_id, "New name", 12).unwrap()
+            });
+            let end = std::time::Instant::now() + Duration::from_secs(20);
+            while home.agent_bytes() == before {
+                assert!(std::time::Instant::now() < end, "the rename wrote nothing");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+    });
+    // Twice: the second look and the second save start from what was kept.
+    for _ in 0..2 {
+        let state = crate::auth::load_auth_state(path).unwrap();
+        assert!(state.guest_registration_enabled);
+        assert_eq!(name_of(&state), ["New name"]);
+        crate::auth::save_auth_state(path, &state, None).unwrap();
+        let file = std::fs::read(crate::auth::auth_state_path(path).unwrap()).unwrap();
+        let file: Value = serde_json::from_slice(&file).unwrap();
+        let mut stored = file["principals"].as_array().unwrap().iter();
+        assert!(stored.all(|record| record["principal_id"] != agent.agent_id.as_str()));
+    }
+    let mut state = crate::auth::load_auth_state(path).unwrap();
+    let mut records = state.principals.iter_mut();
+    let record = records.find(|record| record.principal_id == agent.agent_id);
+    record.unwrap().display_name = "By the wrong way".into();
+    let refused = crate::auth::save_auth_state(path, &state, None).unwrap_err();
+    let refused = refused.to_string();
+    assert!(refused.contains("new agent admission record"), "{refused}");
 }

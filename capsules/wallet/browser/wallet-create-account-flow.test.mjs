@@ -89,9 +89,9 @@ test("creating EVM or Bitcoin addresses reminds the owner to save a new Recovery
 
   assert.equal(statuses.length, 2);
   assert.match(statuses[0].message, /Base EVM address created\./);
-  assert.match(statuses[0].message, /Save a new Recovery Kit in System to include this address\./);
+  assert.match(statuses[0].message, /Save a new Recovery Kit in This Home to include this address\./);
   assert.match(statuses[1].message, /Vault created\./);
-  assert.match(statuses[1].message, /Save a new Recovery Kit in System to include this address\./);
+  assert.match(statuses[1].message, /Save a new Recovery Kit in This Home to include this address\./);
 });
 
 test("importing a Wallet recovery key reminds the owner to save a new Recovery Kit", async () => {
@@ -109,5 +109,5 @@ test("importing a Wallet recovery key reminds the owner to save a new Recovery K
   assert.equal(statuses.length, 1);
   assert.equal(statuses[0].tone, "success");
   assert.match(statuses[0].message, /Wallet recovery key imported\./);
-  assert.match(statuses[0].message, /Save a new Recovery Kit in System to include this address\./);
+  assert.match(statuses[0].message, /Save a new Recovery Kit in This Home to include this address\./);
 });

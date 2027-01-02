@@ -202,21 +202,21 @@ passes its own provider name, that provider's own binary, its own committed
 declared-rights value and its own test name. There is one journey body, one
 launcher, one list helper and one probe, and no copy per provider (P10).
 
-The recorded runs used host `spark1.local`: `aarch64`, Ubuntu 24.04.4, kernel
+The recorded runs used `aarch64`, Ubuntu 24.04.4, kernel
 `6.17.0-1029-nvidia`, 20 cores, unprivileged. The did run used an added syscall
 permission, as described below. Each test builds the list from its own
 provider's committed declared-rights file through `seccomp_probe_list` and starts
 that provider through `standin_spawn_confined_provider` with a `Seccomp` policy,
 which reaches `ConfinedProvider::start_under_seccomp` and its one `spawn`.
 
-The socket sweep was recorded on that host on 2026-10-31, on `aarch64` under
+The socket sweep was recorded on that host, on `aarch64` under
 kernel `6.17.0-1029-nvidia`. The wallet caller printed one line per socket type
 after `install_seccomp`: `SOCK_STREAM`, `SOCK_DGRAM`, `SOCK_SEQPACKET`,
 `SOCK_RAW`, `SOCK_RDM`, `SOCK_DCCP`, `SOCK_PACKET` and `socketpair` each answered
 the deny marker for all 45 families, and each answered something other than the
 marker for none of them before the filter. The sweep is claimed from the wallet
 caller alone, because the journey runs the probe only when the provider is
-wallet. In that 31 Oct run the did caller also stopped earlier, at the
+wallet. In that run the did caller also stopped earlier, at the
 `fchmodat` block recorded below, which is since resolved.
 
 The wallet provider uses `read` and `write` on the inherited pipes. The
@@ -261,13 +261,13 @@ colour. The recorded journey predates the lock controls. The Linux cells for
 The separate file test adds Landlock and needs ABI 5. See "The file row"
 for the recorded run.
 
-On 2026-11-13 the same wallet journey ran on `elastos-bvm`, a Lima virtual
+The same wallet journey ran on a Lima virtual
 machine on the Mac: `aarch64`, Debian, kernel `6.1.0-49-cloud-arm64`, 8 cores,
 unprivileged. That earlier build passed the twenty-nine checks, its key file check, the
 absent outside sibling and the mode read, and it printed
 `launcher marker: before -22, after -13`, so `create_managed_account` replaced
 the store under the filter. The earlier runs in this section used
-`spark1.local`; this one adds no host status and no grant. That kernel reports
+the same architecture. That kernel reports
 Landlock ABI 2, below the ABI 5 the file row needs, so the file row's launch is
 refused there and its evidence stays the run "The file row" records on kernel
 `7.0.0-42-generic` with ABI 8.
@@ -309,7 +309,7 @@ inside `rand`'s thread RNG, which cannot seed; `mmap` → `SIGSEGV`; `mprotect` 
 `rt_sigaction` → `fatal runtime error: assertion failed: signal(libc::SIGPIPE,
 handler) != libc::SIG_ERR`.
 
-The did journey. Under wallet's preserved syscall policy the 31 Oct did run
+The did journey. Under wallet's preserved syscall policy the first did run
 failed with `the confined provider must return the stored nickname` and
 `{"code":"not_set"}`; its trace showed
 `fchmodat(AT_FDCWD, "<root>/did/nickname.enc", 0600) = -1 EACCES` when
@@ -319,9 +319,7 @@ addition was removed. The block is now resolved in did's store instead:
 `save_nickname_with_device_key` creates `nickname.enc` at 0600 and sets the mode
 on the open file, so `fchmodat` stays out of every list.
 `linux_did_journey_runs_under_the_seccomp_allow_list` passed under the same
-policy as wallet's on aarch64 (receipt
-`~/Sparks/office/evidence/b4-x86/pr1548-6241445e-aarch64.log`) and on x86_64
-(this PR's CI) while it drove the six file-state calls. It now drives all ten
+policy as wallet's on aarch64 and x86_64 while it drove the six file-state calls. It now drives all ten
 did operations, and the ten-call run on the host "The file row" names is the
 evidence for the ten Linux cells of `../did-provider/CONFINEMENT.md`. It is lab
 stand-in evidence on those hosts, not Runtime acceptance.
@@ -403,7 +401,7 @@ seat refuses the start by name instead of starting the provider unconfined.
 
 Every Linux-only plant below names exactly one test. The quoted outputs are
 from the earlier run on the host above, except WP176's inheritance case, whose
-8 Nov run is recorded in its own entry. None is registered in `falsifiers.json`:
+later run is recorded in its own entry. None is registered in `falsifiers.json`:
 the runner runs on the Mac, where these `#[cfg(target_os = "linux")]` tests do not
 run, so none can print a CAUGHT line there. Two Mac-runnable rules beside them are
 registered instead: WP166's argument rule in
@@ -423,8 +421,8 @@ both lists then answer `wallet-provider` and the did case fails.
   failed with errno 22 must refuse the start`.
 - WP170 substitutes `PROVIDER_BINARY` for the given program, so
   `linux_seccomp_launcher_runs_the_requested_program` fails with
-  `left: "/home/spark1/t148/capsules/wallet-provider/target/debug/wallet-provider"`,
-  `right: "/tmp/.tmpjY5EWl/requested-program"`.
+  `left: "<checkout>/capsules/wallet-provider/target/debug/wallet-provider"`,
+  `right: "<test-dir>/requested-program"`.
 - WP171 reads a stopped child as an end, so
   `linux_seccomp_probe_reaps_failures_and_repeated_journeys` fails with
   `a stopped child must be reported as stopped and reaped: seccomp probe refused:
@@ -444,14 +442,14 @@ both lists then answer `wallet-provider` and the did case fails.
   status`, `left: 0`, `right: 2`. That run did not exercise an inherited filter.
   The current test installs the inherited fixture first. Its required plant
   failure is `an inherited filter alone must not satisfy the launcher's own install`,
-  with equal before/after answers. Run on 8 Nov 2026 at `1e17701a` on the
+  with equal before/after answers. Run at `1e17701a` on the
   aarch64 VM (kernel 7.0.0-42-generic, umask 022): with the launcher's
   `install_seccomp(&allow)` replaced by `Ok(())` and the inherited fixture's and
   the probe's installs intact, the fixture reported `Seccomp: 2 (inherited)` and
   both the wallet and the did journey failed on `an inherited filter alone must
   not satisfy the launcher's own install`, `left: -22`, `right: -22`; the file
   was then restored to the same sha256. Receipt
-  `~/Sparks/office/evidence/b4-x86/pr1548-1e17701a-aarch64.log`, sha256
+  SHA-256
   `43e21fdf0d79011d98179f281a79dfd70d7dfc649c4b338a0ff044e097895f0c`, which also
   holds the WP218-WP220 and WP245 plant runs. To repeat it, make that
   replacement in `start_under_linux_policy`, then run
@@ -540,7 +538,6 @@ and B4's Linux cells are credited per architecture and boundary, not flipped.
     rustc 1.91.0, binary sha256 e567baad76790ac298a9aa951cb6689a4de0d31c58b97409e92076eeef127160
     cargo test --locked (capsules/wallet-provider), umask 022: 438 passed, 109 passed in tests/confine.rs (did and wallet)
     cargo test --locked --test confine at the model leg's head: 114 passed (did, wallet and model);
-      receipt ~/Sparks/office/evidence/b4-x86/pr1549-42900e7c-aarch64.log
     x86-64, GitHub ubuntu-24.04, kernel 7.0.0-1017-azure: the same 114 passed (run 42456977016)
 
 Every control call succeeded, and under the ruleset the two inside calls and the
@@ -561,9 +558,8 @@ before the provider's first instruction. That was measured on kernel
 path, which applies the ruleset before `execve`, cannot start the provider and also
 refuse it its own bytes, which is a real difference from macOS. A trusted bootstrap
 that tightens the rules after loading might avoid it, but that is a different
-launch design with no proof yet. Decided 8 Nov 2026 by Claude, acting as CTO on Sash's
-authority for this lab stand-in: grant the read, because a provider's published
-binary holds nothing it may not see. Rong may overrule it. The way back is to
+launch design. The stand-in reads its own published binary during launch.
+The alternative is to
 refuse the read and accept that the row cannot pass on Linux.
 
 ### Running it
@@ -625,8 +621,7 @@ not the designed policy:
   `execve` on the list, a compromised provider could run a file it can read, such
   as one from its own `STORAGE_ROOT`, through the interpreter. That program runs
   under the same ruleset and filter, so it gains no path or syscall, but "only the
-  bound executable runs" does not hold. A no-loader build removes it. Found by the
-  night shift's did work (draft #1546).
+  bound executable runs" does not hold. A no-loader build removes it.
 - **Namespaces and the capability drop** stay unbuilt, so the frame's PID, IPC,
   mount and network rows are not carried here.
 
@@ -691,7 +686,7 @@ keep the design each row already stated.
 | `(deny default)`, processes and signals | A PID namespace; the empty capability set; a seccomp filter that refuses process creation other than the provider's own threads and every cross-process operation (`ptrace`, `process_vm_*`, `pidfd_getfd`). Landlock `EXECUTE` on `PROVIDER_EXECUTABLE` alone carries exec of any other file. | Exact for signals: a PID namespace contains no PID outside itself, so a signal to a host process cannot be expressed. Narrower for process creation because the provider's threads must start: the filter admits the thread form of `clone` and refuses a new process. The filter adds no exec rule: it sees only the syscall number and cannot read the path behind `execve`'s pointer, so it cannot separate the granted binary from another file, and a refusal by number would also refuse the provider's own launch, which the oracle permits. The Linux test decides the exact flag set. | `confined_provider_denies_process_and_signal_boundaries` |
 | `(deny default)`, IPC | An IPC namespace; seccomp refusing every `socket` and `socketpair` call, SysV IPC creation (`msgget` and `shmget` when the key is `IPC_PRIVATE` or the flags carry `IPC_CREAT`, both plain integer arguments the filter can read) and POSIX message queue creation (`mq_open` with `O_CREAT`); Landlock's default denial refusing reads and writes to shared-memory files. | Exact for host IPC objects: a private IPC namespace cannot name them, and the one SysV creation rule refuses every form including the private key. The `mq_open` rule refuses the `O_CREAT` form of the call, and the create also passes through the message queue filesystem ([mq_overview(7)](https://man7.org/linux/man-pages/man7/mq_overview.7.html)). Landlock's default denial would refuse that create only if the ruleset reaches the queue's internal mount; [Landlock's documentation](https://docs.kernel.org/userspace-api/landlock.html) does not settle that reach, and if it does not, no other layer refuses the create. The outcome is open, so the design leaves the `mq_open` falsifier unclaimed: a future isolated probe that drops only the `mq_open` `O_CREAT` refusal and records the outcome would settle it. Wider for a lookup of an existing object: `msgget(key, 0)` and `shmget(key, 0, 0)` are not refused, and inside the namespace they find nothing. Narrower for new objects if the provider needs none. The Linux test decides. | `confined_provider_denies_ipc_boundaries` |
 | `(deny default)`, kernel facts | A private, read-only `/proc` mount limited to the provider's own PID namespace and a hidden host `/sys`; Landlock denying reads outside the granted paths, with no `/proc` or `/sys` rule; seccomp refusing syscalls that read host kernel state (`bpf`, `perf_event_open`). | No exact match: the oracle denies every kernel-fact operation except `sysctl-read`, and Linux splits kernel facts across `/proc`, `/sys` and syscalls, so the map is wider in one place and narrower in another. The Linux test decides. | `confined_provider_denies_kernel_fact_boundaries` |
-| `(deny network*)`, with no network allow | A network namespace with no interface and no route; the empty capability set; seccomp refusing every `socket` and `socketpair` call by syscall number, with no family list, and refusing `connect`, `sendmsg`, `recvmsg`, `pidfd_getfd` and `process_vm_*` so no descriptor can arrive from outside. | Exact for every family the oracle refuses: the filter refuses the whole call instead of naming families, so no family is left out, Unix-domain included, and the namespace removes every interface. macOS puts a Unix-domain connect under `network*` (cc-model-confine 010, macOS 26.5.2), so this row covers it too. The policy half is claimed from a recorded run: on `spark1.local` (`aarch64`, kernel `6.17.0-1029-nvidia`, 2026-10-31) the wallet caller swept 45 families for `SOCK_STREAM`, `SOCK_DGRAM`, `SOCK_SEQPACKET`, `SOCK_RAW`, `SOCK_RDM`, `SOCK_DCCP`, `SOCK_PACKET` and `socketpair`, and every family answered the deny marker. The did caller did not reach the probe, so its sweep is not claimed. The namespace half stays unclaimed: no network namespace is built on this host. | `profile_denies_network` (the oracle text), `socket_sweep_reports_every_family_and_type_refused` (the policy check, which runs on every OS) and the two journey callers `linux_wallet_journey_runs_under_the_seccomp_allow_list` and `linux_did_journey_runs_under_the_seccomp_allow_list` (the sweep on a Linux host) |
+| `(deny network*)`, with no network allow | A network namespace with no interface and no route; the empty capability set; seccomp refusing every `socket` and `socketpair` call by syscall number, with no family list, and refusing `connect`, `sendmsg`, `recvmsg`, `pidfd_getfd` and `process_vm_*` so no descriptor can arrive from outside. | Exact for every family the oracle refuses: the filter refuses the whole call instead of naming families, so no family is left out, Unix-domain included, and the namespace removes every interface. macOS puts a Unix-domain connect under `network*` (model-confine 010, macOS 26.5.2), so this row covers it too. The policy half is claimed from a recorded run: on the ARM64 test host (`aarch64`, kernel `6.17.0-1029-nvidia`, 2026-10-31) the wallet caller swept 45 families for `SOCK_STREAM`, `SOCK_DGRAM`, `SOCK_SEQPACKET`, `SOCK_RAW`, `SOCK_RDM`, `SOCK_DCCP`, `SOCK_PACKET` and `socketpair`, and every family answered the deny marker. The did caller did not reach the probe, so its sweep is not claimed. The namespace half stays unclaimed: no network namespace is built on this host. | `profile_denies_network` (the oracle text), `socket_sweep_reports_every_family_and_type_refused` (the policy check, which runs on every OS) and the two journey callers `linux_wallet_journey_runs_under_the_seccomp_allow_list` and `linux_did_journey_runs_under_the_seccomp_allow_list` (the sweep on a Linux host) |
 | no `(allow default)` | The generator emits only the rights the oracle grants; the launch adds no permissive rule. | Exact: the Linux policy has no permissive term, and the one contract check refuses one in the oracle. | `both_file_profiles_bind_one_storage_parameter_contract` and `file_profile_contract_rejects_an_allow_default` |
 | Only `PROVIDER_EXECUTABLE`, `STORAGE_ROOT` and `STORAGE_PARENT` | The same three parameters, bound to the same paths; the parent takes no path rule, and its row says why. The launch specification accepts no other path. | Exact: no other path enters the policy. | `both_file_profiles_bind_one_storage_parameter_contract` and `file_profile_contract_rejects_a_non_canonical_token` |
 | `(allow process-exec (literal (param "PROVIDER_EXECUTABLE")))` | Landlock `EXECUTE` on the file named by `PROVIDER_EXECUTABLE`; no other layer carries exec, because a seccomp filter sees only the syscall number and cannot read the path behind `execve`'s pointer. | No exact match in this dynamic build: the rule on `PROVIDER_EXECUTABLE` grants only that file, as the oracle's `literal` does, but the loader paths also carry `EXECUTE`, so a readable file can still be run through the interpreter (see "The loader" above). See "Rows with no exact Linux match". | `confined_provider_serves_did_operations_under_its_root` and `confined_provider_serves_wallet_operations_under_its_root` |
@@ -1077,7 +1072,7 @@ where this lane's gate runs.
   known prefix, so a report with no sweep line is never read as a passing sweep.
   Both journey callers judge the parsed sweep with the one portable judge and
   print one line per type with its before and after counts.
-  The recorded run on `spark1.local` (2026-10-31, `aarch64`, kernel
+  The recorded run (`aarch64`, kernel
   `6.17.0-1029-nvidia`) printed, for the wallet caller, `45 families, refused
   before 0, after 45, first unrefused none` for `SOCK_STREAM`, `SOCK_DGRAM`,
   `SOCK_SEQPACKET`, `SOCK_RAW`, `SOCK_RDM`, `SOCK_DCCP`, `SOCK_PACKET` and

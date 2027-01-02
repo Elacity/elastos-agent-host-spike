@@ -1,13 +1,12 @@
 //! Minimal portable ElastOS Component capsule.
-//!
-//! Runtime calls [`exports::elastos::bus::lifecycle::Guest::run`]. The capsule
-//! reads Runtime facts through the ElastOS Bus and exits successfully when the
-//! Component ABI is the expected version.
+//! The app checks the Runtime ABI before it shows a greeting.
 
 #[cfg(target_arch = "wasm32")]
 wit_bindgen::generate!({
-    path: "../../elastos/wit",
-    world: "product-capsule-v1",
+    path: ["../../elastos/wit/packages/core-0.1", "../../elastos/wit/packages/ui-0.2"],
+    inline: "package elastos:hello; world app { include elastos:core/core@0.1.0; import elastos:ui/ui@0.2.0; }",
+    world: "elastos:hello/app",
+    generate_all,
 });
 
 #[cfg(any(test, target_arch = "wasm32"))]
@@ -17,14 +16,25 @@ const EXPECTED_RUNTIME_ABI: &str = "elastos.component/v1";
 struct Hello;
 
 #[cfg(target_arch = "wasm32")]
-impl exports::elastos::bus::lifecycle::Guest for Hello {
-    fn run() -> Result<(), elastos::bus::types::BusError> {
-        let runtime = elastos::bus::runtime::info();
-        validate_runtime_abi(&runtime.abi).map_err(elastos::bus::types::BusError::Invalid)?;
+impl exports::elastos::core::lifecycle::Guest for Hello {
+    async fn run(
+        mut events: wit_bindgen::StreamReader<exports::elastos::core::lifecycle::Event>,
+    ) -> Result<(), elastos::core::types::BusError> {
+        use elastos::ui::ui::{present, Block, Span};
+        use exports::elastos::core::lifecycle::Event;
+
+        let runtime = elastos::core::runtime::info();
+        validate_runtime_abi(&runtime.abi).map_err(elastos::core::types::BusError::Invalid)?;
 
         // Reading identity demonstrates a Runtime-owned fact. This does not
         // request a capability or access a provider.
-        let _identity = elastos::bus::identity::context();
+        let _identity = elastos::core::identity::context();
+        present(vec![Block::Paragraph(vec![Span::Plain("Hello!".into())])]).await?;
+        while let Some(event) = events.next().await {
+            if matches!(event, Event::StopRequested | Event::Closed) {
+                break;
+            }
+        }
         Ok(())
     }
 }

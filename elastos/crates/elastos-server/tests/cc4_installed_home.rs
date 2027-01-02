@@ -4,6 +4,7 @@
 #![cfg(unix)]
 
 use anyhow::{ensure, Context, Result};
+use elastos_common::test_process::TestCommand as _;
 use elastos_server::{
     app_catalog::AppCatalogPayload,
     app_install::list_installed_apps,
@@ -59,7 +60,7 @@ fn elastos(home: &Path) -> Command {
 }
 
 fn run(cmd: &mut Command) -> Result<Value> {
-    let output = cmd.output()?;
+    let output = cmd.test_output()?;
     ensure!(
         output.status.success(),
         "{}",
@@ -224,8 +225,7 @@ fn app_folder(dir: &Path, name: &str, version: &str, extra: Value) -> Result<Pat
         "role": "app",
         "type": "wasm",
         "runtime_abi": "elastos.component/v1",
-        "bus_contract": elastos_common::ELASTOS_BUS_V2_CONTRACT,
-        "wit_world_sha256": elastos_common::elastos_bus_v2_wit_sha256(),
+        "wit_interfaces": elastos_common::app_interfaces(),
         "execution": "component",
         "projections": ["cli"],
         "entrypoint": "app.component.wasm"
@@ -296,7 +296,7 @@ async fn lab() -> Result<Lab> {
     let folder = notes_folder(&remote, "0.1.0")?;
     let mut refresh = elastos(consumer_home.path());
     refresh.args(["catalog", "refresh", "--publisher", &did]);
-    let refused = refresh.output()?;
+    let refused = refresh.test_output()?;
     ensure!(
         !refused.status.success(),
         "refresh without a source succeeded"
@@ -859,7 +859,7 @@ impl Lab {
     fn refresh_output(&self) -> Result<std::process::Output> {
         let mut refresh = elastos(self.consumer_home.path());
         refresh.args(["catalog", "refresh", "--publisher", &self.did]);
-        Ok(refresh.output()?)
+        Ok(refresh.test_output()?)
     }
 
     fn refresh(&self, sequence: u64) -> Result<()> {
@@ -1294,8 +1294,10 @@ async fn an_app_saves_its_note_and_the_next_version_shows_it() -> Result<()> {
     ensure!(fs::read(path)? == sealed, "showing the note changed it");
 
     // Another publisher the owner approves signs the very same files. They are
-    // not stored again under that name, and the app keeps its publisher.
-    let other = open_publisher_key(dir)?;
+    // not stored again under that name, and the app keeps its publisher. Their
+    // key is in a folder of their own: that of this Home is under its lock.
+    let elsewhere = tempfile::tempdir()?;
+    let other = open_publisher_key(elsewhere.path())?;
     let mut config = fs::read_to_string(dir.join("config.toml"))?;
     config.push_str(&format!(
         "\n[[trusted_publishers]]\ndid = {:?}\nfingerprint = {:?}\napproved_at = 1\n",
@@ -1304,7 +1306,8 @@ async fn an_app_saves_its_note_and_the_next_version_shows_it() -> Result<()> {
     ));
     fs::write(dir.join("config.toml"), config)?;
     let signature = dir.join("other.sig.json");
-    let sign = || elastos_server::publisher_key::sign_bundle(dir, &files, Some(&signature));
+    let sign =
+        || elastos_server::publisher_key::sign_bundle(elsewhere.path(), &files, Some(&signature));
     // The app names its publisher, so nobody else can sign it as it is.
     let own = sign().err().context("signed over another's record")?;
     ensure!(own.to_string().contains("untrusted creator"), "{own}");
@@ -1321,7 +1324,7 @@ async fn an_app_saves_its_note_and_the_next_version_shows_it() -> Result<()> {
         .args(["stage-bundle", "--signature"])
         .arg(&signature)
         .arg(&files)
-        .output()?;
+        .test_output()?;
     let told = String::from_utf8(refused.stderr)?;
     ensure!(
         !refused.status.success() && told.contains("creator_did is not the bundle signer"),

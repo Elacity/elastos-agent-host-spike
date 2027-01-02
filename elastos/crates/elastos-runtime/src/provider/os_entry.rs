@@ -1743,6 +1743,7 @@ mod tests {
     #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
     #[test]
     fn macos_launch_sweeps_inheritable_pipe_descriptors() {
+        use elastos_common::test_process::TestCommand as _;
         use std::io::BufRead;
         use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
         use std::process::Stdio;
@@ -1758,7 +1759,7 @@ mod tests {
                 ])
                 .env(ISOLATED, "1");
             macos_close_descriptors(&mut command).unwrap();
-            let output = command.output().unwrap();
+            let output = command.test_output().unwrap();
             assert!(
                 output.status.success(),
                 "{}",
@@ -1810,7 +1811,9 @@ mod tests {
             let observed = unsafe { libc::read(read.as_raw_fd(), byte.as_mut_ptr().cast(), 1) };
             let error = std::io::Error::last_os_error().raw_os_error();
             drop(child.stdin.take());
-            let status = child.wait().unwrap();
+            let status = elastos_common::test_process::finish(&mut child, None)
+                .unwrap()
+                .status;
             assert!(
                 ready && status.success(),
                 "descriptor fixture failed: {status}"
@@ -2001,6 +2004,7 @@ mod tests {
     #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
     #[test]
     fn macos_helper_does_not_see_parent_environment() {
+        use elastos_common::test_process::TestCommand as _;
         let temp = tempfile::tempdir().unwrap();
         let launcher = temp.path().join("launcher.sh");
         std::fs::write(&launcher, b"#!/bin/sh\n/usr/bin/env\n").unwrap();
@@ -2025,7 +2029,7 @@ mod tests {
             &[],
         )
         .unwrap()
-        .output()
+        .test_output()
         .unwrap();
         std::env::remove_var(marker);
         assert!(output.status.success(), "{output:?}");
@@ -2921,6 +2925,7 @@ mod tests {
     ))]
     #[test]
     fn localhost_object_and_chain_cannot_open_device_key() {
+        use elastos_common::test_process::TestCommand as _;
         let temp = tempfile::tempdir().unwrap();
         std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let data = temp.path().join("data");
@@ -3013,7 +3018,7 @@ mod tests {
                 .arg("-o")
                 .arg(&binary)
                 .arg(&source)
-                .status()
+                .test_status()
                 .unwrap_or_else(|err| panic!("rustc: {err}"));
             assert!(compiled.success(), "{key} probe did not compile");
             let pipes = stdio();
@@ -3135,7 +3140,10 @@ mod tests {
         let bin = chain_provider_binary();
         assert!(bin.is_file(), "chain binary {}", bin.display());
         let binary_bytes = std::fs::read(&bin).unwrap();
-        eprintln!("chain binary sha256 {:x}", Sha256::digest(&binary_bytes));
+        eprintln!(
+            "chain binary sha256 {}",
+            hex::encode(Sha256::digest(&binary_bytes))
+        );
         let arch = if cfg!(target_arch = "x86_64") {
             super::super::seccomp_list::AuditArch::X86_64
         } else {
@@ -3156,8 +3164,8 @@ mod tests {
             }
         }
         eprintln!(
-            "chain seccomp program sha256 {:x} ({} instructions)",
-            Sha256::digest(&words),
+            "chain seccomp program sha256 {} ({} instructions)",
+            hex::encode(Sha256::digest(&words)),
             prog.len()
         );
         match super::super::landlock_plan::kernel_abi() {
@@ -3439,6 +3447,7 @@ mod tests {
     #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
     #[test]
     fn a_root_swapped_between_render_and_sandbox_exec_is_refused_and_starts_nothing() {
+        use elastos_common::test_process::TestCommand as _;
         let temp = tempfile::tempdir().unwrap();
         std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let data = std::fs::canonicalize(temp.path()).unwrap();
@@ -3468,7 +3477,7 @@ fn main() {
             .args(["--edition", "2021", "-o"])
             .arg(&binary)
             .arg(&source)
-            .output()
+            .test_output()
             .unwrap();
         assert!(
             built.status.success(),
@@ -3530,6 +3539,7 @@ fn main() {
     #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
     #[test]
     fn a_symlink_subpath_resolves_outside_and_the_device_key_stays_unread() {
+        use elastos_common::test_process::TestCommand as _;
         let temp = tempfile::tempdir().unwrap();
         std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let base = std::fs::canonicalize(temp.path()).unwrap();
@@ -3591,7 +3601,7 @@ fn main() {
             .args(["--edition", "2021", "-o"])
             .arg(&probe)
             .arg(&source)
-            .output()
+            .test_output()
             .unwrap();
         assert!(
             built.status.success(),
@@ -3612,7 +3622,7 @@ fn main() {
             for path in paths {
                 command.arg(path);
             }
-            let output = command.output().unwrap();
+            let output = command.test_output().unwrap();
             let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
             let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
             assert!(

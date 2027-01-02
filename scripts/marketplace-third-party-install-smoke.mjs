@@ -11,11 +11,14 @@ import { fileURLToPath } from "node:url";
 import { productSmokeLaunchOptions, requireProductSmokePlaywright } from "./product-smoke-browser.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
-const pages = join(root, "capsules/marketplace/browser");
+const pages = join(root, "scripts/fixtures/former-pages/marketplace/browser");
 const shots = process.env.SMOKE_SCREENSHOTS || "";
 const types = { ".css": "text/css", ".html": "text/html", ".js": "text/javascript", ".png": "image/png", ".woff2": "font/woff2" };
 const publisher = "did:key:z6MkPublisher";
 const home = { looking: false, trusted: false, asked: false, installed: false, withdrawn: false, unread: false, undone: false, cid: "bafynotes", number: 3, calls: [] };
+// What Home says of a maker whom nobody reaches (lasting_goods, off unless the owner turns it on).
+const silent = "The maker of this app has not answered your Home since 3 March 2029, for more than a year, and may be gone. "
+  + "The app goes on working as it is. Do not expect a new version or a repair. Keep a copy of it.";
 
 const offer = () => ({
   bundle_cid: home.cid, name: "notes-demo", version: "0.1.0", description: shots ? "Keeps your notes on your own Home." : "Keeps <b>one</b> note.",
@@ -34,9 +37,19 @@ function answer(path, body) {
   home.calls.push({ path, body });
   const undone = home.undone ? { launchable: false, launch_target: null, publisher_approved: false }
     : home.withdrawn ? { launchable: false, launch_target: null, trust_state: "revoked", description: "Revoked by publisher: It has a fault" } : {};
-  if (path === "/api/capsules/catalog") return [200, { capsules: home.installed ? [{ ...installedApp, ...undone, install_number: home.number }] : [] }];
+  if (path === "/api/capsules/catalog" && home.away) return [503, {}];
+  if (path === "/api/capsules/catalog" && home.lists) return [200, { lists: home.lists, ...home.partly ? { apps_unread: true } : {},
+    capsules: home.installed && !home.partly ? [{ ...installedApp, ...undone, version: home.version, install_number: home.number }] : [] }];
+  if (path === "/api/capsules/catalog") return [200, { capsules: home.installed ? [{ ...installedApp, ...undone, install_number: home.number, ...home.about }] : [] }];
   if (path === "/api/capsules/interfaces") return [200, { interfaces: [] }];
+  // A version that only the publisher's list names. Home hands over the name of that news and no offer of a Home.
+  if (path === "/api/apps/marketplace/capsules" && home.lists) return [200, { lists: home.lists, looking: false, capsules: home.newer
+    ? [{ ...offer(), version: "0.2.0", trust_state: "trusted", install_state: "update", announcement: { update: "news-1" } }] : [] }];
   if (path === "/api/apps/marketplace/capsules") return home.unread ? [503, {}] : [200, home.looking ? { capsules: [], looking: true } : { capsules: [offer()], looking: false }];
+  if (path === "/api/apps/marketplace/capsules/install" && home.lists) {
+    Object.assign(home, { version: "0.2.0", newer: false, lists: "2" });
+    return [200, { active_cid: "bafynotes2" }];
+  }
   if (path === "/api/apps/marketplace/capsules/install") {
     if (!home.trusted) {
       home.asked = true;
@@ -74,8 +87,8 @@ const server = createServer(async (request, response) => {
     const [status, value] = answer(url.pathname, body);
     return send(status, "application/json", JSON.stringify(value));
   }
-  const file = url.pathname === "/apps/home/home-navigation-client.js"
-    ? join(root, "capsules/home/browser/home-navigation-client.js")
+  const file = /^\/apps\/home\/(?:home-navigation-client|words-client)\.js$/.test(url.pathname)
+    ? join(root, "capsules/home/browser", url.pathname.split("/").pop())
     : join(pages, normalize(url.pathname.replace("/apps/marketplace/", "/")).replace(/\/$/, "/index.html"));
   try {
     return send(200, types[extname(file)] || "application/octet-stream", await readFile(file));
@@ -88,8 +101,8 @@ await new Promise((ready) => server.listen(0, "127.0.0.1", ready));
 const { chromium } = requireProductSmokePlaywright();
 const browser = await chromium.launch({ ...productSmokeLaunchOptions(), headless: true });
 try {
-  for (const [name, viewport] of [["desktop", { width: 1280, height: 900 }], ["phone", { width: 390, height: 844 }]]) {
-    Object.assign(home, { looking: true, trusted: false, asked: false, installed: false, withdrawn: false, cid: "bafynotes", number: 3, calls: [] });
+  for (const [name, viewport, about] of [["desktop", { width: 1280, height: 900 }, {}], ["phone", { width: 390, height: 844 }, { maker_note: silent }]]) {
+    Object.assign(home, { looking: true, trusted: false, asked: false, installed: false, withdrawn: false, cid: "bafynotes", number: 3, calls: [], about });
     const page = await browser.newPage({ viewport });
     const errors = [];
     page.on("pageerror", (error) => errors.push(String(error)));
@@ -160,8 +173,18 @@ try {
     await mine.getByRole("button", { name: "Open" }).click();
     await page.waitForFunction(() => window.asked.some((m) => m?.type === "home:open-target" && m.target === "notes-demo"));
 
-    // Remove asks once more first.
+    // A maker who does not answer is named in the details, and only then.
     await mine.locator(".store-row-title").click();
+    const maker = detail.locator(".modal-section", { hasText: "Its maker" });
+    assert.equal(await maker.count(), about.maker_note ? 1 : 0);
+    if (about.maker_note) {
+      assert.ok((await maker.innerText()).includes(silent));
+      assert.equal(await maker.locator("svg").count(), 0, "a silent maker looks like something in order");
+      const shown = await maker.boundingBox();
+      assert.ok(shown.x >= 0 && shown.x + shown.width <= viewport.width, "the words do not fit");
+      await shot("4b-maker");
+    }
+
     // A double-click is one press: it asks, and does not answer the question.
     const removals = () => home.calls.filter((call) => call.path === "/api/apps/marketplace/capsules/remove").length;
     await detail.getByRole("button", { name: "Remove" }).dblclick();
@@ -244,12 +267,16 @@ try {
     await mine.locator(".store-row-title").click();
     await detail.getByRole("button", { name: "Open", exact: true }).waitFor();
     assert.equal(await detail.getByRole("button", { name: "Approve publisher" }).count(), 0);
-    // An app that cannot open any more while its details stand open says so.
+    // An app that cannot open any more while its details stand open loses its
+    // button there too. A press that was already on its way says why nothing opens.
     const mineOpens = mine.getByRole("button", { name: "Open" });
+    const opensHere = detail.getByRole("button", { name: "Open", exact: true });
+    const late = await opensHere.elementHandle();
     home.undone = true;
     await again();
     await mineOpens.waitFor({ state: "detached" });
-    await detail.getByRole("button", { name: "Open", exact: true }).click();
+    await opensHere.waitFor({ state: "detached" });
+    await late.evaluate((button) => button.click());
     await app.getByText("This app cannot open now.", { exact: true }).waitFor();
     home.undone = false;
     await again();
@@ -270,6 +297,84 @@ try {
     }
     assert.equal(await detail.getByRole("button", { name: "Approve publisher" }).count(), 0);
     assert.equal(await detail.getByRole("button", { name: "Remove" }).count(), 1);
+    await detail.locator(".modal-footer [data-action='close-detail']").click();
+
+    // From here on nobody refreshes this window. The publisher's list names a
+    // new version, and the details of the app offer it.
+    Object.assign(home, { withdrawn: false, version: "0.1.0", newer: true, lists: "1" });
+    await again();
+    await app.locator("#found-apps .store-pill", { hasText: "Update" }).waitFor();
+    await mine.locator(".store-row-title").click();
+    await detail.getByText("Version 0.2.0 is available", { exact: true }).waitFor();
+    await shot("7-update");
+    await detail.getByRole("button", { name: "Update" }).click();
+    await app.getByText("notes-demo is installed.").waitFor();
+    assert.deepEqual(JSON.parse(home.calls.findLast((call) => call.path.endsWith("/install")).body), { update: "news-1" });
+    await app.locator("#found-apps").waitFor({ state: "detached" });
+    // The next one comes by a yes in Inbox, while the details stand open. They
+    // show it, and the person stays where they are.
+    await mine.locator(".store-row-title").click();
+    const shows = (version) => detail.locator(".modal-version", { hasText: `Version ${version}` }).waitFor();
+    await shows("0.2.0");
+    await detail.locator(".technical-details summary").click();
+    await detail.getByRole("button", { name: "Remove" }).focus();
+    const inboxAnswered = () => page.evaluate(() => document.querySelector("#app").contentWindow.postMessage({
+      type: "elastos:runtime-events", schema: "elastos.home.runtime-events/v1", events: [{ kind: "inbox.changed", scope: "inbox" }] }, "*"));
+    Object.assign(home, { version: "0.3.0", lists: "3" });
+    await inboxAnswered();
+    await shows("0.3.0");
+    assert.equal(await detail.locator(".technical-details").evaluate((node) => node.open), true);
+    assert.equal(await detail.getByRole("button", { name: "Remove" }).evaluate((button) => button === document.activeElement), true);
+    // Home does not answer, or cannot read the list of these apps. That is no
+    // empty list, and the next look asks again.
+    for (const failing of [{ away: true }, { partly: true }]) {
+      Object.assign(home, failing, { lists: "4" });
+      const asked = page.waitForResponse(/capsules\/catalog$/);
+      await inboxAnswered();
+      await (await asked).finished();
+      await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+      assert.equal(await mine.count(), 1, `${name}: a look that failed took the app away: ${JSON.stringify(failing)}`);
+      await shows("0.3.0");
+      // Something else on the page changes, so all of it is drawn again. The list of installed apps still stands.
+      home.newer = true;
+      await inboxAnswered();
+      await app.locator("#found-apps .store-pill", { hasText: "Update" }).waitFor();
+      assert.equal(await mine.count(), 1, `${name}: a look that failed took the app away: ${JSON.stringify(failing)}`);
+      home.newer = false;
+      await inboxAnswered();
+      await app.locator("#found-apps").waitFor({ state: "detached" });
+      Object.assign(home, { away: false, partly: false });
+    }
+    // The person asks for the list themselves while Home cannot read it. The next look brings the app back.
+    home.partly = true;
+    await again();
+    await mine.waitFor({ state: "detached" });
+    await shows("0.3.0");
+    home.partly = false;
+    await inboxAnswered();
+    await mine.waitFor();
+    // The publisher withdraws it. No event comes: this window looks by itself.
+    Object.assign(home, { withdrawn: true, lists: "5" });
+    await detail.getByText("Revoked by publisher: It has a fault", { exact: true }).waitFor({ timeout: 25_000 });
+    assert.equal(await opensHere.count(), 0, `${name}: a withdrawn app has an Open button`);
+    assert.equal(await mineOpens.count(), 0);
+    await shot("8-withdrawn-meanwhile");
+    // The question about removing stays, and Open goes there too.
+    Object.assign(home, { withdrawn: false, lists: "6" });
+    await inboxAnswered();
+    await opensHere.waitFor();
+    await detail.getByRole("button", { name: "Remove" }).click();
+    Object.assign(home, { withdrawn: true, lists: "7" });
+    await inboxAnswered();
+    await opensHere.waitFor({ state: "detached" });
+    assert.equal(await question.count(), 1, `${name}: the question went away`);
+    // Somebody removed it in another window.
+    Object.assign(home, { installed: false, lists: "8" });
+    await inboxAnswered();
+    await app.getByText("Notes demo is no longer on this Home.", { exact: true }).waitFor();
+    assert.equal(await app.locator("#detail-modal.active").count(), 0);
+    assert.equal(await mine.count(), 0);
+    Object.assign(home, { withdrawn: false, lists: "" });
     assert.deepEqual(errors, []);
     await page.close();
   }

@@ -863,8 +863,8 @@ server.on("upgrade", (req, socket) => {
           result: { object: { type: "object", objectId: "file-input-smoke" } }
         }));
       } else if (message.method === "DOM.setFileInputFiles") {
-        if (message.params?.backendNodeId !== 42) {
-          sendText(socket, JSON.stringify({ id: message.id, error: { message: "wrong file chooser backend node" } }));
+        if (message.params?.objectId !== "file-input-smoke") {
+          sendText(socket, JSON.stringify({ id: message.id, error: { message: "wrong file input object" } }));
           continue;
         }
         const files = Array.isArray(message.params?.files) ? message.params.files : [];
@@ -936,7 +936,7 @@ server.on("upgrade", (req, socket) => {
             sendText(socket, JSON.stringify({
               method: "Page.fileChooserOpened",
               params: {
-                frameId: "frame-smoke",
+                frameId: "target-smoke",
                 mode: "selectSingle",
                 backendNodeId: 42
               }

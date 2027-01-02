@@ -139,6 +139,7 @@ pub(super) const PROTECTED_CONTENT_DECRYPT_PROVIDER_OPERATIONS: &[&str] = &[
     "open_viewer_session_v2",
     "read_viewer_media_part_sealed",
     "read_viewer_object_chunk_sealed",
+    "open_local_pool_viewer_session",
     "shutdown",
 ];
 
@@ -512,9 +513,9 @@ impl InactiveCustodyProvider {
                 return Ok(refuse("provisioning_refused"));
             };
             let endpoint = match source {
-                RuntimeInvocationSource::Local => elastos_identity::load_existing_did(&data_dir)
-                    .ok()
-                    .map(|(_, did)| did),
+                RuntimeInvocationSource::Local => {
+                    elastos_identity::existing_runtime_did(&data_dir).ok()
+                }
                 RuntimeInvocationSource::Carrier {
                     source_endpoint_did,
                 } => Some(source_endpoint_did),
@@ -1113,24 +1114,9 @@ fn custody_rights_budget_keys(
         .cloned()
         .and_then(|value| serde_json::from_value::<Vec<u8>>(value).ok())
         .ok_or_else(invalid)?;
-    Ok(
-        match RuntimeReleaseOperationAnyV1::from_canonical_bytes(&bytes).map_err(|_| invalid())? {
-            RuntimeReleaseOperationAnyV1::V1(operation) => {
-                let statement = operation.statement();
-                (
-                    statement.rights_request().request().binding().wallet(),
-                    statement.policy_body().content_access_id(),
-                )
-            }
-            RuntimeReleaseOperationAnyV1::V2(operation) => {
-                let statement = operation.statement();
-                (
-                    statement.rights_request().request().binding().wallet(),
-                    statement.policy_body().content_access_id(),
-                )
-            }
-        },
-    )
+    let operation =
+        RuntimeReleaseOperationAnyV1::from_canonical_bytes(&bytes).map_err(|_| invalid())?;
+    Ok(operation.unverified_wallet_and_content_access_id())
 }
 
 pub(super) fn custody_private_rejection_message(code: Option<&str>) -> String {
@@ -1596,9 +1582,9 @@ pub(crate) fn custody_provider_roots_config(data_dir: &Path) -> anyhow::Result<P
         return Err(invalid_custody_config("no provisioned custody root exists"));
     }
     let base = custody_provider_base(data_dir);
-    // A root that fails the owner-only check follows the per-root rule (user
-    // decision 2026-11-12 10:26): it is still named, the provider does not
-    // load it, and its pool is not served; the other roots start.
+    // A root that fails the owner-only check follows the per-root rule: it is still
+    // named, the provider does not load it, and its pool is not served; the other
+    // roots start.
     for root in &roots {
         if let Err(error) = validate_custody_state_root(&base.join(root)) {
             tracing::warn!(
@@ -1820,7 +1806,7 @@ async fn spawn_custody_provider(
     }
     .await;
     settle_protected_provider_startup(&bridge, startup, "inactive custody provider").await?;
-    // Plan B T2.2 (user decision 2026-11-12 10:35): the server keeps the
+    // Plan B T2.2: the server keeps the
     // bridge so a new or stopped root reaches the running provider by a fresh
     // `init`, with no registry change.
     remember_custody_bridge(data_dir, &bridge);
@@ -2099,8 +2085,15 @@ pub(super) fn require_protected_content_decrypt_provider_status(
             "supported_operations",
             "request_schema",
             "response_schema",
+            "isolation_tier",
         ],
     )?;
+    // This Runtime starts the provider in its own box, and the provider says
+    // that it has closed itself in there.
+    let confined = elastos_protected_content_contracts::PlaybackIsolationTierV1::NativeSandboxed;
+    if data.get("isolation_tier").and_then(Value::as_str) != Some(confined.as_str()) {
+        anyhow::bail!("protected-content decrypt provider is not confined");
+    }
     if data.get("provider").and_then(Value::as_str) != Some(PROTECTED_CONTENT_DECRYPT_PROVIDER_ID) {
         anyhow::bail!("protected-content decrypt provider status has an unsupported identity");
     }
@@ -2668,7 +2661,7 @@ pub(super) fn build_runtime_custody_composition(
 /// Plan B POOL-MINT: the mint refusal when this Home uses no pool. Checked
 /// before any media work.
 pub(crate) const RUNTIME_CUSTODY_MINT_NO_POOL_MESSAGE: &str =
-    "This Home can't mint yet: create a custody pool or add one under Pools this Home uses.";
+    say!("server.this_home_cant_mint_yet_create_a_custody_pool");
 
 /// STAB-14: how long a mint waits for a pool member's answer. A lost reply
 /// then ends well inside the 60 s provisioning statement, so the mint can

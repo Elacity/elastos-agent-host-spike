@@ -9,8 +9,8 @@ export function contractCopy(expected, row, view) {
   const seed=row.summaryInput||shared.n7PrivateSummaries.find(r=>r.id===(row.summary||row.summarySeed))?.summary;
   const raw={...seed,...(!row.summary?row.provisionalSummary:{})};
   const app=raw?.requesting_app_name||({browser:'Browser',notes:'Notes'}[raw?.capsule_id])||'Browser',site=raw?.requesting_origin||'the requesting site';
-  const network=row.provisionalInput?.targetNetwork||row.local.account?.accounts[0].networks[0]||'the requested network';
-  const replace=text=>text.replaceAll('’',"'").replaceAll('WalletConnect','WalletConnect').replaceAll('MetaMask',name).replaceAll('UniSat',name).replaceAll('Browser',app).replaceAll('Notes',app).replaceAll('example.org',site)
+  const network=row.provisionalInput?.targetNetwork||row.local.account?.accounts[0].networks[0]||'the requested chain';
+  const replace=text=>text.replace(/\bnetwork\b/g,'chain').replaceAll('’',"'").replaceAll('WalletConnect','WalletConnect').replaceAll('MetaMask',name).replaceAll('UniSat',name).replaceAll('Browser',app).replaceAll('Notes',app).replaceAll('example.org',site)
     .replace(/You declined this (transaction|message) in ([^.]+)\./g,'$2 did not approve this $1.')
     .replaceAll(`return to ${site} in ${app}`,`return to ${app}`).replaceAll(`Start it again on ${site} in ${app}`,`Start it again in ${app}`)
     .replace(/^your wallet/,'Your wallet').replaceAll('Wallet activity','Activity in Wallet')
@@ -28,27 +28,27 @@ export function contractCopy(expected, row, view) {
   if(['metamask','unisat'].includes(row.window)&&['extension-missing','extensions-unavailable','other-ethereum-wallet'].includes(row.stage)){result.status='Your browser wallet was not found here.';result.notice='Open this connection from Wallet in a browser where your wallet is available.';}
   if(['metamask','unisat'].includes(row.window)&&[`To try again, return to ${app}.`,`Start a new request in ${app} to try again.`].includes(result.notice))result.notice=`To try again, go back to ${app} and start a new request.`;
   if(facts.payment&&row.window==='metamask'&&row.stage==='ready-multiple')result.notice='Connect will use '+name+'.';
-  if(row.window==='walletconnect'&&row.stage==='internet-refused')result.notice='Allow internet access in Inbox, then connect your wallet.';
+  if(row.window==='walletconnect'&&row.stage==='internet-refused')result.notice='Allow web access in Inbox, then connect your wallet.';
   if(row.window==='walletconnect'&&row.stage==='disconnected')result.notice='';
   if(row.window==='walletconnect'){
     const copy={
-      'internet-off':{notice:'Allow internet access in Inbox, then connect your wallet.'},
-      'internet-refused':{status:'Internet access for WalletConnect is off.',notice:'Allow internet access in Inbox, then connect your wallet.'},
+      'internet-off':{notice:'Allow web access in Inbox, then connect your wallet.'},
+      'internet-refused':{status:'Web access for WalletConnect is off.',notice:'Allow web access in Inbox, then connect your wallet.'},
       'internet-expired':{notice:'Review the request in Inbox, then connect your wallet.'},
-      'internet-clearing':{status:'Internet access for WalletConnect is off.',notice:'Choose Finish disconnecting in Inbox before you allow internet access again.'},
+      'internet-clearing':{status:'Web access for WalletConnect is off.',notice:'Choose Finish disconnecting in Inbox before you allow web access again.'},
       'link-wait':{status:`Open ${name} and sign the message to confirm this account is yours.`,notice:''},
       'link-declined':{status:'Your wallet declined to sign the message.',notice:'Send another message to confirm this account.'},
       'request-phone':{status:`Continue in ${name}.`,notice:''},
       'transaction-phone':{status:`The transaction may still be waiting in ${name} or may already have been sent.`,notice:'Home disconnects when you stop waiting; check your wallet and Activity in Wallet.'},
       'transaction-deadline':{notice:`Start a new transaction in ${app}.`},
       'transaction-declined':{notice:'Review this request in Wallet.'},
-      'request-internet-off':{status:'Internet access for WalletConnect is off.',notice:'Allow internet access in Inbox to continue with this request.'},
-      'request-internet-pending':{notice:'Allow internet access in Inbox to continue with this request.'},
-      'guest-access':{status:'You cannot turn on internet access for WalletConnect.',notice:'Ask an admin of this Home to open WalletConnect, choose Connect wallet, then allow internet access in Inbox.'},
+      'request-internet-off':{status:'Web access for WalletConnect is off.',notice:'Allow web access in Inbox to continue with this request.'},
+      'request-internet-pending':{notice:'Allow web access in Inbox to continue with this request.'},
+      'guest-access':{status:'You cannot turn on web access for WalletConnect.',notice:'Ask an admin of this Home to open WalletConnect, choose Connect wallet, then allow web access in Inbox.'},
       'request-unavailable':{status:`This request is unavailable here. To try again, go back to ${app} and start a new request.`},
     }[row.stage];
     Object.assign(result,copy);
-    result.status=result.status.replace('Internet access is off for WalletConnect.','Internet access for WalletConnect is off.').replace('Transaction result unknown.','Home could not confirm the transaction result.').replace('You stopped waiting. Result unknown.','You stopped waiting. The transaction may have been sent.');
+    result.status=result.status.replace('Internet access is off for WalletConnect.','Web access for WalletConnect is off.').replace('Transaction result unknown.','Home could not confirm the transaction result.').replace('You stopped waiting. Result unknown.','You stopped waiting. The transaction may have been sent.');
     if(['transaction-timeout','transaction-cancelled','transaction-wallet-error','transaction-reopened','transaction-wallet-removed'].includes(row.stage))result.notice=`Before you send again, check ${name} and Activity in Wallet.`;
     if(result.notice===`To try again, return to ${app}.`)result.notice=`To try again, go back to ${app} and start a new request.`;
   }
@@ -66,7 +66,7 @@ export function contractCopy(expected, row, view) {
     if(row.stage==='request-unsendable')result.status=metamask?'Home cannot confirm access to the account this request needs in your wallet.':'Home cannot use the UniSat account this request needs.';
     if(metamask){
       if(row.stage==='linked'){result.afterNote='';result.status='Account saved in Wallet.';result.notice=`To stop sharing, remove this Home's connection in ${name}. Your account stays in Wallet.`;}
-      if(row.stage==='request-network-declined')result.status=`Home could not confirm the requested network in ${name}.`;
+      if(row.stage==='request-network-declined')result.status=`Home could not confirm the requested chain in ${name}.`;
       if(row.stage==='transaction-extension')result.notice=`Check ${name}; your wallet may still send the transaction after you stop waiting here.`;
       if(['transaction-timeout','transaction-wallet-error'].includes(row.stage))result.status='Home does not know if the transaction was sent.';
       if(row.stage==='transaction-cancelled')result.status='You stopped waiting. The transaction may have been sent.';

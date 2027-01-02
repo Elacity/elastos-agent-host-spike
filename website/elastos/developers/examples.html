@@ -1,0 +1,1194 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src &#x27;none&#x27;; style-src &#x27;self&#x27;; font-src &#x27;self&#x27;; img-src &#x27;self&#x27;; base-uri &#x27;none&#x27;; form-action &#x27;none&#x27;">
+  <meta name="referrer" content="no-referrer">
+  <title>The example apps | ElastOS for developers</title>
+  <link rel="icon" href="../assets/elastos-mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="developers.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header><a href="index.html"><img src="../assets/elastos-mark.svg" width="28" height="28" alt="">ElastOS for developers</a></header>
+  <div class="sides">
+    <nav class="menu" aria-label="Pages">
+<h2>Begin</h2><ul><li><a href="index.html">Make an app for ElastOS</a></li><li><a href="start.html">Your first app</a></li><li><a href="app.html">How an app works</a></li><li><a href="files.html">Files and saved data</a></li><li><a href="test.html">Test an app</a></li></ul>
+<h2>The interface</h2><ul><li><a href="interfaces.html">Overview</a></li><li><a href="interface-core.html">Core</a></li><li><a href="interface-ui.html">Screen</a></li><li><a href="interface-modules.html">Parts</a></li><li><a href="interface-messaging.html">Messages</a></li><li><a href="interface-access.html">Proof of a paid item</a></li></ul>
+<h2>Rules</h2><ul><li><a href="permissions.html">Asking for permissions</a></li><li><a href="manifest.html">capsule.json</a></li><li><a href="limits.html">Limits</a></li></ul>
+<h2>Give it to people</h2><ul><li><a href="publish.html">Publish an app</a></li><li><a href="updates.html">Bring out an update</a></li><li><a href="withdraw.html">Withdraw an app</a></li><li><a href="paid.html">Sell an app</a></li></ul>
+<h2>Look up</h2><ul><li><a href="commands.html">The commands</a></li><li><a href="bus-v1.html">From Bus v1</a></li><li><a href="refusals.html">Every refusal</a></li><li><a href="examples.html" aria-current="page">Examples</a></li></ul>
+    </nav>
+    <main id="main">
+      <h1>The example apps</h1>
+<nav class="here" aria-label="On this page"><ul><li><a href="#shopping">shopping</a></li><li><a href="#diary">diary</a></li><li><a href="#blocks">blocks</a></li><li><a href="#facts">facts</a></li><li><a href="#timer">timer</a></li><li><a href="#bare">bare</a></li><li><a href="#parts">parts</a></li><li><a href="#postcard">postcard</a></li><li><a href="#members">members</a></li></ul></nav>
+<p>Each of these is a whole app. Make a project with <code>elastos capsule init &lt;name&gt;</code>, copy the source over <code>src/lib.rs</code>, and put the fields, if there are any, into <code>capsule.json</code>. The pages that explain them also try them out.</p>
+<h2 id="shopping"><a href="#shopping">shopping</a></h2>
+<p>A list with a field, buttons and a switch: <a href="app.html">How an app works</a></p>
+<figure class="from"><pre tabindex="0"><code>//! A shopping list: a text field adds, a button takes away, a switch hides what you have.
+
+use elastos_capsule_os::{
+    export_app, App, Block, Bus, Choice, Control, Document, Event, HostError, Item, Span,
+};
+
+/// Eight controls fit on a screen. The field and the switch take two of them.
+const MOST: usize = 6;
+
+#[derive(Default)]
+struct Shopping {
+    things: Vec&lt;Thing&gt;,
+    hide: bool,
+    said: String,
+}
+
+struct Thing {
+    name: String,
+    bought: bool,
+}
+
+impl App for Shopping {
+    fn screen(&amp;self) -&gt; Result&lt;Document, String&gt; {
+        let mut page = Document::new();
+        page.heading(1, "Shopping")?;
+        if !self.said.is_empty() {
+            page.paragraph(&amp;self.said)?;
+        }
+        let mut items = Vec::new();
+        for (at, thing) in self.things.iter().enumerate() {
+            if thing.bought &amp;&amp; self.hide {
+                continue;
+            }
+            let mut row = vec![Block::Paragraph {
+                spans: vec![Span::Plain(thing.name.clone())],
+            }];
+            if !thing.bought {
+                row.push(Block::Button(Control::new(&amp;format!("got-{at}"), "Got it")));
+            }
+            items.push(Item::Blocks(row));
+        }
+        if !items.is_empty() {
+            page.push(Block::List {
+                ordered: false,
+                items,
+            })?;
+        }
+        page.push(Block::Choice {
+            control: Control::new("hide", "Hide what I have"),
+            state: Choice::Toggle(self.hide),
+        })?;
+        page.text_field("add", "Add something")?;
+        Ok(page)
+    }
+
+    async fn on_event&lt;B: Bus&gt;(&amp;mut self, event: Event, _home: &amp;mut B) -&gt; Result&lt;(), HostError&gt; {
+        self.said.clear();
+        match event {
+            Event::TextSubmitted { action, text } if action == "add" =&gt; self.add(text.trim()),
+            Event::ToggleChanged { on, .. } =&gt; self.hide = on,
+            Event::Pressed(action) =&gt; {
+                let at = action.strip_prefix("got-").and_then(|at| at.parse().ok());
+                if let Some(thing) = at.and_then(|at: usize| self.things.get_mut(at)) {
+                    thing.bought = true;
+                }
+            }
+            _ =&gt; {}
+        }
+        Ok(())
+    }
+}
+
+export_app!(Shopping);
+
+impl Shopping {
+    fn add(&amp;mut self, name: &amp;str) {
+        self.things.retain(|thing| !thing.bought);
+        if name.is_empty() {
+            self.said = "Write what you need first.".into();
+        } else if self.things.len() == MOST {
+            self.said = format!("The list is full: {MOST} things.");
+        } else {
+            self.things.push(Thing {
+                name: name.chars().take(100).collect(),
+                bought: false,
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use elastos_capsule_os::fake::{drive, FakeHost};
+
+    fn send(app: &amp;mut Shopping, event: Event) {
+        drive(app.on_event(event, &amp;mut FakeHost::new())).unwrap();
+        app.screen()
+            .expect("every state of the app has a screen that Home takes");
+    }
+
+    #[test]
+    fn a_full_list_says_so_and_a_bought_thing_makes_room() {
+        let mut app = Shopping::default();
+        for name in ["milk", "bread", "salt", "rice", "tea", "eggs", "jam"] {
+            send(&amp;mut app, Event::text_submitted("add".into(), name.into()));
+        }
+        assert_eq!(app.things.len(), MOST);
+        assert_eq!(app.said, "The list is full: 6 things.");
+        send(&amp;mut app, Event::Pressed("got-0".into()));
+        send(&amp;mut app, Event::text_submitted("add".into(), "jam".into()));
+        assert_eq!(app.things.last().unwrap().name, "jam");
+    }
+}</code></pre></figure>
+<h2 id="diary"><a href="#diary">diary</a></h2>
+<p>Saves and reads a file: <a href="files.html">Files and saved data</a></p>
+<figure class="from"><pre tabindex="0"><code>{
+  "asks": [
+    {
+      "resource": "localhost://Users/self/.AppData/diary/page.txt",
+      "actions": ["read", "write"]
+    }
+  ]
+}</code></pre></figure>
+<figure class="from"><pre tabindex="0"><code>//! A diary with one page, saved in the app's own folder.
+
+use elastos_capsule_os::{export_app, App, Bus, Call, Document, Event, HostError};
+
+/// The app's own folder has the name of the app. `capsule.json` names this file in `asks`.
+const PAGE: &amp;str = "localhost://Users/self/.AppData/diary/page.txt";
+
+#[derive(Default)]
+struct Diary {
+    page: String,
+    said: String,
+    may_read: Option&lt;String&gt;,
+    may_write: Option&lt;String&gt;,
+}
+
+impl App for Diary {
+    fn screen(&amp;self) -&gt; Result&lt;Document, String&gt; {
+        let mut page = Document::new();
+        page.heading(1, "Diary")?;
+        page.paragraph(&amp;self.page)?;
+        page.paragraph(&amp;self.said)?;
+        page.button("open", "Open my diary")?;
+        page.text_field("write", "Write a new page")?;
+        Ok(page)
+    }
+
+    async fn on_event&lt;B: Bus&gt;(&amp;mut self, event: Event, home: &amp;mut B) -&gt; Result&lt;(), HostError&gt; {
+        match event {
+            Event::Pressed(_) =&gt; match self.open(home).await {
+                Ok(page) =&gt; (self.page, self.said) = (page, "Opened.".into()),
+                Err(HostError::NotFound(_)) =&gt; self.said = "You have not written yet.".into(),
+                Err(why) =&gt; self.said = format!("Not opened: {why}"),
+            },
+            Event::TextSubmitted { text, .. } =&gt; match self.save(home, &amp;text).await {
+                Ok(()) =&gt; (self.page, self.said) = (text, "Saved.".into()),
+                // What was typed stays on the screen, also while a question waits in Inbox.
+                Err(why) =&gt; (self.page, self.said) = (text, format!("Not saved: {why}")),
+            },
+            Event::GrantRevoked(ended) =&gt; {
+                self.may_read.take_if(|kept| *kept == ended);
+                self.may_write.take_if(|kept| *kept == ended);
+            }
+            _ =&gt; {}
+        }
+        Ok(())
+    }
+}
+
+/// Each question disturbs the person, so the app keeps the answer while it runs.
+async fn keep&lt;B: Bus&gt;(
+    kept: &amp;mut Option&lt;String&gt;,
+    home: &amp;mut B,
+    action: &amp;str,
+    why: &amp;str,
+) -&gt; Result&lt;String, HostError&gt; {
+    if kept.is_none() {
+        *kept = Some(home.request_grant(PAGE, &amp;[action], why).await?.id);
+    }
+    Ok(kept.clone().unwrap_or_default())
+}
+
+impl Diary {
+    async fn open&lt;B: Bus&gt;(&amp;mut self, home: &amp;mut B) -&gt; Result&lt;String, HostError&gt; {
+        let grant = keep(&amp;mut self.may_read, home, "read", "open your diary").await?;
+        let bytes = home.read_bytes(&amp;grant, 1000).await?;
+        Ok(String::from_utf8_lossy(&amp;bytes).into_owned())
+    }
+
+    async fn save&lt;B: Bus&gt;(&amp;mut self, home: &amp;mut B, text: &amp;str) -&gt; Result&lt;(), HostError&gt; {
+        let grant = keep(&amp;mut self.may_write, home, "write", "save your diary").await?;
+        let call = Call {
+            grant,
+            resource: PAGE.into(),
+            operation: "write".into(),
+            // The content is a text, or the list of its bytes: [104, 105]
+            params: format!(r#"{{"content":{:?}}}"#, text.as_bytes()).into_bytes(),
+        };
+        // It answers once the whole page is kept. A no comes as JSON that says why.
+        let said = String::from_utf8_lossy(&amp;home.call(call).await?).into_owned();
+        match said.contains(r#""status":"ok""#) {
+            true =&gt; Ok(()),
+            false =&gt; Err(HostError::Unavailable(said)),
+        }
+    }
+}
+
+export_app!(Diary);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use elastos_capsule_os::fake::{drive, FakeHost};
+
+    #[test]
+    fn a_write_sends_the_page_and_shows_the_result() {
+        use elastos_capsule_os::{Block, Span};
+
+        let (mut app, mut home) = (Diary::default(), FakeHost::new());
+        let saved = br#"{"status":"ok","data":{"revision":"1"}}"#.to_vec();
+        home.answers.insert("write".into(), [Ok(saved)].into());
+        let event = Event::text_submitted("write".into(), "hi".into());
+        drive(app.on_event(event, &amp;mut home)).unwrap();
+        assert_eq!(home.calls.len(), 1);
+        assert_eq!(home.calls[0].resource, PAGE);
+        assert_eq!(
+            home.calls[0].params.as_slice(),
+            br#"{"content":[104, 105]}"#
+        );
+        assert_eq!((app.page.as_str(), app.said.as_str()), ("hi", "Saved."));
+        let page = app.screen().unwrap();
+        for text in ["hi", "Saved."] {
+            assert!(page.blocks().contains(&amp;Block::Paragraph {
+                spans: vec![Span::Plain(text.into())],
+            }));
+        }
+    }
+
+    #[test]
+    fn the_saved_page_is_shown_and_a_no_is_said() {
+        let (mut app, mut home) = (Diary::default(), FakeHost::new());
+        home.bytes = b"It rained.".to_vec();
+        drive(app.on_event(Event::Pressed("open".into()), &amp;mut home)).unwrap();
+        assert_eq!(
+            (app.page.as_str(), app.said.as_str()),
+            ("It rained.", "Opened.")
+        );
+        home.deny_grants = true;
+        drive(app.on_event(Event::Pressed("open".into()), &amp;mut home)).unwrap();
+        assert_eq!(
+            (app.said.as_str(), home.grants().len()),
+            ("Opened.", 1),
+            "it asked twice"
+        );
+        // The person takes the permission back, and says no the next time.
+        let ended = home.grants()[0].id.clone();
+        drive(app.on_event(Event::GrantRevoked(ended), &amp;mut home)).unwrap();
+        drive(app.on_event(Event::Pressed("open".into()), &amp;mut home)).unwrap();
+        assert!(app.said.starts_with("Not opened"));
+        assert_eq!(app.page, "It rained.");
+        let typed = Event::text_submitted("write".into(), "It snowed.".into());
+        drive(app.on_event(typed, &amp;mut home)).unwrap();
+        assert!(app.said.starts_with("Not saved"));
+        assert_eq!(app.page, "It snowed.", "what was typed is lost");
+    }
+}</code></pre></figure>
+<h2 id="blocks"><a href="#blocks">blocks</a></h2>
+<p>Every kind of block and every event: <a href="interface-ui.html">Screen</a></p>
+<figure class="from"><pre tabindex="0"><code>//! Every kind of block that a screen can hold, and the event that each control sends.
+
+use elastos_capsule_os::{
+    export_app, App, Block, Bus, Card, Choice, Confirmation, Control, Document, Event, HostError,
+    Item, Span, StatusBadge, Tab, Table,
+};
+
+#[derive(Default)]
+struct Blocks {
+    last: (&amp;'static str, String),
+    alerts: bool,
+    loud: bool,
+    second: bool,
+}
+
+fn words(text: &amp;str) -&gt; Vec&lt;Span&gt; {
+    vec![Span::Plain(text.into())]
+}
+
+impl App for Blocks {
+    fn screen(&amp;self) -&gt; Result&lt;Document, String&gt; {
+        let mut page = Document::new();
+        page.heading(1, "Every block")?; // from 1 to 6
+
+        // A note can fill a whole span, so keep its label in a separate one.
+        let (label, value) = &amp;self.last;
+        page.push(Block::Paragraph {
+            spans: vec![
+                Span::Plain(format!("Last: {label}")),
+                Span::Plain(value.clone()),
+            ],
+        })?;
+        page.push(Block::Paragraph {
+            spans: vec![
+                Span::Strong("strong, ".into()),
+                Span::Emphasis("with emphasis, ".into()),
+                Span::Code("or code".into()),
+            ],
+        })?;
+        page.push(Block::Code {
+            text: "let x = 1;\nlet y = 2;".into(),
+        })?;
+        page.push(Block::Quote {
+            paragraphs: vec![words("First paragraph."), words("Second paragraph.")],
+        })?;
+        page.push(Block::List {
+            ordered: true,
+            items: vec![
+                Item::Spans(words("a line of text")),
+                Item::Blocks(vec![
+                    Block::Paragraph {
+                        spans: words("blocks, one level deep"),
+                    },
+                    Block::Button(Control::new("inside", "A button in a list")),
+                ]),
+            ],
+        })?;
+        page.push(Block::Rule)?;
+        page.push(Block::Table(Table(
+            vec!["Name".into(), "Size".into()],
+            vec![
+                vec!["note".into(), "4".into()],
+                vec!["letter".into(), "12".into()],
+            ],
+        )))?;
+        page.push(Block::Card(Card(
+            "A card".into(),
+            "A title and a text.".into(),
+        )))?;
+        page.push(Block::StatusBadge(StatusBadge(
+            "Backup".into(),
+            "ready".into(),
+        )))?;
+        page.button("press", "Press me")?;
+        page.text_field("note", "Write a line")?;
+        page.push(Block::Choice {
+            control: Control::new("alerts", "Alerts"),
+            state: Choice::Toggle(self.alerts),
+        })?;
+        page.push(Block::Choice {
+            control: Control::new("mode", "Mode"),
+            state: Choice::Select {
+                options: vec!["quiet".into(), "loud".into()],
+                selected: if self.loud { "loud" } else { "quiet" }.into(),
+            },
+        })?;
+        page.push(Block::Tabs {
+            tabs: vec![
+                Tab(
+                    words("First"),
+                    words("The first page."),
+                    Some("first".into()),
+                    None,
+                ),
+                Tab(
+                    words("Second"),
+                    words("The second page."),
+                    Some("second".into()),
+                    None,
+                ),
+            ],
+        })?;
+        page.push(Block::ModalConfirm(Confirmation(
+            Control::new("clear", "Clear"),
+            words("Clear the last line?"),
+        )))?;
+        Ok(page)
+    }
+
+    async fn on_event&lt;B: Bus&gt;(&amp;mut self, event: Event, _home: &amp;mut B) -&gt; Result&lt;(), HostError&gt; {
+        match event {
+            Event::Pressed(action) =&gt; self.last = ("pressed ", action),
+            Event::TextSubmitted { text, .. } =&gt; self.last = ("wrote ", text),
+            Event::ToggleChanged { on, .. } =&gt; {
+                self.alerts = on;
+                self.last = ("alerts ", if on { "on" } else { "off" }.into());
+            }
+            Event::SelectChanged { option, .. } =&gt; {
+                self.loud = option == "loud";
+                self.last = ("mode ", option);
+            }
+            Event::TabSelected(action) =&gt; {
+                self.second = action == "second";
+                self.last = ("tab ", action);
+            }
+            // Only a yes arrives. A no changes nothing and sends nothing.
+            Event::Confirmed(_) =&gt; self.last = ("cleared", String::new()),
+            // Home tells the app when its screen comes to the front or leaves it.
+            Event::Opened | Event::Closed =&gt; {}
+            // Bytes that Home hands to an app without a screen of its own.
+            Event::Message(_) =&gt; {}
+            // The answer to `App::news`, which this app does not ask for.
+            Event::News(_) =&gt; {}
+            // These belong to files and permissions: see the pages about them.
+            Event::FilePicked { .. } | Event::Cancelled(_) | Event::GrantRevoked(_) =&gt; {}
+        }
+        Ok(())
+    }
+}
+
+export_app!(Blocks);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use elastos_capsule_os::fake::{drive, FakeHost};
+
+    #[test]
+    fn a_thousand_byte_note_stays_in_its_own_span() {
+        let (mut app, mut home) = (Blocks::default(), FakeHost::new());
+        let note = "é".repeat(500);
+        let sent = Event::TextSubmitted {
+            action: "note".into(),
+            text: note.clone(),
+        };
+        drive(app.on_event(sent, &amp;mut home)).unwrap();
+        let page = app.screen().unwrap();
+        assert_eq!(
+            page.blocks()[1],
+            Block::Paragraph {
+                spans: vec![Span::Plain("Last: wrote ".into()), Span::Plain(note)],
+            }
+        );
+    }
+
+    #[test]
+    fn one_screen_holds_every_block_and_a_choice_stays_chosen() {
+        let (mut app, mut home) = (Blocks::default(), FakeHost::new());
+        let chosen = Event::SelectChanged {
+            action: "mode".into(),
+            option: "loud".into(),
+        };
+        drive(app.on_event(chosen, &amp;mut home)).unwrap();
+        assert!(app.loud);
+        assert_eq!(app.screen().unwrap().blocks().len(), 16);
+    }
+}</code></pre></figure>
+<h2 id="facts"><a href="#facts">facts</a></h2>
+<p>What an app knows, and the person's name: <a href="interface-core.html#identitycontext">Core</a></p>
+<figure class="from"><pre tabindex="0"><code>{
+  "asks": [
+    {
+      "resource": "localhost://people/self/identity",
+      "actions": ["read"]
+    }
+  ]
+}</code></pre></figure>
+<figure class="from"><pre tabindex="0"><code>//! What an app knows by itself, and how it learns who the person is.
+
+use elastos_capsule_os::{export_app, App, Bus, Document, Event, HostError};
+
+/// The person's own public name. `capsule.json` has to name it in `asks`.
+const WHO: &amp;str = "localhost://people/self/identity";
+
+#[derive(Default)]
+struct Facts {
+    lines: Vec&lt;String&gt;,
+}
+
+impl App for Facts {
+    fn screen(&amp;self) -&gt; Result&lt;Document, String&gt; {
+        let mut page = Document::new();
+        page.heading(1, "Facts")?;
+        for line in &amp;self.lines {
+            page.paragraph(line)?;
+        }
+        page.button("look", "Look")?;
+        page.button("who", "Who am I?")?;
+        Ok(page)
+    }
+
+    async fn on_event&lt;B: Bus&gt;(&amp;mut self, event: Event, home: &amp;mut B) -&gt; Result&lt;(), HostError&gt; {
+        match event {
+            Event::Pressed(action) if action == "look" =&gt; self.lines = look(home),
+            Event::Pressed(action) if action == "who" =&gt; self.lines = vec![who(home).await],
+            _ =&gt; {}
+        }
+        Ok(())
+    }
+}
+
+/// These need no permission.
+fn look&lt;B: Bus&gt;(home: &amp;mut B) -&gt; Vec&lt;String&gt; {
+    let system = home.runtime_info();
+    let me = home.identity_context();
+    let dice = home.random_fill(1)[0] % 6 + 1;
+    vec![
+        format!("ElastOS {} runs {}", system.runtime_version, system.abi),
+        format!(
+            "The ID of this app is {}",
+            system.capsule_cid.unwrap_or_default()
+        ),
+        format!("This start is called {}", me.session),
+        format!("Somebody opened it: {}", me.principal.is_some()),
+        format!("A dice says {dice}"),
+    ]
+}
+
+/// Home gives the person's public name only after the person allowed it.
+async fn who&lt;B: Bus&gt;(home: &amp;mut B) -&gt; String {
+    let asked = home.request_grant(WHO, &amp;["read"], "greet you by your name");
+    match asked.await {
+        // Nobody said no. The question waits in Inbox, and the next press asks for the answer.
+        Err(HostError::Timeout(why)) =&gt; format!("{why} Then press the button again."),
+        Err(why) =&gt; format!("You did not tell me: {why}"),
+        Ok(_) =&gt; match home.identity_context().principal_did {
+            Some(name) =&gt; format!("You are {name}"),
+            None =&gt; "You have no profile in this Home yet.".into(),
+        },
+    }
+}
+
+export_app!(Facts);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use elastos_capsule_os::fake::{drive, FakeHost};
+
+    #[test]
+    fn a_no_is_shown_and_the_app_goes_on() {
+        let (mut app, mut home) = (Facts::default(), FakeHost::new());
+        home.deny_grants = true;
+        drive(app.on_event(Event::Pressed("who".into()), &amp;mut home)).unwrap();
+        assert!(app.lines[0].starts_with("You did not tell me"));
+        drive(app.on_event(Event::Pressed("look".into()), &amp;mut home)).unwrap();
+        assert_eq!(app.lines.len(), 5);
+    }
+}</code></pre></figure>
+<h2 id="timer"><a href="#timer">timer</a></h2>
+<p>Sleeps: <a href="interface-core.html#clocksleep-until-ms">Core</a></p>
+<figure class="from"><pre tabindex="0"><code>//! A timer. An app's clock moves only while the app sleeps, so sleeping is how it counts time.
+
+use elastos_capsule_os::{export_app, App, Bus, Document, Event, HostError};
+
+#[derive(Default)]
+struct Timer {
+    rings: u32,
+    slept: u64,
+}
+
+impl App for Timer {
+    fn screen(&amp;self) -&gt; Result&lt;Document, String&gt; {
+        let mut page = Document::new();
+        page.heading(1, "Timer")?;
+        page.paragraph(&amp;format!(
+            "Rang {} times. Slept {} ms.",
+            self.rings, self.slept
+        ))?;
+        page.button("start", "Ring in one second")?;
+        Ok(page)
+    }
+
+    async fn on_event&lt;B: Bus&gt;(&amp;mut self, event: Event, home: &amp;mut B) -&gt; Result&lt;(), HostError&gt; {
+        if let Event::Pressed(_) = event {
+            let start = home.now_ms();
+            home.sleep(1_000).await;
+            self.slept += home.now_ms() - start;
+            self.rings += 1;
+        }
+        Ok(())
+    }
+}
+
+export_app!(Timer);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use elastos_capsule_os::fake::{drive, FakeHost};
+
+    #[test]
+    fn each_press_waits_one_second_from_now() {
+        let (mut app, mut home) = (Timer::default(), FakeHost::new());
+        home.now = 50;
+        for rings in 1_u32..=2 {
+            drive(app.on_event(Event::Pressed("start".into()), &amp;mut home)).unwrap();
+            let elapsed = u64::from(rings) * 1_000;
+            assert_eq!(
+                (app.rings, app.slept, home.now),
+                (rings, elapsed, 50 + elapsed)
+            );
+            app.screen().unwrap();
+        }
+    }
+
+    #[test]
+    fn the_first_screen_says_that_nothing_rang() {
+        assert_eq!(Timer::default().screen().unwrap().blocks().len(), 3);
+    }
+}</code></pre></figure>
+<h2 id="bare"><a href="#bare">bare</a></h2>
+<p>Without the library: <a href="interface-core.html#lifecyclerun">Core</a></p>
+<figure class="from"><pre tabindex="0"><code>//! An app without the app library: the one function that Home calls, and the calls that it makes.
+
+wit_bindgen::generate!({
+    path: ["wit/core-0.1", "wit/ui-0.2"],
+    inline: "package my:bare; world app { include elastos:core/core@0.1.0; import elastos:ui/ui@0.2.0; }",
+    world: "my:bare/app",
+    generate_all,
+});
+
+use elastos::core::types::BusError;
+use elastos::ui::ui::{present, Block, Button, Span};
+use exports::elastos::core::lifecycle::{Deed, Event, Guest, Input};
+
+struct Bare;
+
+impl Guest for Bare {
+    /// Home starts the app here. The app ends when this returns.
+    async fn run(mut events: wit_bindgen::StreamReader&lt;Event&gt;) -&gt; Result&lt;(), BusError&gt; {
+        let mut presses = 0;
+        let mut shown = show(presses).await?;
+        while let Some(event) = events.next().await {
+            match event {
+                // A press for an earlier screen is not one for this screen.
+                Event::Input(Input {
+                    revision,
+                    deed: Deed::Pressed,
+                    ..
+                }) if revision == shown =&gt; {
+                    presses += 1;
+                    shown = show(presses).await?;
+                }
+                Event::StopRequested =&gt; break, // Home gives the app a moment to return
+                _ =&gt; {}
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The answer is the revision of this screen. Every input names the one it was made on.
+async fn show(presses: u32) -&gt; Result&lt;u64, BusError&gt; {
+    present(vec![
+        Block::Paragraph(vec![Span::Plain(format!("Presses: {presses}"))]),
+        Block::Button(Button {
+            action: "add".into(),
+            label: vec![Span::Plain("Add one".into())],
+            grant: None,
+        }),
+    ])
+    .await
+}
+
+export!(Bare);</code></pre></figure>
+<h2 id="parts"><a href="#parts">parts</a></h2>
+<p>Lists and runs its parts. Make the project with <code>--with-part</code>: <a href="interface-modules.html">Parts</a></p>
+<figure class="from"><pre tabindex="0"><code>//! An app that reads its own parts and runs one, with the calls of the interface itself. The app library does the same
+//! in one call, `run_part`. Start with `elastos capsule init &lt;name&gt; --with-part`, which brings the part `words`.
+
+use elastos_capsule_os::parts::{Brought, Parts as Mine};
+use elastos_capsule_os::{export_app, App, Bus, Document, Event, HostError};
+
+mod calls {
+    wit_bindgen::generate!({
+        path: ["wit/core-0.1", "wit/modules-0.1"],
+        inline: "package my:parts; world calls { import elastos:modules/modules@0.1.0; }",
+        world: "my:parts/calls",
+        generate_all,
+    });
+    pub use elastos::modules::modules::{inputs, instantiate};
+}
+
+#[derive(Default)]
+struct Parts {
+    said: String,
+}
+
+impl App for Parts {
+    fn screen(&amp;self) -&gt; Result&lt;Document, String&gt; {
+        let mut page = Document::new();
+        page.heading(1, "Parts")?;
+        page.paragraph(&amp;self.said)?;
+        page.button("list", "What did I bring?")?;
+        page.text_field("count", "Count words")?;
+        Ok(page)
+    }
+
+    async fn on_event&lt;B: Bus&gt;(&amp;mut self, event: Event, _home: &amp;mut B) -&gt; Result&lt;(), HostError&gt; {
+        match event {
+            Event::Pressed(_) =&gt; self.said = list(),
+            Event::TextSubmitted { text, .. } =&gt; self.said = count(&amp;text).await,
+            _ =&gt; {}
+        }
+        Ok(())
+    }
+}
+
+/// The app's own files, as Home hands them over.
+fn list() -&gt; String {
+    match calls::inputs() {
+        Err(why) =&gt; format!("{why:?}"),
+        Ok(mine) =&gt; {
+            let parts = mine.dependencies.iter();
+            let parts: Vec&lt;_&gt; = parts
+                .map(|part| format!("{} ({} bytes)", part.name, part.bytes.len()))
+                .collect();
+            format!(
+                "A program of {} bytes, signed by {} publisher, with the parts {}",
+                mine.root.len(),
+                mine.trusted_creators.len(),
+                parts.join(", ")
+            )
+        }
+    }
+}
+
+/// The app checks every part against its own signature before it runs one.
+fn checked() -&gt; Result&lt;Mine, String&gt; {
+    let mine = calls::inputs().map_err(|why| format!("{why:?}"))?;
+    let files = mine.dependencies.into_iter();
+    Mine::checked(Brought {
+        program: mine.root,
+        files: files.map(|part| (part.name, part.bytes)).collect(),
+        makers: mine.trusted_creators,
+    })
+}
+
+/// Bytes in, bytes out. Home gets exactly the bytes that the app checked.
+async fn count(text: &amp;str) -&gt; String {
+    let parts = match checked() {
+        Ok(parts) =&gt; parts,
+        Err(why) =&gt; return why,
+    };
+    let Some(part) = parts.get("words") else {
+        return "This app has no part named words.".into();
+    };
+    match calls::instantiate("words".into(), part.to_vec(), text.as_bytes().to_vec()).await {
+        Ok(answer) =&gt; String::from_utf8_lossy(&amp;answer).into_owned(),
+        Err(why) =&gt; format!("{why:?}"), // the part broke; the app goes on
+    }
+}
+
+export_app!(Parts);</code></pre></figure>
+<h2 id="postcard"><a href="#postcard">postcard</a></h2>
+<p>Send messages to a contact. In the new project, run <code>shasum -a 256 wit/messaging-0.1/package.wit</code>. Add <code>elastos:messaging@0.1</code> to <code>wit_interfaces</code> in <code>capsule.json</code> with the digest it prints. <a href="interface-messaging.html#add-the-package">Messages</a> shows the entry.</p>
+<figure class="from"><pre tabindex="0"><code>{
+  "asks": [
+    {
+      "resource": "elastos://messaging/inbox/send",
+      "actions": ["message"]
+    },
+    {
+      "resource": "elastos://messaging/inbox/next_event",
+      "actions": ["message"]
+    },
+    {
+      "resource": "elastos://messaging/inbox/shown",
+      "actions": ["message"]
+    }
+  ]
+}</code></pre></figure>
+<figure class="from"><pre tabindex="0"><code>//! Postcards to a contact, and the ones that come back.
+
+use elastos_capsule_os::messages::{MAY_RECEIVE, MAY_SEND, MAY_TELL, MESSAGE};
+use elastos_capsule_os::{
+    export_app, App, Block, Bus, Choice, Control, Delivery, Document, Event, HostError,
+    MessageError, MessageEvent, Person,
+};
+
+#[derive(Default)]
+struct Postcard {
+    to: Option&lt;Person&gt;,
+    said: String,
+    may_send: Option&lt;String&gt;,
+    may_receive: Option&lt;String&gt;,
+    may_tell: Option&lt;String&gt;,
+    tell: bool,
+    /// The cards that went out, and what is known of each. The last one is the newest.
+    sent: Vec&lt;(String, String)&gt;,
+    /// A card that came and has not been shown yet.
+    came: Option&lt;String&gt;,
+}
+
+impl App for Postcard {
+    fn screen(&amp;self) -&gt; Result&lt;Document, String&gt; {
+        let mut page = Document::new();
+        page.heading(1, "Postcard")?;
+        page.button("choose", "Choose a contact")?;
+        if let Some(to) = &amp;self.to {
+            // The person reads in the field itself who gets the card.
+            page.text_field("card", &amp;format!("Write a postcard to {}", to.name))?;
+        }
+        if self.may_receive.is_none() {
+            page.button("wait", "Show me my postcards")?;
+        } else {
+            page.push(Block::Choice {
+                control: Control::new("tell", "Tell senders that I saw their card"),
+                state: Choice::Toggle(self.tell),
+            })?;
+            if !self.sent.is_empty() {
+                page.button("where", "Where is my card?")?;
+            }
+        }
+        for (_, known) in self.sent.iter().rev().take(8) {
+            page.paragraph(known)?;
+        }
+        page.paragraph(&amp;self.said)?;
+        Ok(page)
+    }
+
+    async fn on_event&lt;B: Bus&gt;(&amp;mut self, event: Event, home: &amp;mut B) -&gt; Result&lt;(), HostError&gt; {
+        match event {
+            Event::Pressed(action) if action == "choose" =&gt; {
+                // Home shows the contacts. This app learns the name of one of them.
+                match home.choose_person("write a postcard to").await {
+                    Ok(person) =&gt; self.to = Some(person),
+                    Err(why) =&gt; self.said = format!("Nobody was chosen: {why}"),
+                }
+            }
+            Event::Opened if self.to.is_some() =&gt; {
+                // The word of the conversation finds the same person again. Saved, it does so
+                // after a restart too. This one may not be a contact any more.
+                let word = self.to.take().map(|to| to.conversation).unwrap_or_default();
+                self.to = home.person_again(&amp;word).await.ok();
+            }
+            Event::TextSubmitted { text, .. } =&gt; {
+                self.said =
+                    match keep(&amp;mut self.may_send, home, MAY_SEND, "send your postcard").await {
+                        Ok(right) =&gt; self.send(home, &amp;right, &amp;text).await,
+                        Err(why) =&gt; format!("Not sent: {why}"),
+                    }
+            }
+            Event::ToggleChanged { on, .. } =&gt; {
+                self.tell = on;
+                if !on {
+                    return Ok(());
+                }
+                let why = "tell senders that you saw their card";
+                let right = match keep(&amp;mut self.may_tell, home, MAY_TELL, why).await {
+                    Ok(right) =&gt; right,
+                    Err(why) =&gt; {
+                        self.tell = false;
+                        self.said = format!("Not allowed: {why}");
+                        return Ok(());
+                    }
+                };
+                // Keep the card until Home accepts the report.
+                if let Some(id) = &amp;self.came {
+                    if home.message_shown(&amp;right, id).await.is_ok() {
+                        self.came = None;
+                    }
+                }
+            }
+            Event::Pressed(action) if action == "where" =&gt; {
+                if let (Some(right), Some((id, _))) = (&amp;self.may_receive, self.sent.last()) {
+                    let id = id.clone();
+                    match home.message_state(right, &amp;id).await {
+                        Ok(state) =&gt; self.said = self.became(&amp;id, state),
+                        Err(why) =&gt; self.said = why.to_string(),
+                    }
+                }
+            }
+            Event::Pressed(_) =&gt; {
+                let why = "show your postcards";
+                if let Err(why) = keep(&amp;mut self.may_receive, home, MAY_RECEIVE, why).await {
+                    self.said = format!("Not allowed: {why}");
+                }
+            }
+            Event::GrantRevoked(ended) =&gt; {
+                self.may_send.take_if(|kept| *kept == ended);
+                self.may_receive.take_if(|kept| *kept == ended);
+                if self.may_tell.take_if(|kept| *kept == ended).is_some() {
+                    self.tell = false;
+                }
+            }
+            _ =&gt; {}
+        }
+        Ok(())
+    }
+
+    /// While this names a right, each message comes to `on_message`.
+    fn messages(&amp;self) -&gt; Option&lt;String&gt; {
+        self.may_receive.clone()
+    }
+
+    /// When this returns, the app is finished with the message.
+    async fn on_message&lt;B: Bus&gt;(
+        &amp;mut self,
+        event: MessageEvent,
+        _home: &amp;mut B,
+    ) -&gt; Result&lt;(), HostError&gt; {
+        self.said = match event {
+            MessageEvent::Received(card) =&gt; {
+                let said = format!("{} writes: {}", card.sender.name, card.body);
+                self.to = Some(card.sender);
+                self.came = Some(card.id);
+                said
+            }
+            // It can be a card from before the last one.
+            MessageEvent::Changed(id, state) =&gt; self.became(&amp;id, state),
+        };
+        Ok(())
+    }
+}
+
+/// No more than what is known.
+fn say(id: &amp;str, state: Delivery) -&gt; String {
+    match state {
+        Delivery::Waiting =&gt; format!("{id} waits in your Home."),
+        Delivery::Delivered =&gt; format!("{id} is in the other Home."),
+        // An app there may say so only when its person allows it.
+        Delivery::Shown =&gt; format!("{id} was on their screen."),
+        Delivery::Failed(why) =&gt; format!("{id} did not go: {why}"),
+        Delivery::Expired =&gt; format!("{id} waited for seven days."),
+    }
+}
+
+/// Each question disturbs the person, so the app keeps the right while it runs. It is a right for
+/// one kind of call, and it says nothing about whom the app may write to.
+async fn keep&lt;B: Bus&gt;(
+    kept: &amp;mut Option&lt;String&gt;,
+    home: &amp;mut B,
+    right: &amp;str,
+    why: &amp;str,
+) -&gt; Result&lt;String, HostError&gt; {
+    match kept {
+        Some(right) =&gt; Ok(right.clone()),
+        None =&gt; {
+            let grant = home.request_grant(right, &amp;[MESSAGE], why).await?;
+            Ok(kept.insert(grant.id).clone())
+        }
+    }
+}
+
+impl Postcard {
+    async fn send&lt;B: Bus&gt;(&amp;mut self, home: &amp;mut B, right: &amp;str, card: &amp;str) -&gt; String {
+        let Some(to) = &amp;self.to else {
+            return "Choose a contact first.".into();
+        };
+        // The last value names files that this app may read. The other person gets the names, not the files.
+        match home.send_message(&amp;to.conversation, right, card, &amp;[]).await {
+            // Your Home has it and takes care of it. What becomes of it comes to `on_message`.
+            Ok(id) =&gt; {
+                let said = format!("{id} is on its way to {}.", to.name);
+                self.sent.push((id, said.clone()));
+                said
+            }
+            // Nobody knows yet whether Home has it. The app must not send it again by itself.
+            Err(MessageError::Timeout(id)) =&gt; {
+                let said = format!("Not certain yet: {id}");
+                self.sent.push((id, said.clone()));
+                said
+            }
+            Err(why) =&gt; format!("Not sent: {why}"),
+        }
+    }
+
+    fn became(&amp;mut self, id: &amp;str, state: Delivery) -&gt; String {
+        let said = say(id, state);
+        if let Some(card) = self.sent.iter_mut().find(|(sent, _)| sent == id) {
+            card.1 = said.clone();
+        }
+        said
+    }
+}
+
+export_app!(Postcard, messages);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use elastos_capsule_os::fake::{drive, FakeHost};
+
+    fn ann() -&gt; Person {
+        Person {
+            conversation: "word-of-ann".into(),
+            name: "Ann".into(),
+        }
+    }
+
+    #[test]
+    fn a_card_goes_to_the_person_that_was_chosen() {
+        let (mut app, mut home) = (Postcard::default(), FakeHost::new());
+        home.contacts = vec![ann()];
+        drive(app.on_event(Event::Pressed("choose".into()), &amp;mut home)).unwrap();
+        let card = Event::text_submitted("card".into(), "Greetings".into());
+        drive(app.on_event(card, &amp;mut home)).unwrap();
+        assert_eq!(home.sent, [("word-of-ann".into(), "Greetings".into())]);
+        assert_eq!(app.said, "sent-0 is on its way to Ann.");
+    }
+
+    #[test]
+    fn a_person_who_is_no_contact_any_more_is_forgotten() {
+        let (mut app, mut home) = (Postcard::default(), FakeHost::new());
+        app.to = Some(ann());
+        home.contacts = vec![ann()];
+        drive(app.on_event(Event::Opened, &amp;mut home)).unwrap();
+        assert_eq!(app.to, Some(ann()));
+        home.contacts.clear();
+        drive(app.on_event(Event::Opened, &amp;mut home)).unwrap();
+        assert_eq!(app.to, None);
+    }
+
+    #[test]
+    fn a_sender_hears_of_it_only_when_the_person_wants_that() {
+        let (mut app, mut home) = (Postcard::default(), FakeHost::new());
+        drive(app.on_event(Event::Pressed("wait".into()), &amp;mut home)).unwrap();
+        let card = MessageEvent::Received(elastos_capsule_os::Message {
+            id: "m-1".into(),
+            sender: ann(),
+            body: "Hello".into(),
+            attachments: Vec::new(),
+        });
+        drive(app.on_message(card, &amp;mut home)).unwrap();
+        assert_eq!(app.said, "Ann writes: Hello");
+        assert!(home.shown.is_empty());
+        let tell = |on| Event::ToggleChanged {
+            action: "tell".into(),
+            on,
+        };
+        drive(app.on_event(tell(true), &amp;mut home)).unwrap();
+        assert_eq!(home.shown, ["m-1"]);
+        drive(app.on_event(tell(false), &amp;mut home)).unwrap();
+        assert!(app.screen().unwrap().blocks().contains(&amp;Block::Choice {
+            control: Control::new("tell", "Tell senders that I saw their card"),
+            state: Choice::Toggle(false),
+        }));
+        assert_eq!(home.shown, ["m-1"]);
+    }
+
+    #[test]
+    fn switching_back_on_keeps_the_card_and_asks_only_once() {
+        let (mut app, mut home) = (Postcard::default(), FakeHost::new());
+        let tell = |on| Event::ToggleChanged {
+            action: "tell".into(),
+            on,
+        };
+        drive(app.on_event(tell(true), &amp;mut home)).unwrap();
+        app.came = Some("m-2".into());
+        drive(app.on_event(tell(false), &amp;mut home)).unwrap();
+        assert!(home.shown.is_empty());
+        assert_eq!(app.came.as_deref(), Some("m-2"));
+        drive(app.on_event(tell(true), &amp;mut home)).unwrap();
+        assert_eq!(home.grants().len(), 1);
+        assert_eq!(home.shown, ["m-2"]);
+        assert!(app.came.is_none());
+    }
+
+    #[test]
+    fn what_comes_late_stands_at_the_card_that_it_is_about() {
+        let shows = |app: &amp;Postcard, text: &amp;str| {
+            app.screen().unwrap().blocks().contains(&amp;Block::Paragraph {
+                spans: vec![elastos_capsule_os::Span::Plain(text.into())],
+            })
+        };
+        let (mut app, mut home) = (Postcard::default(), FakeHost::new());
+        app.to = Some(ann());
+        home.contacts = vec![ann()];
+        for card in ["One", "Two"] {
+            let card = Event::text_submitted("card".into(), card.into());
+            drive(app.on_event(card, &amp;mut home)).unwrap();
+        }
+        let late = MessageEvent::Changed("sent-0".into(), Delivery::Delivered);
+        drive(app.on_message(late, &amp;mut home)).unwrap();
+        assert!(shows(&amp;app, "sent-0 is in the other Home."));
+        assert!(shows(&amp;app, "sent-1 is on its way to Ann."));
+        assert_eq!(app.sent.len(), 2);
+    }
+
+    #[test]
+    fn nothing_is_sent_when_the_person_says_no() {
+        let (mut app, mut home) = (Postcard::default(), FakeHost::new());
+        app.to = Some(ann());
+        home.deny_grants = true;
+        let card = Event::text_submitted("card".into(), "Greetings".into());
+        drive(app.on_event(card, &amp;mut home)).unwrap();
+        assert!(app.said.starts_with("Not sent"));
+        assert!(home.sent.is_empty());
+    }
+}</code></pre></figure>
+<h2 id="members"><a href="#members">members</a></h2>
+<p>A paid app: <a href="paid.html">Sell an app</a></p>
+<figure class="from"><pre tabindex="0"><code>{
+  "access": {
+    "chain": "base-mainnet",
+    "contract": "0x1431cf1924654df027d9d7184a9e721b42a10ce4",
+    "item_id": "7"
+  }
+}</code></pre></figure>
+<figure class="from"><pre tabindex="0"><code>//! A paid app. Home opens it only for a person who holds the item. The app can ask Home again while it runs.
+
+wit_bindgen::generate!({
+    path: ["wit/core-0.1", "wit/ui-0.2", "wit/access-0.1"],
+    inline: "package my:members; world app { include elastos:core/core@0.1.0; import elastos:ui/ui@0.2.0; import elastos:access/proof@0.1.0; }",
+    world: "my:members/app",
+    generate_all,
+});
+
+use elastos::access::proof::{check, holder, AccessError};
+use elastos::core::types::BusError;
+use elastos::ui::ui::{present, Block, Button, Span};
+use exports::elastos::core::lifecycle::{Deed, Event, Guest, Input};
+
+struct Members;
+
+impl Guest for Members {
+    async fn run(mut events: wit_bindgen::StreamReader&lt;Event&gt;) -&gt; Result&lt;(), BusError&gt; {
+        let mut shown = show("Welcome. You hold the item.".into()).await?;
+        while let Some(event) = events.next().await {
+            match event {
+                // A press for an earlier screen is not one for this screen.
+                Event::Input(Input {
+                    revision,
+                    deed: Deed::Pressed,
+                    ..
+                }) if revision == shown =&gt; {
+                    shown = show(ask_again().await).await?;
+                }
+                Event::StopRequested =&gt; break,
+                _ =&gt; {}
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Home looks at the chain again and signs what it found, over bytes that only this question has.
+async fn ask_again() -&gt; String {
+    let question = elastos::core::random::fill(32);
+    match check(question.clone()).await {
+        // A value good only for this app and this start. It does not say who the person is.
+        Ok(proof) if proof.nonce == question &amp;&amp; proof.holder == holder() =&gt; {
+            format!("Still yours, as of block {}.", proof.block)
+        }
+        Ok(_) =&gt; "This answer belongs to another question.".into(),
+        Err(AccessError::Denied(why)) =&gt; format!("No longer yours: {why}"),
+        Err(AccessError::Invalid(why)) =&gt; format!("The question was wrong: {why}"),
+        Err(AccessError::Unavailable(why)) =&gt; format!("Nobody can tell now: {why}"),
+    }
+}
+
+/// The answer is the revision of this screen. Every input names the one it was made on.
+async fn show(text: String) -&gt; Result&lt;u64, BusError&gt; {
+    present(vec![
+        Block::Heading((1, vec![Span::Plain("Members".into())])),
+        Block::Paragraph(vec![Span::Plain(text)]),
+        Block::Button(Button {
+            action: "check".into(),
+            label: vec![Span::Plain("Check again".into())],
+            grant: None,
+        }),
+    ])
+    .await
+}
+
+export!(Members);</code></pre></figure>
+<p>The app that is <a href="files.html#a-file-that-the-person-hands-over">handed a file</a> stands whole on that page.</p>
+      <nav class="turn" aria-label="Pages before and after"><a class="before" href="refusals.html">Every refusal and what to do</a></nav>
+    </main>
+  </div>
+  <footer>Built from the ElastOS source. These pages load nothing from other places and count nobody.</footer>
+</body>
+</html>

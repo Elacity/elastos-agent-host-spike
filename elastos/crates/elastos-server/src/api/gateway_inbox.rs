@@ -1,6 +1,13 @@
 use super::*;
 use anyhow::Context as _;
 
+#[path = "gateway_app_question.rs"]
+pub(super) mod app_question;
+use app_question::Answer;
+pub(super) use app_question::{home_app_answer, home_app_question, home_chooser_picture};
+#[path = "gateway_app_news.rs"]
+pub(super) mod gateway_app_news;
+
 pub(super) async fn inbox_summary(
     State(state): State<GatewayState>,
     headers: HeaderMap,
@@ -10,47 +17,60 @@ pub(super) async fn inbox_summary(
             Ok(authority) => authority,
             Err(err) => return inbox_error_response(err),
         };
+    match content(&state, &authority).await {
+        Ok(summary) => Json(summary).into_response(),
+        Err(err) => inbox_error_response(err),
+    }
+}
+
+/// Everything in this person's Inbox now. Inbox's page and Home's service
+/// `inbox` read this one answer.
+pub(super) async fn content(
+    state: &GatewayState,
+    authority: &RuntimeWalletAuthority,
+) -> anyhow::Result<InboxSummaryResponse> {
     let context = authority.home_launch_context();
 
     let home_state = home_state(&state.data_dir);
     let mut notifications = home_state.notifications;
-    let contact_authority = match super::gateway_home_system::contact_authority_to_open_home(
+    let contact_authority = super::gateway_home_system::contact_authority_to_open_home(
         &state.data_dir,
         &context,
         state.collaboration_discovery_service.as_ref(),
-    ) {
-        Ok(authority) => authority,
-        Err(err) => return inbox_error_response(err),
-    };
-    if let Err(err) = super::gateway_home_system::apply_contact_request_notification_projection(
+    )?;
+    super::gateway_home_system::apply_contact_request_notification_projection(
         &state.data_dir,
         contact_authority.as_ref(),
         state.community_reads(&context),
         ensure_admin_context(&state.data_dir, &context).is_ok(),
         &mut notifications,
-    ) {
-        return inbox_error_response(err);
-    }
-    let wallet_approvals = system_wallet_approvals_summary(&state, &authority, false).await;
-    append_inbox_requests(
-        &state,
+    )?;
+    let wallet_approvals = system_wallet_approvals_summary(state, authority, false).await;
+    let all_known = append_inbox_requests(
+        state,
         &context,
         wallet_approvals.approval_requests,
         &mut notifications,
     )
     .await;
+    if !all_known {
+        // An empty list would say that nothing waits. Inbox keeps what it has.
+        look_again(&state.data_dir);
+        anyhow::bail!(say!("server.home_did_not_answer_try_again"));
+    }
     // Inbox draws hosted decisions and their history from `hosted_routes`.
     #[cfg(unix)]
-    let hosted_routes = match owner_hosted_routes(&state.data_dir, &context) {
-        Ok(routes) => {
-            let pending = routes.iter().filter(|route| route.is_pending()).count();
-            notifications.attention_count += pending;
-            notifications.unread_count += pending;
-            routes
-        }
-        Err(err) => return inbox_error_response(err),
-    };
-    Json(InboxSummaryResponse {
+    let hosted_routes = owner_hosted_routes(&state.data_dir, &context)?;
+    #[cfg(unix)]
+    {
+        let pending = hosted_routes
+            .iter()
+            .filter(|route| route.is_pending())
+            .count();
+        notifications.attention_count += pending;
+        notifications.unread_count += pending;
+    }
+    Ok(InboxSummaryResponse {
         wallet_session: context
             .proof_binding_id
             .as_deref()
@@ -63,7 +83,6 @@ pub(super) async fn inbox_summary(
         #[cfg(unix)]
         hosted_routes,
     })
-    .into_response()
 }
 
 /// Adds the person's open Inbox requests kept outside the Home notification
@@ -71,12 +90,16 @@ pub(super) async fn inbox_summary(
 /// request Inbox shows also counts in Home's badge, raises its notification
 /// and changes the Inbox events cursor. Owner hosted decisions come from
 /// `owner_hosted_routes`.
+///
+/// `false`: the Runtime of the apps did not say what they ask for, so the list
+/// may lack a question. Whoever shows the list says `look_again` then.
+#[must_use]
 pub(super) async fn append_inbox_requests(
     state: &GatewayState,
     context: &HomeLaunchTokenContext,
     wallet_approvals: Vec<SystemWalletApprovalSummary>,
     notifications: &mut HomeNotificationsSummary,
-) {
+) -> bool {
     // Legacy hosted-route prompts in the store are superseded by the owner's
     // private decisions.
     #[cfg(unix)]
@@ -120,6 +143,11 @@ pub(super) async fn append_inbox_requests(
         }
         notifications.entries.push(card);
     }
+    if let Some(card) = unread_app_messages(state, context) {
+        notifications.unread_count += 1;
+        notifications.attention_count += 1;
+        notifications.entries.push(card);
+    }
     if let Some(card) = gateway_walletconnect::notification(state, context).await {
         notifications.unread_count += usize::from(!card.read);
         notifications.attention_count += usize::from(card.severity == "attention");
@@ -152,25 +180,36 @@ pub(super) async fn append_inbox_requests(
             for (host, reason, created_at) in refusals {
                 use crate::carrier_www::WwwRefusal::*;
                 let why = match reason {
-                    WwwOff => format!("www is off. Home blocked {host}."),
-                    HostNotAllowed => format!("The host {host} is not allowed."),
+                    WwwOff => format!(say!("server.www_is_off_home_blocked_host"), host = host),
+                    HostNotAllowed => {
+                        format!(say!("server.the_host_host_is_not_allowed"), host = host)
+                    }
                     PolicyUnavailable if !crate::carrier_www::was_saved(&state.data_dir) => {
-                        format!("Home needs an owner's permission to use {host}.")
+                        format!(
+                            say!("server.home_needs_an_owners_permission_to_use_host"),
+                            host = host
+                        )
                     }
                     PolicyUnavailable => {
-                        format!("The www policy is unavailable. Home blocked {host}.")
+                        format!(
+                            say!("server.the_www_policy_is_unavailable_home_blocked"),
+                            host = host
+                        )
                     }
                 };
                 let body = if incomplete(&host) {
-                    format!("Home cannot get apps from {host}, because its entry for this publisher is incomplete. Add the publisher again on the computer that runs Home.")
+                    format!(
+                        say!("server.home_cannot_get_apps_from_host_because_its"),
+                        host = host
+                    )
                 } else {
-                    format!("{why} Open System > Models > Web access.")
+                    format!(say!("server.why_open_system_models_web_access"), why = why)
                 };
                 notifications.entries.push(HomeNotificationEntrySummary {
                     id: format!("www:{reason:?}:{host}:{created_at}"),
                     source_app: "system".into(),
                     kind: "carrier_www_refusal".into(),
-                    title: "Web access refused".into(),
+                    title: say!("server.web_access_refused").into(),
                     body,
                     severity: "info".into(),
                     read: true,
@@ -185,7 +224,7 @@ pub(super) async fn append_inbox_requests(
                 id: "installed-apps-unreadable".into(),
                 source_app: "inbox".into(),
                 kind: "installed_apps_unreadable".into(),
-                title: "Home cannot read its list of installed apps".into(),
+                title: say!("server.home_cannot_read_its_list_of_installed_apps").into(),
                 body: UNREADABLE_APP_LIST.into(),
                 severity: "attention".into(),
                 read: false,
@@ -196,45 +235,7 @@ pub(super) async fn append_inbox_requests(
             notifications.attention_count += 1;
             Vec::new()
         });
-        let mut withdrawals = None;
-        for app in apps {
-            if app.pending_update.is_none() {
-                continue;
-            }
-            // Without a readable list the card stays. A Yes is checked again.
-            let withdrawn = withdrawals.get_or_insert_with(|| {
-                crate::bundle_admission::store_revocations(&state.data_dir).unwrap_or_default()
-            });
-            if app.update_withdrawn(withdrawn) {
-                continue;
-            }
-            let Some(update) = app.pending_update else {
-                continue;
-            };
-            let cid = &update.cid;
-            let publisher = app.publisher_did;
-            let mut body = format!("Publisher: {publisher}\nBundle: {cid}\nRequested permissions");
-            let asks = crate::capability_summary::summarize_app_asks(&app.app_name, &update.asks);
-            body.push_str(&format!("\n{}", asks.render()));
-            notifications.entries.push(HomeNotificationEntrySummary {
-                id: format!("app-update-request:{cid}"),
-                source_app: "inbox".into(),
-                kind: "app_update_request".into(),
-                title: format!("Update {} to {}", app.app_name, update.version),
-                body,
-                action_ref: Some(HomeNotificationActionSummary {
-                    app: "inbox".into(),
-                    action_id: format!("app-update-approve:{cid}"),
-                }),
-                request_binding: serde_json::to_value(&update).ok(),
-                severity: "attention".into(),
-                read: false,
-                created_at: app.updated_at,
-                ..Default::default()
-            });
-            notifications.unread_count += 1;
-            notifications.attention_count += 1;
-        }
+        gateway_app_news::append(&state.data_dir, context, apps, notifications);
         let entries =
             crate::provider_install::pending_cards(&state.data_dir).unwrap_or_else(|error| {
                 tracing::warn!(%error, "install requests could not be read");
@@ -247,12 +248,21 @@ pub(super) async fn append_inbox_requests(
                 Some(Ok(delta)) => (Some(delta), ""),
                 Some(Err(error)) => {
                     tracing::warn!(%error, cid = %request.bundle_cid, "Provider update details could not be read");
-                    (Some(request.clone()), "Update details could not be read. Review the full request below or deny this update.\n")
+                    (
+                        Some(request.clone()),
+                        say!("server.update_details_could_not_be_read_review_the"),
+                    )
                 }
             };
             let shown = delta.as_ref().unwrap_or(&request);
+            let outside = service_card(&state.data_dir, &request, delta.as_ref(), notice);
+            let asked_at = outside
+                .as_ref()
+                .map_or(0, |_| stored_at(&state.data_dir, &request));
             let module = request.scheme == crate::provider_install::CONNECTION_SCHEME;
-            let (title, body) = if module {
+            let (title, body) = if let Some(card) = outside {
+                card
+            } else if module {
                 connection_module_card(&state.data_dir, &request)
             } else {
                 let list = |values: &[String]| {
@@ -278,7 +288,7 @@ pub(super) async fn append_inbox_requests(
                 request_binding: serde_json::to_value(&request).ok(),
                 severity: "attention".into(),
                 read: false,
-                created_at: 0,
+                created_at: asked_at,
                 ..Default::default()
             });
             notifications.unread_count += 1;
@@ -293,27 +303,49 @@ pub(super) async fn append_inbox_requests(
     let (home_asks, agent_asks) = live_pending(&state.data_dir).await;
     let admin = ensure_admin_context(&state.data_dir, context).is_ok();
     if admin {
+        if let Some(card) = gateway_storage::notice(&state.data_dir, context.principal_id()) {
+            notifications.unread_count += usize::from(!card.read);
+            notifications.entries.push(card);
+        }
         if let Some(card) = gateway_update_notice::notification(&state.data_dir, context).await {
             notifications.unread_count += usize::from(!card.read);
             notifications.entries.push(card);
         }
     }
+    let all_known = home_asks.is_some();
     #[cfg(unix)]
-    {
+    if let Some(home_asks) = &home_asks {
         let open: Vec<_> = home_asks.iter().map(|r| r.request_id.as_str()).collect();
         super::super::home_door::keep_cards(&state.data_dir, &open);
     }
     let viewer = context.principal_did();
     let folder = folder_of(&state.data_dir, context);
+    if NEWS_QUESTIONS.try_with(|_| ()).is_ok() {
+        let folder = folder.as_deref().unwrap_or_default();
+        let open = home_asks.as_deref();
+        let waiting =
+            app_question::waiting_questions(&state.data_dir, context, folder, admin, open);
+        let waiting = waiting.await;
+        NEWS_QUESTIONS.with(|questions| questions.replace(waiting));
+    }
     let (theirs, others): (Vec<_>, Vec<_>) = home_asks
         .into_iter()
+        .flatten()
         .partition(|ask| may_answer(ask, viewer, folder.as_deref(), admin));
+    let people = app_question::People::of(&state.data_dir, context, &theirs).await;
+    let more = app_question::more_answers(&state.data_dir, context, &theirs, &people);
     append_runtime_capability_notifications(
         notifications,
         &state.data_dir,
         context.principal_id(),
         theirs,
     );
+    for (card, answers) in more {
+        let shown = notifications.entries.iter_mut();
+        for entry in shown.filter(|entry| entry.id == card) {
+            entry.answers.clone_from(&answers);
+        }
+    }
     for ask in others {
         let opened = viewer.is_some() && ask.principal_did.as_deref() == viewer;
         #[cfg(unix)]
@@ -328,11 +360,25 @@ pub(super) async fn append_inbox_requests(
     // A Guest, including an admin who was just demoted, sees no agent ask.
     if crate::agents::owner_is_admin_now(&state.data_dir, context.principal_id()).ok() == Some(true)
     {
+        if agent_asks.is_none() {
+            // What the apps ask for is still there to be answered.
+            notifications.entries.push(HomeNotificationEntrySummary {
+                id: "agents-unreadable".into(),
+                source_app: "inbox".into(),
+                kind: "agents_unreadable".into(),
+                title: say!("server.home_cannot_read_what_your_agents_ask").into(),
+                body: say!("server.your_agents_wait_home_looks_again").into(),
+                severity: "attention".into(),
+                ..Default::default()
+            });
+            notifications.unread_count += 1;
+            notifications.attention_count += 1;
+        }
         append_agent_asks(
             notifications,
             context.principal_id(),
             &owned_agents(&state.data_dir),
-            &agent_asks,
+            &agent_asks.unwrap_or_default(),
         );
     }
     if let Ok(mut inspect_requests) =
@@ -354,12 +400,110 @@ pub(super) async fn append_inbox_requests(
         }
         append_inspect_action_notifications(notifications, inspect_requests);
     }
+    all_known
 }
 
-const PLAN_APPROVED: &str = "Approved. Home does the steps one after another. System > Agents shows how far it is, and Stop there ends it.";
-const PLAN_STEP_APPROVED: &str = "Approved. Home does this step and then asks you about the next one. Stop in System > Agents ends the plan.";
-const PLAN_LAST_STEP_APPROVED: &str =
-    "Approved. Home does this step, the last one of the plan. Stop in System > Agents ends it.";
+tokio::task_local! {
+    static NEWS_QUESTIONS: std::cell::RefCell<Vec<String>>;
+}
+
+/// [`append_inbox_requests`], and what the person's open apps ask them now.
+/// Home's page relies on these news for those questions.
+#[must_use]
+pub(super) async fn append_inbox_for_news(
+    state: &GatewayState,
+    context: &HomeLaunchTokenContext,
+    wallet_approvals: Vec<SystemWalletApprovalSummary>,
+    notifications: &mut HomeNotificationsSummary,
+) -> (bool, Vec<String>) {
+    let look = async {
+        let all_known =
+            append_inbox_requests(state, context, wallet_approvals, notifications).await;
+        (all_known, NEWS_QUESTIONS.with(std::cell::RefCell::take))
+    };
+    NEWS_QUESTIONS.scope(Default::default(), look).await
+}
+
+/// Somebody was shown a list that may lack a question. Home's news tell them to
+/// look again, although nothing else changed.
+pub(super) fn look_again(data_dir: &std::path::Path) {
+    #[cfg(unix)]
+    super::super::home_door::look_again(data_dir);
+    #[cfg(not(unix))]
+    let _ = data_dir;
+}
+
+const PLAN_APPROVED: &str = say!("server.approved_home_does_the_steps_one_after");
+const PLAN_STEP_APPROVED: &str = say!("server.approved_home_does_this_step_and_then_asks");
+const PLAN_LAST_STEP_APPROVED: &str = say!("server.approved_home_does_this_step_the_last_one_of");
+/// The card for a service of another maker, in plain words: its title and what
+/// it does, what it can reach and who made it. An update says first what is new.
+fn service_card(
+    data_dir: &std::path::Path,
+    request: &crate::provider_install::InstallRequest,
+    update: Option<&crate::provider_install::InstallRequest>,
+    notice: &str,
+) -> Option<(String, String)> {
+    let (key, word) = crate::outside_services::told_name(&request.scheme)?;
+    let service =
+        crate::outside_services::stored(data_dir, &request.bundle_cid, &request.publisher_did);
+    let service = service.ok().flatten();
+    let mut lines = Vec::new();
+    if let Some(update) = update {
+        let new: Vec<_> = update
+            .operations
+            .iter()
+            .map(|it| it.replace('_', " "))
+            .collect();
+        if !new.is_empty() {
+            lines.push(format!(
+                say!("server.new_in_this_version_new"),
+                new = new.join(", ")
+            ));
+        }
+        if update
+            .rights
+            .iter()
+            .any(|right| right.starts_with("storage"))
+        {
+            lines.push(say!("server.new_in_this_version_it_saves_files").into());
+        }
+        lines.push(say!("server.the_version_you_have_goes_on_until_you_say").into());
+    }
+    let version = match &service {
+        Some(service) => {
+            lines.extend(service.words());
+            format!(" {}", service.version)
+        }
+        // Its files cannot be read, so the owner reads the bare facts.
+        None => {
+            lines.push(format!(
+                say!("server.it_can_do_operations"),
+                operations = request.operations.join(", ")
+            ));
+            String::new()
+        }
+    };
+    lines.push(format!(
+        say!("server.its_publisher_has_the_key_key"),
+        key = key
+    ));
+    let title = match update {
+        Some(_) if version.is_empty() => format!("Update the service \"{word}\""),
+        Some(_) => format!("Update the service \"{word}\" to{version}"),
+        None => format!("Use the service \"{word}\"{version}"),
+    };
+    Some((title, format!("{notice}{}", lines.join("\n"))))
+}
+
+/// When Home stored what this request asks about. Inbox shows the newest first.
+fn stored_at(data_dir: &std::path::Path, request: &crate::provider_install::InstallRequest) -> u64 {
+    let slot = |cid| crate::bundle_admission::bundle_slot(data_dir, &cid);
+    let slot = request.bundle_cid.parse().ok().map(slot);
+    let stored = slot.and_then(|slot| std::fs::metadata(slot).ok()?.modified().ok());
+    let since = stored.and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok());
+    since.map_or(0, |since| since.as_secs())
+}
 
 /// Test-only: the entries `append_inbox_requests` gives `principal_id` on a
 /// Home with no ports, as (id, kind, body).
@@ -370,12 +514,23 @@ pub(crate) async fn inbox_request_entries_for_test(
     proof_binding_id: Option<&str>,
     kind: crate::auth::PrincipalKind,
 ) -> Vec<(String, String, String)> {
+    entries_for_test(data_dir, None, principal_id, proof_binding_id, kind).await
+}
+
+#[cfg(test)]
+async fn entries_for_test(
+    data_dir: &std::path::Path,
+    people: Option<crate::collaboration_discovery_runtime::CollaborationDiscoveryService>,
+    principal_id: &str,
+    proof_binding_id: Option<&str>,
+    kind: crate::auth::PrincipalKind,
+) -> Vec<(String, String, String)> {
     let state = GatewayState {
         provider_registry: None,
         collaboration_chat_product_port: None,
         collaboration_presence_product_port: None,
         carrier_endpoint: None,
-        collaboration_discovery_service: None,
+        collaboration_discovery_service: people,
         browser_internet: Default::default(),
         walletconnect: Default::default(),
         identity_manager: Arc::new(std::sync::OnceLock::new()),
@@ -390,7 +545,7 @@ pub(crate) async fn inbox_request_entries_for_test(
         kind,
     );
     let mut notifications = HomeNotificationsSummary::default();
-    append_inbox_requests(&state, &context, Vec::new(), &mut notifications).await;
+    assert!(append_inbox_requests(&state, &context, Vec::new(), &mut notifications).await);
     notifications
         .entries
         .into_iter()
@@ -432,10 +587,15 @@ pub(super) fn append_hosted_route_notifications(
             source_app: INBOX_CAPSULE_ID.to_string(),
             kind: "hosted_route_decision".to_string(),
             title: format!("{provider} access request"),
-            body: format!(
-                "This Home asks to reach {provider} at {}. Approve or deny it in Inbox.",
-                route.origin
-            ),
+            body: if route.once_more {
+                say!("server.home_was_started_again_allow_it_once_more").to_string()
+            } else {
+                format!(
+                    say!("server.this_home_asks_to_reach_provider_at_origin"),
+                    provider = provider,
+                    origin = route.origin
+                )
+            },
             action_ref: Some(HomeNotificationActionSummary {
                 app: INBOX_CAPSULE_ID.to_string(),
                 action_id: format!(
@@ -480,7 +640,7 @@ pub(super) fn append_wallet_approval_notifications(
             .filter(|name| !name.trim().is_empty())
             .unwrap_or_else(|| {
                 if request.capsule_id.trim().is_empty() {
-                    "A capsule".to_string()
+                    say!("server.a_capsule").to_string()
                 } else {
                     request.capsule_id.clone()
                 }
@@ -495,11 +655,12 @@ pub(super) fn append_wallet_approval_notifications(
             // Display only: the hashed approval request is unchanged.
             body: gateway_browser::site_request_sentence(&request).unwrap_or_else(|| {
                 let public = metadata_public_line
-                    && request.reason == RUNTIME_CUSTODY_CREATOR_APPROVAL_REASON;
-                let more = ["", " This asset's metadata is public on IPFS."][usize::from(public)];
+                    && (request.reason).starts_with(RUNTIME_CUSTODY_CREATOR_APPROVAL_REASON);
+                let more = ["", say!("server.this_assets_metadata_is_public_on_ipfs")]
+                    [usize::from(public)];
                 format!(
                     "{capsule} requests wallet approval for {}.{more}",
-                    request.reason
+                    request.reason.trim_end_matches('.')
                 )
             }),
             action_ref: Some(HomeNotificationActionSummary {
@@ -538,12 +699,16 @@ struct OwnedAgent {
     owner: String,
 }
 
+/// What a Runtime's apps ask for now. Without a Runtime nobody asks. `None`: it
+/// is there and did not answer, so nobody knows what waits.
 fn rows_from(
+    there: bool,
     read: Option<anyhow::Result<Vec<RuntimeCapabilityPendingRequest>>>,
-) -> Vec<RuntimeCapabilityPendingRequest> {
+) -> Option<Vec<RuntimeCapabilityPendingRequest>> {
     match read {
-        Some(Ok(rows)) => rows,
-        Some(Err(_)) | None => Vec::new(),
+        Some(Ok(rows)) => Some(rows),
+        None if !there => Some(Vec::new()),
+        Some(Err(_)) | None => None,
     }
 }
 
@@ -592,10 +757,8 @@ async fn cached_shell(
 async fn read_pending(
     coords: &crate::runtime_control::RuntimeCoords,
 ) -> anyhow::Result<Vec<RuntimeCapabilityPendingRequest>> {
-    let client = crate::tls_provider::reqwest_loopback_client_builder()
-        .timeout(Duration::from_secs(2))
-        .build()?;
-    let mut shell = cached_shell(&client, coords).await?;
+    let client = crate::tls_provider::short_loopback_client()?;
+    let mut shell = cached_shell(client, coords).await?;
     let mut response = client
         .get(format!("{}/api/capability/pending", coords.api_url))
         .header(AUTHORIZATION, format!("Bearer {shell}"))
@@ -607,7 +770,7 @@ async fn read_pending(
         }
         #[cfg(test)]
         ATTACH_SHELL_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        shell = home_attach_shell(&client, &coords.api_url, &coords.attach_secret).await?;
+        shell = home_attach_shell(client, &coords.api_url, &coords.attach_secret).await?;
         if let Ok(mut map) = shell_cache().lock() {
             map.insert(coords.api_url.clone(), shell.clone());
         }
@@ -627,8 +790,8 @@ async fn read_pending(
 async fn live_pending(
     data_dir: &std::path::Path,
 ) -> (
-    Vec<RuntimeCapabilityPendingRequest>,
-    Vec<RuntimeCapabilityPendingRequest>,
+    Option<Vec<RuntimeCapabilityPendingRequest>>,
+    Option<Vec<RuntimeCapabilityPendingRequest>>,
 ) {
     let home_coords = load_live_runtime_coords(data_dir).await;
     let agent_coords = crate::api::agent_plane::live_coords(data_dir).await;
@@ -640,15 +803,18 @@ async fn live_pending(
         keep.push(coords.api_url.clone());
     }
     retain_shell_urls(&keep);
-    let home = rows_from(match home_coords {
+    let home = match home_coords {
         Some(coords) => Some(read_pending(&coords).await),
         None => None,
-    });
-    let agent = rows_from(match agent_coords {
+    };
+    let agent = match agent_coords {
         Some(coords) => Some(read_pending(&coords).await),
         None => None,
-    });
-    (home, agent)
+    };
+    let home_there = super::gateway_home_system::frame_coords(data_dir).is_some();
+    // Agents that start or stop, and those that are off, ask for nothing.
+    let agents_there = crate::api::agent_plane::listener_is_listening(data_dir);
+    (rows_from(home_there, home), rows_from(agents_there, agent))
 }
 
 fn owned_agents(data_dir: &std::path::Path) -> Vec<OwnedAgent> {
@@ -741,20 +907,23 @@ fn agent_ask_location<'a>(
         || !ask_is_canonical(&uri)
         || (uri.starts_with("localhost://") && parse_local_service_uri(&uri).is_none())
     {
-        return Err("A service request with an invalid address cannot be approved.");
+        return Err(say!("server.a_service_request_with_an_invalid_address"));
     }
     if ask_matches_runtime_resource(&uri) {
-        return Err("A service reserved for Runtime cannot be approved in Inbox.");
+        return Err(say!("server.a_service_reserved_for_runtime_cannot_be"));
     }
     match request_target(&uri) {
         RequestTarget::Other => Ok(AgentAsk::Service),
         RequestTarget::Wallet if uri == WALLET_STATUS_RESOURCE && ask.action == "read" => {
             Ok(AgentAsk::Service)
         }
-        RequestTarget::Wallet => Err("Only read access to Wallet status can be granted here. Open Wallet for other requests."),
-        RequestTarget::Launch => Err("A launch request cannot be approved in Inbox."),
-        RequestTarget::PeopleApp => Err("Only Home's own People app can use this."),
-        RequestTarget::BrowserInternet => Err("Browser Internet access cannot be approved in Inbox."),
+        RequestTarget::Wallet => Err(say!("server.only_read_access_to_wallet_status_can_be")),
+        RequestTarget::Launch => Err(say!("server.a_launch_request_cannot_be_approved_in_inbox")),
+        RequestTarget::PeopleApp => Err(say!("server.only_homes_own_people_app_can_use_this")),
+        RequestTarget::ChatApp => Err(say!("server.only_homes_own_chat_app_can_use_this")),
+        RequestTarget::BrowserInternet => {
+            Err(say!("server.browser_internet_access_cannot_be_approved_in"))
+        }
         RequestTarget::OpenedArchive => Err(OPENED_ARCHIVE_DENIAL),
     }
 }
@@ -781,8 +950,12 @@ fn ask_sentence(agent: &OwnedAgent, ask: &RuntimeCapabilityPendingRequest) -> Op
         agent.name.clone()
     };
     Some(format!(
-        "{who} asks to {word} {place}. It requests {} access to {}.",
-        ask.action, ask.resource
+        say!("server.who_asks_to_word_place_it_requests_action"),
+        who = who,
+        word = word,
+        place = place,
+        action = ask.action,
+        resource = ask.resource
     ))
 }
 
@@ -840,7 +1013,48 @@ fn append_agent_asks(
     }
 }
 
-const UNREADABLE_APP_LIST: &str = "The apps you installed cannot open until this is repaired. Everything else in Home works, and the data your apps saved is still here.";
+/// What came for this person's apps is there, and Home cannot read it now.
+fn unread_app_messages(
+    state: &GatewayState,
+    context: &HomeLaunchTokenContext,
+) -> Option<HomeNotificationEntrySummary> {
+    let people = state.collaboration_discovery_service.as_ref()?;
+    // Without the list of installed apps their messages cannot be read either.
+    // The card about the list says that, and nothing is wrong with the messages.
+    crate::app_install::list_installed_apps(&state.data_dir).ok()?;
+    let messages = people.direct_message_service();
+    (!messages.reads_app_messages(context.principal_id())).then(|| HomeNotificationEntrySummary {
+        id: "app-messages-unreadable".into(),
+        source_app: "inbox".into(),
+        kind: "app_messages_unreadable".into(),
+        title: say!("server.home_cannot_read_the_messages_of_your_apps").into(),
+        body: say!("server.nothing_is_deleted_your_apps_send_and_get_no").into(),
+        severity: "attention".into(),
+        read: false,
+        created_at: 0,
+        ..Default::default()
+    })
+}
+
+const UNREADABLE_APP_LIST: &str = say!("server.the_apps_you_installed_cannot_open_until_this");
+
+/// What an app wants to do with the apps of this person's contacts, as one
+/// sentence, so that it stands in every language.
+fn connection_question(who: &str, resource: &str) -> Option<String> {
+    use crate::principal_did::{connection_right, ConnectionRight};
+    Some(match connection_right(resource)? {
+        ConnectionRight::Ask(service) => format!(
+            say!("server.who_wants_to_ask_apps_of_your_contacts"),
+            who = who,
+            service = service
+        ),
+        ConnectionRight::Answer(service) => format!(
+            say!("server.who_wants_to_answer_when_apps_of_your_contacts"),
+            who = who,
+            service = service
+        ),
+    })
+}
 
 /// Who asks, who published it, and for what. An app chooses its own name and
 /// the path it asks for, so both stand in quotes, where they cannot pass for
@@ -848,14 +1062,24 @@ const UNREADABLE_APP_LIST: &str = "The apps you installed cannot open until this
 /// that reaches the conversations with Assistant is described as one for them.
 fn app_ask_sentence(ask: &RuntimeCapabilityPendingRequest) -> String {
     let asking = &ask.asking;
+    if let Some(words) = connection_question(&asking_name(asking), &ask.resource) {
+        return words;
+    }
     if asking.app.is_empty() {
         return format!(
-            "A capsule requests {} access to {}.",
-            ask.action, ask.resource
+            say!("server.a_capsule_requests_action_access_to_resource"),
+            action = ask.action,
+            resource = ask.resource
         );
     }
     let (asks, word, place) = asked_for(ask);
-    format!("{} {asks} to {word} {place}.", asking_name(asking))
+    format!(
+        say!("server.asking_asks_to_word_place"),
+        asking = asking_name(asking),
+        asks = asks,
+        word = word,
+        place = place
+    )
 }
 
 /// How a card says it, with the thing that is asked for in plain words.
@@ -866,6 +1090,9 @@ fn asked_for(ask: &RuntimeCapabilityPendingRequest) -> (&'static str, String, St
         "write" if talks => "change".into(),
         action => crate::capability_summary::action_word(action),
     };
+    if let Some(service) = crate::capability_summary::outside_service_phrase(&ask.resource) {
+        return ("asks", word, service);
+    }
     let service = elastos_common::localhost::service_name(&ask.resource);
     let place = match (ask.asking.place.as_str(), service) {
         ("", _) if talks => {
@@ -887,8 +1114,11 @@ fn right_words(ask: &RuntimeCapabilityPendingRequest) -> super::super::home_door
         crate::principal_did::MESSAGING_NEXT_EVENT => {
             "read messages that your contacts send to your apps".into()
         }
+        crate::principal_did::MESSAGING_SHOWN => {
+            "tell your contacts when you were shown their message".into()
+        }
         who if crate::principal_did::is_the_question(who) => "ask Home who you are".into(),
-        _ => {
+        other => crate::principal_did::connection_words(other).unwrap_or_else(|| {
             let (_, word, place) = asked_for(ask);
             let word = match ask.action.as_str() {
                 "admin" => "manage".into(),
@@ -896,7 +1126,7 @@ fn right_words(ask: &RuntimeCapabilityPendingRequest) -> super::super::home_door
                 _ => word,
             };
             format!("{word} {place}")
-        }
+        }),
     };
     // Without a name, System knows the app by the record of its opening.
     let app = match ask.asking.app.as_str() {
@@ -910,13 +1140,8 @@ fn not_owner(caller: &str, name: &str) -> String {
     format!("{caller} belongs to a different principal and does not own {name}")
 }
 
-fn capability_decision(action_id: &str) -> Option<(&str, bool)> {
-    if let Some(id) = action_id.strip_prefix("capability-approve-request:") {
-        return Some((id, true));
-    }
-    action_id
-        .strip_prefix("capability-deny-request:")
-        .map(|id| (id, false))
+fn capability_decision(action_id: &str) -> Option<(&str, Answer)> {
+    Answer::of_action(action_id)
 }
 
 /// Who sees and answers an app's request. What is only about the person is
@@ -984,14 +1209,21 @@ fn append_waiting(
     ask: &RuntimeCapabilityPendingRequest,
 ) {
     use crate::principal_did::{belongs, Belongs};
-    let (title, waits) = match belongs(&ask.resource) {
+    let app = asking_name(&ask.asking);
+    let (title, body) = match belongs(&ask.resource) {
         Belongs::Home => (
-            "Waiting for the owner",
-            "asks for something that belongs to this Home. The owner of this Home has to allow it.",
+            say!("server.waiting_for_the_owner"),
+            format!(
+                say!("server.app_asks_for_something_that_belongs_to_this"),
+                app = app
+            ),
         ),
         Belongs::Folder(_) => (
-            "Waiting for another person",
-            "asks for files of another person on this Home. That person has to allow it.",
+            say!("server.waiting_for_another_person"),
+            format!(
+                say!("server.app_asks_for_files_of_another_person_on_this"),
+                app = app
+            ),
         ),
         Belongs::Asker | Belongs::Nobody => return,
     };
@@ -1001,7 +1233,7 @@ fn append_waiting(
         source_app: SYSTEM_CAPSULE_ID.to_string(),
         kind: "capability_request".to_string(),
         title: title.to_string(),
-        body: format!("{} {waits}", asking_name(&ask.asking)),
+        body,
         severity: "info".to_string(),
         created_at: ask.requested_at,
         ..Default::default()
@@ -1013,7 +1245,7 @@ fn append_waiting(
 /// for Home's words.
 fn asking_name(asking: &crate::runtime::AskingApp) -> String {
     if asking.app.is_empty() {
-        return "An app".to_string();
+        return say!("server.an_app").to_string();
     }
     let publisher = match crate::crypto::decode_did_key(&asking.publisher_did) {
         Ok(key) => format!(
@@ -1029,22 +1261,68 @@ fn asking_name(asking: &crate::runtime::AskingApp) -> String {
 fn identity_question(request: &RuntimeCapabilityPendingRequest) -> Option<String> {
     crate::principal_did::is_the_question(&request.resource).then(|| {
         format!(
-            "{} wants to know your public identity. It is the same in every app and on every \
-             Home, so apps that know it can tell that you are the same person. Apps on this \
-             Home can already tell that it is the same account.",
-            asking_name(&request.asking)
+            say!("server.asking_wants_to_know_your_public_identity_it_2"),
+            asking = asking_name(&request.asking)
         )
     })
 }
 
 /// How long a yes in Inbox holds: `decide_capability` gives it for the run of
 /// the app. The Inbox page knows this sentence as Home's own words.
-const YES_LASTS: &str = "This lasts until you take it back in System under Security, the app ends, Home locks or you sign out everywhere. Closing its window does not end it.";
+const YES_LASTS: &str = say!("server.this_lasts_until_you_take_it_back_in_system");
 
 /// An app asks for a right that was taken back from it. The Inbox page knows
 /// this sentence too.
+const TAKEN_BACK: &str = say!("server.this_right_was_taken_back_so_the_app_cannot");
+
+/// The app went on without the answer. Its question stands, see
+/// [`PendingRequestStore::let_stand`](elastos_runtime::capability::PendingRequestStore::let_stand).
+pub(super) const WENT_ON: &str = say!("server.the_app_did_not_wait_it_gets_your_answer_when");
+
+/// Home's own sentences at the end of a card about an app's right, the last one
+/// first. Behind them nothing is from outside.
+pub(super) const HOMES_LAST_WORDS: &[&str] = &[WENT_ON, YES_LASTS, TAKEN_BACK];
+
+/// What an app may do with one of Home's services, in the words of the person
+/// who decides. docs/UI_V03.md lists every operation behind them.
 #[cfg(unix)]
-const TAKEN_BACK: &str = "This right was taken back, so the app cannot do this now.";
+fn service_question(app: &str, request: &RuntimeCapabilityPendingRequest) -> Option<String> {
+    use elastos_compute::providers::screen::words::Service;
+    let service = crate::principal_did::home_service(&request.resource)?;
+    let changes = request.action == "write";
+    let may = match (service, changes) {
+        (Service::Contacts, false) => "see your contacts and who is on Public",
+        (Service::Contacts, true) => "add and remove contacts for you",
+        (Service::Profile, false) => "see your name and your public identity",
+        (Service::Profile, true) => "change your name and turn Public on or off",
+        (Service::Inbox, false) => "read your Inbox",
+        (Service::Inbox, true) => {
+            "clear and refuse things in your Inbox. Home asks you each time before it allows one"
+        }
+        (Service::Library, false) => "see and open every file in your Library",
+        (Service::Library, true) => {
+            "move, rename, copy and put away files in your Library. Home asks you each time \
+             before it deletes, publishes or shares one"
+        }
+        (Service::Catalog, false) => "see which apps you have and which are offered",
+        (Service::Catalog, true) => "ask you to install and remove apps. Home asks you each time",
+        (Service::Assistant, false) => "read your conversations with AI models",
+        (Service::Assistant, true) => "ask your AI models and change your saved conversations",
+        (Service::Settings, false) => "see your settings",
+        (Service::Settings, true) => {
+            "change how Home looks. Home asks you each time before it changes anything else"
+        }
+        // Nobody is asked for it: Home's own Wallet has it, no other app gets it.
+        (Service::Wallet, _) => return None,
+        // It belongs to Browser itself, so there is nothing to allow.
+        (Service::Browser, _) => return None,
+    };
+    Some(format!(
+        say!("server.app_wants_to_may"),
+        app = app,
+        may = may
+    ))
+}
 
 pub(super) fn append_runtime_capability_notifications(
     notifications: &mut HomeNotificationsSummary,
@@ -1062,8 +1340,14 @@ pub(super) fn append_runtime_capability_notifications(
         if super::super::home_door::was_taken_back(data_dir, &card_request(&request)) {
             body = format!("{body} {TAKEN_BACK}");
         }
-        if !request.asking.app.is_empty() && !learns {
+        let chooses = request.resource == crate::principal_did::MESSAGING_CHOOSE;
+        if request.asking.place == crate::old_app_files::PLACE {
+            body = format!("{body} {}", crate::old_app_files::YOURS);
+        } else if !request.asking.app.is_empty() && !learns && !chooses {
             body = format!("{body} {YES_LASTS}");
+        }
+        if request.stands {
+            body = format!("{body} {WENT_ON}");
         }
         push_capability_card(
             notifications,
@@ -1087,13 +1371,14 @@ fn card_request(request: &RuntimeCapabilityPendingRequest) -> super::super::home
 }
 
 /// The right that this person answers about, as the child lists the request
-/// now. Refuses a request that is not shown to them.
+/// now, or `None` for a question that gives none. Refuses a request that is not
+/// shown to them.
 #[cfg(unix)]
 async fn card_to_answer(
     data_dir: &std::path::Path,
     principal_id: &str,
     request_id: &str,
-) -> anyhow::Result<super::super::home_door::Given> {
+) -> anyhow::Result<Option<super::super::home_door::Given>> {
     let coords = load_live_runtime_coords(data_dir)
         .await
         .ok_or_else(|| anyhow::anyhow!("local runtime is not running"))?;
@@ -1101,13 +1386,12 @@ async fn card_to_answer(
     let request = open
         .iter()
         .find(|request| request.request_id == request_id)
-        .ok_or_else(|| anyhow::anyhow!("This request is no longer open."))?;
+        .ok_or_else(|| anyhow::anyhow!(say!("server.this_request_is_no_longer_open")))?;
     let (card, words) = (card_request(request), right_words(request));
-    super::super::home_door::take_card(data_dir, principal_id, &card, words).ok_or_else(|| {
-        anyhow::anyhow!(
-            "This request can only be answered by the person it is shown to, as Inbox shows it."
-        )
-    })
+    let taken = super::super::home_door::take_card(data_dir, principal_id, &card, words);
+    let given = taken
+        .ok_or_else(|| anyhow::anyhow!(say!("server.this_request_can_only_be_answered_by_the")))?;
+    Ok((request.asking.place != crate::old_app_files::PLACE).then_some(given))
 }
 
 /// What the card says. An app that was opened by its bundle is named from
@@ -1117,6 +1401,16 @@ fn capability_request_body(
     principal_id: &str,
     request: &RuntimeCapabilityPendingRequest,
 ) -> Option<String> {
+    #[cfg(unix)]
+    let to_people = |app: &str| {
+        let resource = &request.resource;
+        crate::collaboration_direct_messages::commands::request_sentence(
+            data_dir,
+            principal_id,
+            app,
+            resource,
+        )
+    };
     #[cfg(unix)]
     {
         use super::super::home_door::{show_card, Shown};
@@ -1130,21 +1424,49 @@ fn capability_request_body(
                     "" => app,
                     _ => asking_name(&request.asking),
                 };
+                if let Some(words) = connection_question(&who, &request.resource) {
+                    return Some(words);
+                }
+                if let Some(question) = to_people(&who) {
+                    return Some(question);
+                }
+                if let Some(words) = service_question(&who, request) {
+                    return Some(words);
+                }
                 return Some(match request.resource.as_str() {
                     crate::principal_did::MESSAGING_SEND => {
-                        format!("{who} wants to send messages to your contacts as you.")
+                        format!(
+                            say!("server.who_wants_to_send_messages_to_your_contacts"),
+                            who = who
+                        )
                     }
                     crate::principal_did::MESSAGING_NEXT_EVENT => {
                         format!(
-                            "{who} wants to read messages that your contacts send to your apps."
+                            say!("server.who_wants_to_read_messages_that_your_contacts"),
+                            who = who
                         )
                     }
+                    crate::principal_did::MESSAGING_SHOWN => format!(
+                        say!("server.who_wants_to_tell_senders_when_you_were_shown"),
+                        who = who
+                    ),
+                    crate::principal_did::MESSAGING_CHOOSE => {
+                        format!(say!("server.who_asks_you_to_choose_a_contact"), who = who)
+                    }
                     _ if !request.asking.app.is_empty() => app_ask_sentence(request),
-                    resource => format!("{who} requests {} access to {resource}.", request.action),
+                    resource => format!(
+                        say!("server.who_requests_action_access_to_resource"),
+                        who = who,
+                        action = request.action,
+                        resource = resource
+                    ),
                 });
             }
             Shown::Hidden => return None,
             Shown::Unknown => {}
+        }
+        if let Some(question) = to_people(&asking_name(&request.asking)) {
+            return Some(question);
         }
     }
     #[cfg(not(unix))]
@@ -1154,12 +1476,12 @@ fn capability_request_body(
 
 fn capability_request_title(action: &str) -> String {
     match action {
-        "read" => "Read access request".to_string(),
-        "write" => "Write access request".to_string(),
-        "execute" => "Execute access request".to_string(),
-        "delete" => "Delete access request".to_string(),
-        "message" => "Message access request".to_string(),
-        "admin" => "Admin access request".to_string(),
+        "read" => say!("server.read_access_request").to_string(),
+        "write" => say!("server.write_access_request").to_string(),
+        "execute" => say!("server.execute_access_request").to_string(),
+        "delete" => say!("server.delete_access_request").to_string(),
+        "message" => say!("server.message_access_request").to_string(),
+        "admin" => say!("server.admin_access_request").to_string(),
         "buy" => "Buy access request".to_string(),
         _ => "Capability request".to_string(),
     }
@@ -1194,46 +1516,16 @@ pub(super) async fn inbox_action(
             Ok(launch) => launch,
             Err(err) => return inbox_error_response(err),
         };
-    let authority = match runtime_wallet_authority(&state.data_dir, &launch) {
-        Ok(authority) => authority,
-        Err(err) => return inbox_error_response(err),
-    };
-    let context = launch.context.clone();
-
     let action = match parse_inbox_action_request(&headers, &body).map_err(anyhow::Error::msg) {
         Ok(req) => req,
         Err(err) => return inbox_error_response(err),
     };
-    if action.action_id.starts_with("room-approve-request:")
-        || action.action_id.starts_with("room-deny-request:")
+    if decides_a_room_request(&action.action_id) && state.collaboration_chat_product_port.is_some()
     {
-        if state.collaboration_chat_product_port.is_some() {
-            return super::gateway_room::configured_legacy_room_control_unsupported_response();
-        }
-        if let Err(error) = ensure_admin_context(&state.data_dir, &context) {
-            return inbox_error_response(error);
-        }
+        return super::gateway_room::configured_legacy_room_control_unsupported_response();
     }
-    let homes = capability_decision(&action.action_id).map(|(id, _)| id);
-    if let Some(id) = homes.filter(|id| {
-        id.strip_prefix("agent:")
-            .filter(|rest| !rest.is_empty())
-            .is_none()
-    }) {
-        if let Err(error) = ensure_may_answer(&state.data_dir, &context, id).await {
-            return inbox_error_response(error);
-        }
-    }
-    match dispatch_inbox_action(&state, &launch, &context, &authority, &action).await {
-        Ok(message) => {
-            let result = inspect_action_request_id_from_action(&action.action_id)
-                .map(|id| inspect_action_result_receipt(&state.data_dir, id))
-                .transpose();
-            match result {
-                Ok(result) => Json(InboxActionResponse { message, result }).into_response(),
-                Err(err) => inbox_error_response(err),
-            }
-        }
+    match act(&state, &launch, &action).await {
+        Ok((message, result)) => Json(InboxActionResponse { message, result }).into_response(),
         // A custody refusal answers with its code, as the Custody app's do.
         Err(err)
             if err
@@ -1242,8 +1534,57 @@ pub(super) async fn inbox_action(
         {
             custody_error_response(err)
         }
-        Err(err) => inbox_error_response(err),
+        Err(err) => {
+            gateway_app_news::refusal_response(&err).unwrap_or_else(|| inbox_error_response(err))
+        }
     }
+}
+
+/// Marks what was shown to this person as read, all in one write.
+pub(super) fn mark_all_read(
+    data_dir: &std::path::Path,
+    context: &HomeLaunchTokenContext,
+    ids: &[(&str, Option<u64>)],
+) -> anyhow::Result<()> {
+    let viewer = super::gateway_home_system::profile_to_open_home(data_dir, context)
+        .map(|profile| profile.document().profile_did.clone());
+    let admin = ensure_admin_context(data_dir, context).is_ok();
+    crate::notifications::mark_all_read(data_dir, viewer.as_deref(), admin, ids).map(|_| ())
+}
+
+fn decides_a_room_request(action_id: &str) -> bool {
+    action_id.starts_with("room-approve-request:") || action_id.starts_with("room-deny-request:")
+}
+
+/// Does one answer for the person of this launch, after every check of who
+/// may give it. Inbox's page and Home's service `inbox` both come here.
+pub(super) async fn act(
+    state: &GatewayState,
+    launch: &RequiredHomeLaunchToken,
+    action: &InboxActionRequest,
+) -> anyhow::Result<(String, Option<serde_json::Value>)> {
+    let authority = runtime_wallet_authority(&state.data_dir, launch)?;
+    let context = launch.context.clone();
+    if decides_a_room_request(&action.action_id) {
+        anyhow::ensure!(
+            state.collaboration_chat_product_port.is_none(),
+            say!("server.open_chat_to_answer_this_request")
+        );
+        ensure_admin_context(&state.data_dir, &context)?;
+    }
+    let homes = capability_decision(&action.action_id).map(|(id, _)| id);
+    if let Some(id) = homes.filter(|id| {
+        id.strip_prefix("agent:")
+            .filter(|rest| !rest.is_empty())
+            .is_none()
+    }) {
+        ensure_may_answer(&state.data_dir, &context, id).await?;
+    }
+    let message = dispatch_inbox_action(state, launch, &context, &authority, action).await?;
+    let result = inspect_action_request_id_from_action(&action.action_id)
+        .map(|id| inspect_action_result_receipt(&state.data_dir, id))
+        .transpose()?;
+    Ok((message, result))
 }
 
 fn inspect_action_request_id_from_action(action_id: &str) -> Option<&str> {
@@ -1280,8 +1621,7 @@ fn parse_inbox_action_request(
 }
 
 fn app_update_approval_error(cid: &str, error: anyhow::Error) -> anyhow::Error {
-    const CHANGED: &str =
-        "Review the current app update. The request changed before Inbox approval.";
+    const CHANGED: &str = say!("server.review_the_current_app_update_the_request");
     if error
         .chain()
         .any(|cause| cause.is::<crate::bundle_admission::BundleRefusal>())
@@ -1302,19 +1642,21 @@ fn app_update_approval_error(cid: &str, error: anyhow::Error) -> anyhow::Error {
     error
 }
 
-async fn dispatch_inbox_action(
-    state: &GatewayState,
-    launch: &RequiredHomeLaunchToken,
-    context: &HomeLaunchTokenContext,
-    authority: &RuntimeWalletAuthority,
-    action: &InboxActionRequest,
-) -> anyhow::Result<String> {
-    let action_id = action.action_id.as_str();
-    // Each positive permission decision from a wallet session uses the account's
-    // passkey. Denying an app update does too, so a wallet session alone cannot
-    // drop an update. Existing action-specific consumers keep their own exact
-    // intent.
-    let positive = [
+/// Who can say whether an owner holds the pass of a connection module.
+pub(super) fn module_chains(state: &GatewayState) -> crate::connection_pass::HomeChains {
+    crate::connection_pass::HomeChains {
+        registry: state.provider_registry.as_ref().map(Arc::downgrade),
+        data: state.data_dir.clone(),
+    }
+}
+
+/// Each positive permission decision from a wallet session uses the account's
+/// passkey. Denying an app update does too, so a wallet session alone cannot
+/// drop an update. Existing action-specific consumers keep their own exact
+/// intent.
+pub(super) fn needs_account_passkey(action_id: &str) -> bool {
+    [
+        "app-update-load:",
         "app-update-approve:",
         "app-update-deny:",
         "community-presence-always:",
@@ -1322,6 +1664,9 @@ async fn dispatch_inbox_action(
         "contact-accept-request:",
         "room-approve-request:",
         "capability-approve-request:",
+        "capability-always-request:",
+        "capability-once-request:",
+        app_question::CHOOSE_ACTION,
         "service-approve-request:",
         "model-egress-approve:",
         crate::jev_approval_lens::HOSTED_HTTP_APPROVE_PREFIX,
@@ -1330,8 +1675,46 @@ async fn dispatch_inbox_action(
     .any(|prefix| action_id.starts_with(prefix))
         || action_id == WALLET_PRICE_HTTP_APPROVE_ACTION_ID
         || action_id == CREATOR_CHANNELS_HTTP_APPROVE_ACTION_ID
-        || action_id == MARKETPLACE_DIRECTORY_HTTP_APPROVE_ACTION_ID;
-    let _approving_passkey = if positive {
+        || action_id == MARKETPLACE_DIRECTORY_HTTP_APPROVE_ACTION_ID
+}
+
+async fn dispatch_inbox_action(
+    state: &GatewayState,
+    launch: &RequiredHomeLaunchToken,
+    context: &HomeLaunchTokenContext,
+    authority: &RuntimeWalletAuthority,
+    action: &InboxActionRequest,
+) -> anyhow::Result<String> {
+    let action_id = action.action_id.as_str();
+    // The passkey's yes works once. What can do nothing now is refused before it
+    // is used up.
+    let new_version = match action_id.strip_prefix(gateway_app_news::LOAD) {
+        Some(id) => {
+            provider_install_owner(&state.data_dir, launch)?;
+            let Some(version) = gateway_app_news::standing(&state.data_dir, id)? else {
+                return Ok(gateway_app_news::LOADS.into());
+            };
+            Some((id, version))
+        }
+        None => None,
+    };
+    let (approve, deny) = ("app-update-approve:", "app-update-deny:");
+    if let Some(cid) = (action_id.strip_prefix(approve)).or(action_id.strip_prefix(deny)) {
+        provider_install_owner(&state.data_dir, launch)?;
+        if !crate::app_install::update_waits(&state.data_dir, cid)? {
+            anyhow::ensure!(
+                action_id.starts_with(approve),
+                crate::app_install::NOT_PENDING
+            );
+            let gone = anyhow::anyhow!("This app has no pending update");
+            return Err(app_update_approval_error(cid, gone));
+        }
+        if action_id.starts_with(approve) {
+            gateway_app_news::may_count(&state.data_dir, cid)
+                .map_err(|error| app_update_approval_error(cid, error))?;
+        }
+    }
+    let _approving_passkey = if needs_account_passkey(action_id) {
         crate::api::auth_gateway::wallet_action_approval(
             state,
             launch,
@@ -1360,6 +1743,12 @@ async fn dispatch_inbox_action(
     {
         return gateway_update_notice::acknowledge(&state.data_dir, context, action_id).await;
     }
+    if let Some(answer) = gateway_app_news::answer(&state.data_dir, context, action_id) {
+        return answer;
+    }
+    if let Some((id, version)) = new_version {
+        return gateway_app_news::load(state, context, version, id).await;
+    }
     if action_id.starts_with("walletconnect-internet-") {
         return gateway_walletconnect::answer(
             state,
@@ -1378,7 +1767,7 @@ async fn dispatch_inbox_action(
         crate::app_install::approve_pending_app_update(&runtime, &dir, cid)
             .await
             .map_err(|error| app_update_approval_error(cid, error))?;
-        return Ok("App updated.".into());
+        return Ok(say!("server.app_updated").into());
     }
     if let Some(cid) = action_id.strip_prefix("app-update-deny:") {
         provider_install_owner(&state.data_dir, launch)?;
@@ -1388,10 +1777,19 @@ async fn dispatch_inbox_action(
             crate::app_install::clear_pending_app_update(&dir, &cid)
         })
         .await??;
-        return Ok("Kept the current version.".into());
+        return Ok(say!("server.kept_the_current_version").into());
     }
     if let Some(cid) = action_id.strip_prefix("provider-install-approve:") {
-        return provider_install_answer(state, launch, cid, true, action.step_up_token.as_deref());
+        let token = action.step_up_token.as_deref();
+        provider_install_owner(&state.data_dir, launch)?;
+        // A module with a pass: the chain is asked before the passkey's answer
+        // is used up, so after a refusal the card and the answer are still good.
+        if token.is_some() && crate::provider_install::module_waits(&state.data_dir, cid)? {
+            let person = context.principal_id();
+            let chains = module_chains(state);
+            crate::connection_pass::for_approval(&chains, &state.data_dir, person, cid).await?;
+        }
+        return provider_install_answer(state, launch, cid, true, token);
     }
     if let Some(cid) = action_id.strip_prefix("provider-install-deny:") {
         return provider_install_answer(state, launch, cid, false, None);
@@ -1404,17 +1802,21 @@ async fn dispatch_inbox_action(
     let admin = ensure_admin_context(data_dir, context).is_ok();
     let (viewer, seen) = (viewer.as_deref(), action.seen);
     if let Some(id) = action_id.strip_prefix("notification-read:") {
-        let noted = crate::notifications::mark_read(data_dir, viewer, admin, id, seen)?;
+        let noted = if admin && id.starts_with("home-storage:") {
+            gateway_storage::mark_read(data_dir, context.principal_id(), id, seen)
+        } else {
+            crate::notifications::mark_read(data_dir, viewer, admin, id, seen)?
+        };
         return Ok(match noted {
-            true => "Marked inbox entry read.".to_string(),
-            false => "That inbox entry was already read or is no longer present.".to_string(),
+            true => say!("server.marked_inbox_entry_read").to_string(),
+            false => say!("server.that_inbox_entry_was_already_read_or_is_no").to_string(),
         });
     }
     if let Some(id) = action_id.strip_prefix("notification-dismiss:") {
         let gone = crate::notifications::dismiss(data_dir, viewer, admin, id, seen)?;
         return Ok(match gone {
-            true => "Dismissed inbox entry.".to_string(),
-            false => "That inbox entry is already gone.".to_string(),
+            true => say!("server.dismissed_inbox_entry").to_string(),
+            false => say!("server.that_inbox_entry_is_already_gone").to_string(),
         });
     }
     if let Some(answer) = super::gateway_collaboration_presence::answer_community_presence_request(
@@ -1445,8 +1847,9 @@ async fn dispatch_inbox_action(
     if let Some(request_id) = action_id.strip_prefix("room-approve-request:") {
         let message = match crate::room_service::approve_request(data_dir, request_id)? {
             Some(outcome) => format!(
-                "Approved Chat web guest request for {} on {}.",
-                outcome.display_name, outcome.device_label
+                say!("server.approved_chat_web_guest_request_for_display"),
+                display_name = outcome.display_name,
+                device_label = outcome.device_label
             ),
             None => super::QUESTION_OVER.to_string(),
         };
@@ -1456,14 +1859,18 @@ async fn dispatch_inbox_action(
         return Ok(message);
     }
     if let Some(request_id) = action_id.strip_prefix("room-deny-request:") {
-        let message =
-            match crate::room_service::deny_request(data_dir, request_id, "Denied from Inbox.")? {
-                Some(outcome) => format!(
-                    "Denied Chat web guest request for {} on {}.",
-                    outcome.display_name, outcome.device_label
-                ),
-                None => super::QUESTION_OVER.to_string(),
-            };
+        let message = match crate::room_service::deny_request(
+            data_dir,
+            request_id,
+            say!("server.denied_from_inbox"),
+        )? {
+            Some(outcome) => format!(
+                say!("server.denied_chat_web_guest_request_for_display"),
+                display_name = outcome.display_name,
+                device_label = outcome.device_label
+            ),
+            None => super::QUESTION_OVER.to_string(),
+        };
         let summary = crate::room_service::load_summary(data_dir)?;
         let _ = crate::notifications::sync_room_notifications(data_dir, &summary);
         let _ = crate::notifications::mark_acted_for_action(data_dir, None, action_id);
@@ -1473,12 +1880,12 @@ async fn dispatch_inbox_action(
     if let Some(request_id) = action_id.strip_prefix("wallet-approve-request:") {
         let pending = pending_wallet_approval_request(state, authority, request_id).await?;
         if pending.intent == "browser_account_access" {
-            anyhow::bail!("Review Browser account access in Wallet before allowing it");
+            anyhow::bail!(say!("server.review_browser_account_access_in_wallet"));
         }
         if pending.connector_id.is_some() {
-            anyhow::bail!("Open the approval method to approve external wallet requests");
+            anyhow::bail!(say!("server.open_the_approval_method_to_approve_external"));
         }
-        anyhow::bail!("Review this request in Wallet before you approve it");
+        anyhow::bail!(say!("server.review_this_request_in_wallet_before_you"));
     }
     if let Some(request_id) = action_id.strip_prefix("wallet-reject-request:") {
         let rejected = runtime_wallet_data(
@@ -1513,9 +1920,9 @@ async fn dispatch_inbox_action(
             },
         )?;
         return Ok(if dismissed {
-            "Request dismissed. This does not cancel the transaction in your wallet. Check your wallet before making a new request."
+            say!("server.request_dismissed_this_does_not_cancel_the")
         } else {
-            "Request rejected."
+            say!("server.request_rejected")
         }
         .to_string());
     }
@@ -1551,40 +1958,17 @@ async fn dispatch_inbox_action(
     if action_id == crate::custody_surface::INBOX_ACTION_PUBLIC_METADATA_STOP {
         return super::gateway_public_ipfs::public_metadata_stop(state, launch).await;
     }
-    if let Some((request_id, approve)) = capability_decision(action_id) {
+    if let Some((request_id, answer)) = capability_decision(action_id) {
         if let Some(id) = request_id
             .strip_prefix("agent:")
             .filter(|id| !id.is_empty())
         {
-            return answer_agent_ask(data_dir, context.principal_id(), id, approve).await;
+            // An agent gets a right for its run, and no other.
+            let usual = matches!(answer, Answer::Run | Answer::No);
+            anyhow::ensure!(usual, "unknown inbox action");
+            return answer_agent_ask(data_dir, context.principal_id(), id, answer.is_yes()).await;
         }
-        // One answer at a time: two to one request would each see it open.
-        // The card is taken before the answer: once the child has it, the
-        // request is no longer open. An approval counts here first, because
-        // the app can use it at once.
-        #[cfg(unix)]
-        let _one = grant_answer_gate().lock().await;
-        #[cfg(unix)]
-        let given = Some(card_to_answer(data_dir, context.principal_id(), request_id).await?)
-            .filter(|_| approve)
-            .inspect(|given| super::super::home_door::allow(data_dir, given));
-        let answered = match approve {
-            true => approve_runtime_capability_request(data_dir, request_id).await,
-            false => deny_runtime_capability_request(data_dir, request_id).await,
-        };
-        // The grant can be there although its answer is lost. Then it is ended
-        // here, or it stays in System until somebody ends it.
-        #[cfg(unix)]
-        if let (Err(error), Some(given)) = (&answered, &given) {
-            super::super::home_door::doubt(data_dir, given);
-            let grant = [request_id.to_string()];
-            let ended = withdraw_app_grants(data_dir, &grant).await;
-            if ended.is_ok_and(|ended| ended || plane_refused(error)) {
-                super::super::home_door::confirm_gone(data_dir, &grant);
-            }
-        }
-        let answered = answered?;
-        return Ok(answered);
+        return app_question::answer_app(data_dir, context, request_id, answer).await;
     }
     if let Some(request_id) = action_id.strip_prefix("service-approve-request:") {
         let discovery_service = state.collaboration_discovery_service.clone();
@@ -1698,7 +2082,7 @@ async fn dispatch_inbox_action(
             "dismissed",
             "Put the older Wallet market-price question in Inbox away",
         )?;
-        return Ok("Open Wallet to allow market prices.".to_string());
+        return Ok(say!("server.open_wallet_to_allow_market_prices").to_string());
     }
     if action_id == CREATOR_CHANNELS_HTTP_APPROVE_ACTION_ID {
         ensure_admin_context(data_dir, context)?;
@@ -1712,7 +2096,7 @@ async fn dispatch_inbox_action(
             "approved",
             "Approved Creator channel directory HTTP source through Inbox",
         )?;
-        return Ok("Approved Creator channel directory.".to_string());
+        return Ok(say!("server.approved_creator_channel_directory").to_string());
     }
     if action_id == MARKETPLACE_DIRECTORY_HTTP_APPROVE_ACTION_ID {
         ensure_admin_context(data_dir, context)?;
@@ -1726,7 +2110,7 @@ async fn dispatch_inbox_action(
             "approved",
             "Approved Marketplace directory HTTP source through Inbox",
         )?;
-        return Ok("Approved Marketplace directory.".to_string());
+        return Ok(say!("server.approved_marketplace_directory").to_string());
     }
     if MARKET_DIRECTORY.is_deny_action(action_id) {
         ensure_admin_context(data_dir, context)?;
@@ -1741,7 +2125,7 @@ async fn dispatch_inbox_action(
             "rejected",
             "Rejected Marketplace directory HTTP source through Inbox",
         )?;
-        return Ok("Rejected Marketplace directory.".to_string());
+        return Ok(say!("server.rejected_marketplace_directory").to_string());
     }
     if CREATOR_CHANNEL_DIRECTORY.is_deny_action(action_id) {
         ensure_admin_context(data_dir, context)?;
@@ -1756,7 +2140,7 @@ async fn dispatch_inbox_action(
             "rejected",
             "Rejected Creator channel directory HTTP source through Inbox",
         )?;
-        return Ok("Rejected Creator channel directory.".to_string());
+        return Ok(say!("server.rejected_creator_channel_directory").to_string());
     }
     if action_id.strip_prefix(WALLET_PRICE_HTTP_DENY_ACTION_PREFIX) == Some("coingecko") {
         ensure_admin_context(data_dir, context)?;
@@ -1771,32 +2155,13 @@ async fn dispatch_inbox_action(
             "rejected",
             "Rejected Wallet market-price HTTP source through Inbox",
         )?;
-        return Ok("Rejected Wallet market-price source.".to_string());
+        return Ok(say!("server.rejected_wallet_market_price_source").to_string());
     }
     #[cfg(unix)]
     if let Some(request_id) =
         action_id.strip_prefix(crate::api::model_provider_egress_decision::END_PREFIX)
     {
-        ensure_admin_context(data_dir, context)?;
-        let proof = context
-            .proof_binding_id()
-            .ok_or_else(|| anyhow::anyhow!("admin passkey required"))?;
-        let _decision = crate::api::model_provider_egress_decision::transition_gate(data_dir)
-            .lock_owned()
-            .await;
-        // The wait can be long, and an owner can lose the role meanwhile.
-        ensure_admin_context(data_dir, context)?;
-        let _offer_id = crate::api::model_provider_egress_decision::endable_decision_offer_id(
-            data_dir, request_id, proof,
-        )?;
-        crate::api::model_provider_egress_decision::end_decision(data_dir, request_id, proof)?;
-        #[cfg(unix)]
-        let _end =
-            crate::api::hosted_egress_admission::begin_hosted_end(data_dir, &_offer_id).await;
-        let _ = crate::notifications::dismiss_external_http_request(data_dir, request_id);
-        return Ok(
-            "Ended this hosted access. A later request needs a new Inbox decision.".to_string(),
-        );
+        return end_hosted_access(data_dir, context, request_id).await;
     }
     #[cfg(unix)]
     if let Some(request_id) =
@@ -1813,9 +2178,7 @@ async fn dispatch_inbox_action(
         let proof = _approving_passkey.as_deref().unwrap_or(proof);
         crate::api::model_provider_egress_decision::approve(data_dir, request_id, proof)?;
         let _ = crate::notifications::mark_acted_for_action(data_dir, None, action_id);
-        return Ok(
-            "Approved this hosted access. End it in Inbox when it is no longer needed.".to_string(),
-        );
+        return Ok(say!("server.approved_this_hosted_access_end_it_in_inbox").to_string());
     }
     #[cfg(unix)]
     if let Some(request_id) =
@@ -1831,7 +2194,7 @@ async fn dispatch_inbox_action(
         ensure_admin_context(data_dir, context)?;
         crate::api::model_provider_egress_decision::deny(data_dir, request_id, proof)?;
         let _ = crate::notifications::dismiss_external_http_request(data_dir, request_id);
-        return Ok("Denied this hosted access.".to_string());
+        return Ok(say!("server.denied_this_hosted_access").to_string());
     }
     if let Some(request_id) =
         action_id.strip_prefix(crate::jev_approval_lens::HOSTED_HTTP_APPROVE_PREFIX)
@@ -1839,10 +2202,7 @@ async fn dispatch_inbox_action(
         ensure_admin_context(data_dir, context)?;
         crate::jev_approval_lens::record_human_decision(data_dir, request_id, "approve")?;
         let _ = crate::notifications::mark_acted_for_action(data_dir, None, action_id);
-        return Ok(
-            "Recorded your approval. Runtime still asks in Inbox before anything is sent."
-                .to_string(),
-        );
+        return Ok(say!("server.recorded_your_approval_runtime_still_asks_in").to_string());
     }
     if let Some(request_id) =
         action_id.strip_prefix(crate::jev_approval_lens::HOSTED_HTTP_DENY_PREFIX)
@@ -1850,9 +2210,133 @@ async fn dispatch_inbox_action(
         ensure_admin_context(data_dir, context)?;
         crate::jev_approval_lens::record_human_decision(data_dir, request_id, "deny")?;
         let _ = crate::notifications::dismiss_external_http_request(data_dir, request_id);
-        return Ok("Denied this hosted connection.".to_string());
+        return Ok(say!("server.denied_this_hosted_connection").to_string());
     }
     anyhow::bail!("unknown inbox action");
+}
+
+/// Ends what an online model of this Home may be sent. Inbox and System's page
+/// "Who may do what" both end it here.
+#[cfg(unix)]
+pub(super) async fn end_hosted_access(
+    data_dir: &std::path::Path,
+    context: &HomeLaunchTokenContext,
+    request_id: &str,
+) -> anyhow::Result<String> {
+    ensure_admin_context(data_dir, context)?;
+    let proof = context
+        .proof_binding_id()
+        .ok_or_else(|| anyhow::anyhow!("admin passkey required"))?;
+    let _decision = crate::api::model_provider_egress_decision::transition_gate(data_dir)
+        .lock_owned()
+        .await;
+    // The wait can be long, and an owner can lose the role meanwhile.
+    ensure_admin_context(data_dir, context)?;
+    let offer_id = crate::api::model_provider_egress_decision::endable_decision_offer_id(
+        data_dir, request_id, proof,
+    )?;
+    crate::api::model_provider_egress_decision::end_decision(data_dir, request_id, proof)?;
+    let _end = crate::api::hosted_egress_admission::begin_hosted_end(data_dir, &offer_id).await;
+    let _ = crate::notifications::dismiss_external_http_request(data_dir, request_id);
+    Ok(say!("server.ended_this_hosted_access_a_later_request").to_string())
+}
+
+/// One right that a running app holds now, with the app that holds it.
+#[derive(Clone, Deserialize)]
+pub(super) struct AppRight {
+    #[serde(default)]
+    pub(super) principal_did: Option<String>,
+    pub(super) request_id: String,
+    pub(super) session_id: String,
+    pub(super) resource: String,
+    pub(super) action: String,
+    pub(super) duration: String,
+    #[serde(flatten)]
+    pub(super) asking: crate::runtime::AskingApp,
+}
+
+/// The rights of running apps that this person can take back: about their own
+/// files and conversations, or given to an app that they opened.
+pub(super) async fn rights_of_running_apps(
+    data_dir: &std::path::Path,
+    context: &HomeLaunchTokenContext,
+) -> anyhow::Result<Vec<AppRight>> {
+    #[derive(Deserialize)]
+    struct Rights {
+        rights: Vec<AppRight>,
+    }
+    let Some(coords) = load_live_runtime_coords(data_dir).await else {
+        // One that is there and does not answer may run apps.
+        let silent = super::gateway_home_system::frame_coords(data_dir).is_some();
+        anyhow::ensure!(!silent, "the Runtime of the open apps does not answer");
+        return Ok(Vec::new());
+    };
+    let answer = ask_runtime(&coords, reqwest::Method::GET, "/api/capability/apps").await?;
+    let all: Rights = serde_json::from_str(&answer)?;
+    let folder = folder_of(data_dir, context);
+    let admin = ensure_admin_context(data_dir, context).is_ok();
+    let theirs = |right: &AppRight| {
+        let ask = RuntimeCapabilityPendingRequest {
+            principal_did: right.principal_did.clone(),
+            resource: right.resource.clone(),
+            asking: right.asking.clone(),
+            ..Default::default()
+        };
+        folder
+            .as_ref()
+            .is_some_and(|name| right.asking.folder == *name)
+            || may_answer(&ask, context.principal_did(), folder.as_deref(), admin)
+    };
+    Ok(all.rights.into_iter().filter(theirs).collect())
+}
+
+/// Ends one of them. The app hears of it, and its next use is refused.
+pub(super) async fn end_right_of_running_app(
+    data_dir: &std::path::Path,
+    right: &AppRight,
+) -> anyhow::Result<()> {
+    let coords = load_live_runtime_coords(data_dir)
+        .await
+        .ok_or_else(|| anyhow::anyhow!("local runtime is not running"))?;
+    #[cfg(unix)]
+    super::super::home_door::take_right_back(
+        data_dir,
+        &right.session_id,
+        &right.resource,
+        &right.action,
+    );
+    let path = format!("/api/capability/{}", right.request_id);
+    ask_runtime(&coords, reqwest::Method::DELETE, &path).await?;
+    Ok(())
+}
+
+/// One call to the Runtime of the open apps, with Home's own shell. A shell
+/// that the Runtime no longer knows is asked for again, once.
+async fn ask_runtime(
+    coords: &crate::runtime_control::RuntimeCoords,
+    method: reqwest::Method,
+    path: &str,
+) -> anyhow::Result<String> {
+    let client = crate::tls_provider::reqwest_loopback_client_builder()
+        .timeout(Duration::from_secs(3))
+        .build()?;
+    let url = format!("{}{path}", coords.api_url);
+    let mut shell = cached_shell(&client, coords).await?;
+    let mut response = client
+        .request(method.clone(), &url)
+        .bearer_auth(&shell)
+        .send()
+        .await?;
+    if response.status() == StatusCode::UNAUTHORIZED {
+        forget_shell_url(&coords.api_url);
+        shell = cached_shell(&client, coords).await?;
+        response = client
+            .request(method, &url)
+            .bearer_auth(shell)
+            .send()
+            .await?;
+    }
+    Ok(response.error_for_status()?.text().await?)
 }
 
 async fn decide_contact_request(
@@ -1893,10 +2377,10 @@ async fn decide_contact_request(
     service.wake_registered_sync(authority.store.as_ref(), &authority.profile, now_ts())?;
     Ok(match decision {
         crate::collaboration_discovery::CollaborationContactDecision::Accepted => {
-            "Contact added.".to_string()
+            say!("server.contact_added").to_string()
         }
         crate::collaboration_discovery::CollaborationContactDecision::Declined => {
-            "Request declined.".to_string()
+            say!("server.request_declined").to_string()
         }
     })
 }
@@ -1921,8 +2405,8 @@ pub async fn preview_inbox(
     approve: Option<String>,
     deny: Option<String>,
 ) -> anyhow::Result<()> {
-    let coords =
-        crate::runtime_control::preview_coords(data).context("Start a local web preview first.")?;
+    let coords = crate::runtime_control::preview_coords(data)
+        .context(say!("server.start_a_local_web_preview_first"))?;
     let result = answer_preview_inbox(&coords, approve, deny).await;
     release_preview_shell(&coords).await;
     result
@@ -1940,13 +2424,13 @@ async fn answer_preview_inbox(
         let answer = decide_capability(coords, id, approve.is_some()).await?;
         println!("{answer}");
     } else if pending.is_empty() {
-        println!("No pending preview requests.");
+        tell!("server.no_pending_preview_requests");
     } else {
         for ask in pending {
             let resource = ask.resource.escape_debug();
             println!("{}  {}  {resource}", ask.request_id, ask.action);
         }
-        println!("Use elastos inbox --approve ID or elastos inbox --deny ID.");
+        tell!("server.use_elastos_inbox_approve_id_or_elastos_inbox");
     }
     Ok(())
 }
@@ -1972,570 +2456,58 @@ async fn release_preview_shell(coords: &crate::runtime_control::RuntimeCoords) {
     forget_shell_url(&coords.api_url);
 }
 
-async fn decide_capability(
-    coords: &crate::runtime_control::RuntimeCoords,
-    request_id: &str,
-    approve: bool,
-) -> anyhow::Result<String> {
-    let client = crate::tls_provider::reqwest_loopback_client_builder()
-        .timeout(Duration::from_secs(3))
-        .build()?;
-    let (path, body, done) = if approve {
-        (
-            "grant",
-            serde_json::json!({
-                "request_id": request_id,
-                "duration": "session",
-                "rationale": "Approved in Inbox",
-            }),
-            "Approved.",
-        )
-    } else {
-        (
-            "deny",
-            serde_json::json!({"request_id": request_id, "reason": "Denied in Inbox"}),
-            "Denied.",
-        )
-    };
-    let mut shell = cached_shell(&client, coords).await?;
-    let mut response = client
-        .post(format!("{}/api/capability/{path}", coords.api_url))
-        .header(AUTHORIZATION, format!("Bearer {shell}"))
-        .json(&body)
-        .send()
-        .await?;
-    if response.status() == StatusCode::UNAUTHORIZED {
-        forget_shell_url(&coords.api_url);
-        shell = cached_shell(&client, coords).await?;
-        response = client
-            .post(format!("{}/api/capability/{path}", coords.api_url))
-            .header(AUTHORIZATION, format!("Bearer {shell}"))
-            .json(&body)
-            .send()
-            .await?;
-    }
-    let status = response.status();
-    let text = response.text().await.unwrap_or_default();
-    if !status.is_success() {
-        let message = if text.trim().is_empty() {
-            status.to_string()
-        } else {
-            text
-        };
-        return Err(anyhow::Error::new(PlaneStatus {
-            code: status.as_u16(),
-            message,
-        }));
-    }
-    Ok(done.to_string())
-}
-
-pub(super) async fn approve_runtime_capability_request(
-    data_dir: &std::path::Path,
-    request_id: &str,
-) -> anyhow::Result<String> {
-    let coords = load_live_runtime_coords(data_dir)
-        .await
-        .ok_or_else(|| anyhow::anyhow!("local runtime is not running"))?;
-    decide_capability(&coords, request_id, true).await
-}
-
-pub(super) async fn deny_runtime_capability_request(
-    data_dir: &std::path::Path,
-    request_id: &str,
-) -> anyhow::Result<String> {
-    let coords = load_live_runtime_coords(data_dir)
-        .await
-        .ok_or_else(|| anyhow::anyhow!("local runtime is not running"))?;
-    decide_capability(&coords, request_id, false).await
-}
-
-async fn answer_agent_ask(
-    data_dir: &std::path::Path,
-    caller: &str,
-    request_id: &str,
-    approve: bool,
-) -> anyhow::Result<String> {
-    let coords = crate::api::agent_plane::live_coords(data_dir)
-        .await
-        .ok_or_else(|| anyhow::anyhow!("agent runtime is not running"))?;
-    let pending = read_pending(&coords).await?;
-    let Some(ask) = pending.iter().find(|row| row.request_id == request_id) else {
-        let person = crate::auth::stored_principal_record(data_dir, caller)
-            .ok()
-            .flatten()
-            .is_some_and(|record| record.kind == crate::auth::PrincipalKind::Human);
-        if person && !crate::agents::owner_is_admin_now(data_dir, caller)? {
-            anyhow::bail!(crate::agents::OWNER_NOT_ADMIN);
-        }
-        anyhow::bail!("that request is no longer pending");
-    };
-    if ask.agent_id.is_empty() {
-        anyhow::bail!("the asking session has ended");
-    }
-    let agents = owned_agents(data_dir);
-    let Some(agent) = agents.iter().find(|agent| agent.id == ask.agent_id) else {
-        anyhow::bail!("{}", not_owner(caller, "this agent"));
-    };
-    if agent.owner != caller {
-        anyhow::bail!("{}", not_owner(caller, &agent.name));
-    }
-    if !crate::agents::owner_is_admin_now(data_dir, caller)? {
-        anyhow::bail!(crate::agents::OWNER_NOT_ADMIN);
-    }
-    if let Err(error) = crate::agents::stored_agent(data_dir, caller, &ask.agent_id) {
-        let _ = sign_agent_grant(data_dir, caller, ask, request_id, "denied", "denied");
-        let _ = decide_capability(&coords, request_id, false).await;
-        return Err(error);
-    }
-    if let Err(reason) = agent_ask_location(agent, ask) {
-        sign_agent_grant(data_dir, caller, ask, request_id, "denied", "denied")
-            .map_err(|error| super::inbox_audit_refusal(error, "Deny this ask again."))?;
-        decide_capability(&coords, request_id, false).await?;
-        anyhow::bail!("{reason}");
-    }
-    // One answer at a time, so two approvals of one ask mint one grant.
-    #[cfg(test)]
-    super::gateway_tests::seams::pause_before_answer_gate(data_dir).await;
-    let _gate = grant_answer_gate().lock().await;
-    // A demotion commits under this gate, so the role read here holds until the grant.
-    if !crate::agents::owner_is_admin_now(data_dir, caller)? {
-        anyhow::bail!(crate::agents::OWNER_NOT_ADMIN);
-    }
-    let again = read_pending(&coords).await?;
-    let Some(row) = again.iter().find(|item| item.request_id == request_id) else {
-        anyhow::bail!(super::QUESTION_OVER);
-    };
-    if !approve {
-        sign_agent_grant(data_dir, caller, row, request_id, "denied", "denied")
-            .map_err(|error| super::inbox_audit_refusal(error, "Deny this ask again."))?;
-        return decide_capability(&coords, request_id, false).await;
-    }
-    // The signed approval exists before the mint. A crash before the send
-    // leaves that row and no grant. `sent` is the marker that the request
-    // left this process. After that marker, a crash, a timeout, or a failed
-    // minted row is unresolved. `not_granted` is only a refusal the plane
-    // answered before any mint.
-    sign_agent_grant(data_dir, caller, row, request_id, "approved", "approved")
-        .map_err(|error| super::inbox_audit_refusal(error, "Approve this ask again."))?;
-    #[cfg(test)]
-    if super::gateway_tests::seams::take_grant_kind(data_dir, "before-send") {
-        anyhow::bail!("crash before the send");
-    }
-    sign_agent_grant(data_dir, caller, row, request_id, "sent", "sent").map_err(|error| {
-        super::inbox_audit_refusal(error, "This approval is settled the next time Home starts.")
-    })?;
-    #[cfg(test)]
-    if super::gateway_tests::seams::grant_kind_is(data_dir, "timeout") {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(3))
-            .build()?;
-        let shell = cached_shell(&client, &coords).await?;
-        let hurried = reqwest::Client::builder()
-            .timeout(Duration::from_millis(40))
-            .build()?;
-        let _ = hurried
-            .post(format!("{}/api/capability/grant", coords.api_url))
-            .header(AUTHORIZATION, format!("Bearer {shell}"))
-            .json(&serde_json::json!({
-                "request_id": request_id,
-                "duration": "session",
-                "rationale": "Approved in Inbox",
-            }))
-            .send()
-            .await;
-        let _ = sign_agent_grant(
-            data_dir,
-            caller,
-            row,
-            request_id,
-            "unresolved",
-            "the plane timed out",
-        );
-        anyhow::bail!("the plane timed out");
-    }
-    match decide_capability(&coords, request_id, true).await {
-        Err(error) if plane_refused(&error) => {
-            revoke_capability(&coords, request_id).await;
-            let _ = sign_agent_grant(
-                data_dir,
-                caller,
-                row,
-                request_id,
-                "not_granted",
-                "not_granted",
-            );
-            Err(error)
-        }
-        Ok(answered) => {
-            #[cfg(test)]
-            if super::gateway_tests::seams::take_grant_kind(data_dir, "after-mint") {
-                anyhow::bail!("crash after the mint");
-            }
-            match sign_agent_grant(data_dir, caller, row, request_id, "minted", "minted") {
-                Ok(()) => Ok(answered),
-                Err(error) => {
-                    let _ = sign_agent_grant(
-                        data_dir,
-                        caller,
-                        row,
-                        request_id,
-                        "unresolved",
-                        "the minted row failed",
-                    );
-                    Err(error)
-                }
-            }
-        }
-        Err(error) => {
-            let _ = sign_agent_grant(
-                data_dir,
-                caller,
-                row,
-                request_id,
-                "unresolved",
-                "the request was sent and the mint was not recorded",
-            );
-            Err(error)
-        }
-    }
-}
-
-pub(in crate::api) fn grant_answer_gate() -> &'static tokio::sync::Mutex<()> {
-    static GATE: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
-    GATE.get_or_init(|| tokio::sync::Mutex::new(()))
-}
-
-#[cfg(test)]
-fn plane_conflict(error: &anyhow::Error) -> bool {
-    error
-        .downcast_ref::<PlaneStatus>()
-        .is_some_and(|status| status.code == 409)
-}
-
-fn plane_refused(error: &anyhow::Error) -> bool {
-    error
-        .downcast_ref::<PlaneStatus>()
-        .is_some_and(|status| (400..500).contains(&status.code))
-}
-
-fn grant_reason(caller: &str, ask: &RuntimeCapabilityPendingRequest, cause: &str) -> String {
-    serde_json::json!({
-        "cause": cause,
-        "principal": caller,
-        "session": ask.session_id,
-        "agent": ask.agent_id,
-        "capsule": ask.agent_id,
-        "resource": ask.resource,
-    })
-    .to_string()
-}
-
-fn sign_agent_grant(
-    data_dir: &std::path::Path,
-    caller: &str,
-    ask: &RuntimeCapabilityPendingRequest,
-    request_id: &str,
-    kind: &str,
-    cause: &str,
-) -> anyhow::Result<()> {
-    #[cfg(test)]
-    if kind == "minted" && super::gateway_tests::seams::take_grant_kind(data_dir, "minted-row") {
-        anyhow::bail!("the minted row failed");
-    }
-    #[cfg(test)]
-    if kind == "sent" && super::gateway_tests::seams::take_grant_kind(data_dir, "sent") {
-        anyhow::bail!("injected agent grant audit failure");
-    }
-    #[cfg(test)]
-    if super::gateway_tests::seams::take_grant_fault(data_dir, false) {
-        anyhow::bail!("injected agent grant audit failure");
-    }
-    crate::auth::append_audit_event(
-        data_dir,
-        elastos_runtime::auth::RuntimeAuditEventV1 {
-            schema: elastos_runtime::auth::RuntimeAuditEventV1::SCHEMA.to_string(),
-            event_id: format!("audit:{}", super::gateway_home_token::uuid_like_token()),
-            event_type: format!("agent.grant.{kind}"),
-            principal_id: Some(caller.to_string()),
-            proof_binding_id: None,
-            session_id: Some(ask.session_id.clone()),
-            challenge_id: Some(request_id.to_string()),
-            capsule_id: Some(ask.agent_id.clone()),
-            result: kind.to_string(),
-            reason: grant_reason(caller, ask, cause),
-            occurred_at: now_ts(),
-            signer_did: None,
-            signature: None,
-        },
-    )
-}
-
-/// Withdraws grants of an app in the Runtime that runs apps. The caller has
-/// ended the right in `home_door` first. A grant that is gone already is no
-/// error. `true` when the Runtime ended every one of them now.
-#[cfg(unix)]
-pub(super) async fn withdraw_app_grants(
-    data_dir: &std::path::Path,
-    request_ids: &[String],
-) -> anyhow::Result<bool> {
-    let coords = load_live_runtime_coords(data_dir)
-        .await
-        .ok_or_else(|| anyhow::anyhow!("local runtime is not running"))?;
-    let client = crate::tls_provider::reqwest_loopback_client_builder()
-        .timeout(Duration::from_secs(3))
-        .build()?;
-    let shell = home_attach_shell(&client, &coords.api_url, &coords.attach_secret).await?;
-    let mut ended = Ok(true);
-    for id in request_ids {
-        let mut url = reqwest::Url::parse(&coords.api_url)?;
-        url.path_segments_mut()
-            .map_err(|()| anyhow::anyhow!("local runtime has no address"))?
-            .extend(["api", "capability", id]);
-        // Without an answer the others would wait for theirs in vain too.
-        let answer = client
-            .delete(url)
-            .header(AUTHORIZATION, format!("Bearer {shell}"))
-            .send()
-            .await?;
-        // The Runtime answers 404 for one it does not know and 400 for one
-        // that is not granted any more.
-        match answer.status() {
-            StatusCode::NOT_FOUND | StatusCode::BAD_REQUEST => ended = ended.map(|_| false),
-            _ => {
-                if let Err(error) = answer.error_for_status() {
-                    ended = Err(error.into());
-                }
-            }
-        }
-    }
-    ended
-}
-
-/// Withdraws an agent's grant in the Runtime behind `coords`. An app's right
-/// is also on record in `home_door`; `gateway_app_rights` ends both.
-async fn revoke_capability(coords: &crate::runtime_control::RuntimeCoords, request_id: &str) {
-    let Ok(client) = crate::tls_provider::reqwest_loopback_client_builder()
-        .timeout(Duration::from_secs(3))
-        .build()
-    else {
-        return;
-    };
-    let Ok(shell) = home_attach_shell(&client, &coords.api_url, &coords.attach_secret).await else {
-        return;
-    };
-    let url = format!("{}/api/capability/{request_id}", coords.api_url);
-    let _ = client
-        .delete(url)
-        .header(AUTHORIZATION, format!("Bearer {shell}"))
-        .send()
-        .await;
-}
-
-fn copied_grant(
-    event: &elastos_runtime::auth::RuntimeAuditEventV1,
-) -> (String, RuntimeCapabilityPendingRequest) {
-    let mut principal = event.principal_id.clone().unwrap_or_default();
-    let mut ask = RuntimeCapabilityPendingRequest {
-        request_id: event.challenge_id.clone().unwrap_or_default(),
-        agent_id: event.capsule_id.clone().unwrap_or_default(),
-        session_id: event.session_id.clone().unwrap_or_default(),
-        resource: String::new(),
-        ..Default::default()
-    };
-    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&event.reason) {
-        let text = |key: &str| {
-            value
-                .get(key)
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("")
-                .to_string()
-        };
-        if !text("principal").is_empty() {
-            principal = text("principal");
-        }
-        if !text("session").is_empty() {
-            ask.session_id = text("session");
-        }
-        if !text("agent").is_empty() {
-            ask.agent_id = text("agent");
-        }
-        if ask.agent_id.is_empty() && !text("capsule").is_empty() {
-            ask.agent_id = text("capsule");
-        }
-        if !text("resource").is_empty() {
-            ask.resource = text("resource");
-        }
-    }
-    if ask.resource.is_empty() {
-        ask.resource = event.reason.clone();
-    }
-    (principal, ask)
-}
-
-async fn grant_was_minted(data_dir: &std::path::Path, request_id: &str) -> bool {
-    let Some(runtime) = crate::api::agent_plane::plane_runtime(data_dir) else {
-        return false;
-    };
-    let Some((store, _, _)) = runtime.instance_authority_plane() else {
-        return false;
-    };
-    store
-        .get_request(request_id)
-        .await
-        .is_some_and(|request| request.is_granted())
-}
-
-/// An approved row with no later close is settled once. No `sent` marker means
-/// the request never left, so the close is `not_sent`. A `sent` marker means
-/// the request left: `crash after the mint` when the grant is still live, and
-/// otherwise that the mint was not recorded. The close copies the approved
-/// row's principal, session, agent, capsule, and resource.
-pub(crate) async fn settle_unminted_agent_grants(data_dir: &std::path::Path) -> anyhow::Result<()> {
-    let chain = crate::auth::reads::AuditChainView::read(data_dir)?;
-    let mut open = Vec::new();
-    let mut sent = std::collections::HashSet::new();
-    for event in chain.rows() {
-        let Some(id) = event.challenge_id.clone() else {
-            continue;
-        };
-        match event.event_type.as_str() {
-            "agent.grant.not_granted"
-            | "agent.grant.minted"
-            | "agent.grant.unresolved"
-            | "agent.grant.not_sent" => {
-                open.retain(|row: &elastos_runtime::auth::RuntimeAuditEventV1| {
-                    row.challenge_id.as_deref() != Some(id.as_str())
-                });
-                sent.remove(&id);
-            }
-            "agent.grant.sent" => {
-                sent.insert(id);
-            }
-            "agent.grant.approved"
-                if open
-                    .iter()
-                    .all(|row| row.challenge_id.as_deref() != Some(id.as_str())) =>
-            {
-                open.push(event.clone());
-            }
-            _ => {}
-        }
-    }
-    for event in &open {
-        let id = event.challenge_id.clone().unwrap_or_default();
-        let (principal, ask) = copied_grant(event);
-        let (kind, cause) = if sent.contains(&id) {
-            if grant_was_minted(data_dir, &id).await {
-                ("unresolved", "crash after the mint")
-            } else {
-                (
-                    "unresolved",
-                    "the request was sent and the mint was not recorded",
-                )
-            }
-        } else {
-            ("not_sent", "crash before the send")
-        };
-        if let Err(error) = sign_agent_grant(data_dir, &principal, &ask, &id, kind, cause) {
-            eprintln!("[gateway] grant settle skipped for {id}: {error:#}");
-        }
-    }
-    Ok(())
-}
-
-#[rustfmt::skip]
-pub(super) fn provider_install_owner(data: &std::path::Path, launch: &RequiredHomeLaunchToken) -> anyhow::Result<()> {
-    anyhow::ensure!(launch.launch_context.executable_actor == INBOX_CAPSULE_ID && launch.context.root().kind() == Some(crate::auth::PrincipalKind::Human), "admin passkey required for provider install");
-    ensure_admin_context(data, &launch.context)
-}
-/// The other install cards list what a separate, confined program may do. A
-/// connection module has no such list: it is part of Home.
-fn connection_module_card(
-    data: &std::path::Path,
-    request: &crate::provider_install::InstallRequest,
-) -> (String, String) {
-    let name = crate::provider_install::stored_bundle_name(data, &request.bundle_cid)
-        .unwrap_or_else(|| "without a readable name".into());
-    let next = if crate::connection_module::SUPPORTED {
-        "After you approve it, choose it in System under Connection and restart Home."
-    } else {
-        "The ElastOS program on this computer cannot load connection modules, so you could not use it here."
-    };
-    (
-        "Install a connection module".into(),
-        format!(
-            "Module: {}\nThis module connects your Home to other people's Homes. It runs as part of Home itself, not in a box of its own: it can read and change everything Home can. Approve it only if you trust its publisher with your whole Home.\n{next}\nPublisher: {}\nBundle CID: {}",
-            name.escape_debug(),
-            request.publisher_did.strip_prefix("did:key:").unwrap_or(&request.publisher_did),
-            request.bundle_cid
-        ),
-    )
-}
-#[rustfmt::skip]
-fn provider_install_answer(state: &GatewayState, launch: &RequiredHomeLaunchToken, cid: &str, approve: bool, token: Option<&str>) -> anyhow::Result<String> {
-    let data = &state.data_dir; provider_install_owner(data, launch)?;
-    let decision = if approve { "approved" } else { "denied" };
-    // An approval names the passkey that approved it, which differs from the
-    // session's proof when the admin signed in with a wallet. The token is
-    // checked when it is consumed below, and must name this same passkey; a
-    // token that cannot be read is refused there with its own error.
-    let session_proof = launch.context.proof_binding_id.clone();
-    let approver = match (approve, &session_proof) {
-        (true, Some(session)) => Some(passkey_step_up_token_approver_unchecked(token.unwrap_or_default()).unwrap_or_else(|_| session.clone())),
-        _ => session_proof.clone(),
-    };
-    let audit = crate::provider_install::with_store(data, false, |store| {
-        let request = store.pending.get(cid).context("provider install request is not pending")?.clone();
-        if approve { crate::provider_install::ensure_scheme_free(store, &request)?; }
-        let event = elastos_runtime::auth::RuntimeAuditEventV1 {
-            schema: elastos_runtime::auth::RuntimeAuditEventV1::SCHEMA.into(), event_id: format!("audit:{}", gateway_home_token::uuid_like_token()),
-            event_type: format!("provider.install.{decision}"), principal_id: Some(launch.context.principal_id().into()),
-            proof_binding_id: approver.clone(), session_id: Some(launch.context.session_id().into()),
-            challenge_id: Some(cid.into()), capsule_id: Some(INBOX_CAPSULE_ID.into()), result: decision.into(),
-            reason: serde_json::to_string(&request)?, occurred_at: now_ts(), signer_did: None, signature: None,
-        };
-        #[cfg(test)]
-        if super::gateway_tests::seams::take_grant_fault(data, false) { return Err(super::inbox_audit_refusal(anyhow::anyhow!("injected provider install audit failure"), "Review the install request and try again.")); }
-        let event = crate::provider_install::sign_decision(data, event)?;
-        if approve {
-            let granted_at = crate::provider_install::claim_age(store, &request.scheme, cid).map_or(event.occurred_at, |age| age.min(event.occurred_at));
-            store.grants.insert(cid.into(), crate::provider_install::Grant {
-                request: request.clone(), granted_by_principal_id: launch.context.principal_id().into(),
-                proof_binding_id: approver.clone().context("admin passkey required")?,
-                granted_at, signed_approval: Some(event.clone()),
-            });
-        }
-        if !approve { store.replacements.remove(cid); }
-        store.pending.remove(cid);
-        store.update_cards.remove(cid);
-        // Check the complete candidate, including its signed receipt, before spending proof.
-        crate::provider_install::validate_store(store)?;
-        provider_install_owner(data, launch)?;
-        if approve {
-            let approved_by = consume_passkey_step_up_token_with_approver(data, token.unwrap_or_default(), launch, 180, crate::provider_install::APPROVE, &serde_json::to_value(&request)?)?;
-            anyhow::ensure!(Some(approved_by) == approver, "passkey step-up approver changed");
-            provider_install_owner(data, launch)?;
-        } else {
-            crate::auth::append_audit_event(data, event.clone())?;
-        }
-        Ok((event, true))
-    })?;
-    if approve {
-        // The grant and authoritative signed approval are already one durable record.
-        // Failure or interruption of this optional audit-feed copy cannot split them.
-        #[cfg(test)]
-        if super::gateway_tests::seams::take_grant_fault(data, true) { anyhow::bail!("injected interruption after durable install approval"); }
-        if let Err(error) = crate::auth::append_audit_event(data, audit) {
-            tracing::warn!(%error, "install approval saved; audit feed copy failed");
-        }
-    }
-    Ok(format!("Install request {decision}."))
-}
+#[path = "gateway_inbox/grants.rs"]
+mod grants;
+pub(crate) use grants::*;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Something came for this person's apps, and Home cannot read it. Inbox says
+    /// so until it can, to them and to nobody else of this Home.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn inbox_says_that_the_messages_of_apps_cannot_be_read() {
+        use crate::auth::PrincipalKind;
+        use crate::collaboration_direct_messages::app_inbox::tests::tears;
+        use crate::did_route_resolver::tests::contacts::crossed_pair;
+        for name in [
+            "app-messages.json",
+            "app-sent.json",
+            "app-conversations.json",
+        ] {
+            // What Home has read once it keeps, so each file has a Home of its own.
+            let (_root, home, _other) = crossed_pair().await;
+            let (store, profile) = (home.store.clone(), home.identity.profile.clone());
+            let messages = home.service.direct_message_service();
+            messages
+                .register_verified_context_for_test(store.clone(), profile)
+                .unwrap();
+            let data = store.data_root();
+            let told = async |person: &str| {
+                let (people, kind) = (Some(home.service.clone()), PrincipalKind::Human);
+                let entries = entries_for_test(data, people, person, None, kind).await;
+                entries.iter().any(|(_, kind, body)| {
+                    kind == "app_messages_unreadable" && body.starts_with("Nothing is deleted.")
+                })
+            };
+            let person = store.principal_id();
+            let folder = format!("{}/.AppData/ElastOS/Messages", store.localhost_root());
+            let file = format!("{folder}/{name}");
+            let file = elastos_common::localhost::rooted_localhost_fs_path(data, &file).unwrap();
+            tears(&file);
+            assert!(told(person).await, "{name}");
+            assert!(!told("person:local:other").await, "{name}");
+            std::fs::remove_file(&file).unwrap();
+            assert!(!told(person).await, "{name}");
+            // The list of installed apps is torn. Its own card says so, and this
+            // one does not blame the messages.
+            tears(&data.join(crate::app_install::FILE));
+            assert!(!messages.reads_app_messages(person));
+            assert!(!told(person).await, "{name}");
+        }
+    }
 
     fn agent(owner: &str) -> OwnedAgent {
         OwnedAgent {
@@ -2803,10 +2775,13 @@ mod tests {
         for (uri, reason) in [
             ("localhost://wallet/meta/status", "Only read access to Wallet status can be granted here. Open Wallet for other requests."),
             ("elastos://launch/content/*", "A launch request cannot be approved in Inbox."),
-            ("localhost://browser/internet", "Browser Internet access cannot be approved in Inbox."),
+            ("localhost://browser/internet", "Browser web access cannot be approved in Inbox."),
+            ("localhost://chat/*", say!("server.only_homes_own_chat_app_can_use_this")),
+            ("localhost://people/*", say!("server.only_homes_own_people_app_can_use_this")),
             ("localhost://net/resolve", "A service reserved for Runtime cannot be approved in Inbox."),
             ("localhost://did/../x", "A service request with an invalid address cannot be approved."),
             ("localhost://UsersAI/else", "a path outside the agent's own folder is not pending"),
+            ("localhost://Users/self/Documents/Q4/report-c.txt", "a path outside the agent's own folder is not pending"),
         ] {
             assert_eq!(agent_ask_location(&agent("owner-a"), &ask(uri, "write")).err(), Some(reason), "{uri}");
         }
@@ -2895,13 +2870,17 @@ mod tests {
 
     #[test]
     fn one_runtime_down_keeps_the_other() {
-        let kept = rows_from(Some(Ok(vec![ask(
-            "elastos://inspect/submit_agent_plan",
-            "read",
-        )])));
-        assert_eq!(kept.len(), 1);
-        assert!(rows_from(Some(Err(anyhow::anyhow!("down")))).is_empty());
-        assert!(rows_from(None).is_empty());
+        let kept = rows_from(
+            true,
+            Some(Ok(vec![ask("elastos://inspect/submit_agent_plan", "read")])),
+        );
+        assert_eq!(kept.map(|kept| kept.len()), Some(1));
+        // Nobody knows what waits at one that is there and does not answer.
+        let down = || Some(Err(anyhow::anyhow!("down")));
+        assert!(rows_from(true, down()).is_none() && rows_from(false, down()).is_none());
+        assert!(rows_from(true, None).is_none());
+        // Where no Runtime runs, no app asks.
+        assert!(rows_from(false, None).is_some_and(|rows| rows.is_empty()));
     }
 
     /// The person reads what it means, and nobody else sees or answers it, not
@@ -3049,21 +3028,29 @@ mod tests {
     #[test]
     fn a_home_card_keeps_its_sentence_and_id() {
         let mut notes = HomeNotificationsSummary::default();
+        let ask = |id: &str, stands| RuntimeCapabilityPendingRequest {
+            request_id: id.into(),
+            agent_id: String::new(),
+            session_id: String::new(),
+            principal_did: None,
+            resource: "elastos://content".into(),
+            action: "read".into(),
+            requested_at: 1,
+            stands,
+            ..Default::default()
+        };
         append_runtime_capability_notifications(
             &mut notes,
             std::path::Path::new("/no-such-home"),
             "person:a",
-            vec![RuntimeCapabilityPendingRequest {
-                request_id: "cap-1".into(),
-                agent_id: String::new(),
-                session_id: String::new(),
-                principal_did: None,
-                resource: "elastos://content".into(),
-                action: "read".into(),
-                requested_at: 1,
-                ..Default::default()
-            }],
+            vec![ask("cap-1", false), ask("cap-2", true)],
         );
+        // The app of the second went on, and the card says what a yes does then.
+        assert_eq!(
+            notes.entries[1].body,
+            "A capsule requests read access to elastos://content. The app did not wait. It gets your answer when it asks again."
+        );
+        assert_eq!(notes.entries[1].created_at, 1);
         let entry = &notes.entries[0];
         assert_eq!(
             entry.body,

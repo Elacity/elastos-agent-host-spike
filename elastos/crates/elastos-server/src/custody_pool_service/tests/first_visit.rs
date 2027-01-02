@@ -16,7 +16,9 @@ impl PoolSessionPolicyPort for FixturePolicy {
         if self.descriptor.pool() != pool {
             return None;
         }
-        self.descriptor.verify(crate::auth::now_ts()).ok()
+        self.descriptor
+            .verify_for_release_continuity(crate::auth::now_ts())
+            .ok()
     }
 
     fn own_node_key(&self, pool: &PoolDidV1) -> Option<NodePublicKey> {
@@ -46,7 +48,9 @@ pub(crate) async fn register_viewer_test_server(
     descriptor: &SignedPoolDescriptorAnyV1,
     node: NodePublicKey,
 ) {
-    let verified = descriptor.verify(crate::auth::now_ts()).unwrap();
+    let verified = descriptor
+        .verify_for_release_continuity(crate::auth::now_ts())
+        .unwrap();
     let member = verified.member(node).expect("fixture node belongs to pool");
     // The creator provisions all the process nodes under its Runtime issuer.
     let [issuer] = verified.mint_policy().admitted_minters.as_slice() else {

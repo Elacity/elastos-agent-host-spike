@@ -57,8 +57,7 @@ fn admit(claim: Option<&str>, ask: &str) -> Result<AdmittedBundle, BundleRefusal
             "capabilities":[{"resource":resource, "actions":["read"], "operations":["get"]}]}})
     } else {
         json!({"role":"app", "type":"wasm", "execution":"component",
-            "runtime_abi":"elastos.component/v1", "bus_contract":elastos_common::ELASTOS_BUS_V2_CONTRACT,
-            "wit_world_sha256":elastos_common::elastos_bus_v2_wit_sha256()})
+            "runtime_abi":"elastos.component/v1", "wit_interfaces": elastos_common::app_interfaces()})
     };
     manifest
         .as_object_mut()

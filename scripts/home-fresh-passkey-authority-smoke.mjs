@@ -2,6 +2,7 @@
 
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { spoken } from "./words.mjs";
 
 const parentOrigin = "http://localhost:61180";
 let messageListener = null;
@@ -61,7 +62,7 @@ assert.equal(
   "the passkey-bound operation must preserve its original launch authority",
 );
 
-const source = (path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
+const source = (path) => spoken(readFileSync(new URL(`../${path}`, import.meta.url), "utf8"));
 // Every awaited call is enumerated in source order, including conditional calls.
 const freshOperations = [
   ['capsules/wallet/browser/wallet-send-flow.js', [['"wallet.send"','body']]],
@@ -69,9 +70,16 @@ const freshOperations = [
   ['capsules/wallet/browser/wallet-create-account-flow.js', [['"wallet.recovery-key.import"','body']]],
   ['capsules/wallet/browser/wallet-preferences.js', [['"wallet.account.delete"','body']]],
   ['capsules/wallet/browser/wallet-requests.js', [['"wallet.approve"','body']]],
-  ['capsules/system/browser/www-section.js', [['"system.www.set"','body']]],
-  ['capsules/system/browser/connection-section.js', [['"system.connection.set"','body']]],
-  ['capsules/system/browser/system.js', [
+  ['capsules/home/browser/settings/www-section.js', [['"system.www.set"','body']]],
+  ['capsules/home/browser/settings/connection-section.js', [['"system.connection.set"','body']]],
+  ['capsules/home/browser/settings/connections-section.js', [['"system.connections.second"','body']]],
+  ['capsules/home/browser/settings/identity-key-section.js', [
+    ['"system.identity_key.keep_file"','body'],
+    ['"system.identity_key.exchange"','body'],
+  ]],
+  // The three steps of a move that need a passkey: ready, finish and clear.
+  ['capsules/home/browser/settings/move-section.js', [['operation','body']]],
+  ['capsules/home/browser/settings/system.js', [
     ['"auth.account.guest-registration"','header'],
     ['"community.presence.grant"','header'],
     ['operation','header'], // auth.account.promote/demote/remove, auth.passkey.remove
@@ -80,7 +88,7 @@ const freshOperations = [
     ['"system.source.switch-channel"','body'],
     ['"system.update.apply"','pending-body'],
   ]],
-  ['capsules/inbox/browser/inbox.js', [
+  ['scripts/fixtures/former-pages/inbox/browser/inbox.js', [
     ['"inbox.approve"','fields'],
     ['"creator.public_ipfs.enable"','inbox-action'],
     ['"browser.internet.revoke"','inbox-action'],
@@ -110,6 +118,6 @@ for (const [path, operations] of freshOperations) {
     }
   });
 }
-const system = source('capsules/system/browser/system.js');
+const system = source('capsules/home/browser/settings/system.js');
 for(const operation of ['auth.account.promote','auth.account.demote','auth.account.remove','auth.passkey.remove'])assert(system.includes(`"${operation}"`),operation);
 console.log(`[home-passkey-step-up] PASS (all ${freshOperations.reduce((sum, [, operations]) => sum + operations.length, 0)} calls enumerated)`);

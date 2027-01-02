@@ -1,0 +1,274 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src &#x27;none&#x27;; style-src &#x27;self&#x27;; font-src &#x27;self&#x27;; img-src &#x27;self&#x27;; base-uri &#x27;none&#x27;; form-action &#x27;none&#x27;">
+  <meta name="referrer" content="no-referrer">
+  <title>Files and saved data | ElastOS for developers</title>
+  <link rel="icon" href="../assets/elastos-mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="developers.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header><a href="index.html"><img src="../assets/elastos-mark.svg" width="28" height="28" alt="">ElastOS for developers</a></header>
+  <div class="sides">
+    <nav class="menu" aria-label="Pages">
+<h2>Begin</h2><ul><li><a href="index.html">Make an app for ElastOS</a></li><li><a href="start.html">Your first app</a></li><li><a href="app.html">How an app works</a></li><li><a href="files.html" aria-current="page">Files and saved data</a></li><li><a href="test.html">Test an app</a></li></ul>
+<h2>The interface</h2><ul><li><a href="interfaces.html">Overview</a></li><li><a href="interface-core.html">Core</a></li><li><a href="interface-ui.html">Screen</a></li><li><a href="interface-modules.html">Parts</a></li><li><a href="interface-messaging.html">Messages</a></li><li><a href="interface-access.html">Proof of a paid item</a></li></ul>
+<h2>Rules</h2><ul><li><a href="permissions.html">Asking for permissions</a></li><li><a href="manifest.html">capsule.json</a></li><li><a href="limits.html">Limits</a></li></ul>
+<h2>Give it to people</h2><ul><li><a href="publish.html">Publish an app</a></li><li><a href="updates.html">Bring out an update</a></li><li><a href="withdraw.html">Withdraw an app</a></li><li><a href="paid.html">Sell an app</a></li></ul>
+<h2>Look up</h2><ul><li><a href="commands.html">The commands</a></li><li><a href="bus-v1.html">From Bus v1</a></li><li><a href="refusals.html">Every refusal</a></li><li><a href="examples.html">Examples</a></li></ul>
+    </nav>
+    <main id="main">
+      <h1>Files and saved data</h1>
+<nav class="here" aria-label="On this page"><ul><li><a href="#the-apps-own-folder">The app's own folder</a></li><li><a href="#by-name-with-the-package-for-files">By name, with the package for files</a></li><li><a href="#a-file-that-the-person-hands-over">A file that the person hands over</a></li><li><a href="#what-not-to-do">What not to do</a></li></ul></nav>
+<p>An app can keep data in a folder of its own, and it can be handed single files by the person. It never sees the folders of the person or of another app.</p>
+<h2 id="the-apps-own-folder"><a href="#the-apps-own-folder">The app's own folder</a></h2>
+<p>Each app of each publisher has a folder in every person's Home. You write its address with the name of your app:</p>
+<p><code>localhost://Users/self/.AppData/diary/page.txt</code></p>
+<p><code>self</code> is the person who opened the app. The name is exactly the <code>name</code> in your <code>capsule.json</code>. The folder stays when the person removes the app, and it is there again when they install it again.</p>
+<p>The app says in <code>capsule.json</code> which of its files it wants to use:</p>
+<figure class="from"><pre tabindex="0"><code>{
+  "asks": [
+    {
+      "resource": "localhost://Users/self/.AppData/diary/page.txt",
+      "actions": ["read", "write"]
+    }
+  ]
+}</code></pre></figure>
+<h3 id="ask-once"><a href="#ask-once">Ask once</a></h3>
+<figure class="from"><pre tabindex="0"><code>/// Each question disturbs the person, so the app keeps the answer while it runs.
+async fn keep&lt;B: Bus&gt;(
+    kept: &amp;mut Option&lt;String&gt;,
+    home: &amp;mut B,
+    action: &amp;str,
+    why: &amp;str,
+) -&gt; Result&lt;String, HostError&gt; {
+    if kept.is_none() {
+        *kept = Some(home.request_grant(PAGE, &amp;[action], why).await?.id);
+    }
+    Ok(kept.clone().unwrap_or_default())
+}</code></pre></figure>
+<p>Each <code>request_grant</code> is a new question to the person, also for something that they allowed a minute ago. So the app keeps the grant while it runs, and forgets it when Home says that it is over.</p>
+<h3 id="read"><a href="#read">Read</a></h3>
+<figure class="from"><pre tabindex="0"><code>async fn open&lt;B: Bus&gt;(&amp;mut self, home: &amp;mut B) -&gt; Result&lt;String, HostError&gt; {
+    let grant = keep(&amp;mut self.may_read, home, "read", "open your diary").await?;
+    let bytes = home.read_bytes(&amp;grant, 1000).await?;
+    Ok(String::from_utf8_lossy(&amp;bytes).into_owned())
+}</code></pre></figure>
+<p>The number is the most that the app is ready to take. A larger file is refused and not cut off. A file that nobody has written yet gives <code>HostError::NotFound</code>.</p>
+<h3 id="write"><a href="#write">Write</a></h3>
+<p>A write is a call to the service for files, with the grant to write:</p>
+<figure class="from"><pre tabindex="0"><code>async fn save&lt;B: Bus&gt;(&amp;mut self, home: &amp;mut B, text: &amp;str) -&gt; Result&lt;(), HostError&gt; {
+    let grant = keep(&amp;mut self.may_write, home, "write", "save your diary").await?;
+    let call = Call {
+        grant,
+        resource: PAGE.into(),
+        operation: "write".into(),
+        // The content is a text, or the list of its bytes: [104, 105]
+        params: format!(r#"{{"content":{:?}}}"#, text.as_bytes()).into_bytes(),
+    };
+    // It answers once the whole page is kept. A no comes as JSON that says why.
+    let said = String::from_utf8_lossy(&amp;home.call(call).await?).into_owned();
+    match said.contains(r#""status":"ok""#) {
+        true =&gt; Ok(()),
+        false =&gt; Err(HostError::Unavailable(said)),
+    }
+}</code></pre></figure>
+<p>A write puts the whole file there, or nothing. Without <code>if_revision</code> the last write wins. An app that is open in two windows should read the <code>revision</code> first and send it along: see <a href="interface-core.html#providersinvoke">the core interface</a>.</p>
+<h3 id="say-what-happened"><a href="#say-what-happened">Say what happened</a></h3>
+<figure class="from"><pre tabindex="0"><code>async fn on_event&lt;B: Bus&gt;(&amp;mut self, event: Event, home: &amp;mut B) -&gt; Result&lt;(), HostError&gt; {
+    match event {
+        Event::Pressed(_) =&gt; match self.open(home).await {
+            Ok(page) =&gt; (self.page, self.said) = (page, "Opened.".into()),
+            Err(HostError::NotFound(_)) =&gt; self.said = "You have not written yet.".into(),
+            Err(why) =&gt; self.said = format!("Not opened: {why}"),
+        },
+        Event::TextSubmitted { text, .. } =&gt; match self.save(home, &amp;text).await {
+            Ok(()) =&gt; (self.page, self.said) = (text, "Saved.".into()),
+            // What was typed stays on the screen, also while a question waits in Inbox.
+            Err(why) =&gt; (self.page, self.said) = (text, format!("Not saved: {why}")),
+        },
+        Event::GrantRevoked(ended) =&gt; {
+            self.may_read.take_if(|kept| *kept == ended);
+            self.may_write.take_if(|kept| *kept == ended);
+        }
+        _ =&gt; {}
+    }
+    Ok(())
+}</code></pre></figure>
+<h3 id="try-it"><a href="#try-it">Try it</a></h3>
+<p>The preview has no files, so this app needs a Home. Any Home does, also your own.</p>
+<figure class="run"><figcaption>Terminal</figcaption><pre tabindex="0"><code>elastos capsule init diary
+cd diary</code></pre></figure>
+<p>Copy <a href="examples.html#diary">the example</a> into <code>src/lib.rs</code>, and its <code>asks</code> into <code>capsule.json</code>.</p>
+<figure class="run"><figcaption>Terminal</figcaption><pre tabindex="0"><code>cargo test
+elastos capsule build
+elastos capsule sign</code></pre></figure>
+<figure class="says"><figcaption>It prints</figcaption><pre tabindex="0"><code>Signed your app with your own key.
+  bundle_cid:     &lt;diary-id&gt;
+  signer_did:     &lt;your-key&gt;
+  fingerprint:    &lt;fingerprint&gt;</code></pre></figure>
+<p>Home does not know you as a publisher yet, so the first try asks its owner:</p>
+<figure class="run"><figcaption>Terminal</figcaption><pre tabindex="0"><code>elastos stage-bundle dist/bundle --signature dist/bundle.sig.json</code></pre></figure>
+<figure class="says"><figcaption>It prints</figcaption><pre tabindex="0"><code>… Nobody on this Home has approved this app's publisher (key &lt;fingerprint&gt;). Open Home, compare the key and approve it, then try again.</code></pre></figure>
+<p>Home now shows a question with the key and its short form, the <code>fingerprint</code>. Compare it with the one above and approve it with your passkey.</p>
+<figure class="run"><figcaption>Terminal</figcaption><pre tabindex="0"><code>elastos stage-bundle dist/bundle --signature dist/bundle.sig.json</code></pre></figure>
+<figure class="says"><figcaption>It prints</figcaption><pre tabindex="0"><code>{"cid":"&lt;diary-id&gt;","empty_folders":[],"files_written":true,"signer_did":"&lt;your-key&gt;"}</code></pre></figure>
+<figure class="owner"><figcaption>Terminal</figcaption><pre tabindex="0"><code>elastos capsule install &lt;diary-id&gt;</code></pre></figure>
+<figure class="says"><figcaption>It prints</figcaption><pre tabindex="0"><code>diary 0.1.0 may ask you for these permissions:
+  Read and write "page.txt" in its own folder.</code></pre></figure>
+<p>The command waits until you approve it in Home. Then open the app from Home, and write a page.</p>
+<p>The app asks for its first permission, and the question appears in Inbox. Home writes it, with the name of the app and the short form of your key: <code>"diary" (publisher key …) asks to write "page.txt" in its own folder.</code> Allow it.</p>
+<p>Reading is a permission of its own, so <strong>Open my diary</strong> asks again.</p>
+<h2 id="by-name-with-the-package-for-files"><a href="#by-name-with-the-package-for-files">By name, with the package for files</a></h2>
+<p><code>elastos:webspace@0.1</code> is another way to the same files. Name it in <code>wit_interfaces</code>; its file is in <code>wit/webspace-0.1</code>. Each call carries the permission and the name of the file, and has the same rights and limits as above.</p>
+<figure class="from"><figcaption>The interface</figcaption><pre tabindex="0"><code>write: async func(permission: borrow&lt;grant&gt;, file: resource-uri, bytes: list&lt;u8&gt;, when: condition) -&gt; result&lt;revision, bus-error&gt;;</code></pre></figure>
+<p>Say when a save counts: always, only if there is no such file yet, or only if the file is still the one that you read. A save that comes too late answers <code>conflict</code> and changes nothing.</p>
+<figure class="from"><figcaption>The interface</figcaption><pre tabindex="0"><code>variant condition {
+  // Whatever stands there is replaced.
+  always,
+  // No file has this name yet.
+  is-new,
+  // The file still is what the app has read.
+  is-unchanged(revision),
+}</code></pre></figure>
+<p><code>list</code> gives up to 500 names at once and says whether more come. <code>remove</code> takes away one file, never a folder. A folder that Home cannot open is an error, never an empty list.</p>
+<h2 id="a-file-that-the-person-hands-over"><a href="#a-file-that-the-person-hands-over">A file that the person hands over</a></h2>
+<p>An app that works with a person's documents does not ask for their folders. It shows a button, Home shows the person their own files, and the app gets the one that they choose.</p>
+<figure class="run"><figcaption>Terminal</figcaption><pre tabindex="0"><code>cd ..
+elastos capsule init files-demo
+cd files-demo</code></pre></figure>
+<p>The app names in <code>asks</code> from which folders it may be given files:</p>
+<figure class="merge"><figcaption>In capsule.json</figcaption><pre tabindex="0"><code>{
+  "asks": [
+    {
+      "resource": "localhost://Users/self/Documents/*",
+      "actions": ["read"]
+    }
+  ]
+}</code></pre></figure>
+<p>And this is the whole app:</p>
+<figure class="from"><pre tabindex="0"><code>//! An app that is handed one file and shows it, as text or as a picture.
+//!
+//! To try it, run `elastos capsule init files-demo`, copy this file over
+//! `files-demo/src/lib.rs`, and name in `capsule.json` the folders that the app
+//! may be given files from:
+//!
+//! ```text
+//! "asks": [{ "resource": "localhost://Users/self/Documents/*", "actions": ["read"] }]
+//! ```
+//!
+//! The person chooses the file in Home. The app gets a random name for it and
+//! reads it with that name. It never learns what the file is called or where it
+//! is kept. The right to read ends when it is revoked, when the app stops, when
+//! the app has been handed 32 newer files, and when the person who shared the
+//! file signs out.
+//!
+//! Home shows PNG, JPEG and WebP pictures of at most 12 KiB, so a normal photo
+//! does not fit.
+use elastos_capsule_os::{export_app, fits_as_picture, App, Bus, Document, Event, HostError};
+
+/// More than Home shows as a picture, so that Home is the one that refuses.
+const MOST: usize = 64 * 1024;
+
+/// What the screen says about the shared file.
+#[derive(Default)]
+enum Shown {
+    #[default]
+    NoFile,
+    Said(String),
+    Picture,
+}
+
+#[derive(Default)]
+struct Files {
+    shown: Shown,
+    file: Option&lt;String&gt;,
+}
+
+impl Files {
+    /// Read the file and see how it can be shown.
+    async fn look&lt;B: Bus&gt;(&amp;mut self, bus: &amp;mut B) -&gt; Shown {
+        let file = self.file.clone().unwrap_or_default();
+        let bytes = match bus.read_bytes(&amp;file, MOST).await {
+            Ok(bytes) =&gt; bytes,
+            Err(why) =&gt; return Shown::Said(format!("Home refused: {why}")),
+        };
+        let kind = bytes.get(..4).unwrap_or_default();
+        if !matches!(kind, b"\x89PNG" | b"RIFF") &amp;&amp; !kind.starts_with(b"\xFF\xD8") {
+            // A screen takes no control characters.
+            let text = String::from_utf8_lossy(&amp;bytes);
+            let text: String = text.chars().filter(|ch| !ch.is_control()).take(200).collect();
+            return Shown::Said(format!("The file says: {text}"));
+        }
+        self.shown = Shown::Picture;
+        if fits_as_picture(&amp;bytes) {
+            return Shown::Picture;
+        }
+        // An app can stop here. This one asks Home too, to show its answer.
+        let home = match self.screen() {
+            Ok(page) =&gt; bus.present(&amp;page).await,
+            Err(why) =&gt; Err(why.into()),
+        };
+        Shown::Said(match home {
+            Err(why) =&gt; format!("Home refused: {why}"),
+            Ok(()) =&gt; "Home showed what the library would not.".into(),
+        })
+    }
+}
+
+impl App for Files {
+    fn screen(&amp;self) -&gt; Result&lt;Document, String&gt; {
+        let mut page = Document::new();
+        page.heading(1, "Shared file")?;
+        page.file_picker("choose", "Choose a file")?;
+        match (&amp;self.shown, &amp;self.file) {
+            (Shown::Said(words), _) =&gt; page.paragraph(words)?,
+            (Shown::Picture, Some(file)) =&gt; {
+                page.paragraph("The file is a picture.")?;
+                page.picture(file, "The picture you chose")?;
+            }
+            _ =&gt; page.paragraph("No file chosen yet.")?,
+        }
+        if self.file.is_some() {
+            page.button("again", "Read it again")?;
+        }
+        Ok(page)
+    }
+
+    async fn on_event&lt;B: Bus&gt;(&amp;mut self, event: Event, bus: &amp;mut B) -&gt; Result&lt;(), HostError&gt; {
+        match event {
+            Event::FilePicked { grant, .. } =&gt; {
+                self.file = Some(grant);
+                self.shown = self.look(bus).await;
+            }
+            Event::Pressed(_) =&gt; self.shown = self.look(bus).await,
+            Event::Cancelled(_) =&gt; self.shown = Shown::Said("You chose no file.".into()),
+            Event::GrantRevoked(ended) if Some(&amp;ended) == self.file.as_ref() =&gt; {
+                self.shown = Shown::Said("The file is no longer shared.".into());
+            }
+            _ =&gt; {}
+        }
+        Ok(())
+    }
+}
+
+export_app!(Files);</code></pre></figure>
+<ul><li><code>file_picker</code> draws the button. The answer is <code>FilePicked</code> with a grant for that one file, or <code>Cancelled</code>.</li><li>The app never learns the file's name or where it is kept.</li><li>The right to read ends when the person takes it back, when the app stops, when the app was handed 32 newer files, and when the person signs out. The app then hears <code>GrantRevoked</code>.</li><li>A picture on a screen has at most 12 KiB, so a normal photo does not fit. <code>fits_as_picture</code> tells you before Home does.</li></ul>
+<p>Build and sign it, then install it in your Home like the diary. You are approved now, so nobody asks about you again.</p>
+<figure class="run"><figcaption>Terminal</figcaption><pre tabindex="0"><code>elastos capsule build
+elastos capsule sign</code></pre></figure>
+<figure class="says"><figcaption>It prints</figcaption><pre tabindex="0"><code>Signed your app with your own key.
+  bundle_cid:     &lt;files-id&gt;</code></pre></figure>
+<figure class="run"><figcaption>Terminal</figcaption><pre tabindex="0"><code>elastos stage-bundle dist/bundle --signature dist/bundle.sig.json</code></pre></figure>
+<figure class="owner"><figcaption>Terminal</figcaption><pre tabindex="0"><code>elastos capsule install &lt;files-id&gt;</code></pre></figure>
+<h2 id="what-not-to-do"><a href="#what-not-to-do">What not to do</a></h2>
+<ul><li>Do not put anything secret into the app itself. Everybody who has the app can read it.</li><li>Do not wait for the end to save. An app can be closed at any moment.</li><li>Do not write into Documents what only the app understands. Use its own folder.</li></ul>
+      <nav class="turn" aria-label="Pages before and after"><a class="before" href="app.html">How an app works</a><a class="next" href="test.html">Test an app</a></nav>
+    </main>
+  </div>
+  <footer>Built from the ElastOS source. These pages load nothing from other places and count nobody.</footer>
+</body>
+</html>

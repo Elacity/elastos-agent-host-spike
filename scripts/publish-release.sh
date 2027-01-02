@@ -34,7 +34,6 @@ NC='\033[0m'
 # outside the default managed Home. Runtime-only protected providers are
 # support assets selected by the component profile rather than capsule publish.
 DEFAULT_CAPSULES=(
-    shell
     localhost-provider
     did-provider
     chain-provider
@@ -46,13 +45,10 @@ DEFAULT_CAPSULES=(
     object-provider
     ipfs-provider
     home-cli
-    home-gui
+    home-desk
     home
     system
-    services
     people
-    wallet-metamask
-    wallet-unisat
     wallet-walletconnect
     wallet
     browser
@@ -61,9 +57,14 @@ DEFAULT_CAPSULES=(
     library
     marketplace
     archive-manager
+    file-viewer
+    media-viewer
+    gba-emulator
+    gba-nonogram
     inbox
     chat-room
     assistant
+    agent-host
     model-provider
     creator
     elacity-player
@@ -71,7 +72,6 @@ DEFAULT_CAPSULES=(
 )
 CAPSULES=("${DEFAULT_CAPSULES[@]}")
 REQUIRED_SUPPORTED_CAPSULES=(
-    shell
     localhost-provider
     did-provider
     chain-provider
@@ -83,13 +83,10 @@ REQUIRED_SUPPORTED_CAPSULES=(
     object-provider
     ipfs-provider
     home-cli
-    home-gui
+    home-desk
     home
     system
-    services
     people
-    wallet-metamask
-    wallet-unisat
     wallet-walletconnect
     wallet
     browser
@@ -98,17 +95,22 @@ REQUIRED_SUPPORTED_CAPSULES=(
     library
     marketplace
     archive-manager
+    file-viewer
+    media-viewer
+    gba-emulator
+    gba-nonogram
     inbox
     chat-room
     assistant
+    agent-host
     model-provider
     creator
     elacity-player
     elacity-reader
 )
 SUPPORT_BINARY_ASSETS=(
-    shell
     elastos-component-worker
+    elastos-home-icon
     localhost-provider
     did-provider
     net-provider
@@ -133,24 +135,23 @@ SUPPORT_BINARY_ASSETS=(
 )
 # Home's apps that a release carries once, in one file for every system.
 UNIVERSAL_APPS=(
-    home-gui
     home
     system
-    wallet-metamask
-    wallet-unisat
     wallet-walletconnect
     wallet
     browser
     documents
     helper
+    file-viewer
+    media-viewer
+    home-desk
+    agent-host
     library
     marketplace
     archive-manager
     inbox
-    services
     people
     gba-emulator
-    gba-ucity
     gba-nonogram
     chat-room
     assistant
@@ -284,8 +285,12 @@ ensure_rust_target_installed() {
 # How a release builds its programs for one system (linux-amd64, linux-arm64 or darwin-arm64): sets RELEASE_TARGET and
 # RELEASE_TARGET_ARGS, and exports what the C compiler and the linker need. prepare-release-platform.sh,
 # check-release-musl.sh and v3-installed-binary-acceptance.sh all take it from here, so a test runs what people get.
+# The names of functions stay out of the programs: they were a quarter of every download, and nothing in Home reads
+# them. A panic still says its file and line. An address in a system's crash report has no name then, and a build
+# without this line does not give it one: its code lies elsewhere.
 release_build_settings() {
     RELEASE_TARGET_ARGS=()
+    export CARGO_PROFILE_RELEASE_STRIP=symbols
     case "$1" in
         linux-amd64)
             RELEASE_TARGET=x86_64-unknown-linux-musl
@@ -304,6 +309,102 @@ release_build_settings() {
         *) return 1 ;;
     esac
     RELEASE_TARGET_ARGS=(--target "$RELEASE_TARGET")
+}
+
+# A Linux release can have a second Runtime, built for the C library of the system. Only such a program can load
+# the signed connection module its owner chose. It is linked against glibc 2.35, like the release's model
+# engine, so it starts on every system with that version or a newer one. Every other program of the release is
+# the static one of release_build_settings, and both Runtimes start the same ones.
+RELEASE_GLIBC=2.35
+release_glibc_settings() {
+    case "$1" in
+        linux-amd64) RELEASE_TARGET=x86_64-unknown-linux-gnu ;;
+        linux-arm64) RELEASE_TARGET=aarch64-unknown-linux-gnu ;;
+        *) return 1 ;;
+    esac
+    RELEASE_TARGET_ARGS=(--target "$RELEASE_TARGET")
+}
+
+# The approved meeting point of this release, for the compiler and the receipt.
+export_release_relay() {
+    unset ELASTOS_RELEASE_RELAY_URL ELASTOS_RELEASE_RELAY_CERT_SHA256 ELASTOS_RELEASE_RELAY_SPKI_SHA256
+    [[ -n "${RELEASE_CARRIER_RELAY_URL:-}" ]] || return 0
+    export ELASTOS_RELEASE_RELAY_URL="$RELEASE_CARRIER_RELAY_URL"
+    # The same repository pin file supplies the build and the artifact receipt.
+    python3 - <<'PINS'
+import os, runpy
+runpy.run_path("scripts/release-platform-input.py")["relay_build_identity"](os.environ)
+PINS
+}
+
+# The connection module "Direct line", for a Runtime that can load modules: the Mac's and the second one of Linux.
+# It is built first, for the same target, and travels inside that Runtime, whose signature then covers it. Run this
+# in the source folder and in the shell that builds the Runtime.
+build_direct_line() {
+    unset ELASTOS_DIRECT_LINE_LIBRARY
+    local folder="${CARGO_TARGET_DIR:-$PWD/elastos/target}" end=so
+    [[ "$(uname -s)" != Darwin ]] || end=dylib
+    (cd elastos && cargo build --locked --release "$@" -p elastos-direct-line) >&2 || return
+    [[ "${1:-}" != --target ]] || folder+="/$2"
+    [[ -f "$folder/release/libelastos_direct_line.$end" ]] || return
+    export ELASTOS_DIRECT_LINE_LIBRARY="$folder/release/libelastos_direct_line.$end"
+}
+
+# Build the preview worker for the same target before embedding it in elastos.
+# Home also ships a separate copy for installed apps.
+build_preview_worker() {
+    unset ELASTOS_PREVIEW_WORKER
+    local folder="${CARGO_TARGET_DIR:-$PWD/elastos/target}"
+    (cd elastos && cargo build --locked --release "$@" -p elastos-component-worker --bin elastos-component-worker) >&2 || return
+    [[ "${1:-}" != --target ]] || folder+="/$2"
+    [[ -s "$folder/release/elastos-component-worker" ]] || return 1
+    export ELASTOS_PREVIEW_WORKER="$folder/release/elastos-component-worker"
+}
+
+assert_runtime_brings_preview_worker() {
+    python3 - "$1" "$2" "$ELASTOS_PREVIEW_WORKER" <<'PY'
+import mmap
+from pathlib import Path
+import re
+import sys
+import zlib
+
+runtime, platform, worker = sys.argv[1:]
+expected = Path(worker).read_bytes()
+
+
+def unpacks_to_it(binary, start):
+    # build.rs packs it with gzip, which can add a little to what cannot be made smaller.
+    packed = zlib.decompressobj(31)
+    try:
+        found = packed.decompress(binary[start:start + len(expected) + len(expected) // 100 + 1024], len(expected) + 1)
+        return packed.eof and found == expected
+    except zlib.error:
+        return False
+
+
+with open(runtime, "rb") as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as binary:
+    copies = sum(unpacks_to_it(binary, head.start()) for head in re.finditer(rb"\x1f\x8b\x08\x00\x00{4}", binary))
+    if not expected or not copies:
+        raise SystemExit(f"{platform} runtime binary does not bring the preview worker")
+    if copies > 1 or binary.find(expected) >= 0:
+        raise SystemExit(f"{platform} runtime binary brings the preview worker twice, which nobody needs to download")
+PY
+}
+
+# Every updater that people have, from 2.0.2 on, refuses a file larger than this (MAX_WHOLE_CONTENT_BYTES in
+# elastos-common). A larger program would leave each of those Homes without this update and without the later ones.
+UPDATER_FILE_LIMIT=$((200 * 1024 * 1024))
+assert_updaters_can_fetch_runtime() {
+    local size
+    size=$(file_size "$1") || return
+    (( size <= UPDATER_FILE_LIMIT )) \
+        || die "$2 runtime binary has $size bytes. The updaters that people have refuse more than $UPDATER_FILE_LIMIT, so no Home could update to it"
+}
+
+# Whether this Runtime brings it. The words are in the module and nowhere else.
+assert_runtime_brings_direct_line() {
+    LC_ALL=C grep -aqF 'elastos.direct-line/v1/' "$1" || die "$2 runtime binary does not bring the Direct line module"
 }
 
 # The programs of SUPPORT_BINARY_ASSETS, and home-cli, that components.json has for one system.
@@ -329,9 +430,25 @@ PY
 
 resolve_capsule_dir() {
     local capsule="$1"
-    if [[ "$capsule" == elastos-component-worker ]]; then
+    if [[ "$capsule" == elastos-component-worker || "$capsule" == elastos-home-icon ]]; then
         [[ -f "elastos/crates/$capsule/Cargo.toml" ]] || return 1
         echo "elastos/crates/$capsule"
+        return 0
+    fi
+    case "$capsule" in
+        wallet|people) echo "capsules/_next/${capsule}"; return 0 ;;
+        chat-room) echo "capsules/chat-room/app"; return 0 ;;
+        inbox|browser|library|marketplace|assistant|wallet-walletconnect) echo "capsules/${capsule}/sealed"; return 0 ;;
+    esac
+    # Other apps can still opt into their sealed package.
+    local sealed
+    sealed="ELASTOS_SEALED_$(printf '%s' "$capsule" | tr 'a-z-' 'A-Z_')"
+    if [[ "${!sealed:-}" == 1 && -f "capsules/${capsule}/sealed/capsule.json" ]]; then
+        echo "capsules/${capsule}/sealed"
+        return 0
+    fi
+    if [[ "${!sealed:-}" == 1 && -f "capsules/_next/${capsule}/capsule.json" ]]; then
+        echo "capsules/_next/${capsule}"
         return 0
     fi
     if [[ -f "capsules/${capsule}/Cargo.toml" ]] || [[ -f "capsules/${capsule}/capsule.json" ]]; then
@@ -566,18 +683,50 @@ build_support_binary() {
     echo "$binary"
 }
 
+# Local installs unpack the emulator without receipts. Signed releases resolve
+# the manifest dependency against the folder CID that includes setup receipts.
+pin_game_emulator() (
+    local platform="$1" game="$2" manifest="$3" package_for="$4" archive work cid
+    archive="$TMPDIR/support-assets-$platform/gba-emulator.tar.gz"
+    if [[ -n "${ARTIFACTS_DIR:-}" && -f "$ARTIFACTS_DIR/gba-emulator.capsule.tar.gz" ]]; then
+        archive="$ARTIFACTS_DIR/gba-emulator.capsule.tar.gz"
+    fi
+    [[ -f "$archive" ]] || die "Package gba-emulator before $game"
+    if [[ "$package_for" == release ]]; then
+        jq -e '.viewer == "gba-emulator" and .requires == [{name: "gba-emulator", kind: "capsule"}]' "$manifest" >/dev/null
+        return
+    fi
+    work=$(mktemp -d "$TMPDIR/game-viewer.XXXXXX") || return
+    trap 'rm -rf "$work"' EXIT
+    tar -xzf "$archive" -C "$work" gba-emulator || return
+    if [[ -n "${ELASTOS_BUNDLE_CID_BIN:-}" || -x elastos/target/debug/bundle-cid ]]; then
+        require_bundle_cid_helper
+        cid=$("$ELASTOS_BUNDLE_CID_BIN" "$work/gba-emulator") || return
+    else
+        cid=$(cd elastos && cargo run --quiet --locked -p elastos-bundle-identity --bin bundle-cid -- "$work/gba-emulator") || return
+    fi
+    [[ "$cid" =~ ^bafybei[a-z2-7]{51}[aeimquy4]$ ]] || die "Invalid emulator folder CID for $game"
+    jq -e --arg cid "$cid" '
+        select(.viewer == "gba-emulator") |
+        .requires = ([.requires[]? | select(.name != "gba-emulator")] +
+            [{name: "gba-emulator", kind: "capsule", cid: $cid}])
+    ' "$manifest" > "$work/game.json" || return
+    mv "$work/game.json" "$manifest"
+)
+
 build_packaged_capsule_archive() {
     local platform="$1"
     local capsule_name="$2"
     local native_renderer="${3:-}"
-    local capsule_dir capsule_type entrypoint stage_root archive
+    local package_for="${4:-local}"
+    local capsule_dir capsule_type entrypoint stage_root archive viewer execution
 
     capsule_dir=$(resolve_capsule_dir "$capsule_name" || true)
     [[ -n "$capsule_dir" ]] || die "${capsule_name} source directory not found"
     [[ -f "${capsule_dir}/capsule.json" ]] || die "${capsule_name} capsule manifest not found at ${capsule_dir}/capsule.json"
 
-    capsule_type=$(capsule_manifest_field "$capsule_name" "type")
-    entrypoint=$(capsule_manifest_field "$capsule_name" "entrypoint")
+    capsule_type=$(capsule_manifest_field "$capsule_name" type "$capsule_dir") || return
+    entrypoint=$(capsule_manifest_field "$capsule_name" entrypoint "$capsule_dir") || return
     stage_root="${TMPDIR}/support-assets-${platform}-${capsule_name}"
     archive="${TMPDIR}/support-assets-${platform}/${capsule_name}.tar.gz"
     rm -rf "$stage_root" || return
@@ -587,6 +736,12 @@ build_packaged_capsule_archive() {
         data)
             copy_clean_capsule_tree "$capsule_dir" "${stage_root}/${capsule_name}" || return
             [[ -f "${stage_root}/${capsule_name}/${entrypoint}" ]] || die "${capsule_name} data entrypoint missing after packaging: ${entrypoint}"
+            viewer=$(capsule_manifest_field "$capsule_name" viewer "$stage_root/$capsule_name") || return
+            if [[ "$viewer" == gba-emulator ]]; then
+                pin_game_emulator "$platform" "$capsule_name" "$stage_root/$capsule_name/capsule.json" "$package_for" || return
+            elif [[ "$capsule_name" == gba-nonogram ]]; then
+                die "gba-nonogram requires gba-emulator as its viewer"
+            fi
             ;;
         wasm|web-projection)
             stage_wasm_capsule "$capsule_name" "$capsule_dir" "${stage_root}/${capsule_name}" || return
@@ -607,6 +762,11 @@ build_packaged_capsule_archive() {
     elif [[ "$capsule_name" == wallet-walletconnect ]]; then
         # A release never comes here: prepare-release-platform.sh stops first.
         warn "No WalletConnect project number was given (ELASTOS_WALLETCONNECT_PROJECT_FILE is not set): a Home that has none will not offer WalletConnect" >&2
+    fi
+    # As the speed gate weighs it on an installed Home: every file of the app.
+    execution=$(capsule_manifest_field "$capsule_name" execution "$capsule_dir") || return
+    if [[ "$execution" == component ]]; then
+        python3 scripts/app-size.py "${stage_root}/${capsule_name}" || return
     fi
     create_capsule_tar "$archive" "$stage_root" "$capsule_name" || return
     echo "$archive"
@@ -645,15 +805,15 @@ PY
 
 build_packaged_provider_capsule_metadata_archive() {
     local capsule_name="$1"
-    local capsule_dir icon_dir stage_root archive_dir archive size source
+    local capsule_dir role icon_dir stage_root archive_dir archive size source
 
     capsule_dir=$(resolve_capsule_dir "$capsule_name" || true)
     [[ -n "$capsule_dir" ]] || die "${capsule_name} source directory not found"
     [[ -f "${capsule_dir}/capsule.json" ]] || die "${capsule_name} capsule manifest not found at ${capsule_dir}/capsule.json"
 
-    [[ "$(capsule_manifest_field "$capsule_name" "role")" == "provider" ]] \
-        || die "${capsule_name} capsule manifest role must be provider"
-    icon_dir=$(capsule_manifest_field "$capsule_name" "icon")
+    role=$(capsule_manifest_field "$capsule_name" "role") || return
+    [[ "$role" == "provider" ]] || die "${capsule_name} capsule manifest role must be provider"
+    icon_dir=$(capsule_manifest_field "$capsule_name" "icon") || return
     [[ -n "$icon_dir" ]] || die "${capsule_name} provider capsule icon path is missing"
 
     stage_root="${TMPDIR}/provider-contract-${capsule_name}"
@@ -677,8 +837,10 @@ build_packaged_provider_capsule_metadata_archive() {
 capsule_manifest_field() {
     local capsule_name="$1"
     local field="$2"
-    local capsule_dir
-    capsule_dir=$(resolve_capsule_dir "$capsule_name" || true)
+    local capsule_dir="${3:-}"
+    if [[ -z "$capsule_dir" ]]; then
+        capsule_dir=$(resolve_capsule_dir "$capsule_name" || true)
+    fi
     [[ -n "$capsule_dir" ]] || die "${capsule_name} source directory not found"
     python3 - "$capsule_dir/capsule.json" "$field" <<'PY'
 import json
@@ -693,25 +855,26 @@ PY
 copy_clean_capsule_tree() {
     local src="$1"
     local dest="$2"
+    local prefix archive status
     mkdir -p "$dest"
+    # macOS bsdtar stops reading at the end-of-archive marker, so a pipe can
+    # SIGPIPE its writer while it writes padding (exit 141 under pipefail).
+    archive=$(mktemp "${TMPDIR:-/tmp}/capsule-tree.XXXXXX") || return
     if [[ -n "${RELEASE_PREPARE_SOURCE_COMMIT:-}" ]]; then
-        local prefix archive status
-        prefix=$(git -C "$src" rev-parse --show-prefix) || return
-        # macOS bsdtar stops reading at the end-of-archive marker, so a pipe can
-        # SIGPIPE git archive while it writes padding (exit 141 under pipefail).
-        archive=$(mktemp "${TMPDIR:-/tmp}/capsule-tree.XXXXXX") || return
-        git archive -o "$archive" "${RELEASE_PREPARE_SOURCE_COMMIT}:${prefix%/}" &&
+        prefix=$(git -C "$src" rev-parse --show-prefix) &&
+            git archive -o "$archive" "${RELEASE_PREPARE_SOURCE_COMMIT}:${prefix%/}" &&
             tar -xf "$archive" -C "$dest"
-        status=$?
-        rm -f "$archive"
-        return "$status"
+    else
+        tar \
+            --exclude='./target' \
+            --exclude='./node_modules' \
+            --exclude='./.git' \
+            --exclude='./.DS_Store' \
+            -cf "$archive" -C "$src" . && tar -xf "$archive" -C "$dest"
     fi
-    tar \
-        --exclude='./target' \
-        --exclude='./node_modules' \
-        --exclude='./.git' \
-        --exclude='./.DS_Store' \
-        -cf - -C "$src" . | tar -xf - -C "$dest"
+    status=$?
+    rm -f "$archive"
+    return "$status"
 }
 
 copy_release_source_file() {
@@ -780,19 +943,20 @@ stage_wasm_capsule() {
     local capsule_name="$1"
     local capsule_dir="$2"
     local dest="$3"
-    local entrypoint runtime_abi built_wasm candidates candidate icon_dir="" size
+    local entrypoint runtime_abi built_wasm icon_dir="" size
 
-    entrypoint=$(capsule_manifest_field "$capsule_name" "entrypoint")
+    entrypoint=$(capsule_manifest_field "$capsule_name" "entrypoint" "$capsule_dir")
     [[ -n "$entrypoint" ]] || die "${capsule_name} capsule manifest missing entrypoint"
-    runtime_abi=$(capsule_manifest_field "$capsule_name" "runtime_abi")
+    runtime_abi=$(capsule_manifest_field "$capsule_name" "runtime_abi" "$capsule_dir")
     local capsule_type execution
-    capsule_type=$(capsule_manifest_field "$capsule_name" "type")
-    execution=$(capsule_manifest_field "$capsule_name" "execution")
+    capsule_type=$(capsule_manifest_field "$capsule_name" "type" "$capsule_dir")
+    execution=$(capsule_manifest_field "$capsule_name" "execution" "$capsule_dir")
     if [[ "$runtime_abi" == "elastos.component/v1" && ( "$capsule_type" != "wasm" || "$execution" != "component" ) ]] ||
        [[ "$runtime_abi" == "elastos.runtime-projection/v1" && ( ( "$capsule_type" != "wasm" && "$capsule_type" != "web-projection" ) || "$execution" != "web-projection" ) ]]; then
         die "${capsule_name} type contradicts its execution ABI"
     fi
 
+    built_wasm="$capsule_dir/$entrypoint"
     if [[ "$runtime_abi" == "elastos.component/v1" ]]; then
         # Validate the same capsule-relative files that Home serves, before building.
         local icon_sizes=(32 64 128 256)
@@ -829,24 +993,24 @@ for size in sizes:
 print(icon)
 PY
         ) || return
-        ensure_rust_target_installed "wasm32-unknown-unknown" >&2 || return
-        info "  Building ${capsule_name} Component..." >&2
-        scripts/build-component-capsule.sh "$capsule_dir" >&2 || return
+        # The project number arrives on the platform worker, after the common
+        # build. Take its program intact and let the normal stage add the config.
+        if [[ "$capsule_name" == wallet-walletconnect && -n "${ARTIFACTS_DIR:-}" ]]; then
+            built_wasm="$dest/$entrypoint"
+            tar -xOzf "$ARTIFACTS_DIR/$capsule_name.capsule.tar.gz" "$capsule_name/$entrypoint" > "$built_wasm" || return
+            [[ -s "$dest/$entrypoint" ]] || die "WalletConnect component missing from shared build"
+        else
+            ensure_rust_target_installed "wasm32-unknown-unknown" >&2 || return
+            info "  Building ${capsule_name} Component..." >&2
+            scripts/build-component-capsule.sh "$capsule_dir" >&2 || return
+        fi
     elif [[ "$runtime_abi" == "elastos.runtime-projection/v1" ]]; then
         info "  Using ${capsule_name} Runtime projection from source..." >&2
     else
         die "${capsule_name} uses unsupported runtime_abi '${runtime_abi:-unset}'"
     fi
 
-    candidates=("${capsule_dir}/${entrypoint}")
-    built_wasm=""
-    for candidate in "${candidates[@]}"; do
-        if [[ -f "$candidate" ]]; then
-            built_wasm="$candidate"
-            break
-        fi
-    done
-    [[ -n "$built_wasm" ]] || die "${capsule_name} entrypoint missing after build: ${entrypoint}"
+    [[ -f "$built_wasm" ]] || die "${capsule_name} entrypoint missing after build: ${entrypoint}"
 
     mkdir -p "$(dirname "${dest}/${entrypoint}")" || return
     copy_release_source_file "${capsule_dir}/capsule.json" "$dest/capsule.json" || return
@@ -861,12 +1025,22 @@ PY
                 "${dest}/${icon_dir}/icon-${size}.png" || return
         done
     fi
+    if [[ "$capsule_name" == gba-emulator && "$runtime_abi" == elastos.component/v1 ]]; then
+        for notice in UPSTREAM.md MPL-2.0.txt; do
+            copy_release_source_file "$capsule_dir/engine/$notice" "$dest/$notice" || return
+        done
+    fi
+    # The page for guests without a Home belongs to Chat and to no other app.
+    if [[ "$capsule_name" == chat-room && -d "${capsule_dir}/guest" ]]; then
+        mkdir -p "${dest}/guest" || return
+        copy_clean_capsule_tree "${capsule_dir}/guest" "${dest}/guest" || return
+    fi
     if [[ "$capsule_name" == wallet-walletconnect && -d "${capsule_dir}/vendor" ]]; then
         copy_clean_capsule_tree "${capsule_dir}/vendor" "${dest}/vendor" || return
     fi
     if [[ "$runtime_abi" == "elastos.runtime-projection/v1" ]]; then
         copy_release_source_file "$built_wasm" "${dest}/${entrypoint}" || return
-    else
+    elif [[ "$built_wasm" != "$dest/$entrypoint" ]]; then
         cp "$built_wasm" "${dest}/${entrypoint}" || return
     fi
 }
@@ -1107,10 +1281,11 @@ stage_release_artifacts() {
 # Those of them that are compiled. Compilers of two systems make other bytes of one source, and a release has one file for
 # all systems, so scripts/build-release-components.sh compiles them once and every system packs that same file.
 universal_component_apps() {
-    local capsule
+    local capsule abi
     for capsule in "${UNIVERSAL_APPS[@]}"; do
         resolve_capsule_dir "$capsule" > /dev/null || continue
-        [[ "$(capsule_manifest_field "$capsule" runtime_abi)" != elastos.component/v1 ]] || printf '%s\n' "$capsule"
+        abi=$(capsule_manifest_field "$capsule" runtime_abi) || return
+        [[ "$abi" != elastos.component/v1 ]] || printf '%s\n' "$capsule"
     done
 }
 
@@ -1145,7 +1320,7 @@ build_platform_independent_direct_assets() {
         if [[ "$capsule" != wallet-walletconnect && -n "${ARTIFACTS_DIR:-}" && -f "${ARTIFACTS_DIR}/${capsule}.capsule.tar.gz" ]]; then
             archive="${ARTIFACTS_DIR}/${capsule}.capsule.tar.gz"
         else
-            archive=$(build_packaged_capsule_archive "$platform" "$capsule") || return
+            archive=$(build_packaged_capsule_archive "$platform" "$capsule" "" release) || return
         fi
         release_path="${capsule}.tar.gz"
         staged="${stage_dir}/${release_path}"
@@ -1163,7 +1338,6 @@ build_platform_independent_provider_capsule_metadata_assets() {
     mkdir -p "$stage_dir" || return
     updates_json='{}'
 
-    # Keep shell in the host binary assets until installed updaters accept its capsule contract.
     providers=$(provider_capsule_names) || return
     while IFS= read -r provider; do
         [[ -n "$provider" ]] || continue
@@ -1467,11 +1641,19 @@ try:
         setup = next((s for s, r in integrity.RELEASE_PLATFORMS.items() if r == platform), None)
         if setup is None:
             raise ValueError(f"release.json advertises an unknown platform: {platform}")
-        for kind, name in (("binary", f"elastos-{platform}"), ("components", f"components-{platform}.json")):
+        if not isinstance(descriptor, dict):
+            raise ValueError(f"release.json describes no files for {platform}")
+        advertised = [("binary", f"elastos-{platform}", descriptor.get("binary")),
+                      ("components", f"components-{platform}.json", descriptor.get("components"))]
+        if "glibc" in descriptor:
+            second = descriptor["glibc"]
+            if not platform.endswith("-linux") or not isinstance(second, dict) or set(second) != {"min_version", "binary"}:
+                raise ValueError(f"release.json describes the second Runtime wrongly: {platform}")
+            advertised.append(("second Runtime", f"elastos-{platform}-glibc", second["binary"]))
+        for kind, name, info in advertised:
             if name not in present:
                 raise ValueError(f"advertised artifact is missing: {name}")
             data = present[name].read_bytes()
-            info = descriptor.get(kind) if isinstance(descriptor, dict) else None
             if not isinstance(info, dict) or info.get("sha256") != digest(data) or info.get("size") != len(data):
                 raise ValueError(f"advertised {kind} differs from its bytes: {name}")
             referenced.add(name)

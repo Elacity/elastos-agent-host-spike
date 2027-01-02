@@ -2,10 +2,10 @@
 //! This prepares image bytes; Engine host admission still owns launch readiness.
 
 use super::{replace_directory, ComponentsManifest, PlatformInfo};
+use crate::crypto::FileHash;
 use anyhow::{bail, ensure, Context};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::collections::VecDeque;
 use std::fs;
@@ -99,7 +99,7 @@ pub(super) fn signed_image(info: &PlatformInfo) -> anyhow::Result<Option<VmImage
     let entry = info.extra.get("vm_image");
     ensure!(
         entry.is_some() || info.cid.is_none(),
-        "Browser image has no signed VM image entry"
+        say!("cli.browser_image_has_no_signed_vm_image_entry")
     );
     let Some(entry) = entry else { return Ok(None) };
     let entry: VmImageEntry = serde_json::from_value(entry.clone())?;
@@ -119,7 +119,7 @@ pub(super) fn signed_image(info: &PlatformInfo) -> anyhow::Result<Option<VmImage
             && cid.to_string() == entry.image_cid
             && valid_image_file(&entry.kernel, "vmlinux")
             && valid_image_file(&entry.initrd, "initrd"),
-        "Browser signed VM image entry is invalid"
+        say!("cli.browser_signed_vm_image_entry_is_invalid")
     );
     Ok(Some(entry))
 }
@@ -131,7 +131,7 @@ fn signed_image_for_home(data: &Path, info: &PlatformInfo) -> anyhow::Result<Opt
         // uses its signed entry, even if its config still says dev_mode = true.
         ensure!(
             super::source_home_dev_mode(data) && super::installed_release_source(data)?.is_none(),
-            "Browser image has no signed VM image entry"
+            say!("cli.browser_image_has_no_signed_vm_image_entry")
         );
         return Ok(None);
     }
@@ -161,7 +161,8 @@ fn verify_signed_image(
         ] {
             if fs::metadata(bundle.join(path))?.len() != size || digest != hash {
                 return Err(BrowserVmImageInvalid::new(anyhow::anyhow!(
-                    "Browser extracted image differs from signed VM image entry: {path}"
+                    say!("cli.browser_extracted_image_differs_from_signed"),
+                    path = path
                 ))
                 .into());
             }
@@ -284,8 +285,7 @@ impl Drop for VerificationOwner<'_> {
         if self.verification.result.get().is_none() {
             self.publish(Err((
                 false,
-                "Browser image not verified: verification worker stopped; retry Browser open"
-                    .into(),
+                say!("cli.browser_image_not_verified_verification").into(),
             )));
         }
     }
@@ -343,8 +343,11 @@ fn verified_launch_image_in(
         .filter_map(|(key, hashes)| key.unchanged(SystemTime::now).ok()?.then_some(hashes));
     let hashes = current
         .next()
-        .context("Browser rootfs seed has no current Runtime admission; retry Browser open")?;
-    ensure!(current.all(|h| h == hashes), "Conflicting VM images");
+        .context(say!("cli.browser_rootfs_seed_has_no_current_runtime"))?;
+    ensure!(
+        current.all(|h| h == hashes),
+        say!("cli.conflicting_vm_images")
+    );
     let [_, kernel, initrd] = hashes;
     Ok((identity, [kernel, initrd]))
 }
@@ -356,7 +359,7 @@ fn image_identities(paths: &[PathBuf; 4]) -> anyhow::Result<Identities> {
             let target = fs::metadata(path)?;
             ensure!(
                 target.is_file(),
-                "Browser image artifact must be a regular file"
+                say!("cli.browser_image_artifact_must_be_a_regular_file")
             );
             Ok((
                 FileIdentity::from_metadata(&fs::symlink_metadata(path)?),
@@ -416,7 +419,7 @@ fn settled_identities(
         }
         ensure!(
             started.elapsed() < SETTLE_LIMIT * 2,
-            "Browser image set is still being written; retry preparation"
+            say!("cli.browser_image_set_is_still_being_written")
         );
         std::thread::sleep(left.min(Duration::from_millis(50)));
     }
@@ -464,7 +467,7 @@ fn verify_cached_payload_in_with_cancel(
     check_cancelled(cancelled)?;
     let image_set = paths[0]
         .parent()
-        .context("Browser image set directory required")?;
+        .context(say!("cli.browser_image_set_directory_required"))?;
     let (identities, dated_ahead) = settled_identities(paths, clock, cancelled)?;
     let key = VerifiedSetKey {
         paths: paths.clone(),
@@ -502,7 +505,7 @@ fn verify_cached_payload_in_with_cancel(
         let digests = verification.wait(cancelled)?;
         ensure!(
             key.unchanged(clock)?,
-            "Browser image set changed during verification; retry preparation"
+            say!("cli.browser_image_set_changed_during_verification")
         );
         return Ok(digests);
     }
@@ -518,14 +521,14 @@ fn verify_cached_payload_in_with_cancel(
         // any earlier successful entry before another caller can use it.
         ensure!(
             key.unchanged(clock)?,
-            "Browser image set changed during verification; retry preparation"
+            say!("cli.browser_image_set_changed_during_verification")
         );
         Ok(digests)
     })();
     owner.publish(checked.as_ref().map(Clone::clone).map_err(|err| {
         (
             err.downcast_ref::<BrowserVmImageInvalid>().is_some(),
-            format!("Browser image not verified: {err}"),
+            format!(say!("cli.browser_image_not_verified_err"), err = err),
         )
     }));
     checked
@@ -585,8 +588,8 @@ fn lower_background_priority(platform: &str) -> anyhow::Result<()> {
             let cpu = unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 19) };
             ensure!(
                 io == 0 && cpu == 0,
-                "Browser background priority could not be set: {}",
-                std::io::Error::last_os_error()
+                say!("cli.browser_background_priority_could_not_be_set"),
+                last_os_error = std::io::Error::last_os_error()
             );
         }
     }
@@ -635,7 +638,10 @@ fn guest_platform(platform: &str) -> anyhow::Result<&str> {
     match platform {
         "darwin-arm64" | "linux-arm64" => Ok("linux-arm64"),
         "linux-amd64" => Ok("linux-amd64"),
-        _ => bail!("Browser local Engine image acquisition is unsupported for {platform}"),
+        _ => bail!(
+            say!("cli.browser_local_engine_image_acquisition_is"),
+            platform = platform
+        ),
     }
 }
 
@@ -644,17 +650,21 @@ pub(super) fn component_info<'a>(
     platform: &str,
 ) -> anyhow::Result<&'a PlatformInfo> {
     guest_platform(platform)?;
-    let component = manifest.external.get(NAME).context(
-        "Browser image release package is unavailable; install a release with a Browser local Engine image package or select an approved remote Engine",
-    )?;
+    let component = manifest
+        .external
+        .get(NAME)
+        .context(say!("cli.browser_image_release_package_is_unavailable"))?;
     // Images require an exact host row. A universal capsule row cannot certify an Engine host.
-    let info = component
-        .platforms
-        .get(platform)
-        .with_context(|| format!("Browser image release package is unavailable for {platform}"))?;
+    let info = component.platforms.get(platform).with_context(|| {
+        format!(
+            say!("cli.browser_image_release_package_is_unavailable_2"),
+            platform = platform
+        )
+    })?;
     ensure!(
         super::resolve_install_path(component, Some(info)) == Some(INSTALL_PATH),
-        "Browser image package must install to {INSTALL_PATH}"
+        say!("cli.browser_image_package_must_install_to_install"),
+        INSTALL_PATH = INSTALL_PATH
     );
     validate_info(info)?;
     if info.extra.contains_key("vm_image") {
@@ -670,18 +680,18 @@ fn validate_info(info: &PlatformInfo) -> anyhow::Result<()> {
             && info.strategy.as_deref() == Some(NAME)
             && info.binary_path.is_none()
             && info.source.is_none(),
-        "Browser image package requires its atomic image-set layout and strategy"
+        say!("cli.browser_image_package_requires_its_atomic")
     );
     let path = info
         .release_path
         .as_deref()
-        .context("Browser image package requires a trusted-source release_path")?;
+        .context(say!("cli.browser_image_package_requires_a_trusted"))?;
     ensure!(
         path.ends_with(".tar.gz")
             && Path::new(path)
                 .components()
                 .all(|p| matches!(p, std::path::Component::Normal(_))),
-        "Browser image release_path must be a relative tar.gz artifact path"
+        say!("cli.browser_image_release_path_must_be_a_relative")
     );
     let checksum = info.checksum.as_deref().unwrap_or_default();
     let digest = checksum.strip_prefix("sha256:").unwrap_or_default();
@@ -690,15 +700,15 @@ fn validate_info(info: &PlatformInfo) -> anyhow::Result<()> {
             && digest
                 .bytes()
                 .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
-        "Browser image release package requires a stamped lowercase SHA-256 checksum"
+        say!("cli.browser_image_release_package_requires_a")
     );
     ensure!(
         info.size.is_some_and(|size| size > 0),
-        "Browser image release package requires its archive size"
+        say!("cli.browser_image_release_package_requires_its")
     );
     ensure!(
         info.size.is_some_and(|size| size <= MAX_ARCHIVE_SIZE),
-        "Browser image archive exceeds the 64 GiB package bound"
+        say!("cli.browser_image_archive_exceeds_the_64_gib")
     );
     Ok(())
 }
@@ -731,11 +741,20 @@ fn check_aliases(data: &Path, platform: &str, require: bool) -> anyhow::Result<(
         let path = data.join(alias);
         match fs::symlink_metadata(&path) {
             Ok(meta) => ensure!(
-                meta.file_type().is_symlink() && fs::read_link(&path)? == data.join(INSTALL_PATH).join(file),
-                "Browser image path {} belongs to another installation; preserve it and use the release migration procedure", path.display()
+                meta.file_type().is_symlink()
+                    && fs::read_link(&path)? == data.join(INSTALL_PATH).join(file),
+                say!("cli.browser_image_path_path_belongs_to_another"),
+                path = path.display()
             ),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound && !require => {},
-            Err(err) => return Err(err).with_context(|| format!("Browser image path {} requires repair", path.display())),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound && !require => {}
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        say!("cli.browser_image_path_path_requires_repair"),
+                        path = path.display()
+                    )
+                })
+            }
         }
     }
     Ok(())
@@ -752,7 +771,7 @@ pub(super) fn validate_request(
     signed_image_for_home(data, info)?;
     ensure!(
         data.is_absolute() && dest == data.join(INSTALL_PATH),
-        "Browser image destination must be the Runtime image-set directory"
+        say!("cli.browser_image_destination_must_be_the_runtime")
     );
     for directory in [
         data.to_path_buf(),
@@ -763,8 +782,8 @@ pub(super) fn validate_request(
         match fs::symlink_metadata(&directory) {
             Ok(meta) => ensure!(
                 meta.file_type().is_dir(),
-                "Browser image directory must be a regular directory: {}",
-                directory.display()
+                say!("cli.browser_image_directory_must_be_a_regular"),
+                directory = directory.display()
             ),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(err.into()),
@@ -783,7 +802,8 @@ fn verify_payload_with_cancel(
             fs::symlink_metadata(bundle.join(name))?
                 .file_type()
                 .is_file(),
-            "Browser image package {name} must be a regular file"
+            say!("cli.browser_image_package_name_must_be_a_regular"),
+            name = name
         );
     }
     verify_payload_paths_with_cancel(&FILES.map(|name| bundle.join(name)), platform, cancelled)
@@ -808,9 +828,16 @@ fn verify_legacy_with_cancel(
         elastos_common::browser_vm_seed::boot_path(data, platform, "vmlinux"),
         elastos_common::browser_vm_seed::boot_path(data, platform, "initrd"),
     ];
-    verify_cached_payload(&paths, platform, "legacy", cancelled, || verify_payload_paths_with_cancel(&paths, platform, cancelled))
-        .map(|_| ())
-        .map_err(|err| anyhow::anyhow!("Browser image release package metadata is unavailable and the installed image set requires preparation ({err}); install a release with browser-vm-image metadata or select an approved remote Engine"))
+    verify_cached_payload(&paths, platform, "legacy", cancelled, || {
+        verify_payload_paths_with_cancel(&paths, platform, cancelled)
+    })
+    .map(|_| ())
+    .map_err(|err| {
+        anyhow::anyhow!(
+            say!("cli.browser_image_release_package_metadata_is"),
+            err = err
+        )
+    })
 }
 
 #[cfg(test)]
@@ -830,16 +857,17 @@ fn verify_payload_paths_with_cancel(
     ensure!(
         fs::metadata(receipt_path)?.file_type().is_file()
             && fs::metadata(receipt_path)?.len() <= 1024 * 1024,
-        "Browser image receipt must be a regular file of at most 1 MiB"
+        say!("cli.browser_image_receipt_must_be_a_regular_file")
     );
     let receipt: Value = serde_json::from_slice(&fs::read(receipt_path)?)?;
     ensure!(
         receipt["schema"] == "elastos.browser.vm-rootfs-build/v1" && receipt["ok"] == true,
-        "Browser image build receipt is invalid"
+        say!("cli.browser_image_build_receipt_is_invalid")
     );
     ensure!(
         receipt["target_platform"] == target,
-        "Browser image architecture does not match {platform}"
+        say!("cli.browser_image_architecture_does_not_match"),
+        platform = platform
     );
     let mut digests = Vec::with_capacity(3);
     for (path, name, entry) in [
@@ -847,14 +875,15 @@ fn verify_payload_paths_with_cancel(
         (&paths[2], "vmlinux", &receipt["kernel"]),
         (&paths[3], "initrd", &receipt["initrd"]),
     ] {
-        let meta =
-            fs::metadata(path).with_context(|| format!("Browser image set is missing {name}"))?;
+        let meta = fs::metadata(path)
+            .with_context(|| format!(say!("cli.browser_image_set_is_missing_name"), name = name))?;
         let hash = entry["sha256"].as_str().unwrap_or_default();
         ensure!(
             meta.file_type().is_file()
                 && meta.len() > 0
                 && entry["size"].as_u64() == Some(meta.len()),
-            "Browser image {name} size or file type is invalid"
+            say!("cli.browser_image_name_size_or_file_type_is"),
+            name = name
         );
         let digest = hash_reader(&mut fs::File::open(path)?, cancelled)?;
         ensure!(
@@ -863,19 +892,21 @@ fn verify_payload_paths_with_cancel(
                     .bytes()
                     .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
                 && digest == hash,
-            "Browser image {name} checksum mismatch"
+            say!("cli.browser_image_name_checksum_mismatch"),
+            name = name
         );
         digests.push(digest);
     }
     let preflight = &receipt["preflight"];
     ensure!(
         preflight["ok"] == true && preflight["audio_default_ready"] == true,
-        "Browser image preflight must verify media and audio dependencies"
+        say!("cli.browser_image_preflight_must_verify_media_and")
     );
     for key in ["missing", "manifest_errors", "script_errors"] {
         ensure!(
             preflight[key].as_array().is_some_and(Vec::is_empty),
-            "Browser image preflight {key} must be empty"
+            say!("cli.browser_image_preflight_key_must_be_empty"),
+            key = key
         );
     }
     for (group, required) in [
@@ -883,7 +914,7 @@ fn verify_payload_paths_with_cancel(
         ("optional_audio", "pipewire pipewire_pulse wireplumber pw_cli"),
     ] {
         for name in required.split_whitespace() {
-            ensure!(preflight[group][name]["ok"] == true, "Browser image preflight requires {name}");
+            ensure!(preflight[group][name]["ok"] == true, say!("cli.browser_image_preflight_requires_name"), name = name);
         }
     }
     let contract = &preflight["manifest"];
@@ -891,7 +922,8 @@ fn verify_payload_paths_with_cancel(
     for (key, value) in expected.as_object().unwrap() {
         ensure!(
             contract[key] == *value,
-            "Browser image contract {key} is incompatible"
+            say!("cli.browser_image_contract_key_is_incompatible"),
+            key = key
         );
     }
     ensure!(
@@ -902,11 +934,11 @@ fn verify_payload_paths_with_cancel(
             contract["display_backend"].as_str(),
             Some("vm_selkies_gstreamer_webrtc" | "vm_native_webrtc")
         ),
-        "Browser image transport contract is incompatible"
+        say!("cli.browser_image_transport_contract_is")
     );
     ensure!(
         image_identities(paths)? == identities,
-        "Browser image set changed during verification; retry preparation"
+        say!("cli.browser_image_set_changed_during_verification")
     );
     check_cancelled(cancelled)?;
     Ok(digests.try_into().unwrap())
@@ -933,13 +965,13 @@ fn verify_installed_with_cancel(
     if signed.is_none() {
         ensure!(
             super::extracted_bundle_cache_stale_reason(&dest, info).is_none(),
-            "Browser image archive identity is stale"
+            say!("cli.browser_image_archive_identity_is_stale")
         );
     }
     ensure!(
         fs::read_to_string(dest.join(RECEIPT_HASH))?.trim()
             == super::compute_sha256_checksum(&dest.join(RECEIPT))?,
-        "Browser image receipt identity is stale"
+        say!("cli.browser_image_receipt_identity_is_stale")
     );
     if let Some(entry) = signed.as_ref() {
         let receipt = dest.join(SIGNED_IMAGE);
@@ -947,17 +979,17 @@ fn verify_installed_with_cancel(
             &fs::read(&receipt)
                 .with_context(|| {
                     format!(
-                        "Browser signed image receipt is unavailable: {}",
-                        receipt.display()
+                        say!("cli.browser_signed_image_receipt_is_unavailable"),
+                        receipt = receipt.display()
                     )
                 })
                 .map_err(BrowserVmImageInvalid::new)?,
         )
-        .context("Browser signed image receipt is malformed")
+        .context(say!("cli.browser_signed_image_receipt_is_malformed"))
         .map_err(BrowserVmImageInvalid::new)?;
         ensure!(
             recorded == signed_image_receipt(entry),
-            "Browser signed image installation receipt differs from signed image"
+            say!("cli.browser_signed_image_installation_receipt")
         );
     }
     let paths = FILES.map(|name| dest.join(name));
@@ -979,13 +1011,13 @@ fn verify_installed_with_cancel(
 fn check_cancelled(cancelled: Option<&AtomicBool>) -> anyhow::Result<()> {
     ensure!(
         !cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)),
-        "Browser image preparation cancelled (previous set preserved)"
+        say!("cli.browser_image_preparation_cancelled_previous")
     );
     Ok(())
 }
 
 fn hash_reader(reader: &mut impl Read, cancelled: Option<&AtomicBool>) -> anyhow::Result<String> {
-    let mut hash = Sha256::new();
+    let mut hash = FileHash::new();
     let mut chunk = [0u8; IO_CHUNK_SIZE];
     loop {
         check_cancelled(cancelled)?;
@@ -995,7 +1027,7 @@ fn hash_reader(reader: &mut impl Read, cancelled: Option<&AtomicBool>) -> anyhow
         }
         hash.update(&chunk[..count]);
     }
-    Ok(format!("{:x}", hash.finalize()))
+    Ok(hex::encode(hash.finalize()))
 }
 
 // Dropping the async preparation cancels its blocking reader before commit.
@@ -1017,7 +1049,9 @@ struct CancellableReader<'a, R> {
 impl<R: Read> Read for CancellableReader<'_, R> {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
         if self.cancelled.load(Ordering::Acquire) {
-            return Err(std::io::Error::other("Browser image preparation cancelled"));
+            return Err(std::io::Error::other(say!(
+                "cli.browser_image_preparation_cancelled"
+            )));
         }
         self.reader.read(buffer)
     }
@@ -1054,14 +1088,17 @@ pub(super) async fn install_via_carrier(
             || displayed.elapsed() >= std::time::Duration::from_secs(1)
         {
             eprint!(
-                "\rBrowser image: {} / {} MiB ({}%)",
-                received / (1024 * 1024),
-                total / (1024 * 1024),
-                received.saturating_mul(100) / total.max(1)
+                "{}",
+                said!(
+                    "cli.browser_image_received_total_mib_total_2",
+                    received = received / (1024 * 1024),
+                    total = total / (1024 * 1024),
+                    total_2 = received.saturating_mul(100) / total.max(1)
+                )
             );
             if received == total {
                 eprintln!();
-                eprintln!("Checking and unpacking the Browser image...");
+                tell_error!("cli.checking_and_unpacking_the_browser_image");
             }
             displayed = std::time::Instant::now();
         }
@@ -1099,10 +1136,10 @@ pub(super) async fn install_via_carrier(
         bind_addr,
     )
     .await
-    .context("Browser image download failed (previous set preserved)")?;
+    .context(say!("cli.browser_image_download_failed_previous_set"))?;
     tokio::time::timeout(std::time::Duration::from_secs(30), download.sync_all())
         .await
-        .context("Browser image download sync deadline")??;
+        .context(say!("cli.browser_image_download_sync_deadline"))??;
     let file = download.into_std().await;
     let data = data.to_path_buf();
     let info = info.clone();
@@ -1152,7 +1189,7 @@ fn install_archive_reader(
     check_cancelled(Some(cancelled))?;
     ensure!(
         info.size == Some(reader.seek(SeekFrom::End(0))?),
-        "Browser image archive is incomplete: size mismatch"
+        say!("cli.browser_image_archive_is_incomplete_size")
     );
     reader.rewind()?;
     tracing::debug!(
@@ -1166,7 +1203,7 @@ fn install_archive_reader(
                 "sha256:{}",
                 hash_reader(&mut reader, Some(cancelled))?
             )),
-        "Browser image archive checksum mismatch (previous set preserved)"
+        say!("cli.browser_image_archive_checksum_mismatch")
     );
     reader.rewind()?;
     let parent = dest.parent().unwrap();
@@ -1197,13 +1234,13 @@ fn install_archive_reader(
         let name = path
             .strip_prefix(NAME)?
             .to_str()
-            .context("Browser image archive path is not UTF-8")?;
+            .context(say!("cli.browser_image_archive_path_is_not_utf_8"))?;
         ensure!(
             FILES.contains(&name)
                 && entry.header().entry_type().is_file()
                 && found.insert(name.to_owned()),
-            "Browser image archive contains an unexpected, duplicate or linked file: {}",
-            path.display()
+            say!("cli.browser_image_archive_contains_an_unexpected"),
+            path = path.display()
         );
         ensure!(
             entry.size() > 0
@@ -1213,7 +1250,7 @@ fn install_archive_reader(
                     } else {
                         MAX_ARCHIVE_SIZE
                     },
-            "Browser image archive file size is outside the package bound"
+            say!("cli.browser_image_archive_file_size_is_outside")
         );
         check_disk_space(&bundle, entry.size())?;
         entry.unpack(bundle.join(name))?;
@@ -1222,7 +1259,7 @@ fn install_archive_reader(
     std::io::copy(&mut archive.into_inner(), &mut std::io::sink())?;
     ensure!(
         found.len() == FILES.len(),
-        "Browser image archive is missing a required image-set file"
+        say!("cli.browser_image_archive_is_missing_a_required")
     );
     let staged = FILES.map(|name| bundle.join(name));
     let (identities, were_ahead) = settled_identities(&staged, clock, Some(cancelled))?;
@@ -1256,7 +1293,7 @@ fn install_archive_reader(
             #[cfg(unix)]
             std::os::unix::fs::symlink(dest.join(file), &alias)?;
             #[cfg(not(unix))]
-            bail!("Browser image acquisition requires a supported Unix Engine host");
+            bail!(say!("cli.browser_image_acquisition_requires_a"));
             created.push(alias);
         }
         check_cancelled(Some(cancelled))?;
@@ -1282,7 +1319,7 @@ fn install_archive_reader(
         || {
             ensure!(
                 unchanged(&paths, (&identities, &were_ahead), clock)?,
-                "Browser image set changed during installation; retry preparation"
+                say!("cli.browser_image_set_changed_during_installation")
             );
             Ok(digests)
         },
@@ -1303,12 +1340,13 @@ fn lock_installation(parent: &Path) -> anyhow::Result<crate::host_lock::FileLock
             .open(parent.join(".browser-image-install.lock"))?;
         ensure!(
             file.metadata()?.is_file(),
-            "Browser image install lock must be a regular file"
+            say!("cli.browser_image_install_lock_must_be_a_regular")
         );
-        crate::host_lock::FileLock::exclusive(file).context("Browser image install lock failed")
+        crate::host_lock::FileLock::exclusive(file)
+            .context(say!("cli.browser_image_install_lock_failed"))
     }
     #[cfg(not(unix))]
-    bail!("Browser image installation requires a supported Unix host")
+    bail!(say!("cli.browser_image_installation_requires_a"))
 }
 
 /// Before the first byte is fetched, the download and the unpacked set must
@@ -1326,7 +1364,7 @@ fn require_space_measured(
 ) -> anyhow::Result<()> {
     let parent = dest
         .parent()
-        .context("Browser image install path has no parent")?;
+        .context(say!("cli.browser_image_install_path_has_no_parent"))?;
     fs::create_dir_all(parent)?;
     // An unpack stopped by Ctrl+C or a crash leaves its stage behind; it must
     // not count against the space a retry needs.
@@ -1402,7 +1440,7 @@ fn available_space(path: &Path) -> anyhow::Result<u64> {
         let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
         if unsafe { libc::statvfs(path.as_ptr(), stats.as_mut_ptr()) } != 0 {
             return Err(std::io::Error::last_os_error())
-                .context("Browser image free-space check failed");
+                .context(say!("cli.browser_image_free_space_check_failed"));
         }
         let stats = unsafe { stats.assume_init() };
         fn disk_block_count(count: impl Into<u64>) -> u64 {
@@ -1415,7 +1453,7 @@ fn available_space(path: &Path) -> anyhow::Result<u64> {
         Ok(disk_block_count(stats.f_bavail).saturating_mul(block_size))
     }
     #[cfg(not(unix))]
-    bail!("Browser image free-space check requires a supported Unix host")
+    bail!(say!("cli.browser_image_free_space_check_requires_a"))
 }
 
 #[cfg(any(
@@ -1436,6 +1474,7 @@ pub(super) mod tests {
     };
     use super::*;
     use crate::test_support::wait_for_later_ctime;
+    use elastos_common::test_process::TestCommand as _;
 
     /// Installs of entry-less unsigned fixtures exercise the dev-branch, which
     /// only `signed_image_for_home` grants inside a dev-marked source Home.
@@ -1673,7 +1712,7 @@ JSON
             .arg("-F")
             .arg(&image)
             .arg("16M")
-            .output()
+            .test_output()
             .unwrap();
         assert!(
             output.status.success(),
@@ -1712,7 +1751,7 @@ JSON
             .arg("--emit-retained-browser-pin")
             .arg(data)
             .env("PATH", path_with_debugfs_first())
-            .output()
+            .test_output()
             .unwrap()
     }
 
@@ -1760,7 +1799,7 @@ JSON
         .env("ELASTOS_BROWSER_VM_KERNEL", &kernel)
         .env("ELASTOS_BROWSER_VM_INITRAMFS", &initrd)
         .env("ELASTOS_BROWSER_VM_INITRD", &initrd)
-        .output()
+        .test_output()
         .expect("browser-vm-artifact-preflight.sh runs");
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -3128,7 +3167,7 @@ JSON
                 .arg("--manifest-output")
                 .arg(&metadata)
                 .env("ELASTOS_DEBUGFS_BIN", temp.path().join("absent-debugfs"))
-                .output()
+                .test_output()
                 .unwrap()
         };
         let output = run();

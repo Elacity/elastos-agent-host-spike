@@ -6,7 +6,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { importProductSmokePlaywright, productSmokeLaunchOptions } from "./product-smoke-browser.mjs";
 
-const read = (path) => readFileSync(new URL(`../capsules/marketplace/browser/${path}`, import.meta.url), "utf8");
+const read = (path) => readFileSync(new URL(`../scripts/fixtures/former-pages/marketplace/browser/${path}`, import.meta.url), "utf8");
 const source = read("marketplace.js");
 const named = (name) => {
   const start = source.indexOf(`\n  function ${name}(`);
@@ -28,6 +28,7 @@ test("the purchase sheet says the card's price, the exact coin and the seller, a
     const page = await browser.newPage({ viewport });
     await page.setContent(`<style>${read("elastos-ui.css")}${read("marketplace.css")}</style>
       <button id="card">Buy</button><div class="modal-overlay" id="detail-modal" role="dialog" aria-modal="true"><div class="modal" id="detail-content"></div></div>`);
+    await page.addScriptTag({ content: read("words.js") });
     await page.addScriptTag({ content: `
       const escapeHtml = (value) => String(value ?? "").replace(/[&<>"']/g, (sign) => "&#" + sign.charCodeAt(0) + ";");
       const escapeAttr = escapeHtml, outsideNameHtml = escapeHtml;
@@ -37,10 +38,10 @@ test("the purchase sheet says the card's price, the exact coin and the seller, a
       const payTokens = new Map([["${coin}", { symbol: "USDC", decimals: 6 }]]);
       const els = { detailContent: document.querySelector("#detail-content"), detailModal: document.querySelector("#detail-modal") };
       const bindAppActions = () => {}, ownedLabel = () => "";
-      let detailPreviousFocus = null;
+      let detailPreviousFocus = null, detailModels = null, shownFound = "", currentOfferListing = null, currentOfferSheetProperties = false;
       ${marks}
       ${["compactUnits", "superscript", "shiftDecimal", "readableAmount", "subscript", "trimZeros", "formatMoney", "priceBlock", "abbreviateAddress",
-    "availabilitySummary", "mediaSubtitle", "mediaKindWord", "showBuyConfirmation"].map(named).join("\n")}
+    "availabilitySummary", "mediaSubtitle", "mediaKindWord", "dropShownDetail", "showBuyConfirmation"].map(named).join("\n")}
       window.show = (listing) => {
         state.mediaListings = [listing];
         document.querySelector("#card").innerHTML = priceBlock(listing, "default");

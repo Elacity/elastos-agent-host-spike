@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::AsyncWriteExt,
+    io::{AsyncReadExt as _, AsyncWriteExt},
     sync::{oneshot, watch, Mutex, Semaphore},
 };
 
@@ -92,8 +92,8 @@ pub(crate) async fn serve(
     root: &Path,
     source: iroh::PublicKey,
     request: &Value,
-    send: &mut iroh::endpoint::SendStream,
-    (recv, buffered): (iroh::endpoint::RecvStream, Vec<u8>),
+    send: &mut super::PeerSend,
+    (recv, buffered): (super::PeerRecv, Vec<u8>),
     place: Option<super::peer_receive::SenderPlace>,
 ) -> Result<()> {
     let admitted = async {
@@ -166,7 +166,7 @@ pub(crate) async fn serve(
                 async {tokio::io::copy(&mut read,&mut *send).await?;Ok::<_,std::io::Error>(())})
         })=>{result?;}
     }
-    send.finish().ok();
+    send.finish_relay().await;
     Ok(())
 }
 
@@ -174,8 +174,8 @@ enum WarmPayload {
     Ready(super::BrowserCarrierStream),
     Pending {
         client: super::CarrierClient,
-        send: iroh::endpoint::SendStream,
-        recv: iroh::endpoint::RecvStream,
+        send: super::PeerSend,
+        recv: super::PeerRecv,
     },
 }
 
@@ -325,8 +325,8 @@ async fn open_engine_media_within(
 }
 
 async fn admit_opened_stream(
-    mut send: iroh::endpoint::SendStream,
-    mut recv: iroh::endpoint::RecvStream,
+    mut send: super::PeerSend,
+    mut recv: super::PeerRecv,
     client: super::CarrierClient,
     authority: &Value,
 ) -> Result<super::BrowserCarrierStream> {
@@ -359,12 +359,12 @@ async fn open_media_stream(
     client: super::CarrierClient,
     authority: &Value,
 ) -> Result<super::BrowserCarrierStream> {
-    let (send, recv) = client.conn.open_bi().await?;
+    let (send, recv) = super::sealed_stream::open(&client).await?;
     admit_opened_stream(send, recv, client, authority).await
 }
 
 async fn open_pending_stream(client: super::CarrierClient) -> Result<WarmPayload> {
-    let (send, recv) = client.conn.open_bi().await?;
+    let (send, recv) = super::sealed_stream::open(&client).await?;
     Ok(WarmPayload::Pending { client, send, recv })
 }
 
@@ -912,7 +912,7 @@ pub(crate) async fn start_ingress(
                             let activity=super::RelayActivity::new();
                             let mut read=activity.reader(read);
                             let mut remote_recv=activity.reader(&mut remote.recv);
-                            super::relay_until_idle(&activity,async {tokio::try_join!(async {tokio::io::copy(&mut read,&mut remote.send).await?;remote.send.finish()?;Ok::<_,anyhow::Error>(())},
+                            super::relay_until_idle(&activity,async {tokio::try_join!(async {tokio::io::copy(&mut read,&mut remote.send).await?;remote.send.finish().await?;Ok::<_,anyhow::Error>(())},
                                 async {tokio::io::copy(&mut remote_recv,&mut write).await?;write.shutdown().await?;Ok::<_,anyhow::Error>(())})}).await?;
                             Ok::<_,anyhow::Error>(())
                         });
@@ -1245,13 +1245,13 @@ mod tests {
         drop(prepared);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn take_warm_timeout_aborts_owned_worker() {
         let root = tempfile::tempdir().unwrap();
         let authority = json!({"page_id":"page:warm-timeout","generation":"gen"});
         let (_tx, rx) = oneshot::channel::<Result<WarmPayload, String>>();
-        let worker = tokio::spawn(std::future::pending::<()>());
-        let abort = worker.abort_handle();
+        let task = tokio::spawn(std::future::pending::<()>());
+        let abort = task.abort_handle();
         MEDIA_WARMS
             .get_or_init(Default::default)
             .lock()
@@ -1270,7 +1270,8 @@ mod tests {
             .await
             .is_err());
         abort_warm_worker(worker);
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        let end = tokio::time::timeout(Duration::from_millis(20), task).await;
+        assert!(end.unwrap().unwrap_err().is_cancelled());
         assert!(abort.is_finished());
     }
 
@@ -1301,7 +1302,12 @@ mod tests {
             "generation":"gen",
             "binding_hash":runtime_hash("binding")
         });
-        let prepared = tokio::spawn(std::future::pending::<Result<super::super::CarrierClient>>());
+        // The preparation owns this sender even before its first poll.
+        let (held, closed) = oneshot::channel::<()>();
+        let prepared = tokio::spawn(async move {
+            let _held = held;
+            std::future::pending().await
+        });
         let abort = prepared.abort_handle();
         start_ingress(root.path(), &endpoint, &grant, &authority, Some(prepared))
             .await
@@ -1309,7 +1315,10 @@ mod tests {
         close_ingress(root.path(), "page:warm-close", "gen")
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::timeout(Duration::from_secs(2), closed)
+            .await
+            .unwrap()
+            .unwrap_err();
         assert!(abort.is_finished());
         endpoint.close().await;
     }

@@ -882,6 +882,9 @@ fn a_request_of_an_account_removed_earlier_ends_at_the_next_start() {
     finished.request_id = "request:finished".into();
     finished.status = ApprovalStatus::Rejected;
     finished.rejection_reason = Some("Rejected in Wallet".into());
+    // The clock was put back since that no.
+    let last = now_ts() + 10;
+    finished.resolved_at = Some(last);
     provider
         .store
         .approval_requests
@@ -900,6 +903,8 @@ fn a_request_of_an_account_removed_earlier_ends_at_the_next_start() {
                 .find(|request| request.request_id == id)
                 .unwrap();
             assert_eq!(request.status, ApprovalStatus::Rejected, "{id}");
+            let ended_now = id != "request:finished";
+            assert_eq!(request.resolved_at > Some(last), ended_now, "{id}");
             request.rejection_reason.clone().unwrap()
         };
         assert_eq!(reason(&waiting.request_id), "Wallet account was removed");

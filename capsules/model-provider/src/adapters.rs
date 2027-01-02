@@ -8,6 +8,7 @@ use crate::contract::{
     RUN_OUTPUT_CONTENT_SCHEMA, RUN_OUTPUT_OBJECT_SCHEMA, RUN_OUTPUT_TEXT_SCHEMA,
 };
 use crate::journal::{deterministic_run_id, now_ms};
+use crate::line::PlaceInLine;
 use crate::local_llama::{
     critical_pressure, LocalLlamaEngines, LocalLlamaFault, LocalRun, LocalTiming, LocalTimingStage,
 };
@@ -22,6 +23,11 @@ use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use url::Url;
+
+mod text_stream;
+use text_stream::{
+    append_local_text_delta, consume_local_text_stream_bytes, LiveText, LocalTextStreamState,
+};
 
 const MAX_BACKEND_BODY_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_BACKEND_JOB_ID_BYTES: usize = 512;
@@ -126,7 +132,7 @@ fn require_external_http_containment(
         return Ok(());
     }
     Err(AdapterFault::context(
-        "Hosted external HTTPS is paused.",
+        say!("model.hosted_external_https_is_paused"),
         "Runtime network authority is not available",
     ))
 }
@@ -223,12 +229,6 @@ impl AdapterFault {
                 message: message.to_string(),
             },
             detail: Some(bound_detail(detail.into())),
-        }
-    }
-
-    pub fn log(&self) {
-        if let Some(detail) = &self.detail {
-            eprintln!("[model-provider] adapter {}: {}", self.error.code, detail);
         }
     }
 }
@@ -332,11 +332,14 @@ pub(crate) enum WorkerApplyGuard {
     },
 }
 
-enum WorkerControl {
+pub(crate) enum WorkerControl {
     LocalText {
         cancel_tx: watch::Sender<bool>,
         /// Set once the run had to wait for its turn.
         deadline_ms: Option<u64>,
+        live_text: LiveText,
+        /// It takes turns with the other questions to the models of this Home.
+        in_line: bool,
     },
     HttpArtifactCreate,
     HttpArtifactStatus {
@@ -348,8 +351,8 @@ enum WorkerControl {
 }
 
 pub(crate) struct WorkerRecord {
-    generation: u64,
-    control: WorkerControl,
+    pub(crate) generation: u64,
+    pub(crate) control: WorkerControl,
     join_handle: Option<JoinHandle<()>>,
     retired_handles: Vec<JoinHandle<()>>,
 }
@@ -359,12 +362,6 @@ pub(crate) struct WorkerRecord {
 struct LocalTextBackendState {
     schema: String,
     cancel_requested: bool,
-}
-
-struct LocalTextStreamState {
-    output_text: String,
-    delta_buffer: String,
-    consumed_response_bytes: u64,
 }
 
 #[derive(Debug)]
@@ -472,6 +469,7 @@ struct LocalTextWorkerTask {
     cancel_rx: watch::Receiver<bool>,
     updates: mpsc::Sender<WorkerUpdate>,
     hosted_socket: Option<String>,
+    live_text: LiveText,
 }
 
 enum LocalTextBackend {
@@ -503,10 +501,12 @@ enum LocalTextBackend {
 }
 
 struct PreparedLocalTextWorker {
+    place: Option<PlaceInLine>,
     run_id: String,
     generation: u64,
     cancel_rx: watch::Receiver<bool>,
     backend_state: Value,
+    live_text: LiveText,
 }
 
 struct HttpArtifactCreateWorkerTask {
@@ -547,16 +547,6 @@ struct HttpArtifactCancelWorkerTask {
     hosted_socket: Option<String>,
 }
 
-impl LocalTextStreamState {
-    fn new() -> Self {
-        Self {
-            output_text: String::new(),
-            delta_buffer: String::new(),
-            consumed_response_bytes: 0,
-        }
-    }
-}
-
 pub trait AdapterExecutor {
     fn dispatch(
         &self,
@@ -574,6 +564,11 @@ pub trait AdapterExecutor {
     /// The deadline of a local run that had to wait for its turn.
     fn local_turn_deadline_ms(&self, _run_id: &str) -> Option<u64> {
         None
+    }
+
+    /// The runs that wait for the one engine of this Home, after the one that has it.
+    fn line(&self) -> Vec<String> {
+        Vec::new()
     }
 
     fn reconcile(
@@ -606,9 +601,9 @@ pub trait AdapterExecutor {
 pub struct LiveAdapterExecutor {
     runtime: Handle,
     updates: mpsc::Sender<WorkerUpdate>,
-    workers: Arc<Mutex<BTreeMap<String, WorkerRecord>>>,
+    pub(crate) workers: Arc<Mutex<BTreeMap<String, WorkerRecord>>>,
     next_generation: Arc<AtomicU64>,
-    local_llama: LocalLlamaEngines,
+    pub(crate) local_llama: LocalLlamaEngines,
     hosted_socket: Option<String>,
 }
 
@@ -812,6 +807,12 @@ impl LiveAdapterExecutor {
         }
         let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
         let (cancel_tx, cancel_rx) = watch::channel(false);
+        let live_text = LiveText::default();
+        // Under the lock of `workers`: the line and the numbers have one order.
+        let place = match &backend {
+            LocalTextBackend::LocalLlama { engines, .. } => Some(engines.stand_in_line()),
+            _ => None,
+        };
         workers.insert(
             run_id.clone(),
             WorkerRecord {
@@ -819,6 +820,8 @@ impl LiveAdapterExecutor {
                 control: WorkerControl::LocalText {
                     cancel_tx: cancel_tx.clone(),
                     deadline_ms: None,
+                    live_text: live_text.clone(),
+                    in_line: place.is_some(),
                 },
                 join_handle: None,
                 retired_handles: Vec::new(),
@@ -831,10 +834,12 @@ impl LiveAdapterExecutor {
             messages,
             deadline_ms,
             PreparedLocalTextWorker {
+                place,
                 run_id,
                 generation,
                 cancel_rx,
                 backend_state,
+                live_text,
             },
             workers,
         )
@@ -852,10 +857,12 @@ impl LiveAdapterExecutor {
         mut workers: std::sync::MutexGuard<'_, BTreeMap<String, WorkerRecord>>,
     ) -> std::result::Result<Value, AdapterFault> {
         let PreparedLocalTextWorker {
+            place,
             run_id,
             generation,
             cancel_rx,
             backend_state,
+            live_text,
         } = prepared;
         let updates = self.updates.clone();
         let offer = offer.clone();
@@ -864,7 +871,7 @@ impl LiveAdapterExecutor {
         let hosted_socket = self.hosted_socket.clone();
         let run_id_for_task = run_id.clone();
         let join_handle = self.runtime.spawn(async move {
-            let timed_out = run_local_text_worker(LocalTextWorkerTask {
+            let task = LocalTextWorkerTask {
                 run_id: run_id_for_task.clone(),
                 request_id,
                 generation,
@@ -875,8 +882,9 @@ impl LiveAdapterExecutor {
                 cancel_rx,
                 updates: updates.clone(),
                 hosted_socket,
-            })
-            .await;
+                live_text,
+            };
+            let timed_out = run_local_text_worker(task, place).await;
             let _ = updates
                 .send(WorkerUpdate::Exited {
                     run_id: run_id_for_task,
@@ -1232,6 +1240,10 @@ impl AdapterExecutor for LiveAdapterExecutor {
         }
     }
 
+    fn line(&self) -> Vec<String> {
+        self.runs_in_line()
+    }
+
     fn has_active_local_text_worker(&self, run_id: &str) -> bool {
         self.has_local_text_worker(run_id)
     }
@@ -1520,13 +1532,13 @@ fn cancel_local_text(
     })
 }
 
-async fn run_local_text_worker(mut task: LocalTextWorkerTask) -> bool {
+async fn run_local_text_worker(mut task: LocalTextWorkerTask, place: Option<PlaceInLine>) -> bool {
     let timing =
         matches!(&task.backend, LocalTextBackend::LocalLlama { .. }).then(LocalTiming::start);
     if let Some(timing) = &timing {
         timing.record(LocalTimingStage::RunStarted);
     }
-    let result = match run_local_text_worker_with_timing(&mut task, timing.as_ref()).await {
+    let result = match run_local_text_worker_with_timing(&mut task, timing.as_ref(), place).await {
         Ok(result) => result,
         Err(fault) if fault.error.class == ErrorClass::BackendTimeout => {
             if let Some(timing) = &timing {
@@ -1810,16 +1822,17 @@ async fn run_http_artifact_status_worker_inner(
 async fn run_local_text_worker_inner(
     task: &mut LocalTextWorkerTask,
 ) -> std::result::Result<ReconcileResult, AdapterFault> {
-    run_local_text_worker_with_timing(task, None).await
+    run_local_text_worker_with_timing(task, None, None).await
 }
 
 async fn run_local_text_worker_with_timing(
     task: &mut LocalTextWorkerTask,
     timing: Option<&LocalTiming>,
+    place: Option<PlaceInLine>,
 ) -> std::result::Result<ReconcileResult, AdapterFault> {
     // Keep the execution permit until exit classification has consumed the cause.
     let mut local_run = None;
-    let result = run_local_text_worker_run(task, timing, &mut local_run).await;
+    let result = run_local_text_worker_run(task, timing, place, &mut local_run).await;
     let exit_fault = match local_run.as_ref() {
         Some(run) => run.exit_fault().await,
         None => None,
@@ -1833,6 +1846,7 @@ async fn run_local_text_worker_with_timing(
 async fn run_local_text_worker_run(
     task: &mut LocalTextWorkerTask,
     timing: Option<&LocalTiming>,
+    place: Option<PlaceInLine>,
     local_run: &mut Option<LocalRun>,
 ) -> std::result::Result<ReconcileResult, AdapterFault> {
     if !matches!(&task.backend, LocalTextBackend::LocalLlama { .. }) {
@@ -1913,8 +1927,8 @@ async fn run_local_text_worker_run(
             // The local models share one engine. A run that does not get it now
             // says so, and its own time starts when its turn comes.
             let runtime_ms = task.offer.policy.runtime_ms_limit;
-            let turn = engines.free_turn();
-            let waits = turn.is_none();
+            let place = place.unwrap_or_else(|| engines.stand_in_line());
+            let waits = place.waits();
             if waits {
                 task.deadline_ms = now_ms().saturating_add(LOCAL_TURN_WAIT_MS);
                 let deadline_ms = task.deadline_ms.saturating_add(runtime_ms);
@@ -1934,12 +1948,7 @@ async fn run_local_text_worker_run(
                 }
                 run = tokio::time::timeout(
                     remaining_run_timeout(task.deadline_ms)?,
-                    async move {
-                        match turn {
-                            Some(turn) => Ok(engines.begin_turn(turn).await),
-                            None => engines.begin_run().await,
-                        }
-                    },
+                    engines.turn_of(place),
                 ) => run
                     .map_err(|_| if waits {
                         local_turn_never_came()
@@ -1948,6 +1957,7 @@ async fn run_local_text_worker_run(
                     })?
                     .map_err(map_local_llama_fault)?,
             };
+            engines.start_answer(&task.run_id);
             let run: &mut LocalRun = local_run.insert(run);
             if waits {
                 task.deadline_ms = now_ms().saturating_add(runtime_ms);
@@ -2244,6 +2254,7 @@ async fn run_local_text_worker_run(
                 match parsed {
                     ParsedTextStreamEvent::Delta(delta) if !delta.is_empty() => {
                         append_local_text_delta(&mut stream_state, &task.offer, &delta)?;
+                        task.live_text.push(&delta);
                         if !first_delta_seen {
                             if let Some(timing) = timing {
                                 timing.record(LocalTimingStage::FirstDelta);
@@ -2461,10 +2472,9 @@ fn map_local_llama_fault(fault: LocalLlamaFault) -> AdapterFault {
                 class: ErrorClass::ContextRejected,
                 code: "model_memory_unavailable".into(),
                 message: format!(
-                    "Not enough memory for this model: it needs {} GB and {} GB is available. \
-                     Close other apps, then try again.",
-                    gb_tenths(required, true),
-                    gb_tenths(available, false),
+                    say!("model.not_enough_memory_for_this_model_it_needs_the"),
+                    the_true = gb_tenths(required, true),
+                    the_false = gb_tenths(available, false)
                 ),
             },
             detail: None,
@@ -2473,9 +2483,7 @@ fn map_local_llama_fault(fault: LocalLlamaFault) -> AdapterFault {
             error: RunError {
                 class: ErrorClass::ContextRejected,
                 code: "model_memory_unavailable".into(),
-                message: "Not enough memory for this model: your Mac reports critically low \
-                          memory. Close other apps, then try again."
-                    .into(),
+                message: say!("model.not_enough_memory_for_this_model_your_mac").into(),
             },
             detail: None,
         },
@@ -2483,9 +2491,7 @@ fn map_local_llama_fault(fault: LocalLlamaFault) -> AdapterFault {
             error: RunError {
                 class: ErrorClass::BackendFailed,
                 code: "model_memory_critical".into(),
-                message: "Your Mac ran critically low on memory, so the model was stopped. \
-                          Close other apps, then try again."
-                    .into(),
+                message: say!("model.your_mac_ran_critically_low_on_memory_so_the").into(),
             },
             detail: None,
         },
@@ -2497,12 +2503,16 @@ fn map_local_llama_fault(fault: LocalLlamaFault) -> AdapterFault {
             if apparmor {
                 "Ubuntu 24.04 AppArmor restricts unprivileged user namespaces. How to allow them: github.com/elastos/elastos-runtime/blob/HEAD/docs/INSTALL.md#models-on-linux"
             } else {
-                "This Linux keeps a model from starting. An admin of this computer has to allow unprivileged user namespaces in the settings of this Linux."
+                say!("model.this_linux_keeps_a_model_from_starting_an")
             },
             "local llama engine host namespace policy refused isolation",
         ),
+        LocalLlamaFault::StopUnconfirmed => AdapterFault::backend_failed(
+            say!("model.home_could_not_confirm_that_the_previous_model"),
+            "local llama engine release unconfirmed",
+        ),
         LocalLlamaFault::StartFailed => AdapterFault::backend_failed(
-            "The local model engine could not start. Check its installation and try again.",
+            say!("model.the_local_model_engine_could_not_start_check"),
             "local llama engine could not start",
         ),
         LocalLlamaFault::Failed => {
@@ -2606,7 +2616,7 @@ fn local_turn_never_came() -> AdapterFault {
         error: RunError {
             class: ErrorClass::RateLimited,
             code: "model_busy".to_string(),
-            message: "Model is busy.".to_string(),
+            message: say!("model.model_is_busy").to_string(),
         },
         detail: Some("no turn on the local engine within the wait limit".to_string()),
     }
@@ -2620,7 +2630,7 @@ fn local_cancelled() -> ReconcileResult {
         error: Some(RunError {
             class: ErrorClass::Cancelled,
             code: "cancelled".into(),
-            message: "Model run was cancelled.".into(),
+            message: say!("model.model_run_was_cancelled").into(),
         }),
         backend_report: None,
     }
@@ -2642,7 +2652,7 @@ pub(crate) fn pure_local_stop_result(result: &ReconcileResult) -> bool {
             RunStatus::Cancelled => {
                 error.class == ErrorClass::Cancelled
                     && error.code == "cancelled"
-                    && error.message == "Model run was cancelled."
+                    && error.message == say!("model.model_run_was_cancelled")
             }
             RunStatus::SettlementUnknown => {
                 error.class == ErrorClass::SettlementUnknown
@@ -2737,7 +2747,10 @@ fn local_text_event_bytes(text: &str) -> std::result::Result<u64, AdapterFault> 
     })
 }
 
-fn local_text_chunk_end(text: &str, limit: u64) -> std::result::Result<usize, AdapterFault> {
+pub(crate) fn local_text_chunk_end(
+    text: &str,
+    limit: u64,
+) -> std::result::Result<usize, AdapterFault> {
     let (mut low, mut high) = (0, text.len());
     while low < high {
         let mut middle = low + (high - low).div_ceil(2);
@@ -2815,38 +2828,6 @@ async fn flush_local_text_delta(
         // Only an applied acknowledgement permits the next chunk.
         remaining = &remaining[end..];
     }
-    Ok(())
-}
-
-fn append_local_text_delta(
-    state: &mut LocalTextStreamState,
-    offer: &ConfiguredOffer,
-    delta: &str,
-) -> std::result::Result<(), AdapterFault> {
-    let mut next_output = state.output_text.clone();
-    next_output.push_str(delta);
-    let output = json!({
-        "schema": RUN_OUTPUT_TEXT_SCHEMA,
-        "text": next_output,
-    });
-    sanitize_output(&output, offer)?;
-    state.output_text = next_output;
-    state.delta_buffer.push_str(delta);
-    Ok(())
-}
-
-fn consume_local_text_stream_bytes(
-    state: &mut LocalTextStreamState,
-    bytes: usize,
-) -> std::result::Result<(), AdapterFault> {
-    let next_total = state.consumed_response_bytes.saturating_add(bytes as u64);
-    if next_total > MAX_BACKEND_BODY_BYTES {
-        return Err(AdapterFault::malformed(
-            "model backend returned invalid data",
-            "text stream body exceeds provider limits",
-        ));
-    }
-    state.consumed_response_bytes = next_total;
     Ok(())
 }
 
@@ -3121,12 +3102,16 @@ fn map_backend_http_status(status: reqwest::StatusCode) -> AdapterFault {
     }
 }
 
+/// One sentence for a connection that used up its owner's limit for the day.
+const HOSTED_DAILY_LIMIT_MESSAGE: &str = say!("model.this_online_model_has_sent_all_the_requests");
+
 /// Runtime's reserved event-stream comments for a reply cut short.
 const HOSTED_ACCESS_ENDED_LINE: &[u8] = b": elastos-hosted-access ended";
 const WWW_UNAVAILABLE_LINE: &[u8] = b": elastos-hosted-access carrier_www_unavailable";
 
 /// One sentence for a www refusal, before sending and mid-reply alike.
-const CARRIER_WWW_UNAVAILABLE_MESSAGE: &str = "This Home does not allow web access for this service. The Home owner can allow it in System > Models > Web access.";
+const CARRIER_WWW_UNAVAILABLE_MESSAGE: &str =
+    say!("model.this_home_does_not_allow_web_access_for_this");
 
 fn carrier_www_unavailable_fault() -> AdapterFault {
     AdapterFault {
@@ -3154,7 +3139,7 @@ fn hosted_access_ended_during_reply_fault() -> AdapterFault {
         error: RunError {
             class: ErrorClass::AccessRefused,
             code: "hosted_access_ended_during_reply".to_string(),
-            message: "Hosted access ended during this reply. Approve the new request in Inbox to use it again.".to_string(),
+            message: say!("model.hosted_access_ended_during_this_reply_approve").to_string(),
         },
         detail: None,
     }
@@ -3179,13 +3164,17 @@ fn effect_status_fault(
         let (code, message) = match state {
             Some("pending") => (
                 "hosted_access_pending",
-                "Hosted access is waiting for approval in Inbox.",
+                say!("model.hosted_access_is_waiting_for_approval_in"),
             ),
-            Some("denied") => ("hosted_access_denied", "Hosted access was denied in Inbox."),
+            Some("denied") => (
+                "hosted_access_denied",
+                say!("model.hosted_access_was_denied_in_inbox"),
+            ),
             Some("ended") => (
                 "hosted_access_ended",
-                "Hosted access ended. Approve the new request in Inbox to use it again.",
+                say!("model.hosted_access_ended_approve_the_new_request"),
             ),
+            Some("limit") => ("hosted_daily_limit", HOSTED_DAILY_LIMIT_MESSAGE),
             Some("refused") => {
                 if headers
                     .get("x-elastos-carrier-refusal")
@@ -3195,7 +3184,7 @@ fn effect_status_fault(
                 }
                 (
                     "hosted_effect_refused",
-                    "Runtime refused the hosted request before provider dispatch.",
+                    say!("model.runtime_refused_the_hosted_request_before"),
                 )
             }
             _ => return map_backend_http_status(status),
@@ -3505,6 +3494,7 @@ fn sanitize_artifact_output(
                 "artifact output missing schema",
             )
         })?;
+    let mut output = output.clone();
     match schema {
         RUN_OUTPUT_OBJECT_SCHEMA => {
             let uri = object.get("uri").and_then(Value::as_str).ok_or_else(|| {
@@ -3515,6 +3505,7 @@ fn sanitize_artifact_output(
             })?;
             let uri = elastos_common::localhost::canonicalize_resource_uri(uri);
             validate_artifact_uri(&uri, "localhost://object/")?;
+            output["uri"] = Value::String(uri.into_owned());
         }
         RUN_OUTPUT_CONTENT_SCHEMA => {
             let uri = object.get("uri").and_then(Value::as_str).ok_or_else(|| {
@@ -3532,8 +3523,8 @@ fn sanitize_artifact_output(
             ))
         }
     }
-    sanitize_output(output, offer)?;
-    Ok(output.clone())
+    sanitize_output(&output, offer)?;
+    Ok(output)
 }
 
 pub fn sanitize_output(
@@ -4129,6 +4120,7 @@ mod tests {
             let (updates, _receive) = mpsc::channel(1);
             let (_cancel, cancel_rx) = watch::channel(false);
             let mut task = LocalTextWorkerTask {
+                live_text: LiveText::default(),
                 request_id: "memory-request".into(),
                 hosted_socket: None,
                 run_id: "memory-run".into(),
@@ -4215,6 +4207,7 @@ mod tests {
             sha256: "runtime-owned".into(),
         };
         LocalTextWorkerTask {
+            live_text: LiveText::default(),
             request_id: name.into(),
             hosted_socket: None,
             run_id: format!("run-{name}"),
@@ -4375,6 +4368,61 @@ mod tests {
         assert_eq!(worker.await.unwrap().error.class, ErrorClass::BackendFailed);
     }
 
+    /// The engine gets free while a question is still busy saying that it waits.
+    /// A question that comes then stands behind it all the same.
+    #[tokio::test]
+    async fn a_later_question_never_gets_in_front_of_one_that_waits() {
+        let (updates, mut update_rx) = mpsc::channel(8);
+        let executor = LiveAdapterExecutor::new(Handle::current(), updates.clone());
+        let answer = executor.local_llama.begin_run().await.unwrap();
+        let ask = |name: &str| {
+            let deadline_ms = now_ms().saturating_add(30_000);
+            let cancel_rx = watch::channel(false).1;
+            let engines = &executor.local_llama;
+            let task = local_question(engines, name, deadline_ms, cancel_rx, updates.clone());
+            let mut binding = openai_binding();
+            binding.request_id = name.into();
+            executor
+                .spawn_local_text_worker(
+                    task.backend,
+                    &task.offer,
+                    &binding,
+                    &task.messages,
+                    deadline_ms,
+                )
+                .unwrap();
+            deterministic_run_id(&binding)
+        };
+        let mut says = async || loop {
+            let update = tokio::time::timeout(FAKE_ENGINE_HANG_GUARD, update_rx.recv());
+            if let WorkerUpdate::Apply {
+                run_id,
+                result,
+                acknowledge,
+                ..
+            } = update.await.unwrap().unwrap()
+            {
+                let kind = match result {
+                    ReconcileResult::StillRunning { events, .. } => events[0].kind,
+                    ReconcileResult::Terminal { .. } => "ended",
+                };
+                return (run_id, kind, acknowledge);
+            }
+        };
+        let earlier = ask("earlier");
+        let (run, kind, waits) = says().await;
+        assert_eq!((run, kind), (earlier.clone(), "waiting"));
+        drop(answer);
+        let later = ask("later");
+        let (run, kind, later_waits) = says().await;
+        assert_eq!((run, kind), (later.clone(), "waiting"));
+        assert_eq!(executor.runs_in_line(), [earlier.clone(), later.clone()]);
+        later_waits.send(WorkerApplyAck::Applied).unwrap();
+        waits.send(WorkerApplyAck::Applied).unwrap();
+        let (run, kind, _) = says().await;
+        assert_eq!((run, kind), (earlier, "started"));
+    }
+
     #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
     async fn local_engine_start_failure_explains_install_recovery_and_reaps_child() {
@@ -4397,6 +4445,7 @@ mod tests {
         let (update_tx, mut update_rx) = mpsc::channel(1);
         let (_cancel_tx, cancel_rx) = watch::channel(false);
         let mut task = LocalTextWorkerTask {
+            live_text: LiveText::default(),
             request_id: "fixture-engine-start".into(),
             hosted_socket: None,
             run_id: "run-engine-start".into(),
@@ -4493,6 +4542,7 @@ mod tests {
         let (update_tx, update_rx) = mpsc::channel(8);
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let task = LocalTextWorkerTask {
+            live_text: LiveText::default(),
             request_id: "fixture-memory-pressure".into(),
             hosted_socket: None,
             run_id: format!("run-memory-pressure-{prompt}"),
@@ -5063,6 +5113,16 @@ mod tests {
         assert_eq!(pids.len(), 1);
         assert!(!process_exists(pids[0]));
         assert!(!engines.retains_artifacts().await);
+    }
+
+    #[test]
+    fn an_unconfirmed_stop_tells_the_person_when_to_ask_again() {
+        let fault = serde_json::from_value(json!({"code":"stop_unconfirmed"})).unwrap();
+        let failure = map_local_llama_fault(fault);
+        assert_eq!(failure.error.class, ErrorClass::BackendFailed);
+        assert_eq!(failure.error.code, "backend_failed");
+        assert_eq!(failure.error.message,
+            "Home could not confirm that the previous model stopped. Wait a moment, then ask again.");
     }
 
     #[test]
@@ -5763,6 +5823,7 @@ mod tests {
         let (update_tx, mut update_rx) = mpsc::channel(1);
         let (_cancel_tx, cancel_rx) = watch::channel(false);
         let mut task = LocalTextWorkerTask {
+            live_text: LiveText::default(),
             request_id: "fixture-request".into(),
             hosted_socket: None,
             run_id: "run-hosted-status".to_string(),
@@ -5838,6 +5899,7 @@ mod tests {
             (Some("pending"), "hosted_access_pending"),
             (Some("denied"), "hosted_access_denied"),
             (Some("ended"), "hosted_access_ended"),
+            (Some("limit"), "hosted_daily_limit"),
             (Some("unknown"), "authentication_rejected"),
         ] {
             if let Some(state) = state {
@@ -5918,6 +5980,11 @@ mod tests {
             ),
             (Some("refused"), "hosted_effect_refused", "Runtime refused"),
             (
+                Some("limit"),
+                "hosted_daily_limit",
+                "all the requests its owner allows in a day",
+            ),
+            (
                 Some("refused\r\nX-Elastos-Carrier-Refusal: carrier_www_unavailable"),
                 "carrier_www_unavailable",
                 "This Home does not allow web access for this service. The Home owner can allow it in System > Models > Web access.",
@@ -5948,6 +6015,7 @@ mod tests {
             let (update_tx, mut update_rx) = mpsc::channel(1);
             let (_cancel_tx, cancel_rx) = watch::channel(false);
             let mut task = LocalTextWorkerTask {
+                live_text: LiveText::default(),
                 request_id: "fixture-request".into(),
                 hosted_socket: Some(path.to_string_lossy().into_owned()),
                 run_id: "run-hosted-refusal".into(),
@@ -6033,6 +6101,7 @@ mod tests {
         let outcome = runtime.block_on(async move {
             let worker = tokio::spawn(async move {
                 let mut task = LocalTextWorkerTask {
+                    live_text: LiveText::default(),
                     request_id: "fixture-request".into(),
                     hosted_socket: Some(socket),
                     run_id: "run-hosted-reply".into(),
@@ -6214,6 +6283,7 @@ mod tests {
             let (update_tx, _update_rx) = mpsc::channel(1);
             let (_cancel_tx, cancel_rx) = watch::channel(false);
             let task = LocalTextWorkerTask {
+                live_text: LiveText::default(),
                 request_id: "request:1".into(),
                 hosted_socket: Some(path.to_string_lossy().into_owned()),
                 run_id: "run-hosted-grant".into(),
@@ -6319,6 +6389,7 @@ mod tests {
         let (update_tx, mut update_rx) = mpsc::channel(1);
         let (_cancel_tx, cancel_rx) = watch::channel(false);
         let mut task = LocalTextWorkerTask {
+            live_text: LiveText::default(),
             request_id: "fixture-request".into(),
             hosted_socket: None,
             run_id: "run-hosted-timeout".to_string(),
@@ -6418,6 +6489,7 @@ mod tests {
         let (update_tx, mut update_rx) = mpsc::channel(1);
         let (_cancel_tx, cancel_rx) = watch::channel(false);
         let mut task = LocalTextWorkerTask {
+            live_text: LiveText::default(),
             request_id: "fixture-request".into(),
             hosted_socket: None,
             run_id: "run-delayed-first-byte".to_string(),
@@ -6591,33 +6663,29 @@ mod tests {
 
     #[test]
     fn local_text_acknowledged_coalescing_preserves_exact_final_text() {
-        let server = start_server(vec![HttpResponseSpec {
-            status_line: "200 OK",
-            body: sse_body(
-                &[
-                    &format!(
-                        r#"{{"choices":[{{"delta":{{"content":"{}"}}}}]}}"#,
-                        "a".repeat(5_000)
-                    ),
-                    &format!(
-                        r#"{{"choices":[{{"delta":{{"content":"{}"}}}}]}}"#,
-                        "b".repeat(5_000)
-                    ),
-                    &format!(
-                        r#"{{"choices":[{{"delta":{{"content":"{}"}}}}]}}"#,
-                        "c".repeat(10)
-                    ),
-                ],
-                true,
-            ),
-            headers: vec![("Content-Type".to_string(), "text/event-stream".to_string())],
-        }]);
-        let mut offer = openai_offer(&format!("{}/chat", server.base_url));
+        let piece = |text: &str| json!({"choices": [{"delta": {"content": text}}]}).to_string();
+        let (a, b, c) = ("a".repeat(5_000), "b".repeat(5_000), "c".repeat(10));
+        // The first words go out at once, however few they are. So the model
+        // sends the others only when those are on record.
+        let first = sse_body(&[&piece("first ")], false);
+        let rest = sse_body(&[&piece(&a), &piece(&b), &piece(&c)], true);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/chat", listener.local_addr().unwrap());
+        let (go_on, waits) = std_mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_request(&mut stream);
+            let length = first.len() + rest.len();
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").unwrap();
+            stream.write_all(&first).unwrap();
+            waits.recv().unwrap();
+            stream.write_all(&rest).unwrap();
+        });
+        let mut offer = openai_offer(&url);
         offer.policy.event_bytes_limit = 16 * 1024;
         offer.policy.inline_output_bytes_limit = 16 * 1024;
         let (update_tx, mut update_rx) = mpsc::channel(8);
         let (result_tx, result_rx) = std_mpsc::channel();
-        let url = format!("{}/chat", server.base_url);
         let (cancel_tx, cancel_rx) = watch::channel(false);
         thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -6626,6 +6694,7 @@ mod tests {
                 .unwrap();
             let result = runtime.block_on(async move {
                 let mut task = LocalTextWorkerTask {
+                    live_text: LiveText::default(),
                     request_id: "fixture-request".into(),
                     hosted_socket: None,
                     run_id: "run-coalesced".to_string(),
@@ -6674,15 +6743,28 @@ mod tests {
                 assert_eq!(status, RunStatus::Running);
                 assert_eq!(events.len(), 1);
                 assert_eq!(events[0].kind, "text_delta");
-                assert_eq!(
-                    events[0].data,
-                    json!({"text": format!("{}{}", "a".repeat(5_000), "b".repeat(5_000))})
-                );
+                assert_eq!(events[0].data, json!({"text": "first "}));
                 acknowledge
                     .send(WorkerApplyAck::Applied)
                     .expect("first delta ack should succeed");
+                go_on.send(()).unwrap();
             }
-            other => panic!("unexpected first coalesced update: {other:?}"),
+            other => panic!("unexpected first update: {other:?}"),
+        }
+        let coalesced = update_rx
+            .blocking_recv()
+            .expect("coalesced delta update must arrive");
+        match coalesced {
+            WorkerUpdate::Apply {
+                result: ReconcileResult::StillRunning { events, .. },
+                acknowledge,
+                ..
+            } => {
+                assert_eq!(events.len(), 1);
+                assert_eq!(events[0].data, json!({"text": format!("{a}{b}")}));
+                acknowledge.send(WorkerApplyAck::Applied).unwrap();
+            }
+            other => panic!("unexpected coalesced update: {other:?}"),
         }
         let second_update = update_rx
             .blocking_recv()
@@ -6719,10 +6801,11 @@ mod tests {
             output,
             Some(json!({
                 "schema": RUN_OUTPUT_TEXT_SCHEMA,
-                "text": format!("{}{}{}", "a".repeat(5_000), "b".repeat(5_000), "c".repeat(10)),
+                "text": format!("first {a}{b}{c}"),
             }))
         );
         assert!(update_rx.try_recv().is_err());
+        server.join().unwrap();
     }
 
     #[tokio::test]
@@ -6767,6 +6850,7 @@ mod tests {
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let worker = tokio::spawn(async move {
             let mut task = LocalTextWorkerTask {
+                live_text: LiveText::default(),
                 request_id: "fixture-request".into(),
                 hosted_socket: None,
                 run_id: "small-live-delta".into(),
@@ -6890,6 +6974,7 @@ mod tests {
         let (update_tx, mut update_rx) = mpsc::channel(8);
         let (_cancel_tx, cancel_rx) = watch::channel(false);
         let mut task = LocalTextWorkerTask {
+            live_text: LiveText::default(),
             request_id: "fixture-request".into(),
             hosted_socket: None,
             run_id: "run-admitted-budget".into(),
@@ -7102,6 +7187,7 @@ mod tests {
         let (update_tx, mut update_rx) = mpsc::channel(8);
         let (_cancel_tx, cancel_rx) = watch::channel(false);
         let mut task = LocalTextWorkerTask {
+            live_text: LiveText::default(),
             request_id: "fixture-request".into(),
             hosted_socket: None,
             run_id: "run-truncated".to_string(),
@@ -7142,6 +7228,7 @@ mod tests {
         let (cancel_tx, cancel_rx) = watch::channel(false);
         drop(cancel_tx);
         let mut task = LocalTextWorkerTask {
+            live_text: LiveText::default(),
             request_id: "fixture-request".into(),
             hosted_socket: None,
             run_id: "run-control-loss".to_string(),
@@ -7641,6 +7728,7 @@ mod tests {
             },
         ] {
             let mut task = LocalTextWorkerTask {
+                live_text: LiveText::default(),
                 request_id: "fixture-request".into(),
                 hosted_socket: None,
                 run_id: "run:fixture".into(),
@@ -7779,6 +7867,7 @@ mod tests {
             },
         ] {
             let mut task = LocalTextWorkerTask {
+                live_text: LiveText::default(),
                 request_id: "fixture-request".into(),
                 hosted_socket: socket.map(str::to_owned),
                 run_id: "run:fixture".into(),
@@ -7864,6 +7953,8 @@ mod tests {
             (
                 "local_text",
                 WorkerControl::LocalText {
+                    live_text: LiveText::default(),
+                    in_line: false,
                     cancel_tx: watch::channel(false).0,
                     deadline_ms: Default::default(),
                 },

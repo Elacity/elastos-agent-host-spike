@@ -28,8 +28,6 @@ enum Why {
     OperatingSystem,
     /// A tool of the developer's own machine, in a developer command.
     DeveloperTool,
-    /// Starts nothing: a protocol router and an operating-system query.
-    NotAProgram,
     /// A source Home without a release whose owner set `dev_mode = true`.
     SourceHomeOnly,
     /// The call was removed; its row stays at zero.
@@ -43,6 +41,8 @@ fn exceptions() -> Vec<(&'static str, &'static str, &'static str, Why)> {
     let fence_macos = "elastos-provider-fence/src/stdio/macos.rs";
     let watcher = "elastos-runtime/src/provider/child_macos.rs";
     let front = "elastos-server/src/api/browser_front.rs";
+    let keeper = "elastos-server/src/key_keeper/home.rs";
+    let reader = "elastos-server/src/photo_reader.rs";
     let os_entry = "elastos-runtime/src/provider/os_entry.rs";
     let carrier_service = "elastos-server/src/carrier_service.rs";
     let publish = "elastos-server/src/publish.rs";
@@ -51,8 +51,10 @@ fn exceptions() -> Vec<(&'static str, &'static str, &'static str, Why)> {
     let browser = "elastos-server/src/setup/browser_config.rs";
     let browser_linux = "elastos-server/src/setup/browser_linux.rs";
     let update = "elastos-server/src/update.rs";
+    let first_update = "elastos-server/src/first_update.rs";
     let controller = "elastos-server/src/update_controller.rs";
     let vz = "elastos-vz/src/bin/browser-vz-engine-supervisor/unix.rs";
+    let sleep = "elastos-server/src/computer_sleep.rs";
     let media_tool = "elastos-server/src/protected_content_runtime/media_tool_start.rs";
     vec![
         (media_tool, "run_version", "spawn()", OwnerSupplied),
@@ -92,7 +94,21 @@ fn exceptions() -> Vec<(&'static str, &'static str, &'static str, Why)> {
             "command",
             SignedProgram,
         ),
+        // The running program again, by its second name. The updater checked it.
+        (first_update, "start_keeper", "command", SignedProgram),
+        (first_update, "start_keeper", "spawn()", SignedProgram),
+        // The record of the update names the digest of the version it put back.
+        (
+            "elastos-server/src/update_controller/beside.rs",
+            "finish_cut_update",
+            "command",
+            SignedProgram,
+        ),
         (front, "start", "spawn()", CallerAdmitted),
+        (keeper, "begin", "command", CallerAdmitted),
+        (keeper, "begin", "spawn()", CallerAdmitted),
+        (reader, "start", "command", CallerAdmitted),
+        (reader, "start", "spawn()", CallerAdmitted),
         // The boxes: each starts the checked copy that the bridge prepared.
         (fence_linux, "build", "command", CallerAdmitted),
         (fence_linux, "build_vm_host", "command", CallerAdmitted),
@@ -134,6 +150,17 @@ fn exceptions() -> Vec<(&'static str, &'static str, &'static str, Why)> {
             OperatingSystem,
         ),
         (
+            "elastos-server/src/connection_module_file.rs",
+            "signed_by",
+            "command",
+            OperatingSystem,
+        ),
+        (sleep, "ask_macos", "command", OperatingSystem),
+        (sleep, "caffeinate", "command", OperatingSystem),
+        (sleep, "systemd_inhibit", "command", OperatingSystem),
+        (sleep, "until_the_line_is_cut", "command", OperatingSystem),
+        (sleep, "start", "spawn()", OperatingSystem),
+        (
             "elastos-server/src/main.rs",
             "browser_openers",
             "command",
@@ -167,6 +194,12 @@ fn exceptions() -> Vec<(&'static str, &'static str, &'static str, Why)> {
             OperatingSystem,
         ),
         (
+            "elastos-server/src/service_kit.rs",
+            "build",
+            "command",
+            DeveloperTool,
+        ),
+        (
             "elastos-server/src/build_cmd.rs",
             "cargo",
             "command",
@@ -191,20 +224,20 @@ fn exceptions() -> Vec<(&'static str, &'static str, &'static str, Why)> {
             DeveloperTool,
         ),
         (
+            "elastos-server/src/c_apps.rs",
+            "plain_command",
+            "command",
+            DeveloperTool,
+        ),
+        (
             "elastos-server/src/init.rs",
-            "init_component_capsule_in",
+            "print_component_steps",
             "command",
             DeveloperTool,
         ),
         (publish, "run_publish_release", "command", DeveloperTool),
         (publish, "run_signed_publication", "command", DeveloperTool),
         (publish, "validate_publish_inputs", "command", DeveloperTool),
-        (
-            "elastos-server/src/carrier.rs",
-            "start_carrier_node_with_network",
-            "spawn()",
-            NotAProgram,
-        ),
         (
             "elastos-server/src/run_cmd.rs",
             "resolve_capsule_dir",
@@ -245,6 +278,12 @@ fn exceptions() -> Vec<(&'static str, &'static str, &'static str, Why)> {
         (
             "elastos-server/src/chat_cmd.rs",
             "return_to_home_if_requested",
+            "command",
+            SignedProgram,
+        ),
+        (
+            "elastos-server/src/household.rs",
+            "program",
             "command",
             SignedProgram,
         ),

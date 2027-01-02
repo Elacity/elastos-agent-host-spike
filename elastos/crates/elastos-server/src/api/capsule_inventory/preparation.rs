@@ -17,7 +17,12 @@ use crate::api::gateway::HomeLaunchTokenContext;
 use crate::esp_binding::{esp_request_binding, EspRequestBinding};
 use crate::host_lock::FileLock;
 
+mod refusals;
 mod storage;
+pub(in crate::api) use refusals::{
+    ModelBusy, ModelKeptByOthers, PreparationBudgetRefusal, PreparationMemoryRefusal,
+    PreparationRequestExpired,
+};
 use storage::Inventory;
 
 const SCHEMA: &str = "elastos.model.preparation-inventory/v1";
@@ -108,108 +113,6 @@ impl PreparationFailurePhase {
         )
     }
 }
-
-/// Runtime-owned budget facts contain no provider text or private paths.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::api) enum PreparationBudgetRefusal {
-    Cache,
-    Memory,
-}
-
-impl PreparationBudgetRefusal {
-    pub(in crate::api) fn public_class(self) -> &'static str {
-        match self {
-            Self::Cache => "cache_budget_unavailable",
-            Self::Memory => "memory_budget_unavailable",
-        }
-    }
-
-    pub(in crate::api) fn public_message(self) -> &'static str {
-        match self {
-            Self::Cache => "This model does not fit the local cache budget. Remove an unneeded model, choose a smaller model, or increase the budget, then Retry.",
-            Self::Memory => "This model exceeds the local model memory budget. Choose a smaller model or increase the budget, then Retry.",
-        }
-    }
-}
-
-impl std::fmt::Display for PreparationBudgetRefusal {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.public_class())
-    }
-}
-
-impl std::error::Error for PreparationBudgetRefusal {}
-
-/// Device capacity is separate from the operator's approved model budget.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::api) enum PreparationMemoryRefusal {
-    Insufficient,
-    Unavailable,
-}
-
-impl PreparationMemoryRefusal {
-    pub(in crate::api) fn public_class(self) -> &'static str {
-        match self {
-            Self::Insufficient => "model_memory_insufficient",
-            Self::Unavailable => "model_memory_observation_unavailable",
-        }
-    }
-    pub(in crate::api) fn public_message(self) -> &'static str {
-        match self {
-            Self::Insufficient => {
-                "The computer that runs Home has less memory than this model requires. Choose a smaller model."
-            }
-            Self::Unavailable => {
-                elastos_model_contract::MODEL_MEMORY_OBSERVATION_UNAVAILABLE_MESSAGE
-            }
-        }
-    }
-}
-
-impl std::fmt::Display for PreparationMemoryRefusal {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.public_class())
-    }
-}
-impl std::error::Error for PreparationMemoryRefusal {}
-
-#[derive(Debug)]
-pub(in crate::api) struct PreparationRequestExpired;
-
-impl PreparationRequestExpired {
-    pub(in crate::api) fn public_class(&self) -> &'static str {
-        elastos_model_contract::MODEL_REQUEST_EXPIRED_CODE
-    }
-    pub(in crate::api) fn public_message(&self) -> &'static str {
-        elastos_model_contract::MODEL_REQUEST_EXPIRED_MESSAGE
-    }
-}
-
-impl std::fmt::Display for PreparationRequestExpired {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.public_class())
-    }
-}
-
-impl std::error::Error for PreparationRequestExpired {}
-
-/// A model stays on the device while another person of this Home keeps it.
-#[derive(Debug)]
-pub(in crate::api) struct ModelKeptByOthers;
-
-impl ModelKeptByOthers {
-    pub(in crate::api) const CODE: &'static str = "kept_by_another_person";
-    pub(in crate::api) const MESSAGE: &'static str =
-        "Another person on this Home keeps this model, so its files stay.";
-}
-
-impl std::fmt::Display for ModelKeptByOthers {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("retirement owner is protected by another keep")
-    }
-}
-
-impl std::error::Error for ModelKeptByOthers {}
 
 type MemoryReader = fn() -> std::io::Result<elastos_common::host_memory::HostMemory>;
 fn device_memory() -> std::io::Result<elastos_common::host_memory::HostMemory> {
@@ -710,8 +613,18 @@ fn reserve(
     request_id: &str,
     cid: &str,
     read_memory: MemoryReader,
+    follows_own_worker: bool,
 ) -> anyhow::Result<PreparationRecord> {
-    reserve_at(data_dir, caller, request_id, cid, now()?, read_memory)
+    let now = now()?;
+    reserve_at(
+        data_dir,
+        caller,
+        request_id,
+        cid,
+        now,
+        read_memory,
+        follows_own_worker,
+    )
 }
 
 fn reserve_at(
@@ -721,6 +634,7 @@ fn reserve_at(
     cid: &str,
     now: u64,
     read_memory: MemoryReader,
+    follows_own_worker: bool,
 ) -> anyhow::Result<PreparationRecord> {
     authorize(caller, "use")?;
     let caller_principal = caller.context.principal_id();
@@ -777,10 +691,7 @@ fn reserve_at(
         Err(error) => return Err(error.into()),
     }
     // Resolve all authority before creating the inventory directory or lock.
-    let config: crate::setup::ComponentsManifest = serde_json::from_slice(
-        &super::read_model_catalog_file(data_dir, "components.json", 4 * 1024 * 1024)?,
-    )?;
-    let trust = config.model_catalog.context("model catalog unavailable")?;
+    let trust = super::offered_model_catalog(data_dir)?.context("model catalog unavailable")?;
     let grant = trust
         .local_use
         .as_ref()
@@ -880,6 +791,8 @@ fn reserve_at(
             anyhow::bail!(PreparationMemoryRefusal::Unavailable)
         }
     }
+    // Once saved, the reservation itself keeps collection out.
+    let _staging = crate::ipfs_exchange::staging_guard(data_dir)?;
     let inventory = Inventory::open(data_dir, true)?;
     let mut state = inventory.load()?;
     // Persist expiry (and its settled_at) before any refusal below, so a
@@ -944,6 +857,11 @@ fn reserve_at(
             .any(|record| record.pre_dispatch() || record.active()),
         "a preparation is already active"
     );
+    // Behind the owner's own worker a new model waits its turn. Anybody else who
+    // holds the lock refuses it, before anything is saved.
+    if !follows_own_worker {
+        drop(inventory.worker_lock()?);
+    }
     let reuse = state
         .records
         .iter()
@@ -1013,9 +931,8 @@ fn reserve_at(
     record.operation_id = operation_id(&record)?;
     record.admission_id = reuse.unwrap_or_else(|| record.operation_id.clone());
     state.records.push(record.clone());
-    // Explicit Use owns both preparation and desired retention. Save them in
-    // one inventory write before a worker can start. Request replay above keeps
-    // its original result, including a later explicit release or terminal state.
+    // Explicit Use owns both preparation and desired retention in one write
+    // before a worker can start. Replay above keeps the original result.
     if !state.kept(caller.context.principal_id(), cid) {
         state.retention_claims.push(RetentionClaim {
             principal: caller.context.principal_id().to_string(),
@@ -1301,7 +1218,7 @@ pub(in crate::api) type Revalidate = Arc<dyn Fn() -> anyhow::Result<()> + Send +
 /// use short snapshot locks while the task retains exclusive ownership of the
 /// stage, and of the worker lock whenever it changes what Home offers.
 pub(in crate::api) struct PreparationOwner {
-    worker: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    pub(in crate::api) worker: Mutex<Option<tokio::task::JoinHandle<()>>>,
     stopping: Arc<AtomicBool>,
     read_memory: MemoryReader,
     activation_retry_after: Arc<Mutex<std::collections::BTreeMap<String, tokio::time::Instant>>>,
@@ -1322,6 +1239,23 @@ impl Drop for PreparationOwner {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Use {
+    cid: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Manage {
+    operation_id: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Retention {
+    cid: String,
+    keep: bool,
+}
+
 impl PreparationOwner {
     fn with_memory(read_memory: MemoryReader) -> Self {
         Self {
@@ -1333,6 +1267,12 @@ impl PreparationOwner {
         }
     }
 
+    fn works(&self) -> anyhow::Result<bool> {
+        let worker = self.worker.lock();
+        let worker = worker.map_err(|_| anyhow::anyhow!("preparation owner unavailable"))?;
+        Ok(worker.as_ref().is_some_and(|worker| !worker.is_finished()))
+    }
+
     pub(in crate::api) fn invoke(
         &self,
         data_dir: &Path,
@@ -1342,22 +1282,6 @@ impl PreparationOwner {
         input: &serde_json::Value,
         revalidate: Revalidate,
     ) -> anyhow::Result<serde_json::Value> {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Use {
-            cid: String,
-        }
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Manage {
-            operation_id: String,
-        }
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Retention {
-            cid: String,
-            keep: bool,
-        }
         revalidate()?;
         let record = match caller.method.operation.as_deref() {
             Some("retention") => {
@@ -1384,7 +1308,9 @@ impl PreparationOwner {
                 registry
                     .as_ref()
                     .context("preparation backend unavailable")?;
-                reserve(data_dir, &caller, request_id, &input.cid, self.read_memory)?
+                let memory = self.read_memory;
+                let own = self.works()?;
+                reserve(data_dir, &caller, request_id, &input.cid, memory, own)?
             }
             Some("reclaim") => {
                 let input: Use = serde_json::from_value(input.clone())?;
@@ -2046,7 +1972,7 @@ fn finish_model_retirement(data_dir: &Path) -> anyhow::Result<()> {
             owner,
             retirement.reclaim_principal.as_deref()
         )?,
-        "retirement owner is protected"
+        ModelBusy
     );
     owner
         .activation
@@ -2084,7 +2010,9 @@ fn finish_model_retirement(data_dir: &Path) -> anyhow::Result<()> {
         }
     }
     state.expire(now()?);
-    inventory.save(&state)
+    inventory.save(&state)?;
+    crate::disk_reserve::keep(data_dir);
+    Ok(())
 }
 
 fn reclaim_is_busy(error: &impl std::fmt::Display) -> bool {
@@ -2138,7 +2066,7 @@ async fn start_owner_reclaim(
     ensure!(canonical_cid(cid, 0x70), "invalid reclaim input");
     let inventory = Inventory::open(data_dir, false)?;
     let _worker = inventory.worker_lock()?;
-    let mut state = inventory.load()?;
+    let state = inventory.load()?;
     let owner = state
         .records
         .iter()
@@ -2179,8 +2107,36 @@ async fn start_owner_reclaim(
             &owner,
             Some(caller.context.principal_id())
         )?,
-        "retirement owner is protected"
+        ModelBusy
     );
+    drop(inventory);
+    let _refresh = super::super::model_provider_config::model_refresh_gate(data_dir)
+        .lock_owned()
+        .await;
+    let live = registry.local_model_offers().await?;
+    let matches = live
+        .iter()
+        .filter(|offer| model_offer_matches(offer, &activation.summary()))
+        .count();
+    ensure!(
+        matches <= 1,
+        "retirement requires exact active provider evidence"
+    );
+    let inventory = Inventory::open(data_dir, false)?;
+    let mut state = inventory.load()?;
+    // Another person can have kept the model during those waits. A pending
+    // removal stops every use of the model, so it is saved only after the last
+    // look at who may not lose it.
+    ensure!(
+        !kept_by_others(data_dir, &state, &owner, me),
+        ModelKeptByOthers
+    );
+    ensure!(
+        !retirement_protected(data_dir, &state, &owner, me)?,
+        ModelBusy
+    );
+    revalidate()?;
+    crate::disk_reserve::give_up_when_full(data_dir);
     if state.retirement.is_none() {
         state.retirement = Some(ModelRetirement {
             operation_id: owner.operation_id.clone(),
@@ -2190,44 +2146,31 @@ async fn start_owner_reclaim(
         });
         inventory.save(&state)?;
     }
-    let retirement = state.retirement.clone().unwrap();
+    let retirement = state.retirement.clone().context("retirement changed")?;
     drop(inventory);
-    let _refresh = super::super::model_provider_config::model_refresh_gate(data_dir)
-        .lock_owned()
-        .await;
-    let live = registry.local_model_offers().await?;
-    ensure!(
-        live.iter()
-            .filter(|offer| model_offer_matches(offer, &activation.summary()))
-            .count()
-            == 1,
-        "retirement requires exact active provider evidence"
-    );
-    let mut config = {
-        let inventory = Inventory::open(data_dir, false)?;
-        let state = inventory.load()?;
-        ensure!(
-            state.retirement.as_ref() == Some(&retirement),
-            "retirement changed"
-        );
-        ensure!(
-            !retirement_protected(
-                data_dir,
-                &state,
-                &owner,
-                retirement.reclaim_principal.as_deref()
-            )?,
-            "retirement owner is protected"
-        );
-        drop(inventory);
-        withdrawal_config(data_dir, &state, &retirement, &live)?
-    };
-    if let Some(offers) = config.extra["offers"].as_array_mut() {
-        offers.retain(|offer| offer["id"] != activation.offer["id"]);
+    if matches == 0 {
+        mark_model_withdrawn(data_dir, &retirement)?;
+        finish_model_retirement(data_dir)?;
+        return Ok(load_operation(data_dir, &owner.operation_id)?.projection());
     }
-    config.extra["owner_reclaim"] = serde_json::json!(true);
-    revalidate()?;
-    super::super::model_provider_config::verify_model_engine_receipts(data_dir, &mut config)?;
+    let prepare = || {
+        let mut config = withdrawal_config(data_dir, &state, &retirement, &live)?;
+        if let Some(offers) = config.extra["offers"].as_array_mut() {
+            offers.retain(|offer| offer["id"] != activation.offer["id"]);
+        }
+        config.extra["owner_reclaim"] = serde_json::json!(true);
+        revalidate()?;
+        super::super::model_provider_config::verify_model_engine_receipts(data_dir, &mut config)?;
+        anyhow::Ok(config)
+    };
+    let config = match prepare() {
+        Ok(config) => config,
+        Err(error) => {
+            // The provider was not asked, so nothing is pending.
+            abort_owner_reclaim_pending(data_dir, Some(&owner.operation_id))?;
+            return Err(error);
+        }
+    };
     match registry
         .refresh_local_model_configuration(&config, false)
         .await
@@ -2243,9 +2186,17 @@ async fn start_owner_reclaim(
             finish_model_retirement(data_dir)?;
             Ok(load_operation(data_dir, &owner.operation_id)?.projection())
         }
-        Err(error) if reclaim_is_busy(&error) => {
+        Err(error)
+            if !matches!(
+                &error,
+                elastos_runtime::provider::ModelRefreshError::AfterProviderAccept(_)
+            ) =>
+        {
             abort_owner_reclaim_pending(data_dir, Some(&owner.operation_id))?;
-            anyhow::bail!("model retirement pending");
+            if reclaim_is_busy(&error) {
+                return Err(anyhow::Error::new(ModelBusy).context("model retirement pending"));
+            }
+            Err(error.into())
         }
         Err(error) => Err(error.into()),
     }
@@ -2345,7 +2296,7 @@ async fn prepare_capacity(
                     live.iter()
                         .filter(|offer| model_offer_matches(offer, &activation.summary()))
                         .count()
-                        == 1,
+                        <= 1,
                     "retirement requires exact active provider evidence"
                 );
                 let retirement = ModelRetirement {
@@ -2377,7 +2328,7 @@ async fn prepare_capacity(
                     .unwrap();
                 ensure!(
                     !retirement_protected(data_dir, &state, owner, None)?,
-                    "retirement owner is protected"
+                    ModelBusy
                 );
                 drop(inventory);
                 withdrawal_config(data_dir, &state, &retirement, &live)?
@@ -2409,10 +2360,7 @@ fn current_entry(
     data_dir: &Path,
     record: &PreparationRecord,
 ) -> anyhow::Result<super::VerifiedModelCatalogEntry> {
-    let config: crate::setup::ComponentsManifest = serde_json::from_slice(
-        &super::read_model_catalog_file(data_dir, "components.json", 4 * 1024 * 1024)?,
-    )?;
-    let trust = config.model_catalog.context("catalog unavailable")?;
+    let trust = super::offered_model_catalog(data_dir)?.context("catalog unavailable")?;
     let grant = trust.local_use.as_ref().context("local use revoked")?;
     let entry = super::verify_model_catalog(
         &trust,
@@ -3684,7 +3632,6 @@ impl ModelActivation {
         );
         Ok(())
     }
-
     fn summary(&self) -> serde_json::Value {
         let mut offer = self.offer.clone();
         offer.as_object_mut().unwrap().remove("adapter");
@@ -3694,7 +3641,6 @@ impl ModelActivation {
         offer
     }
 }
-
 // The saved activation binds execution identity and policy. The live provider
 // owns wire-schema capabilities and reports context limits for that profile;
 // this wire-schema projection preserves the saved descriptor bytes.
@@ -3735,20 +3681,17 @@ fn model_offer_matches(actual: &serde_json::Value, expected: &serde_json::Value)
     }
     identity == *expected
 }
-
 /// Caller-scoped dispatch facts, not engine warmth or inference evidence. The
 /// inventory and signed catalog remain the owners; this projection stores nothing.
 pub(in crate::api) fn unavailable_model_runtime_projection() -> serde_json::Value {
     serde_json::json!({"admitted":false,"kept":false,
         "dispatch_ready":false,"dispatch_unavailable_reason":null,"offer_id":null,"preparation":null})
 }
-
 #[derive(PartialEq)]
 struct ExpectedModelOffer {
     offer: serde_json::Value,
     files: Vec<storage::Stamp>,
 }
-
 pub(in crate::api) async fn model_runtime_projection(
     data_dir: &Path,
     registry: Option<&elastos_runtime::provider::ProviderRegistry>,
@@ -3756,10 +3699,56 @@ pub(in crate::api) async fn model_runtime_projection(
     cid: &str,
     operation: Option<&str>,
 ) -> serde_json::Value {
+    if !context_is_bounded(context) {
+        return unavailable_model_runtime_projection();
+    }
+    model_runtime_for_principal(data_dir, registry, context.root(), cid, operation).await
+}
+
+/// Take the collection lock before checking for reservations, including
+/// when this Home has yet to create its first preparation inventory.
+pub(in crate::api) fn storage_guard(
+    dir: &Path,
+    clear: bool,
+) -> anyhow::Result<Option<std::fs::File>> {
+    let guard = clear
+        .then(|| crate::ipfs_exchange::collection_guard(dir))
+        .transpose()?;
+    ensure!(!storage_usage(dir)?.1, "preparation busy");
+    Ok(guard)
+}
+
+/// Count a shared download once, even when several apps or people use it.
+/// Models rechecks active use and retention when someone requests removal.
+pub(in crate::api) fn storage_usage(dir: &Path) -> anyhow::Result<(u64, bool)> {
+    let inventory = match storage::saved_inventory(dir) {
+        Err(error) if storage::missing(&error) => return Ok((0, false)),
+        found => found?,
+    };
+    let mut size = 0u64;
+    let mut busy = false;
+    for record in &inventory.records {
+        busy |= record.active() || record.pre_dispatch();
+        if record.operation_id == record.admission_id && record.state == PreparationState::Admitted
+        {
+            size = size.saturating_add(record.total_bytes);
+        }
+    }
+    Ok((size, busy))
+}
+
+/// Assistant and the owner's agent use the same live offer for an admitted model.
+pub(in crate::api) async fn model_runtime_for_principal(
+    data_dir: &Path,
+    registry: Option<&elastos_runtime::provider::ProviderRegistry>,
+    root: &crate::auth::ResolvedPrincipalRoot,
+    cid: &str,
+    operation: Option<&str>,
+) -> serde_json::Value {
     let unavailable = unavailable_model_runtime_projection;
     let snapshot = || -> anyhow::Result<(serde_json::Value, Option<ExpectedModelOffer>)> {
         ensure!(
-            context_is_bounded(context) && canonical_cid(cid, 0x70),
+            bounded_id(root.principal_id(), 160) && canonical_cid(cid, 0x70),
             "model selection unavailable"
         );
         let select = |state: &PreparationInventory| -> Option<PreparationRecord> {
@@ -3767,7 +3756,7 @@ pub(in crate::api) async fn model_runtime_projection(
                 .records
                 .iter()
                 .filter(|r| {
-                    r.request_binding.principal == context.principal_id()
+                    r.request_binding.principal == root.principal_id()
                         && r.package_cid == cid
                         && operation.is_none_or(|id| r.operation_id == id)
                 })
@@ -3795,7 +3784,7 @@ pub(in crate::api) async fn model_runtime_projection(
         };
         let record = &record;
         let mut projection = unavailable();
-        projection["kept"] = serde_json::json!(state.kept(context.principal_id(), cid));
+        projection["kept"] = serde_json::json!(state.kept(root.principal_id(), cid));
         projection["preparation"] = record.projection();
         if record.state != PreparationState::Admitted {
             return Ok((projection, None));
@@ -3911,7 +3900,6 @@ pub(in crate::api) async fn model_runtime_projection(
     }
     projection
 }
-
 /// Startup removes a kept stage once it is older than `KEPT_STAGE_SECONDS`
 /// or its model is no longer offered by the current trusted catalogue. The
 /// caller holds both locks, so no preparation is taking it over.
@@ -3952,7 +3940,6 @@ fn expire_kept_stage(data_dir: &Path, now: u64) -> anyhow::Result<()> {
     }
     Ok(())
 }
-
 /// Compose admitted offers for Runtime-owned model-provider Init. This function
 /// has no capsule route; public inference still uses the existing model grant.
 /// The caller retains the returned worker guard through provider spawn/Init.
@@ -3999,7 +3986,7 @@ pub async fn append_admitted_model_startup_offers(
             .context("startup retirement owner unavailable")?;
         ensure!(
             !retirement_protected(data_dir, &snapshot, owner, None)?,
-            "retirement owner is protected"
+            ModelBusy
         );
         let activation = owner
             .activation
@@ -4025,7 +4012,6 @@ pub async fn append_admitted_model_startup_offers(
     );
     Ok(Some(worker))
 }
-
 /// Makes the empty inventory that a first download would make. On Linux the
 /// storage provider's confinement can grant only a folder that exists when the
 /// provider starts, and the provider checks each download there.
@@ -4035,7 +4021,6 @@ pub fn ensure_model_preparation_inventory(data_dir: &Path) -> anyhow::Result<()>
     }
     Ok(())
 }
-
 /// Recovery pins the exact recorded retiring descriptor to its original bundle.
 pub(in crate::api) fn pending_model_retirement_receipt(
     data_dir: &Path,
@@ -4062,7 +4047,6 @@ pub(in crate::api) fn pending_model_retirement_receipt(
     activation.check_root(data_dir, record)?;
     Ok((activation.offer == *offer).then(|| activation.engine_receipt_sha256.clone()))
 }
-
 /// The startup bridge stays private until its journal has accepted exact
 /// retirement. An old catalog descriptor is never registered for inference.
 pub async fn settle_pending_model_startup(
@@ -4090,7 +4074,7 @@ pub async fn settle_pending_model_startup(
         .unwrap();
     ensure!(
         !retirement_protected(data_dir, &snapshot, owner, None)?,
-        "retirement owner is protected"
+        ModelBusy
     );
     let activation = owner.activation.as_ref().unwrap();
     activation.check_root(data_dir, owner)?;
@@ -4127,7 +4111,6 @@ pub async fn settle_pending_model_startup(
     mark_model_withdrawn(data_dir, retirement)?;
     finish_model_retirement(data_dir)
 }
-
 /// Record that the registered model slot exposes the startup admission.
 pub async fn complete_admitted_model_startup(
     data_dir: &Path,
@@ -4185,7 +4168,6 @@ pub async fn complete_admitted_model_startup(
     }
     Ok(())
 }
-
 /// An owner-local verification receipt. Restart creates an empty cache. Reuse
 /// reopens private owned files and checks stamps and the exact index. Changed
 /// files require verification; unsafe paths and ownership remain refused.
@@ -4198,7 +4180,6 @@ struct VerifiedModelPackage {
     index: Vec<u8>,
     files: Vec<storage::Stamp>,
 }
-
 impl VerifiedModelPackage {
     fn inspect(
         stage: &storage::Stage,
@@ -4226,7 +4207,6 @@ impl VerifiedModelPackage {
         })
     }
 }
-
 async fn append_admitted_model_offers_locked(
     data_dir: &Path,
     registry: &elastos_runtime::provider::ProviderRegistry,
@@ -4235,7 +4215,6 @@ async fn append_admitted_model_offers_locked(
 ) -> anyhow::Result<()> {
     append_admitted_model_offers_cached(data_dir, registry, config, worker, None).await
 }
-
 /// The records that decide which models Home offers. A model that arrives
 /// meanwhile changes only its own record, and that one is not admitted yet.
 fn admitted_records(state: &PreparationInventory) -> Vec<&PreparationRecord> {
@@ -4245,7 +4224,6 @@ fn admitted_records(state: &PreparationInventory) -> Vec<&PreparationRecord> {
         .filter(|record| record.state == PreparationState::Admitted)
         .collect()
 }
-
 async fn append_admitted_model_offers_cached(
     data_dir: &Path,
     registry: &elastos_runtime::provider::ProviderRegistry,
@@ -4276,7 +4254,9 @@ async fn append_admitted_model_offers_cached(
     let Some(trust) = manifest.model_catalog.as_ref() else {
         return Ok(());
     };
-    let entries = super::model_catalog_entries(data_dir)?.context("model catalog unavailable")?;
+    let Some(entries) = super::model_catalog_entries(data_dir)? else {
+        return Ok(());
+    };
     let mut offers = config.extra["offers"]
         .as_array()
         .context("model startup offers unavailable")?
@@ -4427,7 +4407,6 @@ async fn append_admitted_model_offers_cached(
     super::super::model_provider_config::verify_model_engine_receipts(data_dir, config)?;
     Ok(())
 }
-
 /// `keep_stage`: the failure says nothing against the staged bytes, so they
 /// stay for the next Use unless the preparation was cancelled.
 fn settle_failure(
@@ -4485,10 +4464,24 @@ fn settle_failure(
     snapshot.prune_retention();
     inventory.save(&snapshot)
 }
-
+#[cfg(test)]
+pub(in crate::api) use tests::home_getting_a_model;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Home that has just begun to get a model.
+    pub(in crate::api) fn home_getting_a_model() -> tempfile::TempDir {
+        let (root, cid) = fixture();
+        reserve(
+            root.path(),
+            &caller(&context(), &method("use")),
+            "on-its-way",
+            &cid,
+        )
+        .unwrap();
+        root
+    }
 
     fn test_memory() -> std::io::Result<elastos_common::host_memory::HostMemory> {
         Ok(elastos_common::host_memory::HostMemory {
@@ -4544,6 +4537,7 @@ mod tests {
             &fixture_request_id(data_dir, request_id, now()?),
             cid,
             test_memory,
+            false,
         )
     }
     fn reserve_at(
@@ -4560,6 +4554,7 @@ mod tests {
             cid,
             now,
             test_memory,
+            false,
         )
     }
 
@@ -4593,7 +4588,8 @@ mod tests {
                 PreparationMemoryRefusal::Unavailable,
             ),
         ] {
-            let error = super::reserve(root.path(), &caller, &capacity_id, &cid, read).unwrap_err();
+            let error =
+                super::reserve(root.path(), &caller, &capacity_id, &cid, read, false).unwrap_err();
             assert_eq!(
                 error.downcast_ref::<PreparationMemoryRefusal>(),
                 Some(&expected)
@@ -4608,7 +4604,8 @@ mod tests {
                 &caller,
                 &capacity_id,
                 &cid,
-                unexpected_observation
+                unexpected_observation,
+                false
             )
             .unwrap(),
             admitted
@@ -4622,7 +4619,8 @@ mod tests {
             &caller,
             &fixture_request_id(root.path(), "changed-request", now().unwrap()),
             &cid,
-            unavailable
+            unavailable,
+            false
         )
         .is_err());
         assert_eq!(
@@ -4718,7 +4716,8 @@ mod tests {
                 "retained-legacy",
                 &cid,
                 t0 + 7200,
-                unexpected_observation
+                unexpected_observation,
+                false
             )
             .unwrap(),
             retained
@@ -4846,6 +4845,25 @@ mod tests {
             });
         });
         (root, payload["entries"][0]["cid"].as_str().unwrap().into())
+    }
+
+    #[test]
+    fn models_left_out_refuses_new_and_existing_preparations() {
+        let (root, cid) = fixture();
+        let context = context();
+        let method = method("use");
+        let caller = caller(&context, &method);
+        let record = reserve(root.path(), &caller, "before", &cid).unwrap();
+        let state = root.path().join("model-preparation/state.json");
+        let before = std::fs::read(&state).unwrap();
+        change_config(root.path(), |config| {
+            config["left_out"] = serde_json::json!(["models"]);
+        });
+        let existing = current_entry(root.path(), &record).err().unwrap();
+        assert_eq!(existing.to_string(), "catalog unavailable");
+        let new = reserve(root.path(), &caller, "after", &cid).unwrap_err();
+        assert_eq!(new.to_string(), "model catalog unavailable");
+        assert_eq!(std::fs::read(state).unwrap(), before);
     }
 
     fn change_config(root: &Path, change: impl FnOnce(&mut serde_json::Value)) {
@@ -5786,6 +5804,57 @@ mod tests {
             (response, provider)
         }
 
+        #[tokio::test]
+        async fn agent_follows_the_saved_model_only_while_its_new_offer_is_ready() {
+            use crate::api::gateway::GatewayState;
+            let (root, record, _backend, registry) = staged_fixture(now().unwrap(), true).await;
+            admit(root.path(), &record);
+            let _engine = install_engine(root.path());
+            let (listed, provider) = readiness_provider(root.path(), &registry).await;
+            let owner = stored_context(root.path());
+            // As after sign-up: Assistant saves only under the person's own protection,
+            // in a Home that nobody else can read.
+            std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+            crate::auth::store_test_principal_root_protection(root.path(), owner.principal_id());
+            let workspace = |put| {
+                GatewayState::bus_assistant_workspace(
+                    Some(root.path()),
+                    Some(owner.principal_id()),
+                    put,
+                )
+                .unwrap()
+            };
+            let save_choice = |document| {
+                let original = workspace(None);
+                workspace(Some(serde_json::json!({
+                    "schema": original["schema"], "if_revision": original["revision"],
+                    "migration_revision": original["migration_revision"],
+                    "document": document,
+                })));
+            };
+            let old = format!("model:{}", "a".repeat(64));
+            save_choice(serde_json::json!({
+                "v": 1, "liveOfferId": old, "selectedModelCid": record.package_cid,
+            }));
+            let chosen =
+                || GatewayState::chosen_model(root.path(), owner.principal_id(), &registry);
+            let current = listed["data"]["offers"][0]["id"].as_str().unwrap();
+            assert_ne!(current, old);
+            assert_eq!(chosen().await.unwrap().as_deref(), Some(current));
+            provider.response.lock().unwrap()["data"]["offers"] = serde_json::json!([]);
+            assert!(chosen().await.is_err());
+            save_choice(serde_json::json!({
+                "v": 1, "liveOfferId": "hosted:old", "selectedModelCid": record.package_cid,
+            }));
+            assert_eq!(
+                chosen().await,
+                Err(say!("server.the_model_you_chose_in_assistant_is_not_ready"))
+            );
+            // An older workspace with only an offer id keeps that exact choice.
+            save_choice(serde_json::json!({"v": 1, "liveOfferId": old}));
+            assert_eq!(chosen().await.unwrap(), Some(old));
+        }
+
         fn readiness_catalog_app(
             root: &Path,
             registry: Arc<elastos_runtime::provider::ProviderRegistry>,
@@ -5795,7 +5864,7 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             let mut manifest: serde_json::Value = serde_json::from_slice(include_bytes!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/../../../capsules/marketplace/capsule.json"
+                "/../../../capsules/marketplace/sealed/capsule.json"
             )))
             .unwrap();
             assert_eq!(
@@ -7119,6 +7188,10 @@ done
                     Arc::new(|| Ok(())),
                 )
                 .expect_err("busy reclaim must fail closed");
+            assert!(
+                err.is::<ModelBusy>(),
+                "Remove must report model_busy: {err:#}"
+            );
             let text = err.to_string();
             assert!(
                 text.contains("selection_unavailable") || text.contains("model retirement pending"),
@@ -7167,6 +7240,10 @@ done
                     Arc::new(|| Ok(())),
                 )
                 .expect_err("busy reclaim resume must fail closed");
+            assert!(
+                err.is::<ModelBusy>(),
+                "Remove must report model_busy: {err:#}"
+            );
             let text = err.to_string();
             assert!(
                 text.contains("selection_unavailable") || text.contains("model retirement pending"),
@@ -7360,6 +7437,8 @@ done
             assert!(!admitted_weights(home, &f.old.operation_id).exists());
             let state = Inventory::open(home, false).unwrap().load().unwrap();
             assert!(!state.kept(guest.principal_id(), cid));
+            // What came free is kept again for the next full disk.
+            assert!(crate::disk_reserve::path(home).exists());
         }
 
         #[tokio::test]
@@ -7425,6 +7504,122 @@ done
             assert_eq!(f.model.calls.lock().unwrap().len(), calls);
             assert_eq!(std::fs::read(&path).unwrap(), before);
             assert!(admitted_weights(f.root.path(), &f.old.operation_id).is_file());
+        }
+
+        #[tokio::test]
+        async fn owner_reclaim_removes_a_model_startup_left_out_of_live_offers() {
+            let f = retirement_fixture().await;
+            cancel(
+                f.root.path(),
+                &caller(&context(), &method("cancel")),
+                &f.pending.operation_id,
+            )
+            .unwrap();
+            // Startup composes only admissions of the current catalog head, so a
+            // model left from the previous head stays admitted and is not live.
+            if let Some(config) = f.model.configured.lock().unwrap().as_mut() {
+                config["extra"]["offers"] = serde_json::json!([]);
+            }
+            let reserve = crate::disk_reserve::tests::kept(f.root.path());
+            let _full = crate::disk_reserve::tests::full(f.root.path());
+            let check: Revalidate = Arc::new(|| Ok(()));
+            let removed = start_owner_reclaim(
+                f.root.path(),
+                &f.registry,
+                &caller(&context(), &method("reclaim")),
+                &f.old.package_cid,
+                &check,
+            )
+            .await;
+            let state = Inventory::open(f.root.path(), false)
+                .unwrap()
+                .load()
+                .unwrap();
+            assert!(
+                state.retirement.is_none(),
+                "Remove must not leave withdrawal pending: {:?}",
+                state.retirement
+            );
+            assert_eq!(removed.unwrap()["state"], "reclaimed");
+            assert!(!admitted_weights(f.root.path(), &f.old.operation_id).exists());
+            assert!(!reserve.exists(), "Remove needs room on a full disk");
+        }
+
+        /// Another person keeps the model while Remove waits for the running
+        /// provider. Remove is refused then, and leaves nothing pending: they can
+        /// let go of it again, and the next Remove works.
+        #[tokio::test]
+        async fn a_keep_that_comes_while_remove_waits_leaves_nothing_pending() {
+            let f = retirement_fixture().await;
+            let home = f.root.path();
+            let cid = &f.old.package_cid;
+            let keeper = context_for("person:late-keeper");
+            let inventory = Inventory::open(home, false).unwrap();
+            let mut state = inventory.load().unwrap();
+            let alias = state
+                .records
+                .iter_mut()
+                .find(|r| r.admission_id == f.old.operation_id && r.operation_id != r.admission_id)
+                .unwrap();
+            alias.request_binding.principal = keeper.principal_id().to_string();
+            alias.operation_id = operation_id(alias).unwrap();
+            inventory.save(&state).unwrap();
+            drop(inventory);
+            let check: Revalidate = Arc::new(|| Ok(()));
+            let (owner, reclaim) = (context(), method("reclaim"));
+            let owner = caller(&owner, &reclaim);
+            let remove = || start_owner_reclaim(home, &f.registry, &owner, cid, &check);
+            let calls = f.model.calls.lock().unwrap().len();
+
+            let gate = crate::api::model_provider_config::model_refresh_gate(home)
+                .lock_owned()
+                .await;
+            let mut waiting = Box::pin(remove());
+            assert!(futures_util::poll!(&mut waiting).is_pending());
+            retention_intent(home, &keeper, cid, true).unwrap();
+            drop(gate);
+            let refused = waiting.await.unwrap_err();
+            assert!(refused.is::<ModelKeptByOthers>(), "{refused:#}");
+            assert_eq!(f.model.calls.lock().unwrap().len(), calls);
+            assert!(admitted_weights(home, &f.old.operation_id).is_file());
+            let state = Inventory::open(home, false).unwrap().load().unwrap();
+            assert_eq!(state.retirement, None);
+
+            retention_intent(home, &keeper, cid, false).unwrap();
+            assert_eq!(remove().await.unwrap()["state"], "reclaimed");
+        }
+
+        /// The right to remove can end at every step. Until the provider was
+        /// asked nothing happened, so nothing stays pending.
+        #[tokio::test]
+        async fn a_remove_that_loses_its_right_midway_leaves_nothing_pending() {
+            for last_good in 1..=2 {
+                let f = retirement_fixture().await;
+                let home = f.root.path();
+                let calls = f.model.calls.lock().unwrap().len();
+                let asked = std::sync::atomic::AtomicUsize::new(0);
+                let check: Revalidate = Arc::new(move || {
+                    ensure!(
+                        asked.fetch_add(1, Ordering::AcqRel) < last_good,
+                        "right ended"
+                    );
+                    Ok(())
+                });
+                let refused = start_owner_reclaim(
+                    home,
+                    &f.registry,
+                    &caller(&context(), &method("reclaim")),
+                    &f.old.package_cid,
+                    &check,
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(refused.to_string(), "right ended", "after {last_good}");
+                assert_eq!(f.model.calls.lock().unwrap().len(), calls);
+                assert!(admitted_weights(home, &f.old.operation_id).is_file());
+                let state = Inventory::open(home, false).unwrap().load().unwrap();
+                assert_eq!(state.retirement, None, "after {last_good}");
+            }
         }
 
         #[tokio::test]
@@ -9353,6 +9548,29 @@ done
                 ids[0], ids[1],
                 "the provider execution binding includes the package-bound offer ID"
             );
+        }
+
+        #[tokio::test]
+        async fn models_left_out_preserves_hosted_offers_on_restart_with_an_admitted_model() {
+            let (root, record, backend, registry) = staged_fixture(now().unwrap(), true).await;
+            admit(root.path(), &record);
+            change_config(root.path(), |config| {
+                config["left_out"] = serde_json::json!(["models"]);
+            });
+            let mut actual = config(root.path());
+            actual.extra["offers"] = serde_json::json!([{
+                "id": "model:openrouter", "enabled": true,
+                "adapter": {
+                    "kind": "open_ai_compatible_text",
+                    "hosted": {"backend_provider_label": "OpenRouter"}
+                }
+            }]);
+            let before = actual.extra.clone();
+            let _worker = append_admitted_model_startup_offers(root.path(), &registry, &mut actual)
+                .await
+                .unwrap();
+            assert_eq!(actual.extra, before);
+            assert!(backend.calls.lock().unwrap().is_empty());
         }
 
         #[tokio::test]
@@ -14333,6 +14551,100 @@ server.serve_forever()
     }
 
     #[tokio::test]
+    async fn sealed_marketplace_recovers_an_interrupted_download_before_progress() {
+        let (root, record, _backend, registry) = staged_fixture(now().unwrap(), false).await;
+        register_content(&registry, root.path()).await;
+        let weights = stage_weights(root.path());
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&weights)
+            .unwrap()
+            .set_len(8)
+            .unwrap();
+        update_operation(root.path(), &record.operation_id, |record| {
+            record.state = PreparationState::Preparing;
+            record.completed_bytes = 8;
+        })
+        .unwrap();
+        let dir = root.path().join("capsules/marketplace");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("capsule.json"),
+            include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../../capsules/marketplace/sealed/capsule.json"
+            )),
+        )
+        .unwrap();
+        change_config(
+            root.path(),
+            |config| {
+                config["external"]["marketplace"] =
+                    serde_json::json!({"install_path":"capsules/marketplace","platforms":{}})
+            },
+        );
+        let context = stored_context(root.path());
+        let timestamp = now().unwrap();
+        crate::auth::store_session_grant(
+            root.path(),
+            elastos_runtime::auth::AuthSessionGrantV1 {
+                schema: elastos_runtime::auth::AuthSessionGrantV1::SCHEMA.into(),
+                grant_id: context.grant_id.clone(),
+                session_id: context.session_id.clone(),
+                principal_did: None,
+                principal_id: context.principal_id().to_string(),
+                proof_binding_id: context.proof_binding_id.clone().unwrap(),
+                issued_at: timestamp,
+                expires_at: timestamp + 3600,
+                apps: vec!["home".into(), "marketplace".into()],
+            },
+        )
+        .unwrap();
+        let state = crate::api::gateway::GatewayState {
+            carrier_endpoint: None,
+            provider_registry: Some(registry),
+            collaboration_chat_product_port: None,
+            collaboration_presence_product_port: None,
+            collaboration_discovery_service: None,
+            browser_internet: Default::default(),
+            walletconnect: Default::default(),
+            identity_manager: Arc::new(std::sync::OnceLock::new()),
+            cache_dir: root.path().to_path_buf(),
+            data_dir: root.path().to_path_buf(),
+        };
+        let _owner = crate::api::gateway::gateway_router(state.clone());
+        let told = crate::api::gateway::gateway_catalog_service::answer(
+            &state,
+            &context,
+            "model",
+            serde_json::json!({"id": record.package_cid}),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(told["runtime"]["work"]["state"], "failed", "{told}");
+        assert_eq!(
+            told["runtime"]["work"]["failed"], "download_interrupted",
+            "{told}"
+        );
+        assert!(weights.exists(), "recovery keeps the resumable stage");
+        let stopped = crate::api::gateway::gateway_catalog_service::answer(
+            &state,
+            &context,
+            "stop-model",
+            serde_json::json!({"id": record.package_cid}),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(stopped["runtime"]["work"]["state"], "failed", "{stopped}");
+        assert!(
+            weights.exists(),
+            "Stop after a crash keeps the resumable stage"
+        );
+    }
+
+    #[tokio::test]
     async fn model_preparation_resumes_after_home_owner_stops_and_startup_keeps_stage() {
         let fixture = SlowHolderPreparation::start(
             127,
@@ -14977,12 +15289,11 @@ server.serve_forever()
 
     #[test]
     fn model_retention_first_party_manifests_declare_local_management() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
         for name in ["marketplace", "system", "assistant"] {
-            let value: serde_json::Value = serde_json::from_slice(
-                &std::fs::read(root.join("capsules").join(name).join("capsule.json")).unwrap(),
-            )
-            .unwrap();
+            let source = crate::api::capsule_inventory::development_capsule_dir(name);
+            let value: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(source.join("capsule.json")).unwrap())
+                    .unwrap();
             let methods: Vec<_> = value["interfaces"]
                 .as_array()
                 .unwrap()
@@ -15775,6 +16086,25 @@ server.serve_forever()
     }
 
     #[test]
+    fn storage_clear_excludes_new_preparations_and_unpinned_imports() {
+        let (root, cid) = fixture();
+        let dir = root.path();
+        let clear = storage_guard(dir, true).unwrap();
+        let get = || reserve(dir, &caller(&context(), &method("use")), "during-gc", &cid);
+        assert!(get().is_err());
+        assert!(!dir.join("model-preparation").exists());
+        assert!(crate::ipfs_exchange::staging_guard(dir).is_err());
+        assert!(storage_guard(dir, true).is_err());
+        drop(clear);
+        let import = crate::ipfs_exchange::staging_guard(dir).unwrap();
+        assert!(storage_guard(dir, true).is_err());
+        assert!(storage_guard(dir, false).is_ok());
+        drop(import);
+        get().unwrap();
+        assert!(storage_guard(dir, true).is_err());
+    }
+
+    #[test]
     fn model_preparation_lock_is_process_safe() {
         let (root, cid) = fixture();
         let lock = Inventory::open(root.path(), true).unwrap();
@@ -16514,5 +16844,81 @@ server.serve_forever()
             "the terminal cancellation must survive reopening"
         );
         assert!(!root.path().join("capsules").exists());
+    }
+
+    /// Here somebody else holds the worker lock. Behind Home's own worker a new
+    /// model is reserved and starts next, as the test
+    /// `model_reserved_status_starts_after_the_activation_worker_drains` shows.
+    #[test]
+    fn a_busy_worker_refuses_get_without_saving_a_reservation() {
+        let root = tempfile::tempdir().unwrap();
+        let payload = super::super::tests::model_catalog_fixture();
+        super::super::tests::write_model_catalog_fixture(root.path(), &payload);
+        let config_path = root.path().join("components.json");
+        let mut config: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+        config["model_catalog"]["local_use"] = serde_json::json!({
+            "max_cache_bytes": 64 * 1024 * 1024,
+            "max_model_memory_bytes": 16_u64 * 1024 * 1024 * 1024,
+        });
+        std::fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+        let entries = super::super::model_catalog_entries(root.path())
+            .unwrap()
+            .unwrap();
+        let context = HomeLaunchTokenContext::for_test(
+            "person:preparation-fixture",
+            "preparation-session",
+            Some("preparation-proof".into()),
+            "preparation-grant",
+            crate::auth::PrincipalKind::Human,
+        );
+        let request_id = fixture_request_id(root.path(), "prepare-busy-1", now().unwrap());
+        let use_method = method("use");
+        let caller = PreparationCaller {
+            context: &context,
+            capsule: "marketplace",
+            interface: "elastos.marketplace.catalog",
+            method: &use_method,
+        };
+        Inventory::open(root.path(), true).unwrap();
+        let held = Inventory::open(root.path(), false)
+            .unwrap()
+            .worker_lock()
+            .unwrap();
+        let refused = reserve(root.path(), &caller, &request_id, &entries[0].cid);
+        assert_eq!(refused.unwrap_err().to_string(), "preparation worker busy");
+        assert!(
+            Inventory::open(root.path(), false)
+                .unwrap()
+                .load()
+                .unwrap()
+                .records
+                .is_empty(),
+            "a busy worker must not leave a reservation"
+        );
+        drop(held);
+        reserve(root.path(), &caller, &request_id, &entries[0].cid)
+            .expect("Get proceeds once the worker is free");
+    }
+}
+
+#[test]
+fn method_examples_preparation() {
+    use crate::api::method_examples::check;
+    for app in ["assistant/sealed", "system", "marketplace/sealed"] {
+        check(app, "content.retention", |v| {
+            serde_json::from_value::<Retention>(v).is_ok()
+        });
+        check(app, "content.reclaim", |v| {
+            serde_json::from_value::<Use>(v).is_ok()
+        });
+        if !app.starts_with("assistant") {
+            check(app, "content.use", |v| {
+                serde_json::from_value::<Use>(v).is_ok()
+            });
+            for id in ["content.status", "content.cancel"] {
+                check(app, id, |v| serde_json::from_value::<Manage>(v).is_ok());
+            }
+        }
     }
 }

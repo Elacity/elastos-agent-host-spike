@@ -1,16 +1,16 @@
-// Modular UI package. Shares core error and grant types for independent versioning.
-// It says the same as the ui interface in
-// elastos/wit-bus-v2/elastos-bus-v2.wit until ElastOS 3.0 is released. After
-// that release it is frozen: a change gets a new version beside it.
+// The small screen of an app. A right in it is a handle of elastos:core.
+// This file may change until ElastOS 3.0 is released. After that release it is
+// frozen: a change gets a new version beside it.
 
 package elastos:ui@0.2.0;
 
 interface ui {
-  use elastos:core/types@0.1.0.{bus-error, grant-id};
+  use elastos:core/types@0.1.0.{bus-error};
+  use elastos:core/handles@0.1.0.{grant};
   variant span { plain(string), strong(string), emphasis(string), code(string) }
-  record image { grant: grant-id, alt: string }
-  record button { action: string, label: list<span>, grant: option<grant-id> }
-  record control { action: string, grant: option<grant-id> }
+  record image { grant: borrow<grant>, alt: string }
+  record button { action: string, label: list<span>, grant: option<borrow<grant>> }
+  record control { action: string, grant: option<borrow<grant>> }
   record tab { label: list<span>, content: list<span>, selection: option<control> }
   record confirmation { opener: button, prompt: list<span> }
   record selection { options: list<string>, selected: string }
@@ -52,5 +52,7 @@ interface ui {
     file-picker-intent(button),
     media-surface(image),
   }
-  present: async func(document: list<block>) -> result<_, bus-error>;
+  // The answer is the revision of this screen. Every input names the revision
+  // that it belongs to.
+  present: async func(document: list<block>) -> result<u64, bus-error>;
 }

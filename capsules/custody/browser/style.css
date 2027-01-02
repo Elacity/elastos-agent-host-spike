@@ -145,7 +145,7 @@ code { font-family: var(--el-font-mono); }
 }
 /* Presence dot: the row's state chip carries the word. */
 .cp-avatar[data-presence]::after {
-  content: ""; position: absolute; right: -1px; bottom: -1px; width: 11px; height: 11px; border-radius: 50%;
+  content: ""; position: absolute; inset-inline-end: -1px; bottom: -1px; width: 11px; height: 11px; border-radius: 50%;
   border: 2px solid var(--el-surface-raised); background: var(--el-soft);
 }
 .cp-avatar[data-presence="online"]::after { background: var(--el-ok); }
@@ -191,7 +191,7 @@ code { font-family: var(--el-font-mono); }
 .cp-copy[data-copied="true"] { color: var(--el-ok); }
 .cp-copy[data-copied="failed"] { color: var(--el-danger); }
 .cp-copy[data-copied="true"]::before {
-  width: 10px; height: 6px; border: 0; border-left: 1.8px solid currentColor; border-bottom: 1.8px solid currentColor;
+  width: 10px; height: 6px; border: 0; border-inline-start: 1.8px solid currentColor; border-bottom: 1.8px solid currentColor;
   border-radius: 0; box-shadow: none; transform: rotate(-45deg) translate(1px, -1px);
 }
 .cp-kv { display: grid; grid-template-columns: minmax(120px, auto) minmax(0, 1fr); gap: 10px 16px; margin: 0; align-items: center; }
@@ -243,7 +243,7 @@ code { font-family: var(--el-font-mono); }
 .cp-prep-line { margin: 3px 0 0; color: var(--el-muted); font-size: 12.5px; line-height: 1.4; }
 .cp-prep-value { margin: 6px 0 0; }
 .cp-footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 12px; padding-top: 8px; border-top: 1px solid var(--el-hairline); }
-.cp-footer .cp-help { margin-right: auto; }
+.cp-footer .cp-help { margin-inline-end: auto; }
 .cp-footer-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-top: 4px; flex-wrap: wrap; }
 .cp-note-bar {
   display: grid; gap: 4px; padding: 12px 14px;
@@ -261,9 +261,9 @@ code { font-family: var(--el-font-mono); }
 .cp-reason { margin: 0; padding: 10px 12px; border-radius: var(--cp-radius-card); background: var(--el-inset); color: var(--el-text); font: 12px/1.45 var(--el-font-mono); overflow-wrap: anywhere; }
 .cp-check[data-state="todo"] .cp-check-text { color: var(--el-muted); font-weight: 500; }
 .cp-howto { display: grid; gap: 14px; margin: 0; padding: 0; list-style: none; counter-reset: cp-howto; }
-.cp-howto li { position: relative; padding-left: 34px; color: var(--el-muted); font-size: 13px; line-height: 1.5; counter-increment: cp-howto; }
+.cp-howto li { position: relative; padding-inline-start: 34px; color: var(--el-muted); font-size: 13px; line-height: 1.5; counter-increment: cp-howto; }
 .cp-howto li::before {
-  content: counter(cp-howto); position: absolute; left: 0; top: -1px; display: grid; place-items: center; width: 22px; height: 22px;
+  content: counter(cp-howto); position: absolute; inset-inline-start: 0; top: -1px; display: grid; place-items: center; width: 22px; height: 22px;
   border-radius: 50%; background: var(--el-accent-faint); color: var(--el-accent-strong); font-size: 12px; font-weight: 700;
 }
 .cp-howto b { color: var(--el-text); font-weight: 600; }
@@ -281,7 +281,7 @@ code { font-family: var(--el-font-mono); }
   content: counter(cp-step); display: inline-grid; place-items: center; flex: 0 0 16px; width: 16px; height: 16px;
   border-radius: 50%; background: var(--el-inset); color: var(--el-muted); font-size: 10px; font-weight: 700;
 }
-.cp-step-sub { color: var(--el-soft); font-size: 11px; padding-left: 22px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cp-step-sub { color: var(--el-soft); font-size: 11px; padding-inline-start: 22px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cp-step[data-state="done"] .cp-step-bar { background: var(--el-ok); }
 .cp-step[data-state="done"] .cp-step-label { color: var(--el-text); }
 .cp-step[data-state="done"] .cp-step-label::before { content: "✓"; background: var(--cp-ok-soft); color: var(--el-ok); }
@@ -347,7 +347,7 @@ code { font-family: var(--el-font-mono); }
 .cp-switch {
   display: flex; align-items: center; justify-content: space-between; gap: var(--cp-space-12);
   width: 100%; min-height: 34px; padding: 0; border: 0; background: transparent;
-  color: var(--el-text); font-size: 14px; font-weight: 600; text-align: left; cursor: pointer;
+  color: var(--el-text); font-size: 14px; font-weight: 600; text-align: start; cursor: pointer;
 }
 .cp-switch:disabled { cursor: default; opacity: 0.55; }
 .cp-switch + .cp-help { margin-top: var(--cp-space-4); }
@@ -357,12 +357,12 @@ code { font-family: var(--el-font-mono); }
   background: var(--el-inset); transition: background 160ms ease;
 }
 .cp-switch-track::after {
-  content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%;
+  content: ""; position: absolute; top: 2px; inset-inline-start: 2px; width: 16px; height: 16px; border-radius: 50%;
   background: var(--cp-knob); box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
   transition: transform 160ms cubic-bezier(0.2, 0, 0, 1);
 }
 .cp-switch[aria-checked="true"] .cp-switch-track { border-color: var(--el-accent); background: var(--el-accent); }
-.cp-switch[aria-checked="true"] .cp-switch-track::after { transform: translateX(14px); }
+.cp-switch[aria-checked="true"] .cp-switch-track::after { transform: translateX(calc(14px * var(--el-side, 1))); }
 .cp-offer-messages {
   display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
   padding: 10px 12px; border-radius: var(--el-radius-sm);
@@ -371,8 +371,8 @@ code { font-family: var(--el-font-mono); }
 }
 .cp-offer-messages .cp-help { margin: 0; flex: 1 1 240px; }
 .cp-bullets { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
-.cp-bullets li { position: relative; padding-left: 18px; color: var(--el-muted); font-size: 13px; line-height: 1.45; }
-.cp-bullets li::before { content: ""; position: absolute; left: 4px; top: 7px; width: 5px; height: 5px; border-radius: 50%; background: var(--el-muted); }
+.cp-bullets li { position: relative; padding-inline-start: 18px; color: var(--el-muted); font-size: 13px; line-height: 1.45; }
+.cp-bullets li::before { content: ""; position: absolute; inset-inline-start: 4px; top: 7px; width: 5px; height: 5px; border-radius: 50%; background: var(--el-muted); }
 
 /* ---------- Operator console shell (left sidebar matching dkms mockup) ---------- */
 .cp-shell {
@@ -380,10 +380,20 @@ code { font-family: var(--el-font-mono); }
   width: 100%; height: 100%; min-height: 0; min-width: 0;
   background: var(--el-bg); overflow: hidden;
 }
+/* A browser tab of its own has these in the place of Home's window and menu. */
+.cp-tab-bar {
+  display: flex; gap: 8px; height: 60px; padding: 8px max(12px, env(safe-area-inset-right)) 8px max(12px, env(safe-area-inset-left));
+  border-block-end: 1px solid var(--el-hairline); background: var(--el-surface);
+}
+.cp-tab-bar[hidden] { display: none; }
+.cp-tab-bar .cp-btn, .cp-leave .cp-btn { min-height: 44px; }
+.cp-tab-bar:not([hidden]) ~ .cp-shell { height: calc(100% - 60px); }
+.cp-leave { max-width: min(92vw, 420px); border: 1px solid var(--el-hairline); border-radius: 12px; background: var(--el-surface); color: var(--el-text); }
+.cp-leave::backdrop { background: rgb(0 0 0 / 50%); }
 .cp-sidebar {
   width: 200px; flex: 0 0 200px;
   padding: 18px 10px 14px;
-  border-right: 1px solid var(--el-hairline);
+  border-inline-end: 1px solid var(--el-hairline);
   background: var(--el-surface);
   display: flex; flex-direction: column; gap: 10px;
 }
@@ -399,7 +409,7 @@ code { font-family: var(--el-font-mono); }
   display: flex; align-items: center; justify-content: space-between; gap: 10px;
   width: 100%; padding: 8px 12px;
   border: 0; border-radius: var(--el-radius-md); background: transparent;
-  color: var(--el-muted); font-size: 13px; font-weight: 500; text-align: left;
+  color: var(--el-muted); font-size: 13px; font-weight: 500; text-align: start;
   white-space: nowrap; cursor: pointer;
   transition: background-color 140ms var(--el-ease), color 140ms var(--el-ease);
 }
@@ -446,7 +456,7 @@ code { font-family: var(--el-font-mono); }
   .cp-sidebar {
     width: 100%; flex: 0 0 auto; padding: 10px 12px;
     flex-direction: row; align-items: center; justify-content: space-between; gap: 8px;
-    border-right: 0; border-bottom: 1px solid var(--el-hairline);
+    border-inline-end: 0; border-bottom: 1px solid var(--el-hairline);
   }
   .cp-sidebar-brand { padding: 0; }
   .cp-sidebar-nav { flex-direction: row; gap: 4px; }

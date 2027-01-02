@@ -38,7 +38,13 @@ const REFUSED_TO_GUESTS: &[&str] = &[
     "POST /api/apps/chat-room/community-presence/request",
     "POST /api/apps/chat-room/contacts/profile-id",
     "POST /api/apps/chat-room/contacts/request",
+    "POST /api/apps/chat-room/direct/conversations/:conversation_id/files",
+    "POST /api/apps/chat-room/direct/conversations/:conversation_id/files/from-library",
+    "POST /api/apps/chat-room/direct/conversations/:conversation_id/mark",
+    "POST /api/apps/chat-room/direct/conversations/:conversation_id/send",
     "POST /api/apps/chat-room/direct/messages/send",
+    "POST /api/apps/chat-room/direct/quiet-hours",
+    "POST /api/apps/chat-room/find",
     "POST /api/apps/chat-room/guests/:session_id/kick",
     "POST /api/apps/chat-room/invites/acceptance",
     "POST /api/apps/chat-room/invites/claim",
@@ -60,7 +66,14 @@ const REFUSED_TO_GUESTS: &[&str] = &[
     "PUT /api/apps/home-agent/workspace",
     "POST /api/apps/home/active-shell",
     "POST /api/apps/home/appearance/preferences",
+    "POST /api/apps/home/film",
+    "POST /api/apps/home/frame/answer",
     "POST /api/apps/home/launch/resident",
+    "POST /api/apps/home/search",
+    "POST /api/apps/home/share-file/list",
+    "POST /api/apps/home/share-file/look",
+    "POST /api/apps/home/share-file/send",
+    "POST /api/apps/home/share-file/stop",
     "POST /api/apps/home/shared-content/check",
     "POST /api/apps/home/shared-content/get",
     "POST /api/apps/home/state",
@@ -73,14 +86,24 @@ const REFUSED_TO_GUESTS: &[&str] = &[
     "POST /api/apps/home/wallet-connector/bitcoin/link/verify",
     "POST /api/apps/home/wallet-connector/evm/link/challenge",
     "POST /api/apps/home/wallet-connector/evm/link/verify",
+    "POST /api/apps/home/wallet-question",
+    "POST /api/apps/home/wallet-question/answer",
     "POST /api/apps/inbox/actions",
+    "POST /api/apps/library/photos/turn",
+    "POST /api/apps/library/search",
     "POST /api/apps/marketplace/capsules/ask-publisher",
     "POST /api/apps/marketplace/capsules/buy",
     "POST /api/apps/marketplace/capsules/install",
     "POST /api/apps/marketplace/capsules/pass",
     "POST /api/apps/marketplace/capsules/remove",
+    "POST /api/apps/marketplace/capsules/remove-service",
+    "POST /api/apps/marketplace/capsules/remove-webspace",
     "POST /api/apps/marketplace/channel-access",
+    "POST /api/apps/marketplace/copies",
     "POST /api/apps/marketplace/listing",
+    "POST /api/apps/marketplace/paid-apps",
+    "POST /api/apps/marketplace/passes/channels",
+    "POST /api/apps/marketplace/passes/sell",
     "POST /api/apps/people/contacts/look",
     // New with 2.1. It writes down which payment took the place of another one: only for
     // Creator and Marketplace, and only for the payments of the person who asks.
@@ -98,12 +121,15 @@ const REFUSED_TO_GUESTS: &[&str] = &[
     "POST /api/apps/system/agents/document",
     "POST /api/apps/marketplace/web-access",
     "POST /api/apps/system/agents/enable",
+    "POST /api/apps/system/agents/exchange-key",
     "POST /api/apps/system/agents/launch",
     "POST /api/apps/system/agents/rename",
     "POST /api/apps/system/agents/retire",
+    "POST /api/apps/system/agents/screen",
     "POST /api/apps/system/agents/stop",
     "DELETE /api/apps/system/ai-provider",
     "POST /api/apps/system/ai-provider",
+    "POST /api/apps/system/ai-provider/limit",
     "POST /api/apps/system/ai-provider/share",
     "DELETE /api/apps/system/ai-provider/staged",
     "POST /api/apps/system/ai-provider/validate",
@@ -115,7 +141,21 @@ const REFUSED_TO_GUESTS: &[&str] = &[
     "POST /api/apps/system/community",
     "POST /api/apps/system/community/presence",
     "POST /api/apps/system/connection",
+    "POST /api/apps/system/connection/addresses",
+    "POST /api/apps/system/connection/addresses/forget",
     "POST /api/apps/system/connection/remove",
+    "POST /api/apps/system/connections",
+    "POST /api/apps/system/move/:step",
+    "POST /api/apps/system/number",
+    "POST /api/apps/system/rights/allow",
+    "POST /api/apps/services/offers",
+    "POST /api/apps/system/rights/lasts",
+    "POST /api/apps/system/rights/take-back",
+    "POST /api/apps/system/sleep",
+    "POST /api/apps/system/identity-key",
+    "POST /api/apps/system/identity-key/file",
+    "POST /api/apps/system/identity-key/keep",
+    "POST /api/apps/system/storage/cache",
     "POST /api/apps/system/summary",
     "POST /api/apps/system/update-background",
     "POST /api/apps/system/update-channel",
@@ -126,6 +166,11 @@ const REFUSED_TO_GUESTS: &[&str] = &[
     "POST /api/apps/wallet/view",
     "POST /api/apps/wallet/web-access",
     "POST /api/apps/wallet-walletconnect/internet",
+    // New with 3.0. It connects and ends a phone wallet, links its address and asks it to sign.
+    "DELETE /api/apps/wallet-walletconnect/phone",
+    "POST /api/apps/wallet-walletconnect/phone",
+    "POST /api/apps/wallet-walletconnect/phone/link",
+    "POST /api/apps/wallet-walletconnect/phone/requests/:request_id",
     "POST /api/apps/wallet-walletconnect/relay-admission",
     "DELETE /api/apps/wallet-walletconnect/storage",
     "POST /api/apps/wallet-walletconnect/storage",
@@ -142,8 +187,14 @@ const REFUSED_TO_GUESTS: &[&str] = &[
     "POST /api/apps/wallet/wallet/managed-approvals/:request_id/approve",
     "POST /api/apps/wallet/wallet/send",
     "POST /api/apps/wallet/wallet/send/review",
+    "POST /api/auth/home/key-store",
+    "POST /api/auth/home/key-store/turn-off",
+    "POST /api/auth/home/key-store/turn-on",
+    "POST /api/auth/home/key-store/unlock",
     "POST /api/auth/home/change-passphrase",
     "POST /api/auth/home/lock",
+    "POST /api/auth/home/open-by-itself",
+    "POST /api/auth/home/stay-locked",
     "POST /api/auth/home/unlock",
     "POST /api/auth/home/wrap-keys",
     "POST /api/auth/passkey/add/begin",
@@ -164,6 +215,7 @@ const REFUSED_TO_GUESTS: &[&str] = &[
     "POST /api/esp/initialize",
     "POST /api/home/apps/install",
     "POST /api/home/apps/remove",
+    "POST /api/home/services/remove",
     "POST /api/home/catalog/refresh",
     "POST /api/home/system/carrier-www",
     "POST /api/home/cli-mint/approve",
@@ -181,6 +233,7 @@ const REFUSED_TO_GUESTS: &[&str] = &[
     "POST /api/home/publisher-trust/waiting",
     // New with 2.1. It changes where this Home keeps its shares, so it is the owner's alone.
     "POST /api/protected-content/default-pool/connect",
+    "POST /api/paid-witness",
     "PUT /api/provider/object/upload",
     "DELETE /api/provider/object/upload/:upload_id",
     "PUT /api/provider/object/upload/:upload_id/chunk",
@@ -208,18 +261,42 @@ const REFUSED_TO_GUESTS: &[&str] = &[
     "POST crate::custody_surface::ROUTE_SIGNING_KEY",
 ];
 
-/// Each route in the gateway's own source that takes anything but a read, by
-/// method and path. A path given as a constant is listed by the constant's name.
+/// Each route in the gateway's own source, and in the files of the connection, of
+/// Sharing and of the phone wallet, that takes anything but a read, by method and path. A path given as a constant is listed by the constant's name.
 fn changing_routes() -> BTreeSet<String> {
     let source = include_str!("../gateway.rs");
     let start = source.find("fn gateway_routes(").unwrap();
     let end = start + source[start..].find("// Handlers\n").unwrap();
     let mut found = BTreeSet::new();
+    // Two routes that change what opens Home stand beside their handlers.
+    let keys = include_str!("../home_key_store_gateway.rs");
+    let from = keys.find("fn opening_routes()").unwrap();
+    let keys = &keys[from..from + keys[from..].find("\n}\n").unwrap()];
+    assert!(source[start..end].contains("home_key_store_gateway::opening_routes()"));
+    let source = format!("{}{keys}", &source[start..end]);
     // A platform condition also says `any(`. It is no method.
-    let source = source[start..end].replace("(any(", "(");
+    let source = source.replace("(any(", "(");
+    // The whole name of a method is the method too.
+    let source = source.replace("axum::routing::", "");
     // Two routes share this handler, which is a `post`.
     assert!(source.contains("let save_www = post("));
     let source = source.replace("save_www", "post(save_www)");
+    let connection = include_str!("../gateway_home_connection.rs");
+    let connection = connection.split_once("fn routes(").unwrap().1;
+    let connection = connection.split_once("\n}\n").unwrap().0;
+    let phone = include_str!("../gateway_phone_wallet.rs");
+    let phone = phone.split_once("fn routes(").unwrap().1;
+    let phone = phone.split_once("\n}\n").unwrap().0;
+    let place = phone.split_once("const PHONE: &str = \"").unwrap().1;
+    let place = place.split_once('"').unwrap().0;
+    let phone = phone
+        .replace("&format!(\"{PHONE}", &format!("\"{place}"))
+        .replace("\"), post", "\", post")
+        .replace("route(PHONE,", &format!("route(\"{place}\","));
+    let sharing = include_str!("../gateway_sharing.rs");
+    let sharing = sharing.split_once("fn routes(").unwrap().1;
+    let sharing = sharing.split_once("\n    }\n").unwrap().0;
+    let source = source + connection + sharing + &phone;
     for route in source.split(".route(").skip(1) {
         let path = route.split_once(',').unwrap().0;
         let path = path.trim().trim_matches('"');
@@ -242,6 +319,8 @@ fn every_changing_route_has_a_decision_for_guests() {
     // What is open to a guest is open for POST alone.
     let mut open: BTreeSet<_> = OPEN_TO_GUESTS.iter().map(|r| format!("POST {r}")).collect();
     open.insert(format!("POST {PROVIDER}"));
+    // Its parts are tried one by one below.
+    open.insert(format!("ANY {SCREEN}"));
     assert!(open.is_disjoint(&refused));
     // A route on one side only was added, renamed or removed without a decision.
     let decided: BTreeSet<_> = open.union(&refused).cloned().collect();
@@ -416,9 +495,10 @@ async fn a_visitor_is_refused_on_every_route_that_saves() {
             others.push(format!("{route}: {answer}"));
         }
     }
-    // One group meets an older refusal first: the front door of the key
-    // routes, which wants the owner's own page.
-    others.retain(|answer| !answer.starts_with("POST /api/auth/home/"));
+    // Two meet another refusal first: the front door of the key routes, which
+    // wants the owner's own page, and the one route that no page may ask.
+    let earlier = ["POST /api/auth/home/", "POST /api/paid-witness: 403 "];
+    others.retain(|answer| !earlier.iter().any(|route| answer.starts_with(route)));
     assert_eq!(others, Vec::<String>::new());
     assert_eq!(files(home.path()), before, "a refused save left something");
 }
@@ -458,6 +538,37 @@ async fn a_visitor_sees_sharing_and_changes_nothing() {
     // The rule is about visitors. Somebody who lives here shares.
     let shared = ask(Role::Admin, "change", share).await;
     assert_eq!(shared["status"], "ok", "{shared}");
+}
+
+/// An app in a browser tab names its opening where a page has its launch. The
+/// rule finds the visitor behind that name.
+#[tokio::test]
+async fn a_visitor_in_a_tab_of_an_app_saves_nothing_either() {
+    use super::super::{gateway_home_tab, gateway_home_token};
+    const START: &str = "/api/provider/object/upload/start";
+    let home = Home::new();
+    crate::host_trust::seed_for_test(home.path(), true);
+    for (role, refused) in [(Role::Guest, true), (Role::Admin, false)] {
+        let token = home.token(role, "creator");
+        let carried = gateway_home_token::require_carried_home_launch_token;
+        let launched = gateway_home_tab::Launched {
+            app: "creator",
+            title: "Creator",
+            source: "Home",
+            query: &Default::default(),
+            revision: None,
+            token: &token,
+            grant: &carried(home.path(), &token, &["creator"]).unwrap(),
+        };
+        let app = gateway_home_tab::open(home.path(), launched).unwrap();
+        let person = Person {
+            home: home.token(role, "home"),
+            app,
+        };
+        let (was, answer) = home.answer("POST", START, &person).await;
+        assert_eq!(was, refused, "{answer}");
+        assert!(!answer.contains("Open this item again"), "{answer}");
+    }
 }
 
 #[tokio::test]
@@ -511,6 +622,44 @@ async fn a_visitor_can_still_read_open_apps_and_sign_out() {
         ("POST", "/api/auth/sessions/sign-out", false),
     ] {
         assert_eq!(home.refused(method, path, &guest).await, refused, "{path}");
+    }
+}
+
+/// Library, Chat and the other apps of Home take every press here. A guest
+/// uses them, and nothing of theirs is written down.
+#[tokio::test]
+async fn a_visitor_uses_the_larger_screen_of_an_app_and_leaves_nothing_in_home() {
+    let home = Home::new();
+    for (visitors, role) in [
+        (true, Role::Guest),
+        (true, Role::Admin),
+        (false, Role::Guest),
+    ] {
+        crate::host_trust::seed_for_test(home.path(), visitors);
+        let person = home.sign_in(role);
+        for (part, body, saves) in [
+            (
+                "say",
+                r#"[{"did":{"window":0,"what":{"pressed":"up"}}}]"#,
+                false,
+            ),
+            ("answer", r#"{"question":{"number":1}}"#, false),
+            ("answer", r#"{"place":{"save":1}}"#, false),
+            ("answer", r#"{"question":{"number":1,"consent":{}}}"#, true),
+            (
+                "answer",
+                r#"{"place":{"save":1,"place":{"folder":"","name":"a"}}}"#,
+                true,
+            ),
+            ("upload", "{}", true),
+            ("part", "abc", true),
+            ("give", "{}", true),
+        ] {
+            let path = format!("/api/apps/library/screen/{part}?run=r");
+            let (refused, answer) = home.send("POST", &path, &person, body).await;
+            let visits = visitors && role == Role::Guest;
+            assert_eq!(refused, visits && saves, "{role:?} {part} {body}: {answer}");
+        }
     }
 }
 
@@ -610,6 +759,7 @@ async fn a_visitor_looks_at_people_and_changes_nothing() {
             ("look", serde_json::json!({ "id": "did:key:z6MkBo" })),
             ("add", serde_json::json!({ "id": "did:key:z6MkBo" })),
             ("remove", serde_json::json!({ "contact": "contact:a" })),
+            ("unblock", serde_json::json!({ "contact": "contact:a" })),
             ("summary", serde_json::json!({})),
         ] {
             let call = PeopleCall::read(operation, params).unwrap();

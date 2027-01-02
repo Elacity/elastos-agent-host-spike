@@ -1,32 +1,15 @@
 //! The two Bus calls a guest makes, behind a trait so host tests can fake
 //! the Runtime.
 //!
-//! On wasm32 the trait is implemented over the `elastos:bus@v1` imports
-//! (`component`, feature `wit`). The
-//! request and response shapes follow the Runtime bridge:
-//! `providers.invoke` returns the provider result as JSON bytes
-//! (`elastos-compute/src/providers/component.rs:396-414`), and a
-//! `read` answers `{"content": [bytes], "size": n}` and honors an
-//! offset/length window on both paths: Runtime-handled principal roots
-//! (`elastos-server/src/resource_bridge.rs:503-524`, `594-604`) and the
-//! localhost provider (`elastos/capsules/localhost-provider/src/main.rs:403-476`,
-//! `783-807`).
+//! On wasm32 the component reads byte streams. The fake Runtime and the
+//! archive reader also support window reads through JSON replies.
 
 use std::fmt;
 
 use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde_json::{json, Value};
 
-/// The `bus-error` variants of `elastos-bus-v1.wit`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum BusFailure {
-    Denied(String),
-    NotFound(String),
-    Invalid(String),
-    Unavailable(String),
-    Timeout(String),
-    Internal(String),
-}
+pub use crate::v2::BusError as BusFailure;
 
 impl BusFailure {
     pub fn message(&self) -> &str {
@@ -36,6 +19,7 @@ impl BusFailure {
             | BusFailure::Invalid(message)
             | BusFailure::Unavailable(message)
             | BusFailure::Timeout(message)
+            | BusFailure::Conflict(message)
             | BusFailure::Internal(message) => message,
         }
     }
@@ -59,6 +43,22 @@ pub trait Bus {
         body: &[u8],
         grant: &str,
     ) -> Result<InvokeReply, BusFailure>;
+
+    fn read_bytes(
+        &mut self,
+        uri: &str,
+        grant: &str,
+        offset: u64,
+        length: u64,
+    ) -> Result<Vec<u8>, CallError> {
+        let body = json!({ "path": uri, "offset": offset, "length": length }).to_string();
+        let reply = self
+            .invoke(uri, "read", body.as_bytes(), grant)
+            .map_err(CallError::Bus)?;
+        ok_reply(&reply)?
+            .content
+            .ok_or_else(|| CallError::Shape("read answer has no content array".into()))
+    }
 }
 
 /// Why a read or write through the Bus did not produce bytes.
@@ -81,13 +81,7 @@ pub fn read_window(
     offset: u64,
     length: u64,
 ) -> Result<Vec<u8>, CallError> {
-    let body = json!({ "path": uri, "offset": offset, "length": length }).to_string();
-    let reply = bus
-        .invoke(uri, "read", body.as_bytes(), grant)
-        .map_err(CallError::Bus)?;
-    let content = ok_reply(&reply)?
-        .content
-        .ok_or_else(|| CallError::Shape("read answer has no content array".into()))?;
+    let content = bus.read_bytes(uri, grant, offset, length)?;
     if content.len() as u64 > length {
         return Err(CallError::Shape(format!(
             "read answer has {} bytes, asked for at most {length}",
@@ -110,7 +104,7 @@ pub struct Digest {
 /// Asks the Runtime for the digest of one launch content file.
 ///
 /// The body is exactly `{"path": uri}`: the digest covers the whole file and
-/// ignores `offset`/`length` (ruling r3 §8 A4). The answer is parsed with
+/// ignores `offset`/`length` (A4). The answer is parsed with
 /// `serde_json::Value`: it is about 200 bytes, so a typed visitor buys no
 /// fuel, and the one-pass `Reply`/`Data` visitors that carry read content
 /// stay byte-identical.

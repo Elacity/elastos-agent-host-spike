@@ -7,6 +7,38 @@ The shared wire definitions and version rules are in
 [Browser contract](BROWSER_PROTOCOL.md). Device roles, resource requirements and
 qualification gates are in [Browser support](BROWSER_SUPPORT.md).
 
+## The app, Home and the Engine
+
+In 3.0 Browser is also a sealed app (`capsules/browser/sealed`). It has no
+connection, no key and no address of Home. Three parts work together:
+
+| Part | Where | What it does |
+| --- | --- | --- |
+| The app | its own process, `elastos:ui@0.3` | Says what is on the screen, and what the person wants: open an address, a tab, a download |
+| Home's service `browser` | `gateway_browser_app.rs`, in Home's process | Owns the Engine's session of this run. It goes through the same handlers, checks and records as the Browser page, with a launch token that never leaves Home |
+| Home's screen page | `capsules/home/browser/gui/screen/service-display.js` | Connects to the picture of the Engine, plays its sound, brings it keys, pointer, touch, a copy and a paste |
+
+The app names the picture (`surface.shows`) and gets neither pictures nor keys. A
+website reaches the Engine and Home's screen page, and never the app. One person
+has one Engine with up to 20 tabs. The Engine ends with the run of the app, also
+after a sign-out or a lock, and Home goes on until the Engine has confirmed it.
+Cookies, sign-ins and history are in the person's Engine profile, as before.
+Beside it lies `choice.json` with the display and the way out that the person
+chose. It stays after a restart of Home and after a reset, so that websites never
+go out another way than the chosen one; when that way is not there, Browser says
+so and opens nothing. When Home cannot read the file, Settings shows nothing as
+chosen, and Browser opens nothing until the person has chosen both again or Home
+can read the file again. Home looks for that by itself and tells the app.
+
+Home's door gives the service `browser` to the app `browser` of this release and to
+no other one. Browser needs no right of its own for it, for the person answers in
+Inbox whether Browser may open websites.
+
+Downloads stay in the Engine until the person saves them, in Library or on the
+device. The app moves them in parts and opens a save only with the person's
+press. A website's wish for a file is answered with the one file that the person
+chooses.
+
 ## Capsule delivery and service selection
 
 Browser uses the common [Digital Capsule model](CAPSULE_MODEL.md). Its entry
@@ -77,7 +109,7 @@ diagnostics out-of-band, but it cannot masquerade as the selected display
 surface.
 
 The current `browser` capsule is a Runtime Browser proof. It can declare wallet
-and network capability intent, request `elastos://net/*`, open as an ElastOS Home
+and network capability intent, request `localhost://net/*`, open as an ElastOS Home
 window, and render public HTTPS pages through the Browser Engine Adapter
 when the operator configures a public-web Exit backend. The normal hosted path
 uses a Selkies/GStreamer WebRTC product-compositor baseline with Runtime-scoped
@@ -116,7 +148,7 @@ web page
   -> browser engine sandbox
   -> browser capsule bridge
   -> runtime capability
-  -> elastos://net/*
+  -> localhost://net/*
   -> Carrier/Exit provider
 ```
 
@@ -124,9 +156,9 @@ Same-machine adapter plumbing may use IPC, vsock, stdio, or loopback between the
 host engine and the runtime. That plumbing is not the capsule contract. From the
 capsule and web page point of view, there is still no ambient internet; there is
 only a runtime-mediated network stream. Browser launch uses the same resource
-discipline internally: `elastos://net/stream` validates the destination,
-`elastos://exit/open_stream` performs the approved egress handoff, and
-`elastos://browser-engine/launch` binds the stream to the selected engine
+discipline internally: `localhost://net/stream` validates the destination,
+`localhost://exit/open_stream` performs the approved egress handoff, and
+`localhost://browser-engine/launch` binds the stream to the selected engine
 adapter.
 
 ## Browser / Net / Exit ABI
@@ -134,10 +166,10 @@ adapter.
 Runtime owns these backend contracts:
 
 ```text
-elastos://net/resolve
-elastos://net/connect
-elastos://net/stream
-elastos://net/http
+localhost://net/resolve
+localhost://net/connect
+localhost://net/stream
+localhost://net/http
 ```
 
 Browser opens a VM session through `/api/apps/browser/open`. The Browser frame's
@@ -148,7 +180,7 @@ owner shell writes to Net and Exit require an explicit capability token.
 
 Wallet account, proof, approval, signing, Recovery, and transaction operations
 are not capsule-visible provider resources. The generic Wallet provider surface
-contains only read-only `elastos://wallet/meta/status`. Browser product routes
+contains only read-only `localhost://wallet/meta/status`. Browser product routes
 validate signed launch-token v4 authority and invoke typed
 `WalletProviderOperationV2` requests through the private Runtime-local Wallet
 Bus 2.3 adapter. Chain reads and transaction effects remain typed
@@ -199,7 +231,7 @@ The Browser Engine Adapter is an internal provider boundary:
 browser capsule
   -> Runtime summary / launch grant
   -> /api/apps/browser/open
-  -> elastos://net/stream
+  -> localhost://net/stream
   -> Runtime-owned Exit handoff
   -> Browser Engine Adapter
   -> attached elastos.exit.stream-session/v1 byte transport
@@ -266,9 +298,8 @@ and macOS. The substrate below the VM supervisor differs:
 - Linux ARM64 product substrate: crosvm/KVM with the admitted crosvm helper, the image-set kernel, and a
   Browser VM rootfs containing Chromium, the Browser control service, and the
   Runtime/Exit bridge.
-- macOS product substrate: Apple Virtualization.framework, reusing the proven
-  `elastos-vz` lessons from `sash/local-test-v030`, with the same VM-resident
-  Browser control service contract.
+- On macOS, the `elastos-vz` adapter uses Apple Virtualization.framework.
+  The Browser control service runs in the VM under the same contract.
 
 The existing Selkies/Docker and Apple-container seams remain proof or staging
 adapters only. They are useful for testing the Browser Engine Adapter, WebRTC,
@@ -958,11 +989,23 @@ principal-owned and reset-scoped, but it is not yet a protected principal-root
 object envelope and is not yet exported/imported by Recovery Kit. The Browser
 capsule and web pages still never receive host paths or profile keys, but
 cookies, localStorage, IndexedDB, service workers, bookmarks, and history must
-not be described as encrypted/recoverable until the Browser profile-store or
-protected-disk contract lands with tests. Runtime Browser profile descriptors
+not be described as recoverable. Runtime Browser profile descriptors
 and reset receipts must declare
 `storage_posture=principal_owned_reset_scoped_unprotected`,
-`protected_storage=false`, `encrypted=false`, and `recoverable=false`.
+`protected_storage=false`, and `recoverable=false`.
+
+In a Home with a passphrase the disk is under the lock of Home. Runtime makes and
+migrates it (`browser_profile_reset/sealed_disk.rs`), and Linux in the guest opens it
+with dm-crypt, `aes-xts-plain64` with a 64-byte key. The file begins with 1 MiB that
+dm-crypt does not cover: the one-time mark of a new disk at byte 0, and at byte 4096
+`ELASTOS_BROWSER_PROFILE_SEALED_V1`, a 32-byte salt and a 32-byte check value. The
+descriptor declares `encrypted=true` exactly when the launch brings the key as
+`profile_disk_key` in the transport secret, and the adapter and the supervisor refuse
+anything else. The guest writes the key to `/run`, which is memory, gives it to
+`dmsetup` on standard input and removes it. It refuses a sealed disk without a key,
+and a key for a disk that is not sealed, so nothing falls back to a readable disk. The
+image says that it can do this with `sealed_profile_disk: "dm-crypt/v1"` in its target
+manifest; Runtime moves no disk before the installed image says so.
 
 The product Browser control service exposes a constrained `window.ethereum` for
 account and chain discovery and converts `personal_sign` / `eth_sign` into
@@ -985,12 +1028,12 @@ receive only the final transaction hash. Runtime submits the Wallet approval as
 a typed `RequestApproval` through the private Wallet Bus; the approval resource
 shown to the user remains the chain effect:
 `elastos://chain/<network>/broadcast_transaction`. External EVM accounts use
-connector handoff after Wallet/Inbox approval. For compatible injected Ethereum wallets, the
-opaque connector capsule sends the exact approval request ID and linked address through the
-closed Home wallet-effect message. Runtime validates matching launch-token v4
+connector handoff after Wallet/Inbox approval. For compatible injected Ethereum wallets,
+Home's wallet service gives Home's own question the exact approval request ID
+and linked address. Runtime validates matching launch-token v4
 Home and connector authorities and returns a typed handoff to the trusted
 top-level Home host; Home performs only the fixed provider effect and completes
-the existing Wallet Bus request. The connector frame receives status, not the
+the existing Wallet Bus request. Wallet receives status, not the
 transaction, signing message, provider object, signature, or transaction hash.
 Configured WalletConnect retains its connector-owned adapter path. Raw signing,
 raw transaction broadcast, connector SDK objects, and private keys remain
@@ -1167,7 +1210,7 @@ host-native namespace tools remain test fixtures behind the adapter's explicit
 
 Before calling the browser capsule real:
 
-- A test proves a browser capsule without `elastos://net/*` capability cannot
+- A test proves a browser capsule without `localhost://net/*` capability cannot
   open any off-box destination.
 - A test proves browser DNS does not bypass the Runtime Net provider.
 - A test proves browser HTTP(S) streams use the selected exit provider.

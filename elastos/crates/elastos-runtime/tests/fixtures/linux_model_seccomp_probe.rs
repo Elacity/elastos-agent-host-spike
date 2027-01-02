@@ -1,7 +1,7 @@
 // Stand-in model provider for the Linux model-provider launch route test. It
 // answers each request line and records the kernel state it inherited in
 // `<Init journal_dir>/observed`, one `name=value` line per observation:
-// `provider_pid`, `inet_socket`, `unix_socket`, `connect` and `connections`. Runtime reads the child's kernel status
+// `provider_pid`, `inet_socket`, `unix_socket`, `connect`, `connections` and `hosted_socket`. Runtime reads the child's kernel status
 // from /proc while it is alive; the provider has no prctl observation grant.
 //
 // Init selects the confined journal path. The probe publishes the complete
@@ -79,10 +79,13 @@ fn answer(number: i64, a: i64, b: i64) -> String {
 /// The kernel observations, each as `<name>=<value>`. The connection names no
 /// open socket, so without the filter it reports another errno.
 /// `connections` is the descriptor that Init names, which Runtime left open.
-fn observations(init: &str) -> String {
-    let named = init.split("\"runtime_connections\":").nth(1).unwrap();
-    let digits = named.find(|c: char| !c.is_ascii_digit()).unwrap();
-    let connections: i64 = named[..digits].parse().unwrap();
+/// Only the first Init of a launch names it; the channel stays the same.
+fn observations(init: &str, connections: &mut Option<i64>) -> String {
+    if let Some(named) = init.split("\"runtime_connections\":").nth(1) {
+        let digits = named.find(|c: char| !c.is_ascii_digit()).unwrap();
+        *connections = Some(named[..digits].parse().unwrap());
+    }
+    let connections = connections.expect("the first Init names the channel");
     const F_GETFL: i64 = 3;
     format!(
         "provider_pid={}\ninet_socket={}\nunix_socket={}\nconnect={}\nconnections={}\n",
@@ -94,38 +97,56 @@ fn observations(init: &str) -> String {
     )
 }
 
+/// Notes this start in `<journal>/starts`. `<journal>/fail_starts` holds how many
+/// starts fail, and at which question: "1 init", "9 status". With "9 hang" the
+/// question for the status has no answer.
+fn fails_at(journal: &std::path::Path) -> Option<String> {
+    let wish = std::fs::read_to_string(journal.join("fail_starts")).ok()?;
+    let (count, at) = wish.trim().split_once(' ').unwrap();
+    let starts = journal.join("starts");
+    let all = std::fs::read_to_string(&starts).unwrap_or_default() + "start\n";
+    let fails = all.lines().count() <= count.parse().unwrap();
+    std::fs::write(&starts, all).unwrap();
+    fails.then(|| at.to_owned())
+}
+
 fn main() {
+    let mut fails = None;
     let stdin = io::stdin();
     let mut stdout = io::stdout();
+    let mut connections = None;
     for line in stdin.lock().lines() {
         let Ok(line) = line else { break };
-        if line.contains("\"init\"") {
-            let rest = line
-                .split("\"journal_dir\"")
-                .nth(1)
-                .expect("Init must bind the model-provider journal");
-            let journal = rest
-                .trim_start()
-                .strip_prefix(':')
-                .unwrap()
-                .trim_start()
-                .strip_prefix('"')
-                .unwrap()
-                .split('"')
-                .next()
-                .unwrap();
-            let journal = std::path::Path::new(journal);
+        let reply = if line.contains("\"init\"") {
+            // Runtime serializes these paths as plain strings in the scratch Home.
+            let field = |key: &str| line.split_once(key).unwrap().1.split('"').nth(1).unwrap();
+            let journal = std::path::Path::new(field("\"journal_dir\""));
+            fails = fails_at(journal);
+            if fails.as_deref() == Some("init") {
+                return;
+            }
+            let hosted = field("\"runtime_hosted_socket\"");
             let pending = journal.join("observed.pending");
-            std::fs::write(&pending, observations(&line)).unwrap();
+            std::fs::write(
+                &pending,
+                format!("{}hosted_socket={hosted}\n", observations(&line, &mut connections)),
+            )
+            .unwrap();
             std::fs::rename(pending, journal.join("observed")).unwrap();
-        }
-        // The startup route checks the model-provider status contract; every
-        // other line gets the plain ok reply.
-        let reply = if line.contains("\"status\"") {
-            "{\"status\":\"ok\",\"data\":{\"provider\":\"model-provider\",\
-\"protocol_version\":\"elastos.model-provider/v1\"}}"
+            if journal.join("reject_init").exists() {
+                r#"{"status":"error","code":"invalid","message":"test refusal"}"#
+            } else {
+                r#"{"status":"ok","data":{"provider":"model-provider","protocol_version":"elastos.model-provider/v1","offers_ready":1}}"#
+            }
+        } else if line.contains("\"status\"") {
+            match fails.as_deref() {
+                Some("hang") => continue,
+                Some(_) => return,
+                None => {}
+            }
+            r#"{"status":"ok","data":{"provider":"model-provider","protocol_version":"elastos.model-provider/v1"}}"#
         } else {
-            "{\"status\":\"ok\"}"
+            r#"{"status":"ok"}"#
         };
         let _ = writeln!(stdout, "{reply}");
         let _ = stdout.flush();

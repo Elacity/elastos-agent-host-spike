@@ -64,7 +64,7 @@ OUTSIDE_SECRET = "OUTSIDE-SECRET-marker"
 # classifiers rule out ``sbx.profile_error`` before they look for this text.
 PERMISSION_DENIED = "operation not permitted"
 
-# Codex's two repro profiles for the open finding on 001. Each stops
+# The two repro profiles for the open finding on 001. Each stops
 # sandbox-exec with an evaluation error (exit 65, no program started) whose
 # message holds the deny text a real symlink-read deny prints.
 EVALUATION_ERROR_PROFILES = {
@@ -521,9 +521,9 @@ class WalletConfineProbe(unittest.TestCase):
         self.assertIn("profile read or compile error", result.errors[0][1])
 
     def test_profile_evaluation_error_setup_errors_through_unittest(self):
-        # Codex's open finding on 001: a profile whose own (error ...) form says
+        # The open finding on 001: a profile whose own (error ...) form says
         # "Operation not permitted" stops sandbox-exec (exit 65) before any
-        # program starts. Round 2's canary read that text as a denied start and
+        # program starts. An earlier canary read that text as a denied start and
         # SKIPPED. Driven through unittest, setUpClass must ERROR and name the
         # evaluation error -- not SKIP, not pass.
         broken = os.path.join(self.base, "evaluation-error.sb")
@@ -551,10 +551,10 @@ class WalletConfineProbe(unittest.TestCase):
         self.assertIn("profile evaluation error", result.errors[0][1])
 
     def test_profile_evaluation_error_is_not_a_deny(self):
-        # Codex's open finding on 001: an evaluation error looks like the
-        # symlink-read deny on every point round 2 checked -- nonzero exit,
+        # The open finding on 001: an evaluation error looks like the
+        # symlink-read deny on every point an earlier canary checked -- nonzero exit,
         # the deny text, "link-read", empty stdout -- yet no program ran.
-        # require_denied must refuse both of Codex's profiles and name the
+        # require_denied must refuse both of these profiles and name the
         # evaluation error.
         for name, text in EVALUATION_ERROR_PROFILES.items():
             with self.subTest(profile=name):

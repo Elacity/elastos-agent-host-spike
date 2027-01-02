@@ -50,7 +50,7 @@ describe("The Recovery Kit comes with the passphrase", () => {
       assert.equal(home.kit, false);
       await hasTheFile(page);
       await loaded;
-      await desktop.locator('body[data-home-status="ready"]').waitFor();
+      await desktop.locator('body[data-home-status="ready"] #desktop').waitFor();
       assert.equal(fingers, 1, "the kit needs a finger of its own");
       assert.deepEqual(home.asked, [["register", { purpose: "create", public_name: "Maya" }], ["wrap-keys", phrase], ["unlock", phrase],
         ["finger", EXPORT, { ...PERSON, label: "Recovery Kit", download_password: null }],
@@ -112,7 +112,7 @@ describe("The Recovery Kit comes with the passphrase", () => {
         await hasTheFile(page);
       }
       await loaded;
-      await desktop.locator('body[data-home-status="ready"]').waitFor();
+      await desktop.locator('body[data-home-status="ready"] #desktop').waitFor();
       assert.equal(home.kit, !later);
       assert.equal(home.asked.filter(([what]) => what === "wrap-keys").length, 1, "the passphrase is set once");
       assert.equal(await sheet.isVisible(), false);
@@ -128,7 +128,7 @@ describe("The Recovery Kit comes with the passphrase", () => {
     await sheet.getByRole("button", { name: "Later", exact: true }).click();
     await loaded;
     await desktop.getByRole("button", { name: "Just look around" }).click();
-    await desktop.locator("#clock").click();
+    await desktop.locator('[data-id="bar.clock"]').click();
     await desktop.getByText("Save your Recovery Kit", { exact: true }).first().waitFor();
     assert.equal(home.kit, false);
     assert.equal(await page.locator("#home-arrival-kit").isVisible(), false, "nobody says that it is saved");
@@ -160,7 +160,7 @@ describe("The Recovery Kit comes with the passphrase", () => {
       await page.locator("#home-recovery-file").setInputFiles({ name: "kit.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify(kit)) });
       await page.locator("#home-unlock-status").getByText(/^Kit selected: kit\.json\./).waitFor();
       await page.locator("#home-unlock-primary").click();
-      await desktop.locator('body[data-home-status="ready"]').waitFor();
+      await desktop.locator('body[data-home-status="ready"] #desktop').waitFor();
       assert.equal(await page.evaluate(() => window.deviceAsked), 2, "one finger for the new passkey, one for the kit");
       assert.deepEqual(home.asked.map(([what, operation]) => what === "finger" ? operation : what), ["register", "auth.full-recovery-bundle.import", "import"]);
       assert.deepEqual(home.asked.at(-1)[1], kit);

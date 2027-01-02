@@ -2,8 +2,9 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
+import { spoken } from "./words.mjs";
 
-const source = readFileSync(new URL("../capsules/system/browser/system.js", import.meta.url), "utf8");
+const source = spoken(readFileSync(new URL("../capsules/home/browser/settings/system.js", import.meta.url), "utf8"));
 function functions(first, next) {
   const start = source.indexOf(first);
   const end = source.indexOf(next, start + first.length);
@@ -33,12 +34,13 @@ test("a superseded wallet change cannot settle a newer account refresh", async (
       walletAddPhase: null,
       walletSigninEntries: () => [],
       setWalletSigninNotice() {},
-      apiHomeToken: "", homeParentOrigin: "",
+      apiHomeToken: "", homeParentOrigin: "", window: {},
       requestWalletSigninChange: request => { requests.push(request.action); return ceremony.promise; },
       accountListNode: {},
       hasShellAccess: () => true,
       shellHeaders: () => ({}),
       fetchJson: () => new Promise(resolve => { reads.push(resolve); readStarted(); }),
+      fetch: () => assert.fail("the stand-in reads the wallets itself"),
       readText: () => "",
       readWalletInventory: async () => ({ principal_id: "" }),
       walletSigninMethods: { principal_id: "" },

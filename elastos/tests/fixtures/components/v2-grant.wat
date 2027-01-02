@@ -1,7 +1,7 @@
 ;; A guest asks for one grant, then reads with the token the owner returned.
 ;; The token is copied out of the request result and sent on the invoke.
 (component
-  (import "elastos:bus/types@2.0.0" (instance $types
+  (import "elastos:core/types@0.1.0" (instance $types
     (type $request (record (field "resource" string) (field "operation" string)
       (field "grant" (option string)) (field "params" (list u8))))
     (export "invoke-request" (type (eq $request)))
@@ -34,7 +34,7 @@
   (type $trailer (future $unit-result))
   (type $invoke-result (result (tuple $status $body $trailer) (error $error)))
   (type $invoke (func async (param "request" $request) (param "body" (option $body)) (result $invoke-result)))
-  (import "elastos:bus/providers@2.0.0" (instance $providers
+  (import "elastos:core/providers@0.1.0" (instance $providers
     (export "invoke-request" (type (eq $request)))
     (export "invoke-status" (type (eq $status)))
     (export "bus-error" (type (eq $error)))
@@ -43,7 +43,7 @@
   (type $request-result (result $grant (error $error)))
   (type $cap-request (func async (param "resource" string) (param "actions" (list string))
     (param "reason" string) (result $request-result)))
-  (import "elastos:bus/capabilities@2.0.0" (instance $caps
+  (import "elastos:core/capabilities@0.1.0" (instance $caps
     (export "grant" (type (eq $grant)))
     (export "bus-error" (type (eq $error)))
     (export "request" (func (type $cap-request)))))
@@ -312,4 +312,4 @@
   (func $run (type $run)
     (canon lift (core func $guest-run) (memory $memory) async (callback $guest-callback)))
   (instance $lifecycle (export "run" (func $run)))
-  (export "elastos:bus/lifecycle@2.0.0" (instance $lifecycle)))
+  (export "elastos:core/lifecycle@0.1.0" (instance $lifecycle)))

@@ -166,8 +166,8 @@ impl CollaborationProfileChainLoader {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 anyhow::bail!(
-                    "The folder {} is there without its accepted-head record, so Home cannot tell which Community settings it used last. Move that folder to another place, then start Home again.",
-                    self.config_dir.display()
+                    say!("server.the_folder_config_dir_is_there_without_its"),
+                    config_dir = self.config_dir.display()
                 );
             }
             Err(error) => return Err(error.into()),

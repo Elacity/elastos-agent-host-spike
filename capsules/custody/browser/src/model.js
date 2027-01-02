@@ -2,38 +2,39 @@
 // from the Runtime's check results, and the small readers the app renders
 // with. No DOM; custody.test.mjs pins it through custody.js.
 
+import "../words.js";
 export const DAY_MS = 86_400_000;
 // The terms themselves come from `summary.term_presets_days`; only their
 // words live here.
 const TERM_LABELS = Object.freeze({
-  182: "6 months",
-  365: "1 year",
-  730: "2 years",
-  65535: "No expiry (evergreen)",
+  182: say("custody.6_months"),
+  365: say("custody.1_year"),
+  730: say("custody.2_years"),
+  65535: say("custody.no_expiry_evergreen"),
 });
 export const DEFAULT_TERM_DAYS = 365;
 const MAX_LABEL_BYTES = 64;
-const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const MONTHS = [say("custody.jan"), say("custody.feb"), say("custody.mar"), say("custody.apr"), say("custody.may"), say("custody.jun"), say("custody.jul"), say("custody.aug"), say("custody.sep"), say("custody.oct"), say("custody.nov"), say("custody.dec")];
 
-export const UNAVAILABLE_LINE = "Custody is temporarily unavailable. Runtime will retry.";
-export const CHAIN_MISSING_LINE = "Turn on protected content for this Home. Runtime then installs the Base network.";
-export const KEY_MISSING_LINE = "Create the pool signing key first.";
-export const FIX_CHECKS_LINE = "Fix the failed checks first.";
-export const INSTALL_FAILED_LINE = "The pool did not pass the Runtime check and was not installed. Nothing changed.";
-export const RESTART_NEEDED_LINE = "This Home's node is set up but not started. Restart this Home to start it.";
-export const TERMINAL_POOL_LINE = "This pool was formed from the terminal. Register its nodes with elastos node peer add.";
+export const UNAVAILABLE_LINE = say("custody.custody_is_temporarily_unavailable_runtime");
+export const CHAIN_MISSING_LINE = say("custody.turn_on_protected_content_for_this_home");
+export const KEY_MISSING_LINE = say("custody.create_the_pool_signing_key_first");
+export const FIX_CHECKS_LINE = say("custody.fix_the_failed_checks_first");
+export const INSTALL_FAILED_LINE = say("custody.the_pool_did_not_pass_the_runtime_check_and");
+export const RESTART_NEEDED_LINE = say("custody.this_homes_node_is_set_up_but_not_started");
+export const TERMINAL_POOL_LINE = say("custody.this_pool_was_formed_from_the_terminal");
 // A slot's request that never reached Runtime: nothing retries it on its own.
-export const SLOT_UNAVAILABLE_LINE = "Custody is temporarily unavailable. Try again.";
-export const HOLDS_CUSTODY_LINE = "This Home already holds a custody state, so it cannot offer custody.";
-export const OFFER_UNREAD_LINE = "This Home could not read its custody offer. Try again.";
+export const SLOT_UNAVAILABLE_LINE = say("custody.custody_is_temporarily_unavailable_try_again");
+export const HOLDS_CUSTODY_LINE = say("custody.this_home_already_holds_a_custody_state_so_it");
+export const OFFER_UNREAD_LINE = say("custody.this_home_could_not_read_its_custody_offer");
 // #388 A1: only a WCI-operated host takes custody, pool or seal roles.
 export const HOST_TRUST_REQUIRED_LINE =
-  "This Home is not set up as a WCI-operated host. Run elastos custody host init, restart Home, then try again.";
+  say("custody.this_home_is_not_set_up_as_a_wci_operated_2");
 export const STORAGE_MAX_UNSET_LINE =
-  "This Home has no storage maximum for hosted content. Set a maximum with elastos custody host init, restart Home, then try again.";
-const MESSAGES_OFF_REFUSED_LINE = "Custody messages are off on this Home. Enable custody messages, then try again.";
-const NO_PROFILE_LINE = "Save your Profile before you enable custody messages.";
-const PASSKEY_FAILED_LINE = "Passkey verification failed.";
+  say("custody.this_home_has_no_storage_maximum_for_hosted");
+const MESSAGES_OFF_REFUSED_LINE = say("custody.custody_messages_are_off_on_this_home_enable");
+const NO_PROFILE_LINE = say("custody.save_your_profile_before_you_enable_custody");
+const PASSKEY_FAILED_LINE = say("custody.passkey_verification_failed");
 export const MESSAGES_ENABLE_OPERATION = "custody.messages.enable";
 export const LOCAL_NODE_REMOVE_OPERATION = "custody.local_node.remove";
 // Plan B T4.3: Add a pool, approved with the admin's passkey.
@@ -42,38 +43,38 @@ export const KNOWN_POOL_ADD_OPERATION = "custody.known_pool.add";
 export const SERVED_POOL_REMOVE_OPERATION = "custody.served_pool.remove";
 // Plan B T2.3 (S2-A3): Confirm publisher for a served pool or this Home's own.
 export const SERVED_POOL_CONFIRM_PUBLISHER_OPERATION = "custody.served_pool.confirm_publisher";
-export const PUBLISHER_NOTE = "Confirm your admin profile so this Home can publish sealed items for this pool.";
-export const PUBLISHER_CONFIRMED_LINE = "Sealed items for this pool are now published under your profile.";
-export const HOSTING_POOLS_LINE = "This Home stores encrypted copies and key shares for the pools below. Approve requests in Inbox.";
-export const SERVING_ATTENTION_LINE = "A hosting pool this Home served before this version needs attention: its consent is missing. Nothing was changed.";
-export const KNOWN_POOLS_LINE = "Add a hosting pool to mint into it, and to buy and play items that its custody Homes keep.";
-export const NEEDS_UPDATE_LINE = "This contact's Home cannot receive custody requests yet. They need Custody messages or a newer ElastOS.";
-export const TERM_CHANGED_LINE = "A node agreed to a different term. Ask it again for this term.";
-export const FIND_BUSY_LINE = "Asking your contacts…";
-export const NO_OFFERS_LINE = "None of your contacts offers custody yet.";
-export const NO_CONTACTS_LINE = "You have no contacts yet. Add contacts in People, then find nodes.";
+export const PUBLISHER_NOTE = say("custody.confirm_your_admin_profile_so_this_home_can");
+export const PUBLISHER_CONFIRMED_LINE = say("custody.sealed_items_for_this_pool_are_now_published");
+export const HOSTING_POOLS_LINE = say("custody.this_home_stores_encrypted_copies_and_key");
+export const SERVING_ATTENTION_LINE = say("custody.a_hosting_pool_this_home_served_before_this");
+export const KNOWN_POOLS_LINE = say("custody.add_a_hosting_pool_to_mint_into_it_and_to_buy");
+export const NEEDS_UPDATE_LINE = say("custody.this_contacts_home_cannot_receive_custody");
+export const TERM_CHANGED_LINE = say("custody.a_node_agreed_to_a_different_term_ask_it");
+export const FIND_BUSY_LINE = say("custody.asking_your_contacts");
+export const NO_OFFERS_LINE = say("custody.none_of_your_contacts_offers_custody_yet");
+export const NO_CONTACTS_LINE = say("custody.you_have_no_contacts_yet_add_contacts_in");
 
 // Sending a node request and finding nodes: refusals the owner can act on.
 const NODE_REQUEST_REFUSAL_LINES = Object.freeze({
-  already_requested: "You already asked this Home. Wait for its answer.",
-  too_many_requests: "Too many open requests. Wait for some answers first.",
-  pool_installed: "The pool is already installed.",
+  already_requested: say("custody.you_already_asked_this_home_wait_for_its"),
+  too_many_requests: say("custody.too_many_open_requests_wait_for_some_answers"),
+  pool_installed: say("custody.the_pool_is_already_installed"),
   no_signing_key: KEY_MISSING_LINE,
-  messages_not_enabled: "Enable custody messages in Hosting first.",
-  not_contact: "This Profile is not one of your contacts.",
+  messages_not_enabled: say("custody.enable_custody_messages_in_hosting_first"),
+  not_contact: say("custody.this_profile_is_not_one_of_your_contacts"),
   needs_update: NEEDS_UPDATE_LINE,
-  bad_term: "Choose a pool term first.",
+  bad_term: say("custody.choose_a_pool_term_first"),
   term_changed: TERM_CHANGED_LINE,
 });
 
 // A node's own reasons for a decline. Any other code is this Home failing to
 // deliver the request, never the node's decision.
 const NODE_DECLINE_LINES = Object.freeze({
-  not_offering: "No longer offers custody.",
-  already_serving: "Already serves another pool owner.",
-  not_admin: "Only that Home's admin can approve custody requests.",
-  declined: "The node's admin declined.",
-  expired: "The request expired before the node answered.",
+  not_offering: say("custody.no_longer_offers_custody"),
+  already_serving: say("custody.already_serves_another_pool_owner"),
+  not_admin: say("custody.only_that_homes_admin_can_approve_custody"),
+  declined: say("custody.the_nodes_admin_declined"),
+  expired: say("custody.the_request_expired_before_the_node_answered"),
 });
 const REQUEST_STATES = ["waiting", "approved", "declined", "expired", "dismissed"];
 const FOUND_STATUSES = ["offering", "not_offering", "unreachable", "needs_update"];
@@ -81,57 +82,57 @@ const FOUND_STATUSES = ["offering", "not_offering", "unreachable", "needs_update
 const LIVE_REQUEST_STATES = ["waiting", "approved"];
 
 export const REFUSAL_LINES = Object.freeze({
-  not_a_card: "This is not a node card. Ask the node operator for the text that starts with elastos-node-card.",
-  newer_version: "This node card comes from a newer ElastOS. Update this Home, then try again.",
-  changed: "This card was changed after the node made it. Ask the operator for a fresh copy.",
-  unsupported: "This node uses a format this Home cannot read. Ask the operator to update their node.",
-  ticket_mismatch: "This card's connection details belong to a different Home. Ask for a fresh card.",
-  storage_without_id: "This card says the node keeps copies but has no storage ID. Ask for a fresh card.",
-  bad_labels: "Run by or Location is empty, has extra spaces, or is longer than 64 characters.",
-  local_card: "This card is for a node inside its owner's own Home. Use Include this Home on that Home instead.",
-  own_card: "This is this Home's own card. Use Include this Home.",
+  not_a_card: say("custody.this_is_not_a_node_card_ask_the_node_operator"),
+  newer_version: say("custody.this_node_card_comes_from_a_newer_elastos"),
+  changed: say("custody.this_card_was_changed_after_the_node_made_it"),
+  unsupported: say("custody.this_node_uses_a_format_this_home_cannot_read"),
+  ticket_mismatch: say("custody.this_cards_connection_details_belong_to_a"),
+  storage_without_id: say("custody.this_card_says_the_node_keeps_copies_but_has"),
+  bad_labels: say("custody.run_by_or_location_is_empty_has_extra_spaces"),
+  local_card: say("custody.this_card_is_for_a_node_inside_its_owners_own"),
+  own_card: say("custody.this_is_this_homes_own_card_use_include_this"),
 });
 
 // Fetching a card from its node: refusals with no states.md row. The node
 // refuses for more than ownership (clock skew, a replayed request), so
 // not_owner names no cause; the node's reason follows as "Reason: …".
 export const FETCH_REFUSAL_LINES = Object.freeze({
-  bad_address: "This is not a node address. Ask the node operator for the address their node host printed.",
-  unreachable: "This Home could not reach the node. Check that the node is running, then try again.",
-  not_owner: "The node did not give its card to this Home.",
-  no_card: "The node has no node card yet. Ask the operator to set it up for custody, or to send its node card.",
+  bad_address: say("custody.this_is_not_a_node_address_ask_the_node"),
+  unreachable: say("custody.this_home_could_not_reach_the_node_check_that"),
+  not_owner: say("custody.the_node_did_not_give_its_card_to_this_home"),
+  no_card: say("custody.the_node_has_no_node_card_yet_ask_the"),
 });
 const CARD_PREFIX = "elastos-node-card:";
 
 // Card refusals the slot shows that states.md has no row for.
 const SLOT_REFUSED_LINES = Object.freeze({
-  local_node_missing: "This Home's node could not be found. Nothing changed.",
-  local_node_unreadable: "This Home's node could not be read. Nothing changed.",
-  local_node_no_keys: "This Home's node has no keys, so it cannot join a pool. Include this Home again to set it up.",
+  local_node_missing: say("custody.this_homes_node_could_not_be_found_nothing"),
+  local_node_unreadable: say("custody.this_homes_node_could_not_be_read_nothing"),
+  local_node_no_keys: say("custody.this_homes_node_has_no_keys_so_it_cannot_join"),
 });
-const CARD_REFUSED_LINE = "Runtime refused this card. Nothing changed.";
+const CARD_REFUSED_LINE = say("custody.runtime_refused_this_card_nothing_changed");
 
 // Permanent refusals with no states.md row: what failed, then that nothing
 // changed. The Runtime's detail follows as "Reason: …".
 const REFUSED_LINES = Object.freeze({
-  provision_failed: "Setting up this Home's node failed. Nothing changed.",
+  provision_failed: say("custody.setting_up_this_homes_node_failed_nothing"),
   local_node_unreadable: SLOT_REFUSED_LINES.local_node_unreadable,
   local_node_missing: SLOT_REFUSED_LINES.local_node_missing,
-  register_failed: "Registering the node failed. Nothing changed.",
-  no_card: "This Home has no node card for that member. Nothing changed.",
-  no_pool: "This Home has no pool. Nothing changed.",
-  unknown_share: "That share is not in the pool. Nothing changed.",
-  bad_request: "Runtime refused the request. Nothing changed.",
-  bad_slot: "Runtime refused a node slot. Nothing changed.",
-  bad_term: "Runtime refused the pool term. Nothing changed.",
-  pool_installed: "The pool is installed, so this Home's node stays. Nothing changed.",
-  already_serving: "This Home serves another Home's pool. Nothing changed.",
-  no_local_node: "This Home has no node to remove. Nothing changed.",
+  register_failed: say("custody.registering_the_node_failed_nothing_changed"),
+  no_card: say("custody.this_home_has_no_node_card_for_that_member"),
+  no_pool: say("custody.this_home_has_no_pool_nothing_changed"),
+  unknown_share: say("custody.that_share_is_not_in_the_pool_nothing_changed"),
+  bad_request: say("custody.runtime_refused_the_request_nothing_changed"),
+  bad_slot: say("custody.runtime_refused_a_node_slot_nothing_changed"),
+  bad_term: say("custody.runtime_refused_the_pool_term_nothing_changed"),
+  pool_installed: say("custody.the_pool_is_installed_so_this_homes_node"),
+  already_serving: say("custody.this_home_serves_another_homes_pool_nothing"),
+  no_local_node: say("custody.this_home_has_no_node_to_remove_nothing"),
 });
 // A removal that stopped part way left this Home's node half removed.
-const REMOVE_FAILED_LINE = "This Home's node could not be fully removed. Try again.";
-const LOCAL_NODE_REMOVED_LINE = "This Home's node is removed. This Home can offer custody again.";
-const REFUSED_LINE = "Runtime refused this action. Nothing changed.";
+const REMOVE_FAILED_LINE = say("custody.this_homes_node_could_not_be_fully_removed");
+const LOCAL_NODE_REMOVED_LINE = say("custody.this_homes_node_is_removed_this_home_can");
+const REFUSED_LINE = say("custody.runtime_refused_this_action_nothing_changed");
 
 // The design names roles in this order; `ipfs` is "storage" in the UI.
 const ROLE_WORDS = [
@@ -159,7 +160,7 @@ export function slotEntry(text) {
 
 export function refusalLine(code, slot) {
   if (code === "duplicate") {
-    return `This card is already in node ${slot}.`;
+    return say("custody.this_card_is_already_in_node_slot", { slot });
   }
   if (Object.hasOwn(REFUSAL_LINES, code)) {
     return REFUSAL_LINES[code];
@@ -179,19 +180,19 @@ export function checkTitle(id, threshold, filled) {
   const partial = filled < total;
   switch (id) {
     case "members":
-      return `${total} members`;
+      return say("custody.total_members", { total });
     case "keys":
-      return "Every node has its own keys";
+      return say("custody.every_node_has_its_own_keys");
     case "homes":
-      return partial ? "Different Homes" : `${total} different Homes`;
+      return partial ? say("custody.different_homes") : say("custody.total_different_homes", { total });
     case "run_by":
-      return partial ? "Different people run them" : `${total} different people run them`;
+      return partial ? say("custody.different_people_run_them") : say("custody.total_different_people_run_them", { total });
     case "location":
-      return partial ? "Different places" : `${total} different places`;
+      return partial ? say("custody.different_places") : say("custody.total_different_places", { total });
     case "this_home":
-      return "At most one slot is this Home";
+      return say("custody.at_most_one_slot_is_this_home");
     case "roles":
-      return "Every node provides custody and chain";
+      return say("custody.every_node_provides_custody_and_chain");
     default:
       return "";
   }
@@ -209,33 +210,34 @@ export function checkLine(result, threshold) {
   switch (result?.id) {
     case "members":
       return passed
-        ? `${total} members`
-        : `Add ${Math.max(total - names.length, 0)} more. A pool needs exactly ${total}.`;
+        ? say("custody.total_members", { total })
+        : say("custody.add_max_more_a_pool_needs_exactly_total", { max: Math.max(total - names.length, 0), total });
     case "keys":
       return passed
-        ? "Every node has its own keys"
-        : `${who} use the same node keys. One card was copied from the other. Ask for fresh cards.`;
+        ? say("custody.every_node_has_its_own_keys")
+        : say("custody.who_use_the_same_node_keys_one_card_was", { who });
     case "homes":
       return passed
-        ? `${total} different Homes`
-        : `${who} are the same Home. A Home holds one share in a pool.`;
+        ? say("custody.total_different_homes", { total })
+        : say("custody.who_are_the_same_home_a_home_holds_one_share", { who });
     case "run_by":
       return passed
-        ? `${total} different people run them`
-        : `${who} are both run by ${sentence(detail)} Swap one of them.`;
+        ? say("custody.total_different_people_run_them", { total })
+        : say("custody.who_are_both_run_by_sentence_swap_one_of_them", { who, sentence: sentence(detail) });
     case "location":
       return passed
-        ? `${total} different places`
-        : `${who} both run in ${sentence(detail)} Pools need different places.`;
+        ? say("custody.total_different_places", { total })
+        : say("custody.who_both_run_in_sentence_pools_need_different", { who, sentence: sentence(detail) });
     case "this_home":
-      return passed ? "At most one slot is this Home" : "Only one slot can be this Home.";
+      return passed ? say("custody.at_most_one_slot_is_this_home") : say("custody.only_one_slot_can_be_this_home");
     case "roles": {
       if (passed) {
-        return "Every node provides custody and chain";
+        return say("custody.every_node_provides_custody_and_chain");
       }
       const missing = listWords(detail.split(",").map((role) => role.trim()).filter(Boolean));
-      const verb = names.length > 1 ? "do" : "does";
-      return `${who} ${verb} not provide ${missing}. Ask ${who} to set up the node with custody and chain.`;
+      return names.length > 1
+        ? say("custody.who_do_not_provide_missing_ask_who_to_set_up", { who, missing })
+        : say("custody.who_does_not_provide_missing_ask_who_to_set", { who, missing });
     }
     case "copies":
       // The creator's Home serves the protected copy; pool members keep key
@@ -246,7 +248,7 @@ export function checkLine(result, threshold) {
   }
 }
 
-export const COPIES_LINE = "Custody Homes keep encrypted copies and key shares for your protected items.";
+export const COPIES_LINE = say("custody.custody_homes_keep_encrypted_copies_and_key");
 
 export function termEnd(startMs, termDays) {
   return startMs + termDays * DAY_MS;
@@ -258,7 +260,7 @@ export function formatDate(ms) {
 }
 
 export function termLabel(days) {
-  return Object.hasOwn(TERM_LABELS, days) ? TERM_LABELS[days] : `${days} days`;
+  return Object.hasOwn(TERM_LABELS, days) ? TERM_LABELS[days] : say("custody.days_days", { days });
 }
 
 // The terms Runtime accepts, in its order.
@@ -323,16 +325,16 @@ export function errorView(error) {
   const code = readText(error?.code);
   const detail = readText(error?.detail);
   const fix = readText(error?.fix);
-  const fixReason = fix ? `Fix: ${fix}` : "";
-  const reason = [detail ? `Reason: ${detail}` : "", fixReason].filter(Boolean).join(" ");
+  const fixReason = fix ? say("custody.fix_fix", { fix }) : "";
+  const reason = [detail ? say("custody.reason_detail", { detail }) : "", fixReason].filter(Boolean).join(" ");
   switch (code) {
     case "already_installed":
-      return { line: "This Home already has a pool. Nothing changed.", reason: "" };
+      return { line: say("custody.this_home_already_has_a_pool_nothing_changed"), reason: "" };
     case "verify_failed":
       return {
         line: detail
-          ? `The installed pool did not pass the Runtime check: ${detail.replace(/\.$/, "")}.`
-          : "The installed pool did not pass the Runtime check.",
+          ? say("custody.the_installed_pool_did_not_pass_the_runtime", { detail: detail.replace(/\.$/, "") })
+          : say("custody.the_installed_pool_did_not_pass_the_runtime_2"),
         reason: "",
       };
     case "install_failed":
@@ -354,7 +356,7 @@ export function errorView(error) {
     case "storage_max_unset":
       return { line: STORAGE_MAX_UNSET_LINE, reason };
     case "too_many_pools":
-      return { line: "This Home already uses as many pools as it can.", reason };
+      return { line: say("custody.this_home_already_uses_as_many_pools_as_it"), reason };
     case "messages_not_enabled":
       return { line: MESSAGES_OFF_REFUSED_LINE, reason: "" };
     case "no_profile":
@@ -376,7 +378,7 @@ export function errorView(error) {
 export function fetchRefusal(error) {
   const code = readText(error?.code);
   const detail = readText(error?.detail);
-  const reason = detail ? `Reason: ${detail}` : "";
+  const reason = detail ? say("custody.reason_detail", { detail }) : "";
   if (Object.hasOwn(FETCH_REFUSAL_LINES, code)) {
     return { line: FETCH_REFUSAL_LINES[code], reason, retry: code !== "bad_address" };
   }
@@ -411,25 +413,25 @@ export function verifyFailure(error) {
 // Live member health, from `pool/health`. The Runtime decides each state and
 // the pool status; the numbers in every line come from its answer.
 const HEALTH_STATUSES = Object.freeze({
-  healthy: { word: "Healthy", tone: "ok" },
-  at_risk: { word: "At risk", tone: "pending" },
-  down: { word: "Down", tone: "danger" },
+  healthy: { word: say("custody.healthy"), tone: "ok" },
+  at_risk: { word: say("custody.at_risk"), tone: "pending" },
+  down: { word: say("custody.down"), tone: "danger" },
 });
 const MEMBER_STATES = Object.freeze({
-  online: { word: "Online", tone: "ok" },
-  not_answering: { word: "Not answering", tone: "danger" },
-  different_node: { word: "Different node", tone: "danger" },
-  refused: { word: "Refused", tone: "pending" },
+  online: { word: say("custody.online"), tone: "ok" },
+  not_answering: { word: say("custody.not_answering"), tone: "danger" },
+  different_node: { word: say("custody.different_node"), tone: "danger" },
+  refused: { word: say("custody.refused"), tone: "pending" },
 });
 // The only stable detail codes; any other detail is the node's own text.
 const MEMBER_DETAIL_LINES = Object.freeze({
-  no_address: "No address for this node on this Home.",
-  not_running: "This Home's node is not running. Restart this Home to start it.",
+  no_address: say("custody.no_address_for_this_node_on_this_home"),
+  not_running: say("custody.this_homes_node_is_not_running_restart_this"),
 });
-const DIFFERENT_NODE_LINE = "This node answers with different keys than the pool expects.";
+const DIFFERENT_NODE_LINE = say("custody.this_node_answers_with_different_keys_than");
 const MAX_DETAIL_CHARS = 200;
-export const HEALTH_FAILED_LINE = "Node health could not be checked. Try again.";
-export const HEALTH_CHECKING_LINE = "Checking each node. It takes a few seconds.";
+export const HEALTH_FAILED_LINE = say("custody.node_health_could_not_be_checked_try_again");
+export const HEALTH_CHECKING_LINE = say("custody.checking_each_node_it_takes_a_few_seconds");
 
 // The health answer, or null when it is not one this app can show.
 export function readHealth(value) {
@@ -461,20 +463,20 @@ export function healthChip(status) {
 export function healthLine(health) {
   switch (health.status) {
     case "healthy":
-      return `All ${health.total} nodes are online.`;
+      return say("custody.all_total_nodes_are_online", { total: health.total });
     case "at_risk": {
       // Refused and different-node members answered, but are not online.
       const missing = health.total - health.online;
-      return `Releases work, with no spare. ${missing} of ${health.total} nodes ${missing === 1 ? "is" : "are"} not online.`;
+      return say("custody.releases_work_with_no_spare_missing_of_total", { missing, total: health.total });
     }
     default:
-      return `Buyers cannot open content in this pool until ${health.required} ${health.required === 1 ? "node is" : "nodes are"} online.`;
+      return say("custody.buyers_cannot_open_content_in_this_pool_until", { required: health.required });
   }
 }
 
 export function healthBanner(health) {
   if (health.status === "healthy") {
-    return { tone: "ok", strong: "Pool active.", line: `Any ${health.required} of ${health.total} shares open your content.` };
+    return { tone: "ok", strong: say("custody.pool_active"), line: say("custody.any_required_of_total_shares_open_your", { required: health.required, total: health.total }) };
   }
   return { tone: healthChip(health.status).tone, line: healthLine(health) };
 }
@@ -503,7 +505,7 @@ export function activeBanner({
     return null;
   }
   if (termEndedAt) {
-    return { tone: "danger", line: `Pool term ended on ${formatDate(termEndedAt)}.` };
+    return { tone: "danger", line: say("custody.pool_term_ended_on_term_ended_at", { termEndedAt: formatDate(termEndedAt) }) };
   }
   // A last-known down pool stays danger, even when the re-check failed.
   if (health?.status === "down") {
@@ -513,16 +515,16 @@ export function activeBanner({
     return { tone: "pending", line: RESTART_NEEDED_LINE };
   }
   if (unregistered) {
-    return { tone: "pending", line: `${unregistered} is not registered on this Home yet. Releases cannot reach it.` };
+    return { tone: "pending", line: say("custody.unregistered_is_not_registered_on_this_home", { unregistered }) };
   }
   if (termDaysLeft !== null) {
-    return { tone: "pending", line: `Pool term ends in ${termDaysLeft} days.` };
+    return { tone: "pending", line: say("custody.pool_term_ends_in_term_days_left_days_2", { termDaysLeft }) };
   }
   if (!health) {
     if (failed) {
       return { tone: "pending", line: HEALTH_FAILED_LINE };
     }
-    return { line: checking ? HEALTH_CHECKING_LINE : `Releases need ${threshold.required} of ${slotCount(threshold)} nodes online.` };
+    return { line: checking ? HEALTH_CHECKING_LINE : say("custody.releases_need_required_of_slot_count_nodes", { required: threshold.required, slotCount: slotCount(threshold) }) };
   }
   if (failed) {
     // The last answer, no longer confirmed: its line and time, never green.
@@ -532,14 +534,14 @@ export function activeBanner({
 }
 
 function staleLine(health) {
-  return `${healthLine(health)} Last checked ${checkedText(health.checkedAt)}.`;
+  return say("custody.health_line_last_checked_checked_text", { healthLine: healthLine(health), checkedText: checkedText(health.checkedAt) });
 }
 
 // When a check ran: the time today, else the date.
 export function checkedText(ms) {
   const date = new Date(ms);
   if (date.toDateString() === new Date().toDateString()) {
-    return `today, ${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
+    return say("custody.today_hours_minutes", { hours: String(date.getHours()).padStart(2, "0"), minutes: String(date.getMinutes()).padStart(2, "0") });
   }
   return formatDate(ms);
 }
@@ -550,7 +552,7 @@ export function memberHealth(member) {
   const state = Object.hasOwn(MEMBER_STATES, member.state) ? member.state : "not_answering";
   const detail = readText(member.detail);
   const reason = clipDetail(detail);
-  let note = reason ? `Reason: ${reason}` : "";
+  let note = reason ? say("custody.reason_reason", { reason }) : "";
   if (state === "different_node") {
     note = DIFFERENT_NODE_LINE;
   } else if (state === "online") {
@@ -603,11 +605,11 @@ export function readServing(value) {
 
 const POOL_FINGERPRINT_HEX = /^[0-9a-f]{64}$/;
 const SERVED_POOL_STATUSES = Object.freeze({
-  waiting_for_pool: { tone: "pending", word: "Waiting for the owner's pool" },
-  serving: { tone: "ok", word: "Serving" },
-  needs_restart: { tone: "pending", word: "Restart this Home to serve this pool." },
-  consent_ending: { tone: "pending", word: "Consent ends in under 7 days" },
-  consent_ended: { tone: "danger", word: "Term ended" },
+  waiting_for_pool: { tone: "pending", word: say("custody.waiting_for_the_owners_pool") },
+  serving: { tone: "ok", word: say("custody.serving") },
+  needs_restart: { tone: "pending", word: say("custody.restart_this_home_to_serve_this_pool") },
+  consent_ending: { tone: "pending", word: say("custody.consent_ends_in_under_7_days") },
+  consent_ended: { tone: "danger", word: say("custody.term_ended") },
 });
 
 function handoffCount(value) {
@@ -654,12 +656,12 @@ export function confirmPublisherRequest(poolFingerprint) {
 }
 
 const CONFIRM_PUBLISHER_LINES = Object.freeze({
-  unknown_pool: "This Home no longer holds that pool. Nothing changed.",
-  bad_pool: "Runtime refused the pool. Nothing changed.",
+  unknown_pool: say("custody.this_home_no_longer_holds_that_pool_nothing"),
+  bad_pool: say("custody.runtime_refused_the_pool_nothing_changed"),
 });
 
 export function confirmPublisherRefusalLine(code) {
-  return CONFIRM_PUBLISHER_LINES[code] || "The publisher was not confirmed. Nothing changed.";
+  return CONFIRM_PUBLISHER_LINES[code] || say("custody.the_publisher_was_not_confirmed_nothing");
 }
 
 export function servedPoolStatusChip(status) {
@@ -667,7 +669,7 @@ export function servedPoolStatusChip(status) {
 }
 
 export function sharesHeldLine(count) {
-  return count === 1 ? "Holds 1 share." : `Holds ${count} shares.`;
+  return say("custody.holds_count_shares", { count });
 }
 
 // What Stop serving sends, and what the passkey approves: the pool again.
@@ -676,18 +678,18 @@ export function stopServingRequest(poolFingerprint) {
 }
 
 const STOP_SERVING_LINES = Object.freeze({
-  unknown_pool: "This Home no longer serves that pool. Nothing changed.",
-  bad_pool: "Runtime refused the pool. Nothing changed.",
-  stop_failed: "The pool could not be fully stopped. Try again.",
+  unknown_pool: say("custody.this_home_no_longer_serves_that_pool_nothing"),
+  bad_pool: say("custody.runtime_refused_the_pool_nothing_changed"),
+  stop_failed: say("custody.the_pool_could_not_be_fully_stopped_try_again"),
 });
 
 export function stopServingRefusalLine(code) {
-  return STOP_SERVING_LINES[code] || "Stop serving failed. Nothing changed.";
+  return STOP_SERVING_LINES[code] || say("custody.stop_serving_failed_nothing_changed");
 }
 
-export const STOPPED_SERVING_LINE = "This Home no longer serves that pool. Its shares are set aside on this Home.";
+export const STOPPED_SERVING_LINE = say("custody.this_home_no_longer_serves_that_pool_its");
 
-export const POOL_WAITING_LINE = "Waiting for the owner to confirm the pool.";
+export const POOL_WAITING_LINE = say("custody.waiting_for_the_owner_to_confirm_the_pool");
 
 // The signed pool a served node is in, from `summary.serving.pool`, or null
 // until its owner confirms one. A share outside the threshold, or a time
@@ -714,7 +716,7 @@ export function readServedPool(value) {
 }
 
 export function servedPoolLine(pool) {
-  return `Share ${pool.share} of ${pool.total} · ${pool.required} needed`;
+  return say("custody.share_share_of_total_required_needed", { share: pool.share, total: pool.total, required: pool.required });
 }
 
 const NOTICE_STATES = ["pending", "delivered", "refused", "skipped"];
@@ -738,14 +740,14 @@ export function readPoolNotices(value) {
   };
 }
 
-export const NOTICE_MESSAGES_OFF_LINE = "Waiting: custody messages are off on this Home";
+export const NOTICE_MESSAGES_OFF_LINE = say("custody.waiting_custody_messages_are_off_on_this_home");
 
 // `messagesOff` is true only when the Hosting offer read says this Home's
 // custody messages are off: its notices wait until they are on.
 export function noticeLine({ state, code }, { messagesOff = false } = {}) {
   switch (state) {
     case "delivered":
-      return { word: "Told", tone: "ok" };
+      return { word: say("custody.told"), tone: "ok" };
     case "pending":
       return messagesOff
         ? {
@@ -753,11 +755,11 @@ export function noticeLine({ state, code }, { messagesOff = false } = {}) {
           tone: "pending",
           hint: NODE_REQUEST_REFUSAL_LINES.messages_not_enabled,
         }
-        : { word: "Not told yet", tone: "pending" };
+        : { word: say("custody.not_told_yet"), tone: "pending" };
     case "refused":
-      return { word: code ? `Could not tell (${code})` : "Could not tell", tone: "danger" };
+      return { word: code ? say("custody.could_not_tell_code", { code }) : say("custody.could_not_tell"), tone: "danger" };
     default:
-      return code === "this_home" ? { word: "This Home", tone: "accent" } : { word: "Not a contact", tone: "" };
+      return code === "this_home" ? { word: say("custody.this_home"), tone: "accent" } : { word: say("custody.not_a_contact"), tone: "" };
   }
 }
 
@@ -784,14 +786,14 @@ export function notifyOnce(post) {
 
 export function servingStatus({ running, needsRestart, stopping = false }) {
   if (stopping) {
-    return { tone: "pending", word: "Stopping. Leave hosted pool again to finish." };
+    return { tone: "pending", word: say("custody.stopping_leave_hosted_pool_again_to_finish") };
   }
   if (!running) {
-    return { tone: "pending", word: "Node not running. Restart this Home." };
+    return { tone: "pending", word: say("custody.node_not_running_restart_this_home") };
   }
   return needsRestart
-    ? { tone: "pending", word: "Restart this Home to finish serving." }
-    : { tone: "ok", word: "Node running" };
+    ? { tone: "pending", word: say("custody.restart_this_home_to_finish_serving") }
+    : { tone: "ok", word: say("custody.node_running") };
 }
 
 // The Hosting offer, from `custody/offer`, or null when it is not one. Only
@@ -867,7 +869,7 @@ async function withStepUp(operation, stepUp, send) {
   try {
     stepUpToken = await stepUp(operation, {});
   } catch (error) {
-    return { ok: false, line: readText(error?.message) || PASSKEY_FAILED_LINE, reason: "" };
+    return { ok: false, line: say.again(readText(error?.message)) || PASSKEY_FAILED_LINE, reason: "" };
   }
   try {
     await send({ step_up_token: stepUpToken });
@@ -972,24 +974,24 @@ export function approvalFields(record) {
 export function requestStatus(record) {
   switch (record.state) {
     case "waiting":
-      return { word: `Waiting for ${record.name}`, tone: "pending", line: "", action: "cancel" };
+      return { word: say("custody.waiting_for_name", { name: record.name }), tone: "pending", line: "", action: "cancel" };
     case "approved":
       // An approval without a card cannot fill the slot; it can only be let go.
-      return { word: `Approved by ${record.name}`, tone: "ok", line: "", action: record.card ? "" : "find-another" };
+      return { word: say("custody.approved_by_name", { name: record.name }), tone: "ok", line: "", action: record.card ? "" : "find-another" };
     case "declined":
       if (Object.hasOwn(NODE_DECLINE_LINES, record.code)) {
-        return { word: "Declined", tone: "danger", line: NODE_DECLINE_LINES[record.code], action: "find-another" };
+        return { word: say("custody.declined"), tone: "danger", line: NODE_DECLINE_LINES[record.code], action: "find-another" };
       }
       return {
-        word: "Not sent",
+        word: say("custody.not_sent"),
         tone: "danger",
         line: record.code
-          ? `This request could not be delivered (${record.code}).`
-          : "This request could not be delivered.",
+          ? say("custody.this_request_could_not_be_delivered_code", { code: record.code })
+          : say("custody.this_request_could_not_be_delivered"),
         action: "find-another",
       };
     default:
-      return { word: "Expired", tone: "pending", line: "", action: "find-another" };
+      return { word: say("custody.expired"), tone: "pending", line: "", action: "find-another" };
   }
 }
 
@@ -1074,7 +1076,7 @@ export function termMismatch(slots, termDays) {
 
 export function termChangedLine(agreedDays, termDays) {
   return agreedDays && agreedDays !== termDays
-    ? `This node agreed to ${termLabel(agreedDays)}. Ask again for the new term.`
+    ? say("custody.this_node_agreed_to_term_label_ask_again_for", { termLabel: termLabel(agreedDays) })
     : "";
 }
 
@@ -1095,11 +1097,11 @@ export function pollDelay(lastAt, now, interval) {
 // for Try again; Runtime's reason or its plain-text refusal follows.
 export function offerReadFailure(error) {
   const detail = readText(error?.detail);
-  return { line: OFFER_UNREAD_LINE, reason: detail ? `Reason: ${detail}` : readText(error?.text) };
+  return { line: OFFER_UNREAD_LINE, reason: detail ? say("custody.reason_detail", { detail }) : readText(error?.text) };
 }
 
 export function ownerContactLine(ms) {
-  return ms > 0 ? `Last checked by the owner: ${checkedText(ms)}.` : "The owner has not checked this node yet.";
+  return ms > 0 ? say("custody.last_checked_by_the_owner_checked_text", { checkedText: checkedText(ms) }) : say("custody.the_owner_has_not_checked_this_node_yet");
 }
 
 // `summary.local_node` mixes two nodes: `address` belongs to the node this
@@ -1140,17 +1142,17 @@ export const COPY_POOL_ADDRESS = "custody.pool_address";
 
 // What Runtime says when a pool was not added, in Custody's own words.
 const KNOWN_POOL_REFUSALS = {
-  bad_address: "This is not a pool address. Ask the pool owner to copy it from Custody › Pools.",
-  pool_unreachable: "The pool did not answer. Check that its owner’s Home is online, then try again.",
-  pool_invalid: "The pool’s answer could not be checked, so the pool was not added.",
-  too_many_pools: "This Home already uses as many pools as it can.",
+  bad_address: say("custody.this_is_not_a_pool_address_ask_the_pool_owner"),
+  pool_unreachable: say("custody.the_pool_did_not_answer_check_that_its_owners"),
+  pool_invalid: say("custody.the_pools_answer_could_not_be_checked_so_the"),
+  too_many_pools: say("custody.this_home_already_uses_as_many_pools_as_it"),
 };
 
 export function knownPoolRefusalLine(code) {
   const key = readText(code);
   return Object.hasOwn(KNOWN_POOL_REFUSALS, key)
     ? KNOWN_POOL_REFUSALS[key]
-    : "The pool was not added. Try again.";
+    : say("custody.the_pool_was_not_added_try_again");
 }
 
 // The known pools as Runtime lists them; rows it cannot read are left out.
@@ -1186,7 +1188,7 @@ export async function copyThroughHome(clipboard, value, purpose) {
   }
 }
 
-// A name such as "Iz." already ends the sentence.
+// A name such as "Jo." already ends the sentence.
 function sentence(text) {
   return text.endsWith(".") ? text : `${text}.`;
 }
@@ -1195,7 +1197,7 @@ export function listWords(words) {
   if (words.length <= 1) {
     return words.join("");
   }
-  return `${words.slice(0, -1).join(", ")} and ${words[words.length - 1]}`;
+  return say("custody.words_and_words2", { words: words.slice(0, -1).join(", "), words2: words[words.length - 1] });
 }
 
 export function arrayValue(value) {

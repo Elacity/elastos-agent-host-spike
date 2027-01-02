@@ -23,6 +23,9 @@ use elastos_common::{CapsuleId, CapsuleManifest};
 use elastos_compute::CapsuleHandle;
 use elastos_vz::{VmConfig, VzConfig};
 
+mod host_setup;
+use host_setup::{executable, setup_json, trusted_program, trusted_root_path};
+
 const LOADED: u8 = 0;
 const RUNNING: u8 = 1;
 const STOPPED: u8 = 2;
@@ -30,7 +33,6 @@ const INDETERMINATE: u8 = 3;
 const STARTING: u8 = 4;
 const SETUP_ROOT: &str = "/run/elastos-browser";
 const SETUP_STATE: &str = "/var/lib/elastos-browser";
-const SETUP_HELPER: &str = "/usr/local/lib/elastos/browser-vm-linux-network.py";
 const CONNECT_BUDGET: Duration = Duration::from_millis(200);
 /// One vsock vring size for both vhost-user peers. crosvm's frontend offers
 /// its 32768 maximum when `max-queue-size` is unset; vhost-device-vsock
@@ -62,25 +64,6 @@ impl Transport {
             Self::Userspace { .. } => "userspace-vsock",
         }
     }
-}
-
-fn trusted_root_path(path: &Path) -> Result<(), String> {
-    for entry in path.ancestors() {
-        let metadata = fs::symlink_metadata(entry).map_err(|e| e.to_string())?;
-        if metadata.uid() != 0 || metadata.mode() & 0o022 != 0 || metadata.file_type().is_symlink()
-        {
-            return Err("Browser host setup requires an intact root-owned path".into());
-        }
-    }
-    Ok(())
-}
-
-fn executable(path: &Path) -> Result<(), String> {
-    let metadata = fs::metadata(path).map_err(|e| e.to_string())?;
-    if !metadata.is_file() || metadata.mode() & 0o111 == 0 {
-        return Err("Browser host program must be an executable regular file".into());
-    }
-    Ok(())
 }
 
 /// Bytes an unprivileged writer can still use on the filesystem of `path`.
@@ -189,46 +172,6 @@ pub(super) fn create_rootfs_overlay(
     Ok(())
 }
 
-fn trusted_program(path: &Path) -> Result<PathBuf, String> {
-    // Distribution Python and bwrap may have a root-owned symlink at the leaf.
-    if let Some(parent) = path.parent() {
-        trusted_root_path(parent)?;
-    }
-    let metadata = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
-    if metadata.uid() != 0 || (!metadata.file_type().is_symlink() && metadata.mode() & 0o022 != 0) {
-        return Err("Browser host setup program requires root ownership".into());
-    }
-    let resolved = fs::canonicalize(path).map_err(|e| e.to_string())?;
-    trusted_root_path(&resolved)?;
-    executable(&resolved)?;
-    Ok(resolved)
-}
-
-fn setup_json(path: &Path) -> Result<serde_json::Value, String> {
-    trusted_root_path(path)?;
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-        .map_err(|e| e.to_string())?;
-    let metadata = file.metadata().map_err(|e| e.to_string())?;
-    if !metadata.is_file()
-        || metadata.nlink() != 1
-        || metadata.uid() != 0
-        || metadata.mode() & 0o022 != 0
-    {
-        return Err("Browser host setup receipt must be a root-owned regular file".into());
-    }
-    let mut bytes = Vec::new();
-    file.take(65537)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    if bytes.len() > 65536 {
-        return Err("Browser host setup receipt is too large".into());
-    }
-    serde_json::from_slice(&bytes).map_err(|_| "Browser host setup receipt is invalid".into())
-}
-
 fn setup_transport() -> Result<Transport, String> {
     let uid = unsafe { libc::getuid() };
     if uid == 0 {
@@ -288,12 +231,22 @@ fn require_absolute_vsock_binary(binary: &Path) -> Result<(), String> {
 }
 
 fn setup_check() -> Result<(), String> {
-    trusted_root_path(Path::new(SETUP_HELPER))?;
+    // This release's own helper asks. The copy that root keeps comes from the last
+    // `elastos setup --browser`, which can be older than this Home.
+    let data = super::browser_data_dir();
+    let helper = elastos_runtime::provider::host_executable::checked_host_executable(
+        &data,
+        "browser-vm-linux-network",
+        &data.join("scripts/browser-vm-linux-network.py"),
+    )
+    .map_err(|err| format!("Browser host setup helper refused: {err}"))?
+    .verify_at_spawn()?;
+    let helper = File::open(helper.exec_path()).map_err(|e| e.to_string())?;
     let python = trusted_program(Path::new("/usr/bin/python3"))?;
     let mut command = Command::new(python);
     command
-        .args(["-I", SETUP_HELPER, "check"])
-        .stdin(Stdio::null())
+        .args(["-I", "-", "check"])
+        .stdin(helper)
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     run_setup_check(command, Duration::from_secs(5))
@@ -775,11 +728,15 @@ struct VerifiedCommand {
 
 impl std::ops::Deref for VerifiedCommand {
     type Target = Command;
-    fn deref(&self) -> &Command { &self.command }
+    fn deref(&self) -> &Command {
+        &self.command
+    }
 }
 
 impl std::ops::DerefMut for VerifiedCommand {
-    fn deref_mut(&mut self) -> &mut Command { &mut self.command }
+    fn deref_mut(&mut self) -> &mut Command {
+        &mut self.command
+    }
 }
 
 fn command(
@@ -863,7 +820,10 @@ fn command(
         .stdout(Stdio::from(log.try_clone().map_err(|e| e.to_string())?))
         .stderr(Stdio::from(log));
     own_command(&mut command, vm)?;
-    Ok(VerifiedCommand { command, _executable: executable })
+    Ok(VerifiedCommand {
+        command,
+        _executable: executable,
+    })
 }
 
 fn own_command(command: &mut Command, vm: &Vm) -> Result<(), String> {
@@ -1034,7 +994,9 @@ fn run_owned_vm(
         }
     };
     let mut command = command(&vm, binary, socket, state_dir.clone());
-    let child = command.as_mut().map_err(|error| error.clone())
+    let child = command
+        .as_mut()
+        .map_err(|error| error.clone())
         .and_then(|command| command.spawn_gated().map_err(|e| e.to_string()));
     let mut child = match child {
         Ok(child) => child,
@@ -1493,6 +1455,56 @@ pub(super) mod tests {
     use super::*;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
+    /// The box of the machine shows root's files with another number. What root
+    /// prepared is known there all the same, and a file of the person is not
+    /// taken for root's.
+    #[test]
+    fn what_root_prepared_is_known_in_the_box_too() {
+        const IN_THE_BOX: &str = "ELASTOS_TEST_ROOT_IN_THE_BOX";
+        let boxed = std::env::var(IN_THE_BOX).unwrap_or_default();
+        trusted_root_path(Path::new("/usr/bin")).unwrap();
+        if boxed == "looks" {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let own = home.path().join("receipt.json");
+        fs::write(&own, "{}").unwrap();
+        fs::set_permissions(&own, fs::Permissions::from_mode(0o644)).unwrap();
+        trusted_program(Path::new("/usr/bin/env")).unwrap();
+        assert!(setup_json(&own).is_err() && trusted_program(&own).is_err());
+
+        let helper = "../../../scripts/browser-vm-linux-network.py";
+        let helper = Path::new(env!("CARGO_MANIFEST_DIR")).join(helper);
+        let ask = "import runpy, sys; m = runpy.run_path(sys.argv[1]); \
+                   m['trusted_path'](m['Path'](sys.argv[2]))";
+        for (asked, trusted) in [(Path::new("/usr/bin"), true), (own.as_path(), false)] {
+            let mut python = Command::new("/usr/bin/python3");
+            python.args(["-I", "-c", ask]).arg(&helper).arg(asked);
+            let python = python.stdout(Stdio::null()).spawn_gated();
+            let answer = python.unwrap().wait_with_output().unwrap();
+            assert_eq!(answer.status.success(), trusted, "{asked:?}: {answer:?}");
+        }
+        if boxed == "runs" {
+            assert_ne!(fs::metadata("/usr").unwrap().uid(), 0);
+            return;
+        }
+        // The machine runs in the first box. Home looks at this computer in the second.
+        use elastos_runtime::provider::{FencePlan, HelperGrants};
+        let runs = FencePlan::vm_host(home.path(), vec![], vec![]).unwrap();
+        let looks = FencePlan::helper(Some(home.path()), HelperGrants::default()).unwrap();
+        for (how, plan) in [("runs", runs), ("looks", looks)] {
+            let mut again = plan.command(&std::env::current_exe().unwrap()).unwrap();
+            let (_, here) = module_path!().split_once("::").unwrap();
+            let test = format!("{here}::what_root_prepared_is_known_in_the_box_too");
+            again.args(["--exact", &test]).env(IN_THE_BOX, how);
+            let again = again.stdout(Stdio::piped()).spawn_gated().unwrap();
+            let done = again.wait_with_output().unwrap();
+            let said = String::from_utf8_lossy(&done.stdout);
+            let passed = done.status.success() && said.contains("1 passed");
+            assert!(passed, "{how}: {done:?}");
+        }
+    }
+
     fn lock_objects() -> &'static Mutex<std::collections::BTreeMap<i32, String>> {
         static OBJECTS: std::sync::OnceLock<Mutex<std::collections::BTreeMap<i32, String>>> =
             std::sync::OnceLock::new();
@@ -1836,7 +1848,11 @@ pub(super) mod tests {
         assert!(super::super::try_lock_exclusive(&lock).unwrap());
         provider.retain_writer_locks(&handle, vec![lock]).unwrap();
         provider
-            .start_checked(&handle, fixture_executable(&provider.binary, root.path()), None)
+            .start_checked(
+                &handle,
+                fixture_executable(&provider.binary, root.path()),
+                None,
+            )
             .await
             .unwrap();
         let leader = wait_pid(&provider.socket_dir.join("v.sock.pid")).await;
@@ -2166,7 +2182,10 @@ pub(super) mod tests {
         let (provider, _) = fixture(root.path());
         provider.init().await.unwrap();
         let said = |name: &str| -> Option<i32> {
-            fs::read_to_string(root.path().join(name)).ok()?.parse().ok()
+            fs::read_to_string(root.path().join(name))
+                .ok()?
+                .parse()
+                .ok()
         };
         let mut group = None;
         // A shell that got no processor before the deadline has not said yet
@@ -2587,7 +2606,11 @@ pub(super) mod tests {
         let handle = load_fixture(&provider, config);
         let provider = Arc::new(provider);
         provider
-            .start_checked(&handle, fixture_executable(&provider.binary, root.path()), None)
+            .start_checked(
+                &handle,
+                fixture_executable(&provider.binary, root.path()),
+                None,
+            )
             .await
             .unwrap();
         let started = Instant::now();
@@ -2622,6 +2645,57 @@ pub(super) mod tests {
         assert!(kept.is_file());
     }
 
+    /// A person waited two minutes for a website after the machine had ended.
+    #[tokio::test]
+    async fn a_machine_that_ends_before_its_page_is_not_waited_for() {
+        let root = tempfile::tempdir().unwrap();
+        let (provider, config) = fixture(root.path());
+        fs::write(&provider.binary, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&provider.binary, fs::Permissions::from_mode(0o700)).unwrap();
+        provider.init().await.unwrap();
+        let handle = load_fixture(&provider, config);
+        let provider = Arc::new(provider);
+        let program = fixture_executable(&provider.binary, root.path());
+        provider
+            .start_checked(&handle, program, None)
+            .await
+            .unwrap();
+        let folder = root.path().to_path_buf();
+        let paths = super::super::LaunchPaths {
+            boot_hashes: [String::new(), String::new()],
+            verified_rootfs: None,
+            kernel_path: folder.join("kernel"),
+            rootfs_path: folder.join("rootfs"),
+            initramfs_path: None,
+            state_dir: folder.clone(),
+            rootfs_cache_dir: folder.clone(),
+            session_dir: folder.clone(),
+            socket_dir: folder.clone(),
+            control_socket_path: folder.join("control.sock"),
+            runtime_stream_path: folder.join("stream.sock"),
+            control_port: 19092,
+            memory_mib: 2048,
+            vcpu_count: 2,
+        };
+        let started = Instant::now();
+        let limit = Duration::from_secs(20);
+        let request = serde_json::json!({"launch_request": {}});
+        let error =
+            super::super::open_guest_page(Arc::clone(&provider), &handle, &request, &paths, limit)
+                .await
+                .unwrap_err();
+        assert!(
+            started.elapsed() < limit / 2,
+            "waited {:?}",
+            started.elapsed()
+        );
+        assert!(
+            error.contains("guest stopped (Stopped) before it answered"),
+            "{error}"
+        );
+        assert!(provider.release_terminal_native_vm(&handle).await);
+    }
+
     #[tokio::test]
     async fn requested_stop_keeps_no_exit_log() {
         let root = tempfile::tempdir().unwrap();
@@ -2631,7 +2705,11 @@ pub(super) mod tests {
         provider.init().await.unwrap();
         let handle = load_fixture(&provider, config);
         provider
-            .start_checked(&handle, fixture_executable(&provider.binary, root.path()), None)
+            .start_checked(
+                &handle,
+                fixture_executable(&provider.binary, root.path()),
+                None,
+            )
             .await
             .unwrap();
         provider.stop(&handle).await.unwrap();

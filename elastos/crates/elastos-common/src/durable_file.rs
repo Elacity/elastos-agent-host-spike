@@ -38,15 +38,23 @@ pub fn create_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// Remove the second files that stops left in `folder`. The caller knows that
 /// nothing writes there now. Every other file stays.
 pub fn remove_leftovers(folder: &Path) -> io::Result<()> {
+    remove_leftovers_of(folder, |_| true)
+}
+
+/// The same, only for the targets that `mine` says yes to. A very long name is not
+/// in the name of its second file, and is asked about as an empty one.
+pub fn remove_leftovers_of(folder: &Path, mine: impl Fn(&str) -> bool) -> io::Result<()> {
     for entry in fs::read_dir(folder)? {
         let entry = entry?;
         let name = entry.file_name();
-        let random = name
+        let parts = name
             .to_str()
             .and_then(|name| name.strip_prefix('.')?.strip_suffix(".tmp"))
-            .and_then(|name| name.rsplit('.').next());
-        let ours = random.is_some_and(|random| {
-            random.len() == 16 && random.bytes().all(|byte| byte.is_ascii_hexdigit())
+            .map(|name| name.rsplit_once('.').unwrap_or(("", name)));
+        let ours = parts.is_some_and(|(target, random)| {
+            random.len() == 16
+                && random.bytes().all(|byte| byte.is_ascii_hexdigit())
+                && mine(target)
         });
         if ours && entry.file_type()?.is_file() {
             fs::remove_file(entry.path())?;
@@ -145,9 +153,41 @@ fn rename_over(from: &Path, to: &Path) -> io::Result<()> {
     fs::rename(from, to)
 }
 
+/// Give a finished file its final name. An existing file stays as it is, and the
+/// answer is [`io::ErrorKind::AlreadyExists`]. For a writer that needs another mode
+/// or a stream; it brings the bytes before and the folder after this to the disk.
 #[cfg(unix)]
-fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+pub fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     rename_new_at(rustix::fs::CWD, from, to)
+}
+
+/// Take away the second name that a writer with a link and an unlink left when it
+/// was stopped between them. Only a passing name (a dot in front, `.tmp` in it) of
+/// this same file in the same folder goes. The file and every other name stay.
+#[cfg(unix)]
+pub fn remove_second_name(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let file = fs::symlink_metadata(path)?;
+    let folder = path.parent().filter(|_| file.is_file() && file.nlink() > 1);
+    let Some(folder) = folder else {
+        return Ok(());
+    };
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let passing = name.to_str().is_some_and(|name| {
+            name.starts_with('.') && (name.ends_with(".tmp") || name.contains(".tmp-"))
+        });
+        if !passing || Some(name.as_os_str()) == path.file_name() {
+            continue;
+        }
+        let other = entry.metadata()?;
+        if (other.dev(), other.ino()) == (file.dev(), file.ino()) {
+            fs::remove_file(entry.path())?;
+            sync_parent(path)?;
+        }
+    }
+    Ok(())
 }
 
 /// Rename and replace, both names seen from `folder`. A confined helper on
@@ -203,6 +243,23 @@ pub fn sync_parent(path: &Path) -> io::Result<()> {
 #[cfg(not(unix))]
 pub fn sync_parent(_path: &Path) -> io::Result<()> {
     Ok(())
+}
+
+/// Bring the name of this file, and of its folders inside `base`, to the disk.
+///
+/// A file that looks whole can still go back to what it was: whoever wrote it
+/// failed or ended after the rename and before its folder was on the disk, and
+/// a new start does not know. So this comes before anybody hears that something
+/// is stored because it was found there. It needs no room, and changes nothing.
+pub fn confirm(base: &Path, path: &Path) -> io::Result<()> {
+    step()?;
+    if !path.starts_with(base) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let inside = |name: &&Path| *name != base && name.starts_with(base);
+    path.ancestors()
+        .take_while(inside)
+        .try_for_each(sync_parent)
 }
 
 /// A place where a test can stop the program. It does nothing in a build.
@@ -358,6 +415,32 @@ mod tests {
     }
 
     #[test]
+    fn a_second_name_that_a_stop_left_goes_and_nothing_else() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("config.json");
+        fs::write(&path, b"whole").unwrap();
+        let left = [".config.tmp-0123456789abcdef", ".settings.0123.tmp"];
+        // A name that a person gave, and a passing file of somebody else.
+        let stays = ["copy.json", ".kept"];
+        for name in left.iter().chain(&stays) {
+            fs::hard_link(&path, folder.path().join(name)).unwrap();
+        }
+        let running = folder.path().join(".config.tmp-running");
+        fs::write(&running, b"whole").unwrap();
+        remove_second_name(&path).unwrap();
+        for name in left {
+            assert!(!folder.path().join(name).exists(), "{name}");
+        }
+        for name in stays {
+            assert!(folder.path().join(name).exists(), "{name}");
+        }
+        assert!(running.exists());
+        assert_eq!(fs::read(&path).unwrap(), b"whole");
+        assert_eq!(fs::metadata(&path).unwrap().nlink(), 3);
+        assert!(remove_second_name(&folder.path().join("missing")).is_err());
+    }
+
+    #[test]
     fn only_the_files_that_a_stop_left_are_removed() {
         let folder = tempfile::tempdir().unwrap();
         for name in ["record.json".to_string(), "n".repeat(255)] {
@@ -372,6 +455,10 @@ mod tests {
         for name in others {
             fs::write(folder.path().join(name), b"mine").unwrap();
         }
+        remove_leftovers_of(folder.path(), |target| target == "other.json").unwrap();
+        assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 5);
+        remove_leftovers_of(folder.path(), |target| target == "record.json").unwrap();
+        assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 4);
         remove_leftovers(folder.path()).unwrap();
         for name in others {
             assert_eq!(fs::read(folder.path().join(name)).unwrap(), b"mine");
@@ -389,6 +476,19 @@ mod tests {
             assert_eq!(fs::read(&path).unwrap(), b"second");
         }
         assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn confirm_refuses_a_path_outside_its_base() {
+        let folder = tempfile::tempdir().unwrap();
+        let base = folder.path().join("home");
+        let other = folder.path().join("other");
+        fs::create_dir_all(base.join("inner")).unwrap();
+        fs::create_dir(&other).unwrap();
+        confirm(&base, &base.join("inner/record.json")).unwrap();
+        confirm(&base, &base).unwrap();
+        let refused = confirm(&base, &other.join("record.json")).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
     }
 
     #[test]

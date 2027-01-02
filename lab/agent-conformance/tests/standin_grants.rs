@@ -650,7 +650,7 @@ fn a_session_grants_allowance_is_held_across_its_uses() {
 /// This journey pins the route behaviour that a sibling grant keeps its own
 /// ceiling across an end. It does not show the end reached the ledger: B's
 /// ceiling is its own, so dropping the `end_grant` call from `end_live_grant`
-/// keeps it green. F6 (Rong's table) on this same stand-in step is pinned by
+/// keeps it green. F6 on this same stand-in step is pinned by
 /// `standin_runtime::tests::standin_ended_grant_keeps_its_open_hold`, which
 /// ends A through `end_one_live_grant` and reads A's handle on the ledger:
 /// a new hold is refused `unknown handle` and the open hold still releases.

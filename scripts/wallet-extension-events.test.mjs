@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
 import { spawnSync } from 'node:child_process';
+import { spoken } from "./words.mjs";
 
 if (!vm.SourceTextModule) {
   test('passive wallet event host checks', t => {
@@ -23,7 +24,7 @@ async function hostFixture(kind, mutate = s => s) {
     request(call) { calls.push(call); return new Promise(() => {}); },
     requestAccounts() { calls.push('requestAccounts'); return new Promise(() => {}); },
     getAccounts() { calls.push('getAccounts'); }, getNetwork() { calls.push('getNetwork'); }, signMessage() { calls.push('signMessage'); } };
-  const source = await readFile(new URL('../capsules/home/browser/home-wallet-connector-host.js', import.meta.url), 'utf8');
+  const source = spoken(await readFile(new URL('../capsules/home/browser/home-wallet-connector-host.js', import.meta.url), 'utf8'));
   const window = { unisat: provider,
     addEventListener(name, callback) { windowListeners.set(name, callback); }, dispatchEvent() { announce(); } };
   const context = vm.createContext({ window, Event, Set, Map, WeakSet, Number, Object, TextEncoder, crypto });
@@ -113,7 +114,7 @@ if (vm.SourceTextModule) for (const kind of ['metamask','unisat']) test(`${kind}
     ...(kind==='metamask'?[['K13',s=>s.replace('{1,16}', '{1,}'),async f=>{f.invoke();f.listeners.get('chainChanged')('0x'+'1'.repeat(17));assert.equal(f.messages.length,0);}]]:[]),
     ['K15',s=>s.replace('if (walletEventProviders.get(connectorId) !== provider) return;',"if (walletEventProviders.get(connectorId) !== provider) return; provider.request({method:'eth_accounts'});"),async f=>{f.invoke();const n=f.calls.length;f.listeners.get('accountsChanged')([]);assert.equal(f.calls.length,n);}],
   ]) {
-    const source=await readFile(new URL('../capsules/home/browser/home-wallet-connector-host.js',import.meta.url),'utf8');assert.notEqual(mutate(source),source,id);
+    const source=spoken(await readFile(new URL('../capsules/home/browser/home-wallet-connector-host.js',import.meta.url),'utf8'));assert.notEqual(mutate(source),source,id);
     await check(await hostFixture(kind));
     await assert.rejects(check(await hostFixture(kind,mutate)),{code:'ERR_ASSERTION'},id);
     t.diagnostic(id+': break caught');

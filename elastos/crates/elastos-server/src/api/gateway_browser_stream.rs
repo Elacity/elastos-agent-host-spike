@@ -238,7 +238,7 @@ pub(in crate::api::gateway) async fn browser_reserve_stream_session(
     let net_call = browser_provider_resource_call(
         "net",
         "stream",
-        "elastos://net/stream".to_string(),
+        "localhost://net/stream".to_string(),
         net_request,
     )
     .map_err(|(_status, message)| ("net", anyhow::anyhow!(message)))?;
@@ -296,7 +296,7 @@ pub(in crate::api::gateway) async fn browser_reserve_stream_session(
     let exit_call = browser_provider_resource_call(
         "exit",
         "open_stream",
-        "elastos://exit/open_stream".to_string(),
+        "localhost://exit/open_stream".to_string(),
         exit_request,
     )
     .map_err(|(_status, message)| ("exit", anyhow::anyhow!(message)))?;
@@ -1197,7 +1197,7 @@ async fn bridge_browser_runtime_stream_to_carrier(
     let (mut stream_read, mut stream_write) = stream.into_split();
     let to_carrier = async {
         let copied = copy(&mut stream_read, carrier_send).await?;
-        carrier_send.finish()?;
+        carrier_send.finish().await?;
         crate::carrier::confirmed_in_time(carrier_send.stopped()).await;
         Ok::<u64, anyhow::Error>(copied)
     };
@@ -1379,7 +1379,7 @@ async fn spawn_browser_runtime_stream_listener_with_accept_timeout(
                                         &endpoint, &owner, &stream_id).await?;
                                     let (mut read, mut write) = stream.into_split();
                                     tokio::try_join!(
-                                        async {copy(&mut read, &mut remote.send).await?; remote.send.finish()?; Ok::<_, anyhow::Error>(())},
+                                        async {copy(&mut read, &mut remote.send).await?; remote.send.finish().await?; Ok::<_, anyhow::Error>(())},
                                         async {copy(&mut remote.recv, &mut write).await?; write.shutdown().await?; Ok::<_, anyhow::Error>(())},
                                     )?;
                                     Ok::<_, anyhow::Error>(())

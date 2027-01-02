@@ -7,14 +7,13 @@
 //! `elastos://launch/output/` naming that file's path, size and sha256. The
 //! page reads the record and fetches the ROM at the recorded path.
 //!
-//! The core's sourced duties are the size cap and the record (ruling r2
-//! section 3, L2). It reads no GBA header: L2 gives that check no repo source.
+//! The core's sourced duties are the size cap and the record
+//! (L2). It reads no GBA header: L2 gives that check no repo source.
 //! The cap is the core's rule; the page's own bound is a fetch sanity bound
 //! only.
 //!
-//! The Component ABI has no input argument and no return value, so the launch
-//! set and the record are the launch's own names. The guest imports only
-//! `elastos:bus@v1`. It has no files, sockets, clock or environment.
+//! Each run uses the listing and record at fixed paths. The guest uses
+//! the `elastos:core@0.1` package and finishes after one run.
 
 #[cfg(test)]
 mod tests;
@@ -311,8 +310,10 @@ fn lowercase_hex64(text: &str) -> bool {
 struct GbaViewerCore;
 
 #[cfg(target_arch = "wasm32")]
-impl capsule_kit_guest::wit::exports::elastos::bus::lifecycle::Guest for GbaViewerCore {
-    fn run() -> Result<(), capsule_kit_guest::wit::elastos::bus::types::BusError> {
+impl capsule_kit_guest::wit::exports::elastos::core::lifecycle::Guest for GbaViewerCore {
+    async fn run(
+        _events: capsule_kit_guest::component::Events,
+    ) -> Result<(), capsule_kit_guest::wit::elastos::core::types::BusError> {
         use capsule_kit_guest::component;
         let abi = component::runtime_abi();
         if abi != component::EXPECTED_RUNTIME_ABI {
@@ -321,7 +322,7 @@ impl capsule_kit_guest::wit::exports::elastos::bus::lifecycle::Guest for GbaView
                 component::EXPECTED_RUNTIME_ABI
             ))));
         }
-        let mut bus = component::WitBus;
+        let mut bus = component::WitBus::new(MAX_LISTING_BYTES);
         entry(&mut bus).map_err(component::to_wit)
     }
 }

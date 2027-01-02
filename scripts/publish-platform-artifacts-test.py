@@ -677,6 +677,45 @@ export_release_publication "$1" "$2/release-head.json" "$2/release.json" "$2/ins
                     self.assertIn(message, result.stderr)
                     self.assertEqual(snapshot(publisher), before)
 
+    def test_publication_export_carries_the_second_linux_runtime_and_refuses_a_wrong_one(self):
+        program = b"runtime for the system's C library"
+        described = {"min_version": "2.35", "binary": {"cid": "bafy-glibc", "sha256": sha256(program), "size": len(program)}}
+
+        def second(platform="aarch64-linux", value=described, data=program):
+            def edit(prepared):
+                if data is not None:
+                    (prepared / f"artifacts/elastos-{platform}-glibc").write_bytes(data)
+                if value is not None:
+                    rewrite_release(prepared, lambda release: release["payload"]["platforms"][platform].update(glibc=value))
+            return edit
+
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            publisher = root / "publisher"
+            publication_fixture(root / "good")
+            second()(root / "good")
+            result = self.run_publication_export(root / "good", publisher)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((publisher / "artifacts/elastos-aarch64-linux-glibc").read_bytes(), program)
+            before = snapshot(publisher)
+            for name, (mutate, message) in {
+                "missing": (second(data=None), "advertised artifact is missing: elastos-aarch64-linux-glibc"),
+                "changed": (second(data=program + b"!"), "advertised second Runtime differs from its bytes"),
+                "unnamed": (second(value=None), "not advertised"),
+                "mac": (second("aarch64-darwin"), "describes the second Runtime wrongly"),
+                "extra field": (second(value={**described, "note": "text"}), "describes the second Runtime wrongly"),
+                "no file": (second(value={"min_version": "2.35", "binary": None}), "advertised second Runtime differs"),
+                "not an object": (second(value=[]), "describes the second Runtime wrongly"),
+            }.items():
+                with self.subTest(failure=name):
+                    prepared = root / name
+                    publication_fixture(prepared, salt=b" next")
+                    mutate(prepared)
+                    result = self.run_publication_export(prepared, publisher)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(message, result.stderr)
+                    self.assertEqual(snapshot(publisher), before)
+
     def test_publication_export_rejects_unsafe_paths_and_collisions_before_mutation(self):
         def link_artifact(prepared, publisher, outside):
             path = prepared / "artifacts/home.tar.gz"

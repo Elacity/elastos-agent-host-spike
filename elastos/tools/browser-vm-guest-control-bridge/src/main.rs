@@ -725,6 +725,29 @@ mod tests {
     }
 
     #[test]
+    fn a_full_file_fits_in_its_encoded_request_and_the_limit_still_holds() {
+        let refusal = |size: usize| {
+            let (mut writer, reader) = UnixStream::pair().unwrap();
+            write!(
+                writer,
+                "POST /input HTTP/1.1\r\nContent-Length: {size}\r\n\r\n"
+            )
+            .unwrap();
+            drop(writer);
+            read_one_http_request(
+                &mut DuplexStream::Unix(reader),
+                1024,
+                Instant::now() + Duration::from_secs(1),
+            )
+            .unwrap_err()
+        };
+        // A valid length reaches the body read. The fixture sent only the header.
+        let encoded = (16_usize * 1024 * 1024).div_ceil(3) * 4;
+        assert!(refusal(encoded + 1024).contains("closed before body"));
+        assert!(refusal(encoded + 64 * 1024 + 1).contains("too large"));
+    }
+
+    #[test]
     fn validates_private_tcp_listener_without_binding() {
         let bridge = config(HostListenConfig::TcpListen {
             host: "192.168.253.2".to_string(),

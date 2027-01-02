@@ -7,6 +7,7 @@ import {
 } from "node:fs";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
+import { spoken } from "./words.mjs";
 
 const repoRoot = fileURLToPath(new URL("../", import.meta.url));
 const capsulesRoot = join(repoRoot, "capsules");
@@ -67,7 +68,7 @@ for (const capsuleName of readdirSync(capsulesRoot)) {
     continue;
   }
   for (const file of productionBrowserFiles(browserRoot)) {
-    const source = readFileSync(file, "utf8");
+    const source = spoken(readFileSync(file, "utf8"));
     const path = relative(repoRoot, file);
     if (directClipboardPattern.test(source)) {
       directAccess.push(path);
@@ -95,25 +96,22 @@ assert(
 const canonicalClientImports = Object.freeze({
   "capsules/browser/browser/browser.js": 'targetId: "browser"',
   "capsules/wallet/browser/wallet.js": 'targetId: "wallet"',
-  "capsules/wallet-metamask/browser/wallet-metamask.js": "targetId: CONNECTOR_ID",
-  "capsules/wallet-unisat/browser/wallet-unisat.js": "targetId: CONNECTOR_ID",
   "capsules/wallet-walletconnect/browser/wallet-walletconnect.js":
     "targetId: CONNECTOR_ID",
-  "capsules/library/browser/src/app.js": 'targetId: "library"',
-  "capsules/system/browser/system.js": 'targetId: "system"',
-  "capsules/chat-room/browser/chat-room.js": 'targetId: "chat-room"',
-  "capsules/assistant/browser/home-agent.js": 'targetId: "assistant"',
-  "capsules/custody/browser/main.js": 'targetId: "custody"',
+  "scripts/fixtures/former-pages/library/browser/src/app.js": 'targetId: "library"',
+  "capsules/home/browser/settings/system.js": 'targetId: "system"',
+  "scripts/fixtures/former-pages/chat-room/browser/chat-room.js": 'targetId: "chat-room"',
+  "scripts/fixtures/former-pages/assistant/browser/home-agent.js": 'targetId: "assistant"',
 });
 // A capsule can build its client options in a helper (Chat rebuilds its client
 // when Home renews its token), so the gate binds the target, not the call shape:
 // the file names exactly one targetId, and it is the fixed binding.
 for (const [path, targetBinding] of Object.entries(canonicalClientImports)) {
-  const source = readFileSync(join(repoRoot, path), "utf8");
+  const source = spoken(readFileSync(join(repoRoot, path), "utf8"));
   const bindings = (source.match(/\btargetId\s*:[^,\n}]*/gu) || []).map((binding) => binding.trim());
   assert(
     source.includes(
-      'from "/apps/home/home-clipboard-client.js?v=home-20261111a"',
+      'from "/apps/home/home-clipboard-client.js?v=home-20261227a"',
     ) &&
       source.includes("createHomeClipboardClient(") &&
       bindings.length === 1 &&
@@ -124,25 +122,37 @@ for (const [path, targetBinding] of Object.entries(canonicalClientImports)) {
   );
 }
 
-const hostSource = readFileSync(join(repoRoot, trustedHost), "utf8");
-const clientSource = readFileSync(join(repoRoot, canonicalClient), "utf8");
-const protocolSource = readFileSync(join(repoRoot, canonicalProtocol), "utf8");
-const libraryAppSource = readFileSync(
-  join(repoRoot, "capsules/library/browser/src/app.js"),
-  "utf8",
+// Custody has a browser tab and no frame. It asks Home, and Home holds the copy
+// to the same policy before a person sees it (home-tabs.js).
+const custodySource = spoken(readFileSync(join(repoRoot, "capsules/custody/browser/main.js"), "utf8"));
+const tabsSource = spoken(readFileSync(join(repoRoot, "capsules/home/browser/home-tabs.js"), "utf8"));
+assert(
+  custodySource.includes('client.ask("home:copy", { purpose, text })') &&
+    !custodySource.includes("home-clipboard-client.js") &&
+    tabsSource.includes('from "./home-clipboard-protocol.js?v=home-20261111a"') &&
+    /"home:copy": \(\{ purpose, text \}, about\) => \(homeClipboardValidWriteText\(about\.app, purpose, text\) \? askInHome\(/.test(tabsSource),
+  "Custody must copy through Home's question and the shared Clipboard policy",
 );
-const libraryActionsSource = readFileSync(
-  join(repoRoot, "capsules/library/browser/src/actions.js"),
+
+const hostSource = spoken(readFileSync(join(repoRoot, trustedHost), "utf8"));
+const clientSource = spoken(readFileSync(join(repoRoot, canonicalClient), "utf8"));
+const protocolSource = spoken(readFileSync(join(repoRoot, canonicalProtocol), "utf8"));
+const libraryAppSource = spoken(readFileSync(
+  join(repoRoot, "scripts/fixtures/former-pages/library/browser/src/app.js"),
   "utf8",
-);
-const libraryDialogSource = readFileSync(
-  join(repoRoot, "capsules/library/browser/src/dialog.js"),
+));
+const libraryActionsSource = spoken(readFileSync(
+  join(repoRoot, "scripts/fixtures/former-pages/library/browser/src/actions.js"),
   "utf8",
-);
-const chatRoomUiSource = readFileSync(
+));
+const libraryDialogSource = spoken(readFileSync(
+  join(repoRoot, "scripts/fixtures/former-pages/library/browser/src/dialog.js"),
+  "utf8",
+));
+const chatRoomUiSource = spoken(readFileSync(
   join(repoRoot, "capsules/chat-room-ui/src/lib.rs"),
   "utf8",
-);
+));
 assert(
   protocolSource.includes("HOME_CLIPBOARD_TARGET_PURPOSE_POLICY") &&
     protocolSource.includes('"browser.text"') &&

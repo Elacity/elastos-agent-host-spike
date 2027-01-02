@@ -5,10 +5,118 @@
 //! original bytes before it uses the ordinary manifest rules.
 
 use crate::cid_form::cid_form;
-use crate::manifest::{CapsuleManifest, CapsuleRole, CapsuleType};
-use serde::de::{Deserialize, Deserializer, Error, MapAccess, SeqAccess, Visitor};
+use crate::manifest::CapsuleManifest;
+use serde::de::{Deserializer, Error, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fmt;
+
+/// A single typed capsule requirement.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct CapsuleRequirement {
+    pub name: String,
+    pub kind: RequirementKind,
+    /// A content ID identifies the requested bytes. Admission verifies the bundle.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cid: Option<String>,
+}
+
+// Serde also decodes a derived struct from positional fields. Admission reads
+// named fields, so require a map before delegating to the strict field decoder.
+impl<'de> Deserialize<'de> for CapsuleRequirement {
+    fn deserialize<D: serde::Deserializer<'de>>(reader: D) -> Result<Self, D::Error> {
+        struct RequirementMap;
+        impl<'de> serde::de::Visitor<'de> for RequirementMap {
+            type Value = CapsuleRequirement;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a requirement object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                #[derive(Deserialize)]
+                #[serde(remote = "CapsuleRequirement", deny_unknown_fields)]
+                struct Fields {
+                    name: String,
+                    kind: RequirementKind,
+                    #[serde(default, deserialize_with = "declared_cid")]
+                    cid: Option<String>,
+                }
+                Fields::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+            }
+        }
+        reader.deserialize_map(RequirementMap)
+    }
+}
+
+// An absent pin is optional. An explicit null must not turn into a name-only dependency.
+fn declared_cid<'de, D: serde::Deserializer<'de>>(reader: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(reader).map(Some)
+}
+
+/// Requirement kind for manifest `requires`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum RequirementKind {
+    Capsule,
+    External,
+}
+
+/// Supported capsule types
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum CapsuleType {
+    Wasm,
+    /// Browser projection, opened through Runtime's existing web host.
+    #[serde(rename = "web-projection")]
+    WebProjection,
+    /// Native service contract; trusted components own provider launch.
+    #[serde(rename = "native-provider")]
+    NativeProvider,
+    /// Existing trusted Runtime shell helper; generic capsule execution refuses it.
+    #[serde(rename = "native-host")]
+    NativeHost,
+    MicroVM,
+    Oci,
+    Media,
+    Data,
+}
+
+/// Product role of a capsule.
+///
+/// This is distinct from the execution substrate (`type`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum CapsuleRole {
+    Shell,
+    App,
+    Viewer,
+    Provider,
+    Content,
+}
+
+impl CapsuleRole {
+    pub fn is_shell_launchable(&self) -> bool {
+        matches!(self, Self::Shell | Self::App | Self::Viewer)
+    }
+
+    pub fn is_app_viewer_or_content(&self) -> bool {
+        matches!(self, Self::App | Self::Viewer | Self::Content)
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Shell => "shell",
+            Self::App => "app",
+            Self::Viewer => "viewer",
+            Self::Provider => "provider",
+            Self::Content => "content",
+        }
+    }
+}
 
 /// A pin is not a package root in its one spelling, is not a JSON string, or
 /// sits on a requirement whose kind is not `capsule`.
@@ -657,12 +765,13 @@ mod tests {
         assert_eq!(
             naming,
             [
-                "use crate::manifest::{CapsuleManifest, CapsuleRole, CapsuleType};",
+                "use crate::manifest::CapsuleManifest;",
                 "manifest: CapsuleManifest,",
                 "let manifest: CapsuleManifest = match without_pins {",
             ]
         );
-        // One derive in the file, on the error type; none on the struct.
+        // Only the requirement, its decoder, the three enums and the pin
+        // error derive traits. PinnedManifest derives none.
         // What this check covers: the top-level items of this one file. The
         // field is private, so only this module and its child modules can
         // read it. The production text above declares no child module today.
@@ -670,7 +779,17 @@ mod tests {
         // the field. Any other module below this one, written here or in a
         // file of its own, would have to be added to this check to be seen.
         let derives: Vec<&str> = code().filter(|line| line.starts_with("#[derive")).collect();
-        assert_eq!(derives, ["#[derive(Debug, Clone, PartialEq, Eq)]"]);
+        assert_eq!(
+            derives,
+            [
+                "#[derive(Debug, Clone, Serialize, PartialEq, Eq)]",
+                "#[derive(Deserialize)]",
+                "#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]",
+                "#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]",
+                "#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]",
+                "#[derive(Debug, Clone, PartialEq, Eq)]",
+            ]
+        );
         let field_uses: Vec<&str> = code()
             .filter(|line| line.contains("self.manifest"))
             .collect();
@@ -690,6 +809,8 @@ mod tests {
         assert_eq!(
             impls,
             [
+                "impl<'de> Deserialize<'de> for CapsuleRequirement {",
+                "impl CapsuleRole {",
                 "impl PinnedManifest {",
                 "impl fmt::Debug for PinnedManifest {",
                 "impl<'de> Deserialize<'de> for NoRepeatedKey {"

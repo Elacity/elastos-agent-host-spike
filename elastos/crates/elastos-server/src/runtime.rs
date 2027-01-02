@@ -9,13 +9,15 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock, RwLock as StdRwLock};
 use tokio::sync::RwLock;
 
 use crate::access_gate::{AccessDenial, AccessGate, AccessQuery, InstalledGate, PaidLaunch};
-use crate::app_openers::Openers;
+use crate::app_openers::{Openers, MADE_ROOM};
 use crate::bundle_admission::{self, AcceptedSignature, BundleKind, BundleRefusal};
 use crate::bundle_revocation::{load_revocations, RevocationSet};
 use crate::model_budget::{AgentKey, ModelBudget};
 use crate::resource_bridge::{BridgePrincipal, LaunchContent};
 use elastos_bundle_identity::{checked_bundle_within, Budget, CheckedBundle, LabCid};
 use elastos_common::{AuthorityBound, CapsuleManifest, CapsuleType, ElastosError, Result};
+use elastos_compute::providers::screen::words::{FileRef, Refused};
+use elastos_compute::providers::screen::{Answered, AppScreen, Who};
 use elastos_compute::providers::{
     component_bridge_leg, BridgeHostcall, BridgeHostcallAsync, ComponentBridgeLeg,
     ComponentProvider, ModuleBundle, APP_ENDED, STOPPED_BEFORE_RUN, STOPPED_DURING_START,
@@ -89,7 +91,10 @@ struct Opening {
     waiting: usize,
     /// A launch took the answer, so a person sees the app or its failure.
     shown: bool,
-    /// Every launch left first. It is being stopped; nobody can join it.
+    /// How many launches joined it.
+    joins: u64,
+    /// Every launch left first, or its person closed it. It is being stopped;
+    /// nobody can join it.
     ending: bool,
 }
 
@@ -167,9 +172,10 @@ impl Launch {
     /// Waits until the app is ready to run, and returns the status to tell. An
     /// app in a process of its own compiles there, after its launch let go of
     /// every lock; the worker's own deadline bounds that. A start that failed,
-    /// or was stopped before that, is an error with its cause, and its entry
-    /// is taken off the list. An agent's end needs its launch lock, so the
-    /// caller holds none.
+    /// or was stopped before that, is an error with its cause. The list hides
+    /// the entry once revocation settles. DELETE can still read the watcher's
+    /// result until retention expires. An agent's end needs its launch lock,
+    /// so the caller holds none.
     pub(crate) async fn opened(self) -> std::result::Result<&'static str, String> {
         let held = self.held.lock().expect("held app").clone();
         let answer = held.and_then(|(id, _)| {
@@ -191,7 +197,6 @@ impl Launch {
         let Err(cause) = answer else {
             return Ok(CAPSULE_RUNNING);
         };
-        self.runtime.running_capsules.write().await.remove(&id);
         Err(format!("the app did not start: {cause}"))
     }
 }
@@ -208,8 +213,7 @@ pub const CAPSULE_STOPPED: &str = "stopped";
 pub const CAPSULE_FAILED: &str = "failed";
 /// The cause of an activation whose guest's `run` returned success.
 pub const CAUSE_COMPLETED: &str = "completed";
-pub const BOUNDED_V2_REFUSAL: &str =
-    "Apps with interface pins or elastos:bus@2.0.0 run as Home residents. Start this app with POST /api/capsules.";
+pub const BOUNDED_V2_REFUSAL: &str = say!("server.apps_with_interface_pins_or_elastos_bus_2_0_0");
 const OTHER_PUBLISHER: &str = "Capsule signature verification failed for the installed publisher";
 pub(crate) const PAID_AGENT_REFUSAL: &str = "a paid app does not start as an agent";
 
@@ -250,9 +254,12 @@ pub(crate) fn access_check_unavailable(denial: &AccessDenial) -> bool {
     match denial {
         AccessDenial::NotConfigured
         | AccessDenial::WebAccess(_)
+        | AccessDenial::WalletYes
+        | AccessDenial::ContractWallet
         | AccessDenial::Unavailable(_)
         | AccessDenial::UnsupportedChain(_) => true,
         AccessDenial::OwnershipDenied
+        | AccessDenial::NoCopy
         | AccessDenial::NoVerifiedWallet
         | AccessDenial::PrincipalRequired => false,
     }
@@ -306,123 +313,9 @@ pub(crate) const MAX_UNKNOWN_STEPS_PER_AGENT: usize = 32;
 /// The registry map the Runtime and every activation's end share.
 type CapsuleRegistry = RwLock<HashMap<String, RunningCapsuleInfo>>;
 
-/// One ended entry the sweeper removes at its deadline, if the entry still
-/// records this end. The registry is held weakly: a Runtime that has gone
-/// takes its registry with it, and its removals are then nothing.
-struct DueRemoval {
-    registry: std::sync::Weak<CapsuleRegistry>,
-    id: String,
-    ended_at: std::time::Instant,
-    /// The plan book that names this session's unknown steps. The removal
-    /// drops those names once the row is gone.
-    plan_book: Arc<StdMutex<PlanBook>>,
-}
-
-/// The sweeper's deadline queue, ordered by deadline and then by arrival.
-struct RetentionQueue {
-    due: std::collections::BTreeMap<(std::time::Instant, u64), DueRemoval>,
-    arrivals: u64,
-    /// Whether the sweeper thread runs. It is started by the first end that
-    /// schedules a removal, and by a later one if that start failed.
-    sweeping: bool,
-}
-
-/// The one retention sweeper of the process: a plain thread, outside every
-/// tokio runtime, so no runtime's shutdown can cancel a removal. It waits on
-/// [`RetentionSweeper::wake`] until the earliest deadline, with the queue's
-/// lock released while it waits, and takes the registry lock only after the
-/// deadline has come.
-struct RetentionSweeper {
-    queue: StdMutex<RetentionQueue>,
-    wake: std::sync::Condvar,
-}
-
-static RETENTION_SWEEPER: RetentionSweeper = RetentionSweeper {
-    queue: StdMutex::new(RetentionQueue {
-        due: std::collections::BTreeMap::new(),
-        arrivals: 0,
-        sweeping: false,
-    }),
-    wake: std::sync::Condvar::new(),
-};
-
-impl RetentionSweeper {
-    /// Removes `id` from `registry` at `deadline` if the entry still records
-    /// the end at `ended_at`. A thread that cannot be started is logged; a
-    /// listing still prunes the entry, and the next end tries the start again.
-    fn schedule(
-        &'static self,
-        registry: &Arc<CapsuleRegistry>,
-        id: &str,
-        ended_at: std::time::Instant,
-        deadline: std::time::Instant,
-        plan_book: &Arc<StdMutex<PlanBook>>,
-    ) {
-        let mut queue = self.queue.lock().unwrap_or_else(|err| err.into_inner());
-        let arrival = queue.arrivals;
-        queue.arrivals += 1;
-        queue.due.insert(
-            (deadline, arrival),
-            DueRemoval {
-                registry: Arc::downgrade(registry),
-                id: id.to_string(),
-                ended_at,
-                plan_book: Arc::clone(plan_book),
-            },
-        );
-        if !queue.sweeping {
-            let started = std::thread::Builder::new()
-                .name("ended-capsule-retention".into())
-                .spawn(move || self.sweep());
-            match started {
-                Ok(_) => queue.sweeping = true,
-                Err(error) => {
-                    tracing::error!(%error, "activation {id}: no thread for its retention")
-                }
-            }
-        }
-        drop(queue);
-        self.wake.notify_one();
-    }
-
-    /// The sweeper thread: one removal at a time, each at its deadline.
-    fn sweep(&'static self) {
-        loop {
-            let due = self.next_due();
-            if let Some(registry) = due.registry.upgrade() {
-                let removed = {
-                    let mut capsules = registry.blocking_write();
-                    remove_ended_entry(&mut capsules, &due.id, due.ended_at)
-                };
-                if removed {
-                    purge_unknown_session(&mut plan_book(due.plan_book.as_ref()), &due.id);
-                }
-            }
-        }
-    }
-
-    /// Waits until the earliest deadline has come and takes that removal.
-    fn next_due(&self) -> DueRemoval {
-        let mut queue = self.queue.lock().unwrap_or_else(|err| err.into_inner());
-        loop {
-            let now = std::time::Instant::now();
-            let wait = match queue.due.first_entry() {
-                Some(first) if first.key().0 <= now => return first.remove(),
-                Some(first) => Some(first.key().0.saturating_duration_since(now)),
-                None => None,
-            };
-            queue = match wait {
-                Some(wait) => {
-                    self.wake
-                        .wait_timeout(queue, wait)
-                        .unwrap_or_else(|err| err.into_inner())
-                        .0
-                }
-                None => self.wake.wait(queue).unwrap_or_else(|err| err.into_inner()),
-            };
-        }
-    }
-}
+#[path = "runtime_retention.rs"]
+mod retention;
+use retention::{cap_orphan_stops, prune_ended, prune_unsettled_over_cap, RETENTION_SWEEPER};
 
 /// A resident that cannot take the selector is replaced. A full queue, and a
 /// principal or manifest refusal, leave the live resident in place.
@@ -450,6 +343,16 @@ fn single_v2_app(manifest: &CapsuleManifest) -> bool {
         && manifest.uses_bounded_bus()
         && one
         && manifest.agent.is_none()
+}
+
+/// A run that goes on is about to hear of a start of this person.
+fn gets_a_start(run: &str, person: &BridgePrincipal) {
+    #[cfg(unix)]
+    if let Some((session, _)) = person.sign_in() {
+        crate::api::home_door::opens_in(run, &session);
+    }
+    #[cfg(not(unix))]
+    let _ = (run, person);
 }
 
 /// Home shows one Documents to a person, whatever its window policy says.
@@ -504,7 +407,7 @@ impl RunningCapsuleInfo {
     /// runs, and after a stop or a normal end.
     pub(crate) fn error_for_its_person(&self) -> Option<String> {
         let failed = self.ended_at.is_some() && self.status == CAPSULE_FAILED;
-        let because = || "The app ended because of an error.".into();
+        let because = || say!("server.the_app_ended_because_of_an_error").into();
         failed.then(|| self.last_words().unwrap_or_else(because))
     }
 }
@@ -592,8 +495,11 @@ pub(crate) fn reserved_resident_name(name: &str) -> bool {
                 | "services"
                 | "chat-room"
                 | "assistant"
+                | "agent-host"
                 | "archive-manager"
                 | "gba-emulator"
+                | "media-viewer"
+                | "file-viewer"
                 | "creator"
                 | "custody"
         )
@@ -709,6 +615,15 @@ pub(crate) fn accepted_bundle_name(
     data_dir: &Path,
     cid: &LabCid,
 ) -> std::result::Result<String, BundleRefusal> {
+    accepted_bundle(data_dir, cid).map(|(name, _)| name)
+}
+
+/// The same with the publisher who signed it.
+#[cfg(unix)]
+pub(crate) fn accepted_bundle(
+    data_dir: &Path,
+    cid: &LabCid,
+) -> std::result::Result<(String, String), BundleRefusal> {
     let invalid = |error: String| BundleRefusal::ManifestInvalid(error);
     let verifier = home_verifier(data_dir)?;
     let file = bundle_admission::bundle_signature_path(data_dir, cid);
@@ -720,7 +635,7 @@ pub(crate) fn accepted_bundle_name(
         .map_err(|error| invalid(error.to_string()))?;
     let manifest: CapsuleManifest =
         serde_json::from_slice(&bytes).map_err(|error| invalid(error.to_string()))?;
-    Ok(manifest.name)
+    Ok((manifest.name, accepted.signer_did))
 }
 
 /// A folder start of a component refuses a requirement: that closure is the
@@ -814,7 +729,13 @@ impl FolderIdentity {
             }
             #[cfg(unix)]
             Self::Archive(archive) => {
-                bundle_admission::admit_loose_records(&archive.entrypoint, &archive.parts, signer)
+                let manifest = bundle_admission::record_manifest(Some(&archive.manifest_bytes))?;
+                bundle_admission::admit_loose_records(
+                    &archive.entrypoint,
+                    &archive.parts,
+                    signer,
+                    &manifest.part_makers,
+                )
             }
         }
     }
@@ -853,34 +774,37 @@ pub(crate) enum Signer {
 /// Navigation data, or what a Home view shows. It gives no right. An externally
 /// tagged enum admits exactly one key.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum LaunchSelector {
-    /// The archive that a person opened. Home keeps the right to it.
-    Archive(String),
     ConversationId(String),
     Did(String),
     NotificationId(String),
     /// The page of Sharing that a person chose in System.
     View(String),
     HomeView(Box<crate::home_view::HomeView>),
+    /// An installed game, for the app that plays it.
+    Game(String),
+    /// A file of the person's Library, for a viewer with the larger screen.
+    File(String),
+    /// The start value of an app with the larger screen: a small JSON object
+    /// from the app that opened it. It is data, whatever is in it.
+    Start(serde_json::Value),
+    /// A start value for the run that the person's window shows. Only when that
+    /// run is over does a new one begin with it.
+    OpenRun {
+        run: String,
+        start: serde_json::Value,
+    },
 }
 
 impl LaunchSelector {
     pub(crate) fn valid_for(&self, name: &str) -> bool {
         match (name, self) {
+            (_, Self::Start(value) | Self::OpenRun { start: value, .. }) => {
+                crate::app_screens::is_start_value(value)
+            }
             ("chat-room", Self::ConversationId(id)) => {
                 crate::collaboration_protocol::validate_id(id, "conversation_id").is_ok()
-            }
-            ("archive-manager", Self::Archive(uri)) => {
-                #[cfg(unix)]
-                {
-                    crate::api::opened_archives::may_be_opened(uri)
-                }
-                #[cfg(not(unix))]
-                {
-                    let _ = uri;
-                    false
-                }
             }
             ("people", Self::Did(did)) => crate::crypto::decode_did_key(did).is_ok(),
             ("inbox", Self::NotificationId(id)) => {
@@ -894,7 +818,45 @@ impl LaunchSelector {
                 matches!(page.as_str(), "mine" | "people")
             }
             ("home-cli", Self::HomeView(view)) => view.fits(),
+            // Whether the app takes games or files is decided at the start, by
+            // its checked manifest.
+            (_, Self::Game(id)) => {
+                (1..=128).contains(&id.len())
+                    && !id.starts_with('.')
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            }
+            (_, Self::File(uri)) => {
+                uri.starts_with("localhost://")
+                    && uri.len() <= 4096
+                    && !uri.chars().any(char::is_control)
+            }
             _ => false,
+        }
+    }
+
+    /// What a viewer is opened with, if this is that.
+    fn opened(&self) -> Option<crate::game_launch::Opened> {
+        use crate::game_launch::Opened;
+        match self {
+            Self::Game(id) => Some(Opened::Installed(id.clone())),
+            Self::File(uri) => Some(Opened::Library(uri.clone())),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) struct BundleLaunch {
+    principal: Option<BridgePrincipal>,
+    selector: Option<LaunchSelector>,
+}
+
+impl From<Option<BridgePrincipal>> for BundleLaunch {
+    fn from(principal: Option<BridgePrincipal>) -> Self {
+        Self {
+            principal,
+            selector: None,
         }
     }
 }
@@ -1286,6 +1248,8 @@ struct PlanInstance {
     agent_id: String,
     /// The end has taken this lock. A new effect refuses.
     stopping: bool,
+    /// Home was locked. An effect that was let in before refuses too.
+    locked: bool,
 }
 
 struct PlanFlight {
@@ -1602,6 +1566,19 @@ impl PlanBook {
     pub(crate) fn close_for_test(&mut self, session_id: &str) {
         self.mark_stopping(session_id);
     }
+
+    /// Home was locked. A yes from before that holds for no further step, also
+    /// when an agent does not stop and Home is open again.
+    #[cfg(unix)]
+    pub(crate) fn mark_all_stopping(&mut self) {
+        for instance in self.instances.values_mut() {
+            instance.locked = true;
+        }
+        let sessions: Vec<_> = self.instances.keys().cloned().collect();
+        for session in sessions {
+            self.mark_stopping(&session);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1867,8 +1844,7 @@ impl RunningCapsuleInfo {
 }
 
 const GUEST_WIPE_FAILED: &str = "guest storage wipe failed";
-const EARLIER_FILES_LEFT: &str =
-    "This app's earlier files could not be removed yet. Try again, or sign out first.";
+const EARLIER_FILES_LEFT: &str = say!("server.this_apps_earlier_files_could_not_be_removed");
 
 /// What an end could not do. `unlisted` is `Some` only when the grants are not
 /// settled; a guest's failed wipe alone leaves them settled.
@@ -2046,9 +2022,10 @@ impl ActivationStop {
     fn withdraw(&self, id: u64) {
         let mut calls = self.calls.lock().unwrap_or_else(|err| err.into_inner());
         calls.open.remove(&id);
+        // An open ticket never raised the flag. Its withdrawal cannot
+        // undo the end of the instance.
         if calls.open.is_empty() && calls.committed == 0 {
             calls.cause = None;
-            self.flag.requested.store(false, Ordering::Release);
         }
         if calls.open.is_empty() {
             self.settled.notify_one();
@@ -2718,568 +2695,9 @@ fn note_guest_step(step: &'static str) {
     GUEST_STEPS.lock().unwrap().push(step);
 }
 
-struct ActivationContextHeld {
-    bundle_apps: BundleApps,
-    id: elastos_common::CapsuleId,
-    handle: CapsuleHandle,
-    component: Arc<ComponentProvider>,
-    registry: Arc<RwLock<HashMap<String, RunningCapsuleInfo>>>,
-    manifest_capabilities: Arc<StdRwLock<HashMap<String, Vec<AuthorityBound>>>>,
-    principal_dids: Arc<StdRwLock<HashMap<String, RunningIdentity>>>,
-    model_token_ceilings: Arc<StdRwLock<HashMap<String, AgentModelCeiling>>>,
-    activation_stops: Arc<StdRwLock<HashMap<String, Arc<ActivationStop>>>>,
-    unwiped_guests: UnwipedGuests,
-    /// The launch contents, by capsule id: a content launch's program reads
-    /// its content from here until its end, and no other activation does.
-    launch_contents: Arc<StdRwLock<HashMap<String, Arc<LaunchContent>>>>,
-    shared_files: Arc<crate::shared_files::SharedFiles>,
-    runs_left: Arc<crate::model_runs::RunsLeft>,
-    /// This activation's stop request, the same value the bridge and the stop
-    /// route hold.
-    stop: Arc<ActivationStop>,
-    authority: Option<InstanceAuthority>,
-    /// Start records for agent sessions. The one end reads the tuple onto
-    /// its stop audit, then removes the record once `ended_at` is visible.
-    agent_sessions: Arc<tokio::sync::Mutex<AgentLaunchState>>,
-    plan_book: Arc<StdMutex<PlanBook>>,
-    /// This activation's live-run token. The ending releases it after the
-    /// plan end is decided and the row records `ended_at`. An effect already
-    /// in flight keeps the token until that effect is settled or its record
-    /// is unknown. A start that never reaches the ending drops it here.
-    live_run: Option<AgentLiveRun>,
-    /// The same turns the start holds until the session record is stored.
-    launch_turns: Arc<StdMutex<HashMap<String, LaunchTurn>>>,
-    /// How long the ended entry stays before the sweeper removes it:
-    /// [`ENDED_CAPSULE_RETENTION`], which only a unit row shortens.
-    retention: std::time::Duration,
-    /// The end is owed until the registry entry records it.
-    armed: bool,
-    /// This plant's data folder, copied when the activation is held, so a
-    /// watcher pause matches the plant that armed it.
-    #[cfg(test)]
-    plant_key: String,
-    owed: OwedEnd,
-    /// Preserve the guest outcome and the authority result across a lost task.
-    settled: Option<(String, String, bool)>,
-    audited: bool,
-}
-
-impl ActivationContextHeld {
-    fn new(
-        runtime: &Runtime,
-        handle: &CapsuleHandle,
-        component: Arc<ComponentProvider>,
-        live_run: Option<AgentLiveRun>,
-        members: BundleMembers,
-    ) -> Self {
-        let authority = runtime
-            .instance_authority
-            .read()
-            .unwrap_or_else(|err| err.into_inner())
-            .clone();
-        // The stop request lives as long as the activation: the bridge looks
-        // it up by capsule id on every call, and the stop route by instance id.
-        let mut stop = ActivationStop::new(
-            authority
-                .as_ref()
-                .map(|authority| authority.data_dir.clone()),
-        );
-        stop.members = members;
-        // The flag is this start's own until the line below shares it.
-        if let Some(flag) = Arc::get_mut(&mut stop.flag) {
-            flag.release_app = runtime.release_app_of(handle);
-        }
-        let stop = Arc::new(stop);
-        runtime
-            .activation_stops
-            .write()
-            .unwrap_or_else(|err| err.into_inner())
-            .insert(handle.id.0.clone(), stop.clone());
-        Self {
-            id: handle.id.clone(),
-            handle: handle.clone(),
-            component,
-            registry: runtime.running_capsules.clone(),
-            retention: ENDED_CAPSULE_RETENTION,
-            bundle_apps: runtime.bundle_apps.clone(),
-            manifest_capabilities: runtime.bridge_manifest_capabilities.clone(),
-            principal_dids: runtime.bridge_principal_dids.clone(),
-            model_token_ceilings: runtime.bridge_model_token_ceilings.clone(),
-            activation_stops: runtime.activation_stops.clone(),
-            unwiped_guests: runtime.unwiped_guests.clone(),
-            launch_contents: runtime.launch_contents.clone(),
-            shared_files: runtime.shared_files.clone(),
-            runs_left: runtime.runs_left.clone(),
-            stop,
-            authority,
-            agent_sessions: runtime.agent_launches.clone(),
-            plan_book: Arc::clone(&runtime.plan_book),
-            live_run,
-            launch_turns: Arc::clone(&runtime.launch_turns),
-            armed: true,
-            owed: OwedEnd::Task,
-            settled: None,
-            audited: false,
-            #[cfg(test)]
-            plant_key: runtime.plant_key(),
-        }
-    }
-
-    /// The reason a stop was requested with, if it was.
-    fn requested_stop(&self) -> Option<String> {
-        self.stop.cause()
-    }
-
-    // Join an open stop until its first cause commits, all tickets withdraw,
-    // or the bounded cleanup window expires.
-    async fn wait_for_open_stops(&self, stop_related: bool) {
-        let bound = std::time::Duration::from_secs(if stop_related { 40 } else { 2 });
-        let deadline = tokio::time::Instant::now() + bound;
-        #[cfg(test)]
-        let started = std::time::Instant::now();
-        #[cfg(test)]
-        let mut parked = false;
-        loop {
-            let notified = self.stop.settled.notified();
-            let open = self.stop.any_open();
-            if !open || self.stop.cause().is_some() {
-                #[cfg(test)]
-                if parked {
-                    note_stop_ticket_wait_done(&self.id.0, started.elapsed());
-                }
-                return;
-            }
-            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if left.is_zero() {
-                #[cfg(test)]
-                note_stop_ticket_wait_done(&self.id.0, started.elapsed());
-                return;
-            }
-            #[cfg(test)]
-            {
-                parked = true;
-                note_stop_ticket_wait(&self.id.0);
-            }
-            if tokio::time::timeout(left, notified).await.is_err() {
-                #[cfg(test)]
-                note_stop_ticket_wait_done(&self.id.0, started.elapsed());
-                return;
-            }
-        }
-    }
-
-    /// Whether the bridge left the guest's call because of its stop.
-    fn stop_cancelled_guest(&self) -> bool {
-        self.stop.cancelled()
-    }
-
-    /// The turn this agent's start holds until the session record is stored.
-    /// The end takes it before reading that record, so the read cannot pass
-    /// the insert.
-    async fn hold_launch_turn(&self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
-        let agent_id = self.live_run.as_ref()?.agent_id.clone();
-        let turn = self
-            .launch_turns
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .get(&agent_id)?
-            .clone();
-        Some(turn.lock_owned().await)
-    }
-
-    /// Takes away what the start put in place: the provider's activation
-    /// entry and the principal the guest ran for, the manifest ceiling, the
-    /// model-token ceiling and the launch content. It is called at the one
-    /// end of every detached activation, before the entry records the end,
-    /// so nothing of the instance is left for a reader or a late bridge call.
-    /// The stop request is not this method's: the entry's end takes it away
-    /// after the write, so a racing stop still finds it.
-    async fn release(&mut self) {
-        crate::resource_bridge::forget_agent_plan_dispatch_authority(
-            self.authority
-                .as_ref()
-                .map(|authority| authority.data_dir.as_path()),
-            &self.id.0,
-        );
-        self.component.forget_instance(&self.id).await;
-        forget_bundle_app(&self.bundle_apps, &self.id);
-        if let Ok(mut bounds) = self.manifest_capabilities.write() {
-            bounds.remove(&self.id.0);
-        }
-        self.principal_dids
-            .write()
-            .unwrap_or_else(|err| err.into_inner())
-            .remove(&self.id.0);
-        self.model_token_ceilings
-            .write()
-            .unwrap_or_else(|err| err.into_inner())
-            .remove(&self.id.0);
-        self.launch_contents
-            .write()
-            .unwrap_or_else(|err| err.into_inner())
-            .remove(&self.id.0);
-    }
-
-    /// The one ending of a detached activation (M1-R A11-R). `status` is
-    /// `failed` with this `cause`, or `stopped` with its own. The session's
-    /// pending requests are denied by the Runtime and its grants revoked
-    /// before the context goes; the stop is audited once; and the entry is
-    /// written last. A revoke the store could not save ends the entry
-    /// `failed`, with a cause that names it, and keeps the stop request so a
-    /// later sweep still matches its members. A settled end takes the stop
-    /// request away only after the entry records the end, so a stop that
-    /// finds the entry not ended also finds its request. A settled end's
-    /// removal goes to the [`RETENTION_SWEEPER`] from that write. An end
-    /// whose revocation is not saved is not scheduled and is not pruned by
-    /// age. The registry keeps at most [`UNSETTLED_ENDED_CAP`] of those rows,
-    /// and at most that many activation stops whose row is already gone.
-    /// The mark at the start of [`Self::end_instance`] has decided the end.
-    /// An effect already in flight keeps the token on the plan book until
-    /// that effect is settled or its record is unknown. Otherwise the token
-    /// drops now, after the end is visible.
-    fn release_live_run_after_end(&mut self) {
-        let session = self.id.0.clone();
-        let mut book = plan_book(&self.plan_book);
-        if book
-            .inflight
-            .values()
-            .any(|flight| flight.session_id == session)
-        {
-            if let Some(run) = self.live_run.take() {
-                book.held_runs.insert(session, run);
-            }
-            return;
-        }
-        drop(book);
-        drop(self.live_run.take());
-    }
-
-    /// Audit records outlive a guest's files, so they name none of them.
-    fn leave_file_names_out(&self, on: bool) {
-        if let Some(authority) = &self.authority {
-            let logs = [
-                authority.pending_store.audit_log(),
-                authority.capability_manager.audit_log().clone(),
-            ];
-            for log in logs {
-                log.leave_file_names_out(&self.id.0, on);
-            }
-        }
-    }
-
-    async fn end_instance(self, status: &str, cause: &str) {
-        self.finish_instance(status, cause, false).await;
-    }
-
-    async fn finish_instance(mut self, status: &str, cause: &str, during_launch: bool) {
-        // The end of this session is decided here, under the plan lock, before
-        // the entry records `ended_at`. `begin_agent_stop` does not decide it.
-        plan_book(&self.plan_book).mark_stopping(&self.id.0);
-        #[cfg(unix)]
-        crate::api::home_door::launch_ended(&self.id.0);
-        // `release` drops a step's admission. A dispatch after that drop
-        // cannot see this mark, so a row reads the refusal in between.
-        #[cfg(all(test, unix))]
-        pause_after_plan_end_mark(&self.id.0).await;
-        let (status, cause, authority_settled) = match self.settled.clone() {
-            Some(settled) => settled,
-            None => {
-                // The instance has ended. Raise the stop flag before any
-                // revoke, so a dispatch that has not minted its one-use token
-                // sees this end and does not mint. The recorded cause stays
-                // the one this end was given: the flag is not that cause.
-                self.stop.flag.requested.store(true, Ordering::Release);
-                // An activation that already ended has no entry to stop; an
-                // ending one keeps it until its worker sees the stop flag.
-                let _ = self.component.stop(&self.handle).await;
-                // A run can cost money. This end is not said before its runs end.
-                let runs = &self.stop.flag.model_runs;
-                let runs_ended = runs.end().await;
-                if !runs_ended {
-                    let row = self.registry.read().await.get(&self.id.0).cloned();
-                    let (session, principal) = row.map_or_else(
-                        || (self.id.0.clone(), None),
-                        |row| (row.session_id, row.principal),
-                    );
-                    self.runs_left.keep(runs, session, principal);
-                }
-                let settled = settle_instance_authority(
-                    self.authority.as_ref(),
-                    &self.id.0,
-                    cause,
-                    Some(self.component.as_ref()),
-                    self.stop.flag.guest.as_ref(),
-                )
-                .await;
-                self.shared_files.forget(&self.id.0);
-                let ended = match settled {
-                    Ok(()) => (status.to_string(), cause.to_string(), true),
-                    Err(miss) => {
-                        let grants_settled = miss.unlisted.is_none();
-                        if let Some(unlisted) = miss.unlisted {
-                            *self
-                                .stop
-                                .unlisted
-                                .lock()
-                                .unwrap_or_else(|err| err.into_inner()) = unlisted;
-                        }
-                        (
-                            CAPSULE_FAILED.to_string(),
-                            format!("{cause}; {}", miss.detail),
-                            grants_settled,
-                        )
-                    }
-                };
-                let ended = match runs_ended {
-                    true => ended,
-                    false => (
-                        CAPSULE_FAILED.to_string(),
-                        format!("{}; {RUN_GOES_ON}", ended.1),
-                        ended.2,
-                    ),
-                };
-                self.settled = Some(ended.clone());
-                ended
-            }
-        };
-        self.release().await;
-        // The app makes no more calls: an event it held is free again.
-        #[cfg(unix)]
-        crate::collaboration_direct_messages::app_inbox::ended_here(&self.id.0);
-        #[cfg(test)]
-        let ended_key = self.live_run.is_some().then(|| self.plant_key.clone());
-        // A refusal before spawn runs inside start_agent_once. It already
-        // owns this turn and will never publish a session for this instance.
-        let _turn = if during_launch {
-            None
-        } else {
-            self.hold_launch_turn().await
-        };
-        if let (Some(authority), false) = (&self.authority, self.audited) {
-            let record = self
-                .agent_sessions
-                .lock()
-                .await
-                .sessions
-                .get(&self.id.0)
-                .cloned();
-            let reason = stop_reason(&status, &cause);
-            let log = authority.capability_manager.audit_log();
-            match record {
-                Some(record) => log.emit(AuditEvent::CapsuleStop {
-                    timestamp: SecureTimestamp::now(),
-                    capsule_id: self.id.0.clone(),
-                    reason,
-                    agent_id: Some(record.agent_id),
-                    owner: Some(record.owner),
-                    cid: Some(record.host_cid),
-                    launch_id: Some(record.launch_id),
-                    session_id: Some(record.session_id),
-                }),
-                None => log.capsule_stop(&self.id.0, reason),
-            }
-            self.audited = true;
-        }
-        let guest = self.stop.flag.guest.as_ref();
-        if let Some(guest) = guest.filter(|guest| guest.is_unwiped()) {
-            let left = (self.handle.manifest.name.clone(), guest.clone());
-            let unwiped = self.unwiped_guests.lock();
-            unwiped.unwrap_or_else(|e| e.into_inner()).push(left);
-        }
-        #[cfg(test)]
-        if guest.is_some() {
-            note_guest_step("ended");
-        }
-        let ended_at = std::time::Instant::now();
-        let mut capsules = self.registry.write().await;
-        let recorded = if let Some(info) = capsules.get_mut(&self.id.0) {
-            if info.ended_at.is_none() {
-                info.status = status.to_string();
-                info.cause = Some(cause.to_string());
-                info.authority_settled = authority_settled;
-                info.wipe_failed = self
-                    .stop
-                    .flag
-                    .guest
-                    .as_ref()
-                    .is_some_and(|g| g.wipe_failed());
-                info.ended_at = Some(ended_at);
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-        drop(capsules);
-        CAPSULE_ENDED.notify_waiters();
-
-        // Order: `mark_stopping` above decides the end, before this row is
-        // visible and before the token is released. An effect already in
-        // flight keeps the token until that effect is settled or its record
-        // is unknown. With nothing in flight, the token drops here. Clearing
-        // it before this write would admit a second run while this row is
-        // still live. A start that never records a row still drops it here.
-        #[cfg(test)]
-        if let Some(key) = ended_key {
-            await_live_run_gate(&key, "ended").await;
-        }
-        self.release_live_run_after_end();
-
-        // The start record goes after `ended_at` is visible. A reader that
-        // finds no record also finds the session ended, so a second stop does
-        // not treat a live guest as a missing record.
-        self.agent_sessions.lock().await.sessions.remove(&self.id.0);
-
-        // The stop request is taken away only after the entry records the
-        // end, so a stop that finds the entry not ended also finds its
-        // request. An end that could not save its revocations keeps that
-        // request: its members still name the bundles a later sweep matches.
-        if authority_settled {
-            self.activation_stops
-                .write()
-                .unwrap_or_else(|err| err.into_inner())
-                .remove(&self.id.0);
-        } else {
-            *self
-                .stop
-                .unsettled_at
-                .lock()
-                .unwrap_or_else(|err| err.into_inner()) = Some(ended_at);
-        }
-        self.leave_file_names_out(false);
-        self.armed = false;
-
-        // A saved revocation is removed on the retention clock. An unsaved one
-        // stays, so a later sweep can write it, up to the cap.
-        if recorded && authority_settled {
-            RETENTION_SWEEPER.schedule(
-                &self.registry,
-                &self.id.0,
-                ended_at,
-                ended_at + self.retention,
-                &self.plan_book,
-            );
-        } else if !authority_settled {
-            let removed = {
-                let mut capsules = self.registry.write().await;
-                prune_unsettled_over_cap(&mut capsules)
-            };
-            if !removed.is_empty() {
-                let mut book = plan_book(&self.plan_book);
-                for id in &removed {
-                    purge_unknown_session(&mut book, id);
-                }
-            }
-            cap_orphan_stops(&self.registry, &self.activation_stops).await;
-        }
-    }
-
-    /// This guard's owed end, moved into a new guard; this one is left
-    /// disarmed.
-    fn take_owed(&mut self) -> Self {
-        self.armed = false;
-        ActivationContextHeld {
-            id: self.id.clone(),
-            handle: self.handle.clone(),
-            component: self.component.clone(),
-            registry: self.registry.clone(),
-            retention: self.retention,
-            bundle_apps: self.bundle_apps.clone(),
-            manifest_capabilities: self.manifest_capabilities.clone(),
-            principal_dids: self.principal_dids.clone(),
-            model_token_ceilings: self.model_token_ceilings.clone(),
-            activation_stops: self.activation_stops.clone(),
-            unwiped_guests: self.unwiped_guests.clone(),
-            launch_contents: self.launch_contents.clone(),
-            shared_files: self.shared_files.clone(),
-            runs_left: self.runs_left.clone(),
-            stop: self.stop.clone(),
-            authority: self.authority.clone(),
-            agent_sessions: self.agent_sessions.clone(),
-            plan_book: Arc::clone(&self.plan_book),
-            live_run: self.live_run.take(),
-            launch_turns: Arc::clone(&self.launch_turns),
-            armed: true,
-            owed: self.owed,
-            settled: self.settled.take(),
-            audited: self.audited,
-            #[cfg(test)]
-            plant_key: self.plant_key.clone(),
-        }
-    }
-
-    /// Test only: a retention short enough for a row to wait out in real
-    /// time, since the sweeper runs on the real clock.
-    #[cfg(test)]
-    fn retained_for(mut self, retention: std::time::Duration) -> Self {
-        self.retention = retention;
-        self
-    }
-}
-
-/// The audit reason one ending carries. A trap is the activation's error; a
-/// natural return completed; anything else was stopped.
-fn stop_reason(status: &str, cause: &str) -> elastos_runtime::primitives::audit::StopReason {
-    use elastos_runtime::primitives::audit::StopReason;
-    match status {
-        CAPSULE_STOPPED if cause == CAUSE_COMPLETED => StopReason::Completed,
-        CAPSULE_STOPPED => StopReason::Requested,
-        _ => StopReason::Error(cause.to_string()),
-    }
-}
-
-/// Whether a start that failed is the stop's doing: the stop took the loading
-/// component away, or the epoch callback interrupted its start function. Any
-/// other failed start is the guest's own.
-fn start_ended_by_stop(err: &ElastosError) -> bool {
-    match err {
-        ElastosError::CapsuleNotFound(_) => true,
-        ElastosError::Compute(message) => {
-            message == STOPPED_BEFORE_RUN || message == STOPPED_DURING_START
-        }
-        _ => false,
-    }
-}
-
-impl Drop for ActivationContextHeld {
-    fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        if self.owed == OwedEnd::Lost {
-            self.armed = false;
-            tracing::error!("activation {}: its end could not run", self.id.0);
-            return;
-        }
-        // The watcher, or the task running the end, went away before the end
-        // was recorded. The end still runs, once, from where it got to: in a
-        // task first, and on a thread of its own if that task is dropped too.
-        // The new guard stays armed until its end is recorded.
-        let mut end = self.take_owed();
-        match tokio::runtime::Handle::try_current() {
-            Ok(runtime) if end.owed == OwedEnd::Task => {
-                end.owed = OwedEnd::Thread;
-                runtime.spawn(end.end_instance(CAPSULE_FAILED, CAUSE_TASK_LOST));
-            }
-            _ => {
-                end.owed = OwedEnd::Lost;
-                let thread = std::thread::Builder::new().name("activation-end".into());
-                let spawned = thread.spawn(move || {
-                    let runtime = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build();
-                    if let Ok(runtime) = runtime {
-                        runtime.block_on(end.end_instance(CAPSULE_FAILED, CAUSE_TASK_LOST));
-                    }
-                });
-                if let Err(error) = spawned {
-                    tracing::error!(%error, "activation {}: no thread for its end", self.id.0);
-                }
-            }
-        }
-    }
-}
+#[path = "runtime_activation_end.rs"]
+mod activation_end;
+use activation_end::{start_ended_by_stop, ActivationContextHeld};
 
 /// The only place a by-CID start can build a [`VerifiedBundle`].
 ///
@@ -3549,6 +2967,17 @@ impl From<Option<String>> for LaunchIdentity {
     }
 }
 
+/// Which live copy of an app an opening may go on with.
+#[derive(Clone, Copy)]
+enum Reuse<'a> {
+    /// The one copy of an app with one window.
+    OneWindow,
+    /// This run too, which the person's window shows.
+    Run(&'a str),
+    /// The copy that runs, whatever windows the app declares.
+    AnyWindows,
+}
+
 impl Runtime {
     pub(crate) fn detach_guest(&self, owner: &elastos_runtime::session::SessionId) -> bool {
         // Release the activation table before the manager takes its slot lock.
@@ -3579,6 +3008,17 @@ impl Runtime {
         self.component_provider.clone()
     }
 
+    /// From now on apps with the larger screen reach Home through this Runtime.
+    pub(crate) fn serve_screens(self: &Arc<Self>, data_dir: &std::path::Path) {
+        if let Some(component) = &self.component_provider {
+            let home = crate::app_screens::RuntimeScreens::new(
+                Arc::downgrade(self),
+                data_dir.to_path_buf(),
+            );
+            component.set_screen_home(home);
+        }
+    }
+
     pub(crate) fn browse_frame_files(
         &self,
         principal: &str,
@@ -3601,10 +3041,6 @@ impl Runtime {
         sharer: &crate::shared_files::Sharer,
         relative: &str,
     ) -> std::result::Result<FrameFileGrant, &'static str> {
-        use elastos_runtime::capability::{Action, ResourceId, TokenConstraints};
-
-        let authority = self.instance_authority.read().expect("instance authority");
-        let authority = authority.as_ref().ok_or("the file store is unavailable")?;
         if !sharer.shares() {
             return Err("sign in again to share a file");
         }
@@ -3614,21 +3050,41 @@ impl Runtime {
         if !std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file()) {
             return Err("the selected file is not available");
         }
-        let ceilings = self
-            .bridge_manifest_capabilities
-            .read()
-            .expect("bridge capabilities");
-        if !ceilings.get(app).is_some_and(|caps| {
-            crate::resource_bridge::manifest_allows_resource(
-                caps,
-                &uri,
-                "read",
-                Some(principal),
-                Some(auth_dir),
-            )
-        }) {
+        if !self.app_may_be_given(app, sharer, &uri, "read") {
             return Err("the app cannot read this file");
         }
+        self.grant_one_file(app, uri)
+    }
+
+    /// Whether the app's signed manifest lets it be handed this file for this.
+    fn app_may_be_given(
+        &self,
+        app: &str,
+        sharer: &crate::shared_files::Sharer,
+        uri: &str,
+        action: &str,
+    ) -> bool {
+        let ceilings = self.bridge_manifest_capabilities.read();
+        let ceilings = ceilings.expect("bridge capabilities");
+        ceilings.get(app).is_some_and(|caps| {
+            let (person, dir) = (
+                Some(sharer.person.as_str()),
+                Some(sharer.auth_dir.as_path()),
+            );
+            crate::resource_bridge::manifest_allows_resource(caps, uri, action, person, dir)
+        })
+    }
+
+    /// The right to read one file. The caller knows that the person gave it.
+    fn grant_one_file(
+        &self,
+        app: &str,
+        uri: String,
+    ) -> std::result::Result<FrameFileGrant, &'static str> {
+        use elastos_runtime::capability::{Action, ResourceId, TokenConstraints};
+
+        let authority = self.instance_authority.read().expect("instance authority");
+        let authority = authority.as_ref().ok_or("the file store is unavailable")?;
         let resource = ResourceId::new(uri);
         let person = self.bridge_principal_did(app);
         let (request, token) = authority.pending_store.record_approved_session_grant(
@@ -3637,14 +3093,11 @@ impl Runtime {
             Action::Read,
             "Selected in the Home file picker".into(),
             || {
-                authority.capability_manager.grant_for_principal_did(
-                    app,
-                    person,
-                    resource,
-                    Action::Read,
-                    TokenConstraints::default(),
-                    None,
-                )
+                let manager = &authority.capability_manager;
+                let (action, limits) = (Action::Read, TokenConstraints::default());
+                manager
+                    .issue_for_principal_did(app, person, resource, action, limits, None)
+                    .map_err(|_| "nobody could sign the permission")
             },
         )?;
         Ok(FrameFileGrant {
@@ -3652,6 +3105,204 @@ impl Runtime {
             request,
             token,
         })
+    }
+
+    /// The larger screen of this run, when it is a run of this app for this
+    /// person and has not ended.
+    pub(crate) async fn app_screen(
+        &self,
+        run: &str,
+        app: &str,
+        person: &str,
+    ) -> Option<Arc<AppScreen>> {
+        let running = self.running_capsules.read().await;
+        let info = running.get(run)?;
+        if info.name != app
+            || info.principal.as_deref() != Some(person)
+            || info.ended_at.is_some()
+            || self.activation_is_stopping(run)
+        {
+            return None;
+        }
+        let id = elastos_common::CapsuleId::new(run);
+        self.host_state().screen(Some(person), &id)
+    }
+
+    /// Gives one file to a run of an app with the larger screen: a right of its
+    /// own, which ends with the sign-in and with the run, and one that the app
+    /// opened `by_library` with its right to Library. The answer is the app's
+    /// name for it.
+    async fn hand_over(
+        &self,
+        run: &str,
+        sharer: crate::shared_files::Sharer,
+        uri: String,
+        by_library: bool,
+    ) -> std::result::Result<String, &'static str> {
+        let grant = Arc::new(self.grant_one_file(run, uri)?);
+        let guests = self.component_guests().ok_or("the app has stopped")?;
+        self.shared_files().note(run, sharer, grant.clone());
+        let named = grant.encode().ok().and_then(|(token, resource)| {
+            let id = elastos_common::CapsuleId::new(run);
+            guests.hand_over_file(&id, &token, &resource, by_library)
+        });
+        let Some(name) = named else {
+            self.shared_files()
+                .undo(&grant, "the app has stopped")
+                .await;
+            return Err("the app has stopped");
+        };
+        // An app holds a bounded number of files, and the oldest made room.
+        self.shared_files()
+            .end_let_go(&self.host_state(), Some(guests.as_ref()))
+            .await;
+        Ok(name)
+    }
+
+    /// A file that the person chose in Home's own list for this file button, or
+    /// dropped there: the app's name for it, and Home's.
+    pub(crate) async fn hand_over_chosen_file(
+        &self,
+        screen: &AppScreen,
+        sign_in: &str,
+        (window, element): (u32, &str),
+        relative: &str,
+    ) -> Answered<(FileRef, String)> {
+        let who = screen.who();
+        let gone = || Refused::not_found("the selected file is not available");
+        let person = who.person.as_deref().ok_or_else(gone)?;
+        let sharer = self.picker_sharer(person, sign_in);
+        let sharer = sharer.filter(|sharer| sharer.shares());
+        let sharer = sharer.ok_or_else(|| Refused::denied("sign in again to share a file"))?;
+        let (uri, path) = crate::library::file_picker_target(&sharer.auth_dir, person, relative)
+            .map_err(|_| gone())?;
+        if !std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file()) {
+            return Err(gone());
+        }
+        let size = crate::library::file_picker_size(&sharer.auth_dir, person, &uri, &path)
+            .map_err(|_| gone())?;
+        crate::app_screens::can_be_read_in_parts(size)?;
+        let name = uri.rsplit('/').next().unwrap_or_default().to_owned();
+        let mut file = FileRef {
+            grant: String::new(),
+            media_type: crate::library::media_type_for_name(&name).into(),
+            name,
+            size,
+            may_change: false,
+        };
+        file.may_change = screen.may_give(window, element, &file)?;
+        let may = |action| self.app_may_be_given(&who.run, &sharer, &uri, action);
+        if !may("read") || (file.may_change && !may("write")) {
+            return Err(Refused::denied(
+                "this app does not ask for files like this one",
+            ));
+        }
+        let handed = self.hand_over(&who.run, sharer, uri.clone(), false).await;
+        file.grant = handed.map_err(Refused::unavailable)?;
+        Ok((file, uri))
+    }
+
+    /// The same for a file that an app opened through the service `library` to
+    /// change it. Home's own process looked it up for the person who allowed
+    /// that. A right that the app's manifest does not cover would open nothing.
+    pub(crate) async fn hand_over_library_file(
+        &self,
+        who: &Who,
+        sign_in: &str,
+        uri: &str,
+    ) -> Answered<String> {
+        let person = who.person.as_deref();
+        let sharer = person.and_then(|person| self.picker_sharer(person, sign_in));
+        let sharer = sharer.filter(|sharer| sharer.shares());
+        let sharer = sharer.ok_or_else(|| Refused::denied("sign in again to share a file"))?;
+        let may = |action| self.app_may_be_given(&who.run, &sharer, uri, action);
+        if !may("read") || !may("write") {
+            return Err(Refused::denied(
+                "this app does not ask for files like this one",
+            ));
+        }
+        let handed = self.hand_over(&who.run, sharer, uri.to_owned(), true).await;
+        handed.map_err(Refused::unavailable)
+    }
+
+    /// Whether this run of an app was given that file to change it, not only to
+    /// read it.
+    pub(crate) async fn changes_file(&self, run: &str, uri: &str) -> bool {
+        let running = self.running_capsules.read().await;
+        let Some(person) = running.get(run).map(|info| info.principal.clone()) else {
+            return false;
+        };
+        drop(running);
+        let id = elastos_common::CapsuleId::new(run);
+        let screen = self.host_state().screen(person.as_deref(), &id);
+        screen.is_some_and(|screen| screen.changes(uri))
+    }
+
+    /// Home's name for a folder of this person's Library, and whether it is
+    /// there on the disk. The first folders are made when a file goes in.
+    fn library_place(&self, person: &str, relative: &str) -> Option<(String, bool)> {
+        let authority = self.instance_authority.read().expect("instance authority");
+        let auth_dir =
+            crate::api::gateway::home_launch_auth_data_dir(&authority.as_ref()?.data_dir);
+        let (uri, path) = crate::library::file_picker_target(&auth_dir, person, relative).ok()?;
+        let first = relative.is_empty() || crate::app_screens::FIRST_FOLDERS.contains(&relative);
+        match std::fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_dir() => Some((uri, true)),
+            Err(error) if first && error.kind() == std::io::ErrorKind::NotFound => {
+                Some((uri, false))
+            }
+            _ => None,
+        }
+    }
+
+    /// Home's name for a folder of this person, which Home's own list named.
+    pub(crate) fn library_folder(&self, person: &str, relative: &str) -> Answered<String> {
+        let place = self.library_place(person, relative);
+        // "Not found" is the word for a save that has its place already.
+        let gone = || Refused::invalid("this folder is not there");
+        place.map(|(uri, _)| uri).ok_or_else(gone)
+    }
+
+    /// One folder of this person's Library, for Home's own list. The folders
+    /// that every Library has stand there also before anything is in them.
+    pub(crate) fn browse_library(
+        &self,
+        person: &str,
+        relative: &str,
+        start: u16,
+    ) -> std::result::Result<serde_json::Value, &'static str> {
+        let waits = |name: &str| matches!(self.library_place(person, name), Some((_, false)));
+        let mut found = match waits(relative) {
+            true => serde_json::json!({ "entries": [], "next": null }),
+            false => self.browse_frame_files(person, relative, start)?,
+        };
+        let last = found["next"].is_null();
+        if let Some(entries) = found["entries"].as_array_mut() {
+            if relative.is_empty() && last {
+                let first = crate::app_screens::FIRST_FOLDERS;
+                entries.extend(first.into_iter().filter(|name| waits(name)).map(
+                    |name| serde_json::json!({ "name": name, "uri": name, "directory": true }),
+                ));
+                let place = |entry: &serde_json::Value| {
+                    let name = entry["name"].as_str().unwrap_or_default().to_owned();
+                    (entry["directory"] != true, name)
+                };
+                entries.sort_by_key(place);
+            }
+        }
+        Ok(found)
+    }
+
+    /// The app never heard of these files.
+    pub(crate) async fn take_back_files(&self, who: &Who, files: &[(FileRef, String)]) {
+        let id = elastos_common::CapsuleId::new(who.run.as_str());
+        let (host, guests) = (self.host_state(), self.component_guests());
+        for (file, _) in files {
+            host.revoke_grant(&id, &file.grant);
+        }
+        self.shared_files()
+            .end_let_go(&host, guests.as_deref())
+            .await;
     }
 
     /// The sign-in that answers a picker in Home's window.
@@ -3833,6 +3484,67 @@ impl Runtime {
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(handle.id.0.clone(), Arc::new(launch));
         }
+    }
+
+    /// Gives a viewer the game or the file it was opened with, a person's saved
+    /// games when it plays games, and its first message. All of it goes with
+    /// the activation, as a paid launch does.
+    async fn bind_viewer(
+        &self,
+        handle: &CapsuleHandle,
+        principal: Option<&BridgePrincipal>,
+        opened: Option<crate::game_launch::Opened>,
+    ) -> std::result::Result<(), LaunchError> {
+        use crate::game_launch::{is_game_viewer, Opened, Opening};
+        let failed = |why: String| ElastosError::Compute(why);
+        let games = is_game_viewer(&handle.manifest);
+        if opened.is_none() && !games {
+            return Ok(());
+        }
+        let data_dir = {
+            let authority = self.instance_authority.read();
+            let authority = authority.unwrap_or_else(|err| err.into_inner());
+            authority.as_ref().map(|it| it.data_dir.clone())
+        };
+        let registry = self.provider_registry.read().await.clone();
+        let registry = registry
+            .map(|it| {
+                it.upgrade()
+                    .ok_or_else(|| failed("this Home is ending".into()))
+            })
+            .transpose()?;
+        let (Some(data_dir), Some(registry), Some(person)) = (data_dir, registry, principal) else {
+            return Err(failed("a viewer is opened by a person of this Home".into()).into());
+        };
+        let home_dir = shared_home_bundle_and_trust_dir(&data_dir);
+        let visitor = person.visitor(&home_dir);
+        let opening = Opening {
+            home_dir: &home_dir,
+            registry,
+            person: person.principal_str(),
+            visitor: visitor.map_err(|err| failed(err.to_string()))?,
+            viewer: &handle.manifest,
+        };
+        let prepared = match opened {
+            Some(Opened::Library(uri)) if !games => opening.with_file(&uri).await,
+            opened => {
+                let prepared = opening.with_games(opened).await;
+                prepared.map_err(|err| failed(err.to_string()))?
+            }
+        };
+        let component = self.component_provider.as_ref();
+        let component = component.ok_or_else(|| failed("missing component provider".into()))?;
+        component
+            .deliver_launch_selector(&handle.id, person.principal_str(), prepared.start)
+            .await?;
+        self.launch_contents
+            .write()
+            .unwrap_or_else(|err| err.into_inner())
+            .insert(
+                handle.id.0.clone(),
+                Arc::new(LaunchContent::viewer(prepared.launch)),
+            );
+        Ok(())
     }
 
     /// Runs one bridge future on `handle`, on this thread. A `spawn_blocking`
@@ -4048,7 +3760,8 @@ impl Runtime {
                     let launch_provider = launch_provider.clone();
                     // Every call of an app passes here, so its addresses are
                     // led to its own folder before anything else reads them.
-                    let line = match tables.app(capsule_id) {
+                    let signed = tables.app(capsule_id);
+                    let line = match &signed {
                         Some(app) => app
                             .own_request(line)
                             .map(std::borrow::Cow::Owned)
@@ -4068,14 +3781,9 @@ impl Runtime {
                         shared_files
                             .end_signed_out(&app, host_state.as_deref(), component.as_deref())
                             .await;
-                        let response =
-                            crate::resource_bridge::handle_component_resource_request_with_launch(
-                                &line,
-                                ctx,
-                                component.as_deref(),
-                            )
-                            .await
-                            .map_err(|err| err.to_string())?;
+                        let component = component.as_deref();
+                        let answer = crate::old_app_files::answer(&line, ctx, component, signed);
+                        let response = answer.await.map_err(|err| err.to_string())?;
                         serde_json::to_string(&response).map_err(|err| err.to_string())
                     })
                 });
@@ -5056,6 +4764,7 @@ impl Runtime {
             PlanInstance {
                 agent_id: agent_id.to_string(),
                 stopping: false,
+                locked: false,
             },
         );
     }
@@ -5073,6 +4782,15 @@ impl Runtime {
         agent_id: &str,
     ) -> bool {
         instance_open(&plan_book(book), session_id, agent_id)
+    }
+
+    /// Home was locked since this instance began, and may be open again. The
+    /// book keeps an instance for as long as an effect of it is under way.
+    pub(crate) fn plan_saw_a_lock(book: &Arc<StdMutex<PlanBook>>, session_id: &str) -> bool {
+        let book = plan_book(book);
+        book.instances
+            .get(session_id)
+            .is_some_and(|inst| inst.locked)
     }
 
     /// The bound row for `session_id`, or the keys present when it is absent.
@@ -5125,12 +4843,20 @@ impl Runtime {
     }
 
     /// Steps whose record is unknown, for this agent. The book drops them.
-    pub(crate) fn take_unknown_plan_steps(&self, agent_id: &str) -> Vec<NamedUnknownStep> {
+    /// `only_session` keeps every other session's names in the book.
+    pub(crate) fn take_unknown_plan_steps(
+        &self,
+        agent_id: &str,
+        only_session: Option<&str>,
+    ) -> Vec<NamedUnknownStep> {
         let mut book = plan_book(&self.plan_book);
         drop_due_unknown(&mut book);
         let mut taken = Vec::new();
         book.unknown.retain(|step| {
             if step.agent_id != agent_id {
+                return true;
+            }
+            if only_session.is_some_and(|only| only != step.session_id) {
                 return true;
             }
             taken.push(NamedUnknownStep {
@@ -5143,12 +4869,18 @@ impl Runtime {
     }
 
     /// The same names as [`Self::take_unknown_plan_steps`], still in the book.
-    pub(crate) fn copy_unknown_plan_steps(&self, agent_id: &str) -> Vec<NamedUnknownStep> {
+    pub(crate) fn copy_unknown_plan_steps(
+        &self,
+        agent_id: &str,
+        only_session: Option<&str>,
+    ) -> Vec<NamedUnknownStep> {
         let mut book = plan_book(&self.plan_book);
         drop_due_unknown(&mut book);
         book.unknown
             .iter()
-            .filter(|step| step.agent_id == agent_id)
+            .filter(|step| {
+                step.agent_id == agent_id && only_session.is_none_or(|only| only == step.session_id)
+            })
             .map(|step| NamedUnknownStep {
                 session_id: step.session_id.clone(),
                 request_id: step.request_id.clone(),
@@ -5262,6 +4994,7 @@ impl Runtime {
             PlanInstance {
                 agent_id: agent_id.to_string(),
                 stopping: false,
+                locked: false,
             },
         );
     }
@@ -6091,6 +5824,17 @@ impl Runtime {
             .map(|authority| shared_home_bundle_and_trust_dir(&authority.data_dir))
     }
 
+    /// Every permission of this Home ended, so no app gets one back because the
+    /// person said yes before.
+    pub(crate) fn forget_kept_answers(&self) {
+        let forgotten = self
+            .apps_home()
+            .map(|dir| crate::app_answers::forget_all(&dir));
+        if let Some(Err(error)) = forgotten {
+            tracing::error!(%error, "the kept answers to apps could not be ended");
+        }
+    }
+
     /// A Home with a passphrase for this Runtime, as a served one has it.
     #[cfg(all(test, unix, feature = "passphrase-unlock"))]
     pub(crate) fn serve_a_home_with_a_passphrase(&self, dir: &Path) {
@@ -6324,9 +6068,23 @@ impl Runtime {
             manifest = start.manifest.clone();
             manifest_bytes = start.manifest_bytes.clone();
         }
+        let mut open_run = None;
+        let mut opened = None;
         let (document_uri, selector) = match input {
             None => (None, None),
             Some(LaunchInput::Document(uri)) => (Some(uri), None),
+            Some(LaunchInput::Selector(selector)) if selector.opened().is_some() => {
+                let takes = crate::game_launch::is_game_viewer(&manifest)
+                    || (matches!(selector, LaunchSelector::File(_))
+                        && crate::file_launch::takes_files(&manifest));
+                if !takes || !selector.valid_for(&manifest.name) {
+                    return Err(
+                        ElastosError::InvalidManifest("invalid launch selector".into()).into(),
+                    );
+                }
+                opened = selector.opened();
+                (None, None)
+            }
             Some(LaunchInput::Selector(selector)) => {
                 let principal = launcher_id
                     .filter(|_| {
@@ -6338,7 +6096,14 @@ impl Runtime {
                     .ok_or_else(|| {
                         ElastosError::InvalidManifest("invalid launch selector".into())
                     })?;
-                let message = serde_json::to_vec(&selector).expect("string selector");
+                let message = match selector {
+                    LaunchSelector::Start(start) => start.to_string().into_bytes(),
+                    LaunchSelector::OpenRun { run, start } => {
+                        open_run = Some(run);
+                        start.to_string().into_bytes()
+                    }
+                    selector => serde_json::to_vec(&selector).expect("string selector"),
+                };
                 (None, Some((principal, message)))
             }
         };
@@ -6587,7 +6352,8 @@ impl Runtime {
             }
             parts = match (&admitted_bytes, &signer) {
                 (Some(bytes), Signer::Key { did }) => {
-                    bundle_admission::admit_loose_records(bytes, &loose_files, did)
+                    let makers = &manifest.part_makers;
+                    bundle_admission::admit_loose_records(bytes, &loose_files, did, makers)
                         .map_err(refused)?
                 }
                 _ => {
@@ -6655,7 +6421,7 @@ impl Runtime {
         let foreign = crate::enclave::bridge::current().is_some();
         if foreign && !manifest.is_component_capsule() {
             return Err(ElastosError::InvalidManifest(
-                "Guest storage requires a component capsule.".into(),
+                say!("server.guest_storage_requires_a_component_capsule").into(),
             )
             .into());
         }
@@ -6665,7 +6431,7 @@ impl Runtime {
         if let Some(launcher) = principal_id.as_ref().filter(|_| {
             matches!(mode, LaunchMode::Detached)
                 && document_uri.is_none()
-                && one_for_a_person(&manifest)
+                && (one_for_a_person(&manifest) || open_run.is_some())
         }) {
             let turn = self.resident_turn_for_principal(launcher.turn_key());
             _single_turn = turn.lock_owned().await;
@@ -6674,8 +6440,9 @@ impl Runtime {
             let reused = match foreign {
                 true => None,
                 false => {
-                    self.reuse_single_resident(&manifest.name, bundle_app.as_ref(), launcher)
-                        .await?
+                    let (name, app) = (&manifest.name, bundle_app.as_ref());
+                    let reuse = open_run.as_deref().map_or(Reuse::OneWindow, Reuse::Run);
+                    self.reuse_resident(name, app, launcher, reuse).await?
                 }
             };
             if let Some(info) = reused {
@@ -6687,6 +6454,7 @@ impl Runtime {
                         let component = self.component_guests().ok_or_else(|| {
                             ElastosError::Compute("missing component provider".into())
                         })?;
+                        gets_a_start(&info.id, launcher);
                         match component
                             .deliver_launch_selector(&handle.id, principal, message.clone())
                             .await
@@ -6804,6 +6572,14 @@ impl Runtime {
             self.hold_bundle_app(&handle, &app.publisher_did);
         }
         self.bind_paid_launch(&handle, paid).await;
+        // Where games are kept is Home's own knowledge, and Library opens files
+        // with apps of the release, so only its programs get either.
+        if bundle_app.is_none() {
+            // On the heap, as the start below: Library's part of it is large.
+            Box::pin(self.bind_viewer(&handle, principal_id.as_ref(), opened)).await?;
+        } else if opened.is_some() {
+            return Err(ElastosError::InvalidManifest("invalid launch selector".into()).into());
+        }
         let mut identity = match principal_id {
             Some(principal) => LaunchIdentity::from(principal),
             None => LaunchIdentity::from(None),
@@ -7377,8 +7153,8 @@ impl Runtime {
     }
 
     /// The same admission for an app that is not on this Home yet, before any
-    /// of it is stored. With `unbought` a person asks before they buy the pass,
-    /// so it is not asked for. That admits nothing: an install asks again.
+    /// of it is stored. Buy checks the bundle with `unbought`. Install repeats
+    /// those checks and verifies the pass before trying the app in a worker.
     pub(crate) async fn admit_app_offer(
         &self,
         data_dir: &Path,
@@ -7424,6 +7200,9 @@ impl Runtime {
         let component = self.component_provider.clone().ok_or_else(|| {
             BundleRefusal::StartFailed("No component compute provider is configured".into())
         })?;
+        if unbought {
+            return Ok(());
+        }
         component
             .check_startable(bytes, manifest.clone(), parts)
             .await
@@ -7727,8 +7506,8 @@ impl Runtime {
     /// Start a staged Bus v2 resident program by its CID for a verified human
     /// principal.
     ///
-    /// Admits only a signed `BundleKind::Program` declaring
-    /// `elastos:bus@2.0.0`, checks its full pinned closure under one reading of
+    /// Admits only a signed `BundleKind::Program` that names its interface
+    /// packages, checks its full pinned closure under one reading of
     /// trust and the shared walk budget, refuses names reserved by the Home's
     /// first-party and installed components, and loads it unsealed so `ui::present`
     /// works while `hold_launch_context` enforces `manifest.asks`, and runs it
@@ -7739,6 +7518,20 @@ impl Runtime {
         cid: &str,
         principal: Option<BridgePrincipal>,
     ) -> std::result::Result<(CapsuleHandle, AcceptedSignature), BundleRefusal> {
+        self.start_home_app(data_dir, cid, principal, None).await
+    }
+
+    pub(crate) async fn start_home_app(
+        &self,
+        data_dir: &Path,
+        cid: &str,
+        principal: Option<BridgePrincipal>,
+        selector: Option<LaunchSelector>,
+    ) -> std::result::Result<(CapsuleHandle, AcceptedSignature), BundleRefusal> {
+        let principal = BundleLaunch {
+            principal,
+            selector,
+        };
         let budget = bundle_admission::BUNDLE_WALK_BUDGET;
         self.start_resident_by_bundle_observed(data_dir, cid, principal, budget, |_| {})
             .await
@@ -7748,10 +7541,14 @@ impl Runtime {
         &self,
         data_dir: &Path,
         cid: &str,
-        principal: Option<BridgePrincipal>,
+        principal: impl Into<BundleLaunch>,
         budget: Budget,
         after_walk: impl FnMut(&LabCid),
     ) -> std::result::Result<(CapsuleHandle, AcceptedSignature), BundleRefusal> {
+        let BundleLaunch {
+            principal,
+            selector,
+        } = principal.into();
         let Some(principal) = principal else {
             return Err(BundleRefusal::StartFailed(
                 "a resident bundle start requires a verified human principal".to_string(),
@@ -7811,11 +7608,20 @@ impl Runtime {
         let bus_contract = starts.bus_contract();
         if !starts.manifest().uses_bounded_bus() {
             return Err(BundleRefusal::NotAComponent(format!(
-                "a resident bundle start requires interface pins or {}, got {:?}",
-                elastos_common::ELASTOS_BUS_V2_CONTRACT,
-                bus_contract
+                "a resident bundle start needs the interfaces of the app in wit_interfaces, got bus_contract {bus_contract:?}"
             )));
         }
+        // A catalogue app has one run per person. Both a new window and
+        // a return to that run give the app just the start object.
+        let message = match selector {
+            None => None,
+            Some(LaunchSelector::Start(start) | LaunchSelector::OpenRun { start, .. })
+                if listed.is_some() && crate::app_screens::is_start_value(&start) =>
+            {
+                Some(start.to_string().into_bytes())
+            }
+            Some(_) => return Err(BundleRefusal::StartFailed("invalid launch selector".into())),
+        };
         let failed = |error: ElastosError| BundleRefusal::StartFailed(error.to_string());
         let Some(component) = self.component_provider.clone() else {
             return Err(BundleRefusal::StartFailed(
@@ -7836,15 +7642,35 @@ impl Runtime {
             _turn = turn.lock_owned().await;
             let app = crate::app_data::AppData::new(&accepted.signer_did, name);
             let app = Some((app, capsule_cid.clone()));
-            let running = Box::pin(self.reuse_single_resident(name, app.as_ref(), &principal))
-                .await
-                .map_err(failed)?;
+            let running =
+                Box::pin(self.reuse_resident(name, app.as_ref(), &principal, Reuse::AnyWindows))
+                    .await
+                    .map_err(failed)?;
             let joined = running.filter(|info| self.join_opening(&info.id));
             if let Some(handle) = joined.and_then(|info| info.handle) {
                 // Waiting for the turn took time. An update in between decides.
                 self.recheck_active_app(&handle, &members, Some(data_dir), Some(listed))?;
-                let handle = self.unless_locked(handle).await;
-                return Ok((handle.map_err(|error| failed(error.into()))?, accepted));
+                let delivery = match &message {
+                    Some(message) => {
+                        gets_a_start(&handle.id.0, &principal);
+                        component
+                            .deliver_launch_selector(&handle.id, principal_id, message.clone())
+                            .await
+                    }
+                    None => Ok(()),
+                };
+                match delivery {
+                    Ok(()) => {
+                        let handle = self.unless_locked(handle).await;
+                        return Ok((handle.map_err(|error| failed(error.into()))?, accepted));
+                    }
+                    Err(err) if selector_delivery_can_reopen(&err) => {
+                        self.stop_capsule_with_reason(&handle.id.0, "replaced")
+                            .await
+                            .map_err(failed)?;
+                    }
+                    Err(err) => return Err(failed(err)),
+                }
             }
         }
         let parts = starts.take_parts();
@@ -7863,6 +7689,12 @@ impl Runtime {
         self.bind_component_context(&handle, Some(capsule_cid), Some(data_dir), Some(&principal))
             .await
             .map_err(failed)?;
+        if let Some(message) = message {
+            component
+                .deliver_launch_selector(&handle.id, principal_id, message)
+                .await
+                .map_err(failed)?;
+        }
         self.hold_bundle_app(&handle, &accepted.signer_did);
         self.bind_paid_launch(&handle, paid).await;
         let mut principal = LaunchIdentity::from(principal);
@@ -8183,10 +8015,10 @@ impl Runtime {
         held
     }
 
-    /// Test only: whose app the bridge takes the capsule `id` for right now.
-    #[cfg(test)]
+    /// Whose app the bridge takes the capsule `id` for right now.
     pub(crate) fn bundle_app_of(&self, id: &str) -> Option<crate::app_data::AppData> {
-        self.bundle_apps.read().unwrap().get(id).cloned()
+        let apps = self.bundle_apps.read();
+        apps.unwrap_or_else(|err| err.into_inner()).get(id).cloned()
     }
 
     /// Test only: the ceiling the bridge holds the capsule `id` to right now,
@@ -8486,7 +8318,7 @@ impl Runtime {
             let ended = self.stop_capsule_with_reason(&info.id, "replaced").await?;
             if ended.is_some_and(|row| row.ended_at.is_none()) {
                 return Err(ElastosError::Compute(
-                    "The other version of this app is still closing. Try again.".into(),
+                    say!("server.the_other_version_of_this_app_is_still").into(),
                 ));
             }
         }
@@ -8536,7 +8368,7 @@ impl Runtime {
         let turn = self.resident_turn_for_principal(principal.turn_key());
         let _guard = turn.lock().await;
         let live = self
-            .reuse_single_resident("documents", None, principal)
+            .reuse_resident("documents", None, principal, Reuse::OneWindow)
             .await?;
         Ok(live.filter(|info| self.join_opening(&info.id)))
     }
@@ -8584,13 +8416,16 @@ impl Runtime {
     /// Under the caller's launch turn, keep the live resident with a visible frame.
     /// A name alone does not say which app runs: `app` is the publisher's app and
     /// the files a start from a signed bundle asks for, and only a copy of those
-    /// counts, whatever windows it declares. Without it only a one-window program
-    /// that did not come as a bundle counts.
-    async fn reuse_single_resident(
+    /// counts. Without it only a program that did not come as a bundle counts.
+    /// An app of more windows has a run for each of them: only `Reuse::Run`
+    /// counts, the one that the person's window shows. The panel of an installed
+    /// app shows its one copy, whatever windows it declares: `Reuse::AnyWindows`.
+    async fn reuse_resident(
         &self,
         name: &str,
         app: Option<&(crate::app_data::AppData, String)>,
         principal: &BridgePrincipal,
+        reuse: Reuse<'_>,
     ) -> Result<Option<RunningCapsuleInfo>> {
         let is_the_same = |info: &RunningCapsuleInfo| {
             let apps = self.bundle_apps.read();
@@ -8609,7 +8444,8 @@ impl Runtime {
             .into_iter()
             .filter(|info| {
                 name == "documents"
-                    || app.is_some()
+                    || matches!(reuse, Reuse::AnyWindows)
+                    || matches!(reuse, Reuse::Run(run) if run == info.id)
                     || info
                         .handle
                         .as_ref()
@@ -8736,11 +8572,15 @@ impl Runtime {
             let auth = crate::api::gateway::home_launch_auth_data_dir(&home);
             let openers = Openers::new(auth, person.clone(), sign_in);
             let _ = held.stop.openers.set(Arc::new(openers));
+            self.make_room(person).await;
         }
         // Published before revalidation: detach either sees this slot or won already.
         if let Some(guest) = held.as_ref().and_then(|h| h.stop.flag.guest.as_ref()) {
             if !guest.attached().await {
-                return Err(ElastosError::InvalidManifest("Guest session ended.".into()).into());
+                return Err(ElastosError::InvalidManifest(
+                    say!("server.guest_session_ended").into(),
+                )
+                .into());
             }
         }
         drop(live_run);
@@ -8865,6 +8705,7 @@ impl Runtime {
                     answer,
                     waiting: 1,
                     shown: false,
+                    joins: 0,
                     ending: false,
                 };
                 openings.insert(id.0.clone(), opening);
@@ -8956,7 +8797,7 @@ impl Runtime {
         match app {
             Some(app) => AskingApp {
                 publisher_did: app.publisher_did.clone(),
-                place: app.own_place(resource).unwrap_or_default(),
+                place: app.place_of(resource),
                 app: app.name,
                 folder,
             },
@@ -9049,6 +8890,10 @@ impl Runtime {
         model_admission: Option<AgentModelCeiling>,
     ) {
         let mut ceiling = handle.manifest.resource_authority_bounds();
+        // An app that somebody else signed is not Home's Wallet, whatever it
+        // is called and asks for.
+        let own = running.publisher_did.is_none();
+        crate::principal_did::wallet_only_own(&mut ceiling, &handle.manifest.name, own);
         if let Some(component) = &self.component_provider {
             if let Some(uri) = component.launch_document(&handle.id).await {
                 // The verified launch owns exactly one read, independently of
@@ -9090,6 +8935,7 @@ impl Runtime {
             component.clear_bridge_principal(id).await;
         }
         forget_bundle_app(&self.bundle_apps, id);
+        crate::app_answers::run_ended(&id.0);
         if let Ok(mut bounds) = self.bridge_manifest_capabilities.write() {
             bounds.remove(&id.0);
         }
@@ -9154,7 +9000,7 @@ impl Runtime {
         stops.get(id)?.cause()
     }
 
-    /// The stop flag is up. A failed provider stop brings it back down.
+    /// A committed stop or the end of the instance raised the flag.
     #[cfg(all(test, unix))]
     pub(crate) fn activation_stop_requested_for_test(&self, id: &str) -> bool {
         self.activation_stops
@@ -9374,7 +9220,7 @@ impl Runtime {
                         tokio::select! {
                             outcome = activation.ended() => Ok(outcome),
                             () = guest.wait_for_session_end() => {
-                                let ticket = OpenStop::stage(&held.stop, "Guest session ended.");
+                                let ticket = OpenStop::stage(&held.stop, say!("server.guest_session_ended"));
                                 if held.component.stop(&handle).await.is_ok() {
                                     ticket.commit();
                                 }
@@ -9479,6 +9325,27 @@ impl Runtime {
         ends
     }
 
+    /// How many launches joined this app until now.
+    pub(crate) fn opening_joins(&self, id: &str) -> u64 {
+        let openings = self.openings.lock().expect("openings");
+        openings.get(id).map_or(0, |opening| opening.joins)
+    }
+
+    /// The person closed this app after so many launches had joined it. From
+    /// here on it is ending. If they opened it again since, it goes on, and the
+    /// answer is how many have joined it now.
+    pub(crate) fn close_opening(&self, id: &str, joins: u64) -> std::result::Result<(), u64> {
+        let mut openings = self.openings.lock().expect("openings");
+        let Some(opening) = openings.get_mut(id) else {
+            return Ok(());
+        };
+        if !opening.ending && opening.joins != joins {
+            return Err(opening.joins);
+        }
+        opening.ending = true;
+        Ok(())
+    }
+
     /// Marks an app as shown to a person. False when it is ending.
     pub(crate) fn show_opening(&self, id: &str) -> bool {
         let mut openings = self.openings.lock().expect("openings");
@@ -9487,6 +9354,79 @@ impl Runtime {
         };
         opening.shown |= !opening.ending;
         !opening.ending
+    }
+
+    /// A page of the person asks for what this app shows.
+    pub(crate) fn look_now(&self, id: &str) {
+        self.with_openers(id, |openers| openers.look_now());
+        if let Some(component) = &self.component_provider {
+            component.looked_at(id);
+        }
+    }
+
+    fn with_openers(&self, id: &str, tell: impl FnOnce(&Openers)) {
+        let stops = self.activation_stops.read();
+        let stops = stops.unwrap_or_else(|err| err.into_inner());
+        if let Some(openers) = stops.get(id).and_then(|stop| stop.openers.get()) {
+            tell(openers);
+        }
+    }
+
+    /// A person opens one more app. Others rest for it, and nothing of them is
+    /// lost. Only when this person has as many open as this Home keeps for one,
+    /// the one that nobody has looked at for the longest ends as for a lock: it
+    /// is told first and may save. Without such an app the start is refused.
+    async fn make_room(&self, person: &str) {
+        let Some(component) = &self.component_provider else {
+            return;
+        };
+        if !component.is_full(person).await {
+            return;
+        }
+        let left = {
+            let now = std::time::Instant::now();
+            let running = self.running_capsules.read().await;
+            let stops = self.activation_stops.read();
+            let stops = stops.unwrap_or_else(|err| err.into_inner());
+            let live = running.values().filter(|info| info.ended_at.is_none());
+            live.filter_map(|info| {
+                let stop = stops.get(&info.id).filter(|stop| !stop.is_stopping())?;
+                let since = stop.openers.get()?.makes_room(person, now)?;
+                Some((since, info.id.clone()))
+            })
+            .min()
+        };
+        if let Some((_, id)) = left {
+            if let Err(error) = self.stop_capsule_with_reason(&id, MADE_ROOM).await {
+                tracing::warn!(%error, %id, "an app that nobody looks at did not make room");
+            }
+        }
+    }
+
+    /// As many small apps of this person rest in this Home.
+    #[cfg(all(test, not(elastos_unsupported_os_check)))]
+    pub(crate) fn rest_for_test(&self, person: &str, count: usize) {
+        let component = self.component_provider.as_ref().expect("apps run here");
+        component.rest_for_test(person, count);
+    }
+
+    #[cfg(all(test, unix, not(elastos_unsupported_os_check)))]
+    pub(crate) fn left_alone_for_test(&self, id: &str, person: &str, ago: std::time::Duration) {
+        if let Some(stop) = self.activation_stops.read().unwrap().get(id) {
+            let new = || Arc::new(Openers::for_test(person.into()));
+            let _ = stop.openers.get_or_init(new);
+        }
+        let at = std::time::Instant::now().checked_sub(ago).unwrap();
+        self.with_openers(id, |openers| openers.looked_at(at));
+    }
+
+    #[cfg(all(test, unix, not(elastos_unsupported_os_check)))]
+    pub(crate) fn makes_room_for_test(&self, id: &str, person: &str) -> bool {
+        let stops = self.activation_stops.read().unwrap();
+        let openers = stops[id].openers.get().unwrap();
+        openers
+            .makes_room(person, std::time::Instant::now())
+            .is_some()
     }
 
     pub(crate) fn opening_is_ending(&self, id: &str) -> bool {
@@ -9506,6 +9446,7 @@ impl Runtime {
             return false;
         }
         opening.waiting += 1;
+        opening.joins += 1;
         drop(openings);
         self.hold_opening(id, true);
         true
@@ -9582,8 +9523,8 @@ impl Runtime {
                     Ok(Signer::UnsignedDev)
                 }
                 // An agent is named by the key that signed it. The installed
-                // release has no signer DID yet (rong-ruling-a5-measure-1945 Q3,
-                // gated), so an agent declared there is refused, failing closed.
+                // release has no signer DID yet,
+                // so an agent declared there is refused, failing closed.
                 UnsignedCapsules::InstalledRelease(_) if manifest.agent.is_some() => {
                     Err(ElastosError::InvalidManifest(format!(
                         "Capsule '{}' declares an agent but no trusted key signed it",
@@ -9798,7 +9739,7 @@ impl Runtime {
             })
     }
 
-    /// List all registered capsules, sorted by id. A settled entry that ended
+    /// List capsules by id, omitting settled starts reported as errors. An entry that ended
     /// more than [`ENDED_CAPSULE_RETENTION`] ago leaves the listing here. An
     /// unsettled entry stays until its revocation is saved, up to
     /// [`UNSETTLED_ENDED_CAP`].
@@ -9824,6 +9765,16 @@ impl Runtime {
             let mut capsules = self.running_capsules.write().await;
             let removed = prune_ended(&mut capsules, now);
             let mut listed: Vec<RunningCapsuleInfo> = capsules.values().cloned().collect();
+            // DELETE can still look up a stopped app by id after the launch
+            // reported that it did not open. Only unsettled ends stay listed.
+            let openings = self.openings.lock().unwrap_or_else(|err| err.into_inner());
+            listed.retain(|row| {
+                let reported = openings.get(&row.id).is_some_and(|opening| {
+                    opening.shown && matches!(&*opening.answer.borrow(), Some(Err(_)))
+                });
+                !reported || !row.authority_settled
+            });
+            drop(openings);
             listed.sort_by(|left, right| left.id.cmp(&right.id));
             (listed, removed)
         };
@@ -9864,6 +9815,8 @@ impl Runtime {
             if info.as_ref().is_none_or(|info| info.ended_at.is_some()) {
                 return info;
             }
+            #[cfg(all(test, unix))]
+            pause_watch(&self.plant_key(), "waiting-for-end").await;
             ended.await;
         }
     }
@@ -9896,6 +9849,7 @@ impl Runtime {
 
     #[cfg(unix)]
     pub(crate) async fn lock_active_home_state(&self) -> bool {
+        plan_book(&self.plan_book).mark_all_stopping();
         // What a person had open is gone at once, and no app is prepared.
         self.forget_kept_launches();
         self.forget_prepared_apps();
@@ -10106,106 +10060,6 @@ impl Runtime {
     }
 }
 
-/// Takes a settled ended entry away only if it is still this end's: a reader
-/// may have pruned it first, or a later start may have replaced it, and
-/// neither is this end's to remove. An entry whose revocation is not saved
-/// stays.
-fn remove_ended_entry(
-    capsules: &mut HashMap<String, RunningCapsuleInfo>,
-    id: &str,
-    ended_at: std::time::Instant,
-) -> bool {
-    if capsules
-        .get(id)
-        .is_some_and(|info| info.authority_settled && info.ended_at == Some(ended_at))
-    {
-        capsules.remove(id);
-        true
-    } else {
-        false
-    }
-}
-
-/// Drops the oldest unsettled ended rows past [`UNSETTLED_ENDED_CAP`].
-fn prune_unsettled_over_cap(capsules: &mut HashMap<String, RunningCapsuleInfo>) -> Vec<String> {
-    let mut unsettled: Vec<(std::time::Instant, String)> = capsules
-        .iter()
-        .filter_map(|(id, info)| {
-            let ended_at = info.ended_at?;
-            if info.authority_settled {
-                None
-            } else {
-                Some((ended_at, id.clone()))
-            }
-        })
-        .collect();
-    if unsettled.len() <= UNSETTLED_ENDED_CAP {
-        return Vec::new();
-    }
-    unsettled.sort();
-    let excess = unsettled.len() - UNSETTLED_ENDED_CAP;
-    let mut removed = Vec::new();
-    for (_, id) in unsettled.into_iter().take(excess) {
-        capsules.remove(&id);
-        removed.push(id);
-    }
-    removed
-}
-
-/// Drops the oldest activation stops whose row is already gone, past
-/// [`UNSETTLED_ENDED_CAP`]. A stop for a row that is still listed stays.
-async fn cap_orphan_stops(
-    registry: &CapsuleRegistry,
-    stops: &StdRwLock<HashMap<String, Arc<ActivationStop>>>,
-) {
-    let present: HashSet<String> = registry.read().await.keys().cloned().collect();
-    let mut guard = stops.write().unwrap_or_else(|err| err.into_inner());
-    let mut orphans: Vec<(std::time::Instant, String)> = guard
-        .iter()
-        .filter(|(id, stop)| !present.contains(*id) && stop.flag.requested.load(Ordering::Acquire))
-        .map(|(id, stop)| {
-            let at = stop
-                .unsettled_at
-                .lock()
-                .unwrap_or_else(|err| err.into_inner())
-                .unwrap_or_else(std::time::Instant::now);
-            (at, id.clone())
-        })
-        .collect();
-    if orphans.len() <= UNSETTLED_ENDED_CAP {
-        return;
-    }
-    orphans.sort();
-    let excess = orphans.len() - UNSETTLED_ENDED_CAP;
-    for (_, id) in orphans.into_iter().take(excess) {
-        guard.remove(&id);
-    }
-}
-
-/// Removes settled entries whose activation ended at least
-/// [`ENDED_CAPSULE_RETENTION`] before `now`, and unsettled entries past
-/// [`UNSETTLED_ENDED_CAP`]. The settled end schedules its own removal with
-/// the [`RETENTION_SWEEPER`]; a reader still prunes, so the boundary can be
-/// read at an injected instant.
-fn prune_ended(
-    capsules: &mut HashMap<String, RunningCapsuleInfo>,
-    now: std::time::Instant,
-) -> Vec<String> {
-    let mut removed = Vec::new();
-    capsules.retain(|id, info| match info.ended_at {
-        Some(ended_at) if info.authority_settled => {
-            let keep = now.duration_since(ended_at) < ENDED_CAPSULE_RETENTION;
-            if !keep {
-                removed.push(id.clone());
-            }
-            keep
-        }
-        _ => true,
-    });
-    removed.extend(prune_unsettled_over_cap(capsules));
-    removed
-}
-
 /// Whether a table still holds this id. A poisoned lock still holds its map,
 /// as every reader here assumes.
 #[cfg(test)]
@@ -10255,9 +10109,8 @@ pub(crate) mod tests {
     use super::*;
     use async_trait::async_trait;
     use elastos_common::{
-        elastos_bus_v1_wit_sha256, elastos_bus_v2_wit_sha256, CapsuleId, CapsuleManifest,
-        CapsuleRole, CapsuleStatus, CapsuleType, Permissions, ResourceLimits,
-        ELASTOS_BUS_V1_CONTRACT, ELASTOS_BUS_V2_CONTRACT, SCHEMA_V1,
+        elastos_bus_v1_wit_sha256, CapsuleId, CapsuleManifest, CapsuleRole, CapsuleStatus,
+        CapsuleType, Permissions, ResourceLimits, ELASTOS_BUS_V1_CONTRACT, SCHEMA_V1,
     };
     use elastos_compute::{CapsuleInfo, ComputeProvider};
     use elastos_runtime::capability::pending::GrantDuration;
@@ -10692,6 +10545,7 @@ pub(crate) mod tests {
                 PlanInstance {
                     agent_id: "agent".to_string(),
                     stopping: false,
+                    locked: false,
                 },
             );
             for id in [0_u64, 1] {
@@ -11761,6 +11615,35 @@ pub(crate) mod tests {
         (held, id)
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn late_waits_cannot_restore_an_ended_launch() {
+        use crate::api::home_door::{may_do, readers};
+        use crate::resource_bridge::tests::{plan_wait_bridge_for_test, wait_without_a_door};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (runtime, component) = retention_runtime(&dir).await;
+        let (held, id) = retained_activation(&runtime, component, "late-waits").await;
+        let mut ctx = plan_wait_bridge_for_test(dir.path(), "bob", &id, &id);
+        ctx.stop = Some(held.stop.flag.clone());
+        let service = "chess.example";
+        let right = crate::principal_did::right_to_answer(service);
+        wait_without_a_door(&ctx, service).await;
+        assert!(readers().contains(&id) && may_do(&id, &right));
+
+        let pause = arm_after_plan_end_mark(&id);
+        let ticket = OpenStop::stage(&held.stop, "withdrawn");
+        let late = async {
+            pause.entered.notified().await;
+            drop(ticket);
+            wait_without_a_door(&ctx, service).await;
+            pause.release.notify_one();
+        };
+        tokio::join!(held.end_instance(CAPSULE_STOPPED, CAUSE_COMPLETED), late);
+        assert!(!readers().contains(&id));
+        assert!(!may_do(&id, &right));
+    }
+
     /// An exit caused by a stop or Runtime limit keeps its open ticket
     /// across scheduler time. Commit and withdrawal both release the waiter.
     #[tokio::test(start_paused = true)]
@@ -12007,7 +11890,7 @@ pub(crate) mod tests {
         });
     }
 
-    /// A3-R S6 fix 4, row (c), the round-4 sequence: the end runs on the
+    /// The end runs on the
     /// start runtime while it lives, and that runtime is dropped after the
     /// end but before the entry's deadline. A removal that runtime ran would
     /// be cancelled with it; the sweeper's is not. The row waits on another
@@ -12277,6 +12160,7 @@ pub(crate) mod tests {
             agent: None,
             asks: Vec::new(),
             access: None,
+            part_makers: Default::default(),
             signature: None,
         }
     }
@@ -12883,6 +12767,18 @@ pub(crate) mod tests {
         );
         runtime.set_plant_dir_for_test(temp_dir.path());
         (runtime, temp_dir)
+    }
+
+    /// A Runtime of the Home at `dir` that admits what lies in its folders and
+    /// runs it with `provider`.
+    #[cfg(unix)]
+    pub(crate) async fn runtime_of(dir: &Path, provider: Arc<ComponentProvider>) -> Runtime {
+        let storage = LocalFSProvider::new(dir.join("storage")).await.unwrap();
+        let runtime =
+            Runtime::with_providers_and_component(Arc::new(storage), Vec::new(), Some(provider));
+        let admission = runtime.configure_capsule_admission(dir, &[], true);
+        admission.await.unwrap();
+        runtime
     }
 
     /// Write one signed component folder at `dir`: the manifest, the
@@ -13939,12 +13835,170 @@ pub(crate) mod tests {
         _providers: Arc<ProviderRegistry>,
     }
 
+    /// The model that this Home's owner connected. It answers at once.
+    #[cfg(unix)]
+    pub(crate) struct NoteModel;
+
+    #[cfg(unix)]
+    impl NoteModel {
+        const OFFER: &'static str = "model:openrouter";
+
+        /// Offers this model to the agents of the Home in `data_dir`, as after
+        /// its owner allowed it.
+        pub(crate) async fn offer(
+            registry: &ProviderRegistry,
+            data_dir: &Path,
+            owner: &crate::auth::PrincipalRecord,
+        ) {
+            crate::provider_claims::replace_builtin(registry, "model", Arc::new(Self))
+                .await
+                .expect("the model provider's claim");
+            // Only an owner with a passkey can allow an outside model.
+            let now = crate::auth::now_ts();
+            let passkey = elastos_runtime::auth::ProofBinding::passkey_webauthn(
+                elastos_runtime::auth::PasskeyWebAuthnBinding {
+                    credential_id: "note".to_string(),
+                    public_key: "note".to_string(),
+                    sign_count: 1,
+                    user_verified: true,
+                    origin: "http://localhost".to_string(),
+                    rp_id: "localhost".to_string(),
+                    created_at: now,
+                    last_used_at: now,
+                    revoked_at: None,
+                },
+            );
+            crate::auth::mutate_auth_state_for_test(data_dir, |state| {
+                let mut people = state.principals.iter_mut();
+                let stored = people.find(|person| person.principal_id == owner.principal_id);
+                stored.unwrap().proof_binding = passkey;
+            });
+            let until = (now + 600) * 1000; // no yes for an online model lasts longer
+            crate::api::plant_offer_approval(data_dir, Self::OFFER, &owner.proof_binding_id, until);
+        }
+    }
+
+    #[cfg(unix)]
+    #[async_trait::async_trait]
+    impl Provider for NoteModel {
+        async fn handle(
+            &self,
+            _: elastos_runtime::provider::ResourceRequest,
+        ) -> std::result::Result<
+            elastos_runtime::provider::ResourceResponse,
+            elastos_runtime::provider::ProviderError,
+        > {
+            Err(elastos_runtime::provider::ProviderError::Provider(
+                "raw model fixture".to_string(),
+            ))
+        }
+
+        fn schemes(&self) -> Vec<&'static str> {
+            vec!["model"]
+        }
+
+        fn name(&self) -> &'static str {
+            "note-model"
+        }
+
+        async fn send_raw(
+            &self,
+            request: &serde_json::Value,
+        ) -> std::result::Result<serde_json::Value, elastos_runtime::provider::ProviderError>
+        {
+            Ok(match request["op"].as_str() {
+                Some("offers_list") => serde_json::json!({"status": "ok", "data": {
+                    "offers": [{"id": Self::OFFER, "title": "Note", "operation": "text.generate",
+                        "input_schemas": [elastos_model_contract::TEXT_INPUT_V2_SCHEMA],
+                        "input_modalities": ["text/plain"], "output_modalities": ["text/plain"],
+                        "policy": {
+                            "input_bytes_limit": 4096, "inline_output_bytes_limit": 1024}}],
+                    "offer_revisions": {(Self::OFFER): "sha256:note"},
+                }}),
+                Some("runs_create") => {
+                    let binding = serde_json::from_value(request["runtime_binding"].clone())
+                        .expect("a run is bound to its agent");
+                    serde_json::json!({"status": "ok", "data": {
+                        "run_id": elastos_model_contract::model_run_id(&binding),
+                        "offer_id": Self::OFFER,
+                        "status": "completed",
+                        "terminal": {"status": "completed", "output": {"text": "Dear Ana, come at six."}},
+                    }})
+                }
+                _ => serde_json::json!({"status": "error", "code": "unsupported"}),
+            })
+        }
+    }
+
+    /// The owner's task for the agent, as System stores it.
+    #[cfg(unix)]
+    pub(crate) fn give_agent_task(data_dir: &Path, agent_id: &str, task: &str) {
+        let root = crate::auth::principal_stored_localhost_root(Some(data_dir), agent_id).unwrap();
+        let uri = format!("{root}/Documents/task.txt");
+        let path = elastos_common::localhost::rooted_localhost_fs_path(data_dir, &uri).unwrap();
+        crate::auth::write_protected_principal_root_object(
+            data_dir,
+            agent_id,
+            &root,
+            &uri,
+            &path,
+            task.as_bytes(),
+        )
+        .unwrap();
+    }
+
+    /// What the running agent shows now.
+    #[cfg(unix)]
+    pub(crate) async fn agent_says(runtime: &Runtime, agent_id: &str) -> String {
+        let mut says = String::new();
+        for session in runtime.live_sessions_for_agent(agent_id).await {
+            let frame = runtime.host_state().read_v2_frame(Some(agent_id), &session);
+            if let Some(frame) = frame {
+                let answer = crate::component::v2_frame_answer(&frame).unwrap();
+                says += &String::from_utf8(answer).unwrap();
+            }
+        }
+        says
+    }
+
+    /// Waits until the agent's own screen says this.
+    #[cfg(unix)]
+    pub(crate) async fn agent_screen_with(
+        runtime: &Runtime,
+        agent_id: &str,
+        handle: &CapsuleHandle,
+        words: &str,
+    ) -> String {
+        let mut last = String::new();
+        let shown = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            loop {
+                let frame = runtime
+                    .host_state()
+                    .read_v2_frame(Some(agent_id), &handle.id.0);
+                if let Some(frame) = frame {
+                    let answer = crate::component::v2_frame_answer(&frame).unwrap();
+                    last = String::from_utf8(answer).unwrap();
+                }
+                if last.contains(words) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(
+            shown.is_ok(),
+            "the agent's screen does not say {words:?}: {last}"
+        );
+        last
+    }
+
     #[cfg(unix)]
     async fn agent_host_runtime() -> AgentHostRuntime {
         use crate::bundle_admission::tests::key;
         use crate::stage_cmd::bundle_cid;
         let temp = tempfile::tempdir().unwrap();
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples/agent-host");
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capsules/agent-host");
         let folder = temp.path().join("agent-host");
         std::fs::create_dir_all(&folder).unwrap();
         let component = std::fs::read(source.join("agent-host.component.wasm")).unwrap();
@@ -14001,6 +14055,7 @@ pub(crate) mod tests {
             elastos_runtime::capability::pending::PendingRequestStore::new(audit_log.clone()),
         );
         let providers = Arc::new(ProviderRegistry::new());
+        NoteModel::offer(&providers, &data_dir, &home.owner).await;
         runtime
             .set_provider_registry(
                 providers.clone(),
@@ -14009,6 +14064,7 @@ pub(crate) mod tests {
                 data_dir.clone(),
             )
             .await;
+        give_agent_task(&data_dir, &agent_id, "Invite Ana to dinner, in invite.md");
         AgentHostRuntime {
             runtime,
             capability_manager,
@@ -14027,58 +14083,99 @@ pub(crate) mod tests {
     fn agent_host_journal(fx: &AgentHostRuntime) -> (String, String) {
         let root =
             crate::auth::principal_stored_localhost_root(Some(&fx.data_dir), &fx.agent_id).unwrap();
-        let journal = format!("{root}/.AppData/Agents/agent-host/tasks/demo/journal");
+        let journal = format!("{root}/.AppData/Agents/agent-host/tasks/main/journal");
         (root, journal)
     }
 
+    /// Starts the agent as its owner's Start does. It stays until it is stopped.
     #[cfg(unix)]
-    fn launch_agent_host(
-        fx: &AgentHostRuntime,
-    ) -> tokio::task::JoinHandle<elastos_common::Result<elastos_compute::CapsuleHandle>> {
-        let runtime = fx.runtime.clone();
-        let agent_id = fx.agent_id.clone();
-        let folder = fx.folder.clone();
-        let data_dir = fx.data_dir.clone();
-        tokio::spawn(async move {
-            let admission = crate::agent_admission::admit_launch(
-                &data_dir,
-                &data_dir,
-                Some(crate::agents::tests::OWNER_ID),
-                Some(&agent_id),
-                crate::agent_admission::walk_launch(&folder).unwrap(),
-            )
-            .unwrap()
-            .unwrap();
-            runtime
-                .run_local_admitted(&folder, Vec::new(), admission)
-                .await
-                .map(|(handle, _)| handle)
-        })
+    async fn start_agent_host(fx: &AgentHostRuntime) -> CapsuleHandle {
+        let admission = crate::agent_admission::admit_launch(
+            &fx.data_dir,
+            &fx.data_dir,
+            Some(crate::agents::tests::OWNER_ID),
+            Some(&fx.agent_id),
+            crate::agent_admission::walk_launch(&fx.folder).unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        let started = fx
+            .runtime
+            .run_local_admitted(&fx.folder, Vec::new(), admission)
+            .await;
+        started.expect("the agent host starts").0
     }
 
-    async fn next_pending(
-        store: &elastos_runtime::capability::pending::PendingRequestStore,
-        launch: &mut tokio::task::JoinHandle<
-            elastos_common::Result<elastos_compute::CapsuleHandle>,
-        >,
-    ) -> elastos_runtime::capability::pending::PendingCapabilityRequest {
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    /// The agent's next question. `None`: this has come before one.
+    #[cfg(unix)]
+    async fn question_before(
+        fx: &AgentHostRuntime,
+        come: impl Fn() -> bool,
+    ) -> Option<elastos_runtime::capability::pending::PendingCapabilityRequest> {
+        let asked = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
-                if let Some(request) = store.list_pending().await.into_iter().next() {
-                    break request;
+                let next = fx.pending_store.list_pending().await.into_iter().next();
+                if next.is_some() || come() {
+                    break next;
                 }
-                tokio::select! {
-                    result = &mut *launch => match result {
-                        Ok(Ok(_)) => panic!("the agent host finished before its grant ask"),
-                        Ok(Err(error)) => panic!("the agent host stopped before its grant ask: {error:#}"),
-                        Err(error) => panic!("the agent host launch task failed: {error}"),
-                    },
-                    _ = tokio::time::sleep(std::time::Duration::from_millis(10)) => {}
-                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
-        })
-        .await
-        .expect("the agent host must ask for a grant")
+        });
+        match asked.await {
+            Ok(next) => next,
+            Err(_) => panic!(
+                "the agent host must ask for a grant; it says {}",
+                agent_says(&fx.runtime, &fx.agent_id).await
+            ),
+        }
+    }
+
+    #[cfg(unix)]
+    async fn next_pending(
+        fx: &AgentHostRuntime,
+    ) -> elastos_runtime::capability::pending::PendingCapabilityRequest {
+        question_before(fx, || false).await.unwrap()
+    }
+
+    /// The owner says yes to one question.
+    #[cfg(unix)]
+    async fn grant(
+        fx: &AgentHostRuntime,
+        pending: elastos_runtime::capability::pending::PendingCapabilityRequest,
+    ) -> (String, elastos_runtime::capability::Action) {
+        let token = fx.capability_manager.grant_for_principal_did(
+            pending.session_id.as_str(),
+            fx.runtime.bridge_principal_did(pending.session_id.as_str()),
+            pending.resource.clone(),
+            pending.action,
+            TokenConstraints::default(),
+            None,
+        );
+        fx.pending_store
+            .grant_request(pending.id.as_str(), token, GrantDuration::Session)
+            .await
+            .unwrap();
+        (pending.resource.as_str().to_string(), pending.action)
+    }
+
+    /// The owner says yes to the two questions about the journal.
+    #[cfg(unix)]
+    async fn grant_journal(
+        fx: &AgentHostRuntime,
+    ) -> Vec<(String, elastos_runtime::capability::Action)> {
+        let write = grant(fx, next_pending(fx).await).await;
+        vec![write, grant(fx, next_pending(fx).await).await]
+    }
+
+    /// How many steps the stored plan of this Home's agent has. `None`: it has
+    /// handed in no plan yet.
+    pub(crate) fn stored_plan_steps(data_dir: &Path) -> Option<usize> {
+        let plans = std::fs::read_dir(data_dir.join("inspect-actions")).ok()?;
+        let steps = plans
+            .flatten()
+            .filter(|entry| entry.path().extension().is_some_and(|end| end == "json"))
+            .count();
+        (steps > 0).then_some(steps)
     }
 
     fn component_invoke_outcomes(audit_log: &AuditLog) -> Vec<(String, String)> {
@@ -14101,48 +14198,35 @@ pub(crate) mod tests {
             .collect()
     }
 
-    /// The guest journals its activation before asking to submit a plan.
+    /// The agent stores its journal before it asks to submit a plan, and reads
+    /// it back when it starts again.
     #[cfg(unix)]
     #[tokio::test]
-    #[ignore = "loads examples/agent-host/agent-host.component.wasm; run examples/agent-host/run-e2e.sh"]
+    #[ignore = "loads capsules/agent-host/agent-host.component.wasm; run capsules/agent-host/run-e2e.sh"]
     async fn the_agent_host_writes_and_reads_its_journal_through_the_real_bridge() {
+        use elastos_runtime::capability::Action;
+        use sha2::{Digest, Sha256};
         let fx = agent_host_runtime().await;
         let (root, journal) = agent_host_journal(&fx);
-        let mut launch = launch_agent_host(&fx);
+        let path =
+            elastos_common::localhost::rooted_localhost_fs_path(&fx.data_dir, &journal).unwrap();
+        let stored = || {
+            crate::auth::read_principal_root_object(
+                &fx.data_dir,
+                &fx.agent_id,
+                &root,
+                &journal,
+                &path,
+            )
+            .unwrap()
+        };
+        let handle = start_agent_host(&fx).await;
         let mut asked = Vec::new();
-        for _ in 0..3 {
-            let pending = next_pending(&fx.pending_store, &mut launch).await;
-            asked.push((pending.resource.as_str().to_string(), pending.action));
-            let token = fx.capability_manager.grant_for_principal_did(
-                pending.session_id.as_str(),
-                fx.runtime.bridge_principal_did(pending.session_id.as_str()),
-                pending.resource.clone(),
-                pending.action,
-                TokenConstraints::default(),
-                None,
-            );
-            fx.pending_store
-                .grant_request(pending.id.as_str(), token, GrantDuration::Session)
-                .await
-                .unwrap();
+        let planned = || stored_plan_steps(&fx.data_dir).is_some();
+        while let Some(pending) = question_before(&fx, planned).await {
+            asked.push(grant(&fx, pending).await);
         }
-        // The model path is not available in this journey: the fixture denies
-        // the guest's model asks, so the guest falls back to its fixed
-        // planner and still submits the plan it asked to submit.
-        let pending = next_pending(&fx.pending_store, &mut launch).await;
-        assert_eq!(
-            (pending.resource.as_str(), pending.action),
-            (
-                "localhost://model/offers",
-                elastos_runtime::capability::Action::Read
-            ),
-            "the guest asks for the models next"
-        );
-        fx.pending_store
-            .deny_request_by(pending.id.as_str(), "not now", Settler::Shell)
-            .await
-            .unwrap();
-        // The guest now waits for the owner's decision on its plan. The owner
+        // The agent now waits for the owner's decision on its plan. The owner
         // refuses it, which needs no passkey and has no document effect.
         let request_id = agent_host_plan_request(&fx).await;
         crate::api::gateway::deny_agent_plan_request(
@@ -14151,39 +14235,41 @@ pub(crate) mod tests {
             &request_id,
         )
         .unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(10), launch)
-            .await
-            .expect("the agent host must finish after its grants")
-            .expect("the launch task must not panic")
-            .expect("the agent host must write and read back its journal");
-        assert_eq!(
-            asked,
-            vec![
-                (journal.clone(), elastos_runtime::capability::Action::Write),
-                (journal.clone(), elastos_runtime::capability::Action::Read),
+        let screen =
+            agent_screen_with(&fx.runtime, &fx.agent_id, &handle, "You said no to my plan").await;
+        assert!(screen.contains("invite.md was not written"), "{screen}");
+        let mut expected = vec![
+            (journal.clone(), Action::Write),
+            (journal.clone(), Action::Read),
+            (
+                "localhost://inspect/submit_agent_plan".to_string(),
+                Action::Write,
+            ),
+            (format!("{root}/Documents/task.txt"), Action::Read),
+        ];
+        let mut kept = vec!["Invite Ana to dinner", "You said no"];
+        // Where a plan has one step, the agent asks the model itself. A plan of
+        // several steps holds the question, and Home asks.
+        if stored_plan_steps(&fx.data_dir) == Some(1) {
+            let offer = hex::encode(Sha256::digest(NoteModel::OFFER));
+            expected.extend([
+                ("localhost://model/offers".to_string(), Action::Read),
                 (
-                    "localhost://inspect/submit_agent_plan".to_string(),
-                    elastos_runtime::capability::Action::Write,
+                    format!("localhost://model/offers/sha256/{offer}/runs"),
+                    Action::Execute,
                 ),
-            ]
-        );
+            ]);
+            kept.push("Dear Ana, come at six.");
+        }
+        assert_eq!(asked, expected);
         assert!(fx.pending_store.list_pending().await.is_empty());
 
-        let path =
-            elastos_common::localhost::rooted_localhost_fs_path(&fx.data_dir, &journal).unwrap();
         let raw = std::fs::read(&path).unwrap();
         assert!(
             !raw.windows(4).any(|window| window == b"EAHJ"),
             "stored encrypted"
         );
-        let plain = crate::auth::read_principal_root_object(
-            &fx.data_dir,
-            &fx.agent_id,
-            &root,
-            &journal,
-            &path,
-        )
-        .unwrap();
+        let plain = stored();
         assert_eq!(&plain[..4], b"EAHJ");
         assert_eq!(plain[4..6], 2u16.to_le_bytes());
         let outcomes = component_invoke_outcomes(&fx.audit_log);
@@ -14198,10 +14284,38 @@ pub(crate) mod tests {
         let block = crate::api::gateway::agent_plan_approval_block(&fx.data_dir, &request_id)
             .expect("the refused plan cannot be approved");
         assert!(block.contains("denied"), "{block}");
-        let document = format!("{root}/Documents/note.txt");
+        let document = format!("{root}/Documents/invite.md");
         let document =
             elastos_common::localhost::rooted_localhost_fs_path(&fx.data_dir, &document).unwrap();
         assert!(!document.exists(), "a refused plan writes no document");
+
+        // The next start reads the stored journal and goes on in it.
+        fx.runtime.stop(&handle).await.unwrap();
+        let holds = |journal: &[u8], words: &str| {
+            journal
+                .windows(words.len())
+                .any(|part| part == words.as_bytes())
+        };
+        let again = start_agent_host(&fx).await;
+        let asked = grant_journal(&fx).await;
+        assert_eq!(
+            asked,
+            [
+                (journal.clone(), Action::Write),
+                (journal.clone(), Action::Read)
+            ]
+        );
+        let pending = next_pending(&fx).await;
+        assert_eq!(
+            pending.resource.as_str(),
+            "localhost://inspect/submit_agent_plan"
+        );
+        let next = stored();
+        assert_ne!(next, plain, "the second start stored a version of its own");
+        for words in kept {
+            assert!(holds(&next, words), "the journal lost {words:?}");
+        }
+        fx.runtime.stop(&again).await.unwrap();
     }
 
     /// The request id of the guest's submitted plan, read from the owner's
@@ -14256,11 +14370,11 @@ pub(crate) mod tests {
         "ecfa818ba6e06b0c028fa53f8383a013674a",
     ];
 
-    /// A task whose stored journal is format 1: the guest's run fails with
-    /// exactly the text the person sees, and the stored object is not touched.
+    /// A stored journal of format 1: the agent does no task and says why, and
+    /// the stored object is not touched.
     #[cfg(unix)]
     #[tokio::test]
-    #[ignore = "loads examples/agent-host/agent-host.component.wasm; run examples/agent-host/run-e2e.sh"]
+    #[ignore = "loads capsules/agent-host/agent-host.component.wasm; run capsules/agent-host/run-e2e.sh"]
     async fn the_agent_host_refuses_a_format_1_journal_with_its_reason() {
         let fx = agent_host_runtime().await;
         let (root, journal) = agent_host_journal(&fx);
@@ -14282,24 +14396,16 @@ pub(crate) mod tests {
             &old,
         )
         .unwrap();
-        let mut launch = launch_agent_host(&fx);
-        let mut asked = Vec::new();
-        for _ in 0..2 {
-            let pending = next_pending(&fx.pending_store, &mut launch).await;
-            asked.push((pending.resource.as_str().to_string(), pending.action));
-            let token = fx.capability_manager.grant_for_principal_did(
-                pending.session_id.as_str(),
-                fx.runtime.bridge_principal_did(pending.session_id.as_str()),
-                pending.resource.clone(),
-                pending.action,
-                TokenConstraints::default(),
-                None,
-            );
-            fx.pending_store
-                .grant_request(pending.id.as_str(), token, GrantDuration::Session)
-                .await
-                .unwrap();
-        }
+        let handle = start_agent_host(&fx).await;
+        let asked = grant_journal(&fx).await;
+        // Exactly the text that its owner reads.
+        agent_screen_with(
+            &fx.runtime,
+            &fx.agent_id,
+            &handle,
+            "journal format 1 not supported; start a new task",
+        )
+        .await;
         assert_eq!(
             asked,
             vec![
@@ -14308,17 +14414,7 @@ pub(crate) mod tests {
             ],
             "a format 1 journal stops before the submit ask"
         );
-        let error = tokio::time::timeout(std::time::Duration::from_secs(10), launch)
-            .await
-            .expect("the agent host must finish")
-            .expect("the launch task must not panic")
-            .expect_err("a format 1 journal must stop the task");
-        assert!(
-            error
-                .to_string()
-                .contains("journal format 1 not supported; start a new task"),
-            "{error}"
-        );
+        assert!(fx.pending_store.list_pending().await.is_empty());
         let stored = crate::auth::read_principal_root_object(
             &fx.data_dir,
             &fx.agent_id,
@@ -14330,28 +14426,84 @@ pub(crate) mod tests {
         assert_eq!(stored, old, "the old object is not touched");
     }
 
-    /// The shell denies both journal requests: the guest finishes before a
-    /// submit ask, sends no resource call, and stores nothing.
+    /// No task is no fault: the agent says where to write one. A task that Home
+    /// cannot open is not called missing, and names no place on this computer.
+    /// Once a task is there, a press of the agent's button goes on with it.
     #[cfg(unix)]
     #[tokio::test]
-    #[ignore = "loads examples/agent-host/agent-host.component.wasm; run examples/agent-host/run-e2e.sh"]
+    #[ignore = "loads capsules/agent-host/agent-host.component.wasm; run capsules/agent-host/run-e2e.sh"]
+    async fn the_agent_host_tells_a_missing_task_from_one_that_does_not_open() {
+        let fx = agent_host_runtime().await;
+        let (root, _journal) = agent_host_journal(&fx);
+        let task = format!("{root}/Documents/task.txt");
+        let path =
+            elastos_common::localhost::rooted_localhost_fs_path(&fx.data_dir, &task).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let handle = start_agent_host(&fx).await;
+        let press = || async {
+            let frame = fx
+                .runtime
+                .host_state()
+                .read_v2_frame(Some(&fx.agent_id), &handle.id.0)
+                .expect("the agent shows a screen");
+            let guests = fx.runtime.component_guests().unwrap();
+            guests
+                .press_v2_frame(Some(&fx.agent_id), &handle.id.0, frame.revision, "again")
+                .await
+                .expect("the agent's button is there");
+        };
+        let says =
+            |words: &'static str| agent_screen_with(&fx.runtime, &fx.agent_id, &handle, words);
+        grant_journal(&fx).await;
+        grant(&fx, next_pending(&fx).await).await;
+        assert_eq!(grant(&fx, next_pending(&fx).await).await.0, task);
+        let none = says("I have no task yet").await;
+        assert!(
+            none.contains("Open “Task and documents” in System under Agents and write one for me."),
+            "{none}"
+        );
+
+        std::fs::write(&path, b"no file of Home").unwrap();
+        press().await;
+        let shut = says("I could not read my task").await;
+        assert!(shut.contains("Home could not open it"), "{shut}");
+        assert!(!shut.contains("task.txt"), "{shut}");
+
+        give_agent_task(&fx.data_dir, &fx.agent_id, "Invite Ana to dinner");
+        press().await;
+        assert_eq!(grant(&fx, next_pending(&fx).await).await.0, task);
+        let planned = || stored_plan_steps(&fx.data_dir).is_some();
+        while let Some(pending) = question_before(&fx, planned).await {
+            grant(&fx, pending).await;
+        }
+        says("a plan in Inbox").await;
+        fx.runtime.stop(&handle).await.unwrap();
+    }
+
+    /// The owner denies both journal requests: the agent makes no other ask,
+    /// sends no resource call, and stores nothing.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "loads capsules/agent-host/agent-host.component.wasm; run capsules/agent-host/run-e2e.sh"]
     async fn the_agent_host_stores_nothing_when_its_journal_grants_are_denied() {
         let fx = agent_host_runtime().await;
         let (_root, journal) = agent_host_journal(&fx);
-        let mut launch = launch_agent_host(&fx);
+        let handle = start_agent_host(&fx).await;
         for _ in 0..2 {
-            let pending = next_pending(&fx.pending_store, &mut launch).await;
+            let pending = next_pending(&fx).await;
             assert_eq!(pending.resource.as_str(), journal);
             fx.pending_store
                 .deny_request_by(pending.id.as_str(), "not now", Settler::Shell)
                 .await
                 .unwrap();
         }
-        tokio::time::timeout(std::time::Duration::from_secs(10), launch)
-            .await
-            .expect("the agent host must finish after the denials")
-            .expect("the launch task must not panic")
-            .expect("a denied agent host still finishes cleanly");
+        agent_screen_with(
+            &fx.runtime,
+            &fx.agent_id,
+            &handle,
+            "Without my notes I start no task",
+        )
+        .await;
         let path =
             elastos_common::localhost::rooted_localhost_fs_path(&fx.data_dir, &journal).unwrap();
         assert!(!path.exists());
@@ -15255,16 +15407,15 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn paid_import_error() -> String {
-        let reason = crate::component::validate_component_imports_for_contract(
+        let reason = crate::component::validate_component_imports_for_packages(
             &component_with_extra_import(),
-            ELASTOS_BUS_V2_CONTRACT,
+            &elastos_common::app_interfaces(),
         )
         .unwrap_err();
         assert!(
             reason.starts_with(r#"component import "wasi:filesystem/types@0.2.0" is not allowed;"#)
         );
-        // A paid app may also import the proof.
-        format!("{reason}, {}", crate::component::ELASTOS_ACCESS_IMPORT)
+        reason
     }
 
     #[cfg(unix)]
@@ -15286,12 +15437,12 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         let mut manifest: CapsuleManifest =
             serde_json::from_str(&component_manifest_json(name)).unwrap();
-        manifest.bus_contract = Some(ELASTOS_BUS_V2_CONTRACT.into());
-        manifest.wit_world_sha256 = Some(elastos_bus_v2_wit_sha256());
+        elastos_common::name_app_interfaces(&mut manifest);
         manifest.access = Some(elastos_common::AccessPolicy {
             chain: "base-mainnet".to_string(),
             contract: format!("0x{}", "ab".repeat(20)),
             item_id: "7".to_string(),
+            witnesses: Vec::new(),
         });
         if name == "agent-host" {
             manifest.agent = Some(elastos_common::AgentDeclaration {
@@ -15456,7 +15607,13 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn paid_folder_requires_a_person_and_ownership_before_load() {
         // The import parser accepts this module, but Wasmtime cannot compile it.
-        let bytes = wat::parse_str("(component (core module (func (result i32))))").unwrap();
+        let bytes = wat::parse_str(
+            r#"(component
+                (core module (func (result i32)))
+                (instance $app)
+                (export "elastos:core/lifecycle@0.1.0" (instance $app)))"#,
+        )
+        .unwrap();
         let (runtime, _temp, folder) = paid_folder("paid", &bytes).await;
         let error = runtime
             .run_local(&folder, Vec::new())
@@ -15509,8 +15666,7 @@ pub(crate) mod tests {
             let mut manifest: CapsuleManifest =
                 serde_json::from_str(&component_manifest_json(name)).unwrap();
             manifest.description = Some(name.to_string());
-            manifest.bus_contract = Some(ELASTOS_BUS_V2_CONTRACT.into());
-            manifest.wit_world_sha256 = Some(elastos_bus_v2_wit_sha256());
+            elastos_common::name_app_interfaces(&mut manifest);
             elastos_runtime::signature::sign_capsule(&key, &mut manifest, &hash_content(&bytes))
                 .unwrap();
             std::fs::write(
@@ -15550,7 +15706,7 @@ pub(crate) mod tests {
                 let folder = dir.join("resident");
                 std::fs::create_dir(&folder).unwrap();
                 let manifest =
-                    crate::bundle_start_tests::v2_manifest("agent-host", serde_json::Value::Null);
+                    crate::bundle_start_tests::v2_manifest("agent-demo", serde_json::Value::Null);
                 std::fs::write(folder.join("capsule.json"), manifest).unwrap();
                 std::fs::write(folder.join("app.component.wasm"), &bytes).unwrap();
                 let inventory = r#"{"external":{},"capsules":{},"profiles":{}}"#;
@@ -15739,6 +15895,10 @@ pub(crate) mod tests {
     /// alone.
     #[cfg(unix)]
     pub(crate) fn build_guest_component(source: &Path, out_dir: &Path) {
+        if let Some(program) = crate::binaries::Needs::Guest(source).handed_over() {
+            std::fs::write(out_dir.join(entrypoint_of(source)), program).unwrap();
+            return;
+        }
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
         let sysroot = std::process::Command::new("rustc")
             .args(["--print", "sysroot"])
@@ -15768,7 +15928,7 @@ pub(crate) mod tests {
             );
         }
         let output = std::process::Command::new("bash")
-            .arg(source.join("../../scripts/build-component-capsule.sh"))
+            .arg(repo.join("scripts/build-component-capsule.sh"))
             .arg(source)
             .current_dir(&repo)
             .env("COMPONENT_CAPSULE_OUT_DIR", out_dir)
@@ -15786,30 +15946,43 @@ pub(crate) mod tests {
         );
     }
 
+    #[cfg(unix)]
+    fn entrypoint_of(source: &Path) -> String {
+        let manifest = std::fs::read(source.join("capsule.json")).unwrap();
+        let manifest: serde_json::Value = serde_json::from_slice(&manifest).unwrap();
+        manifest["entrypoint"].as_str().unwrap().to_owned()
+    }
+
+    /// The program of the app in this folder, compiled once per test process.
+    #[cfg(unix)]
+    pub(crate) fn guest_program(source: &Path) -> Vec<u8> {
+        static BUILT: std::sync::Mutex<std::collections::BTreeMap<PathBuf, Vec<u8>>> =
+            std::sync::Mutex::new(std::collections::BTreeMap::new());
+        let mut built_before = BUILT.lock().unwrap_or_else(|error| error.into_inner());
+        let program = built_before.entry(source.into()).or_insert_with(|| {
+            let built = tempfile::tempdir().unwrap();
+            build_guest_component(source, built.path());
+            std::fs::read(built.path().join(entrypoint_of(source))).unwrap()
+        });
+        program.clone()
+    }
+
     /// Compile each shipped guest once per test process. Each caller reads its
     /// own manifest and admits a private copy of the bytes into its Runtime.
     #[cfg(unix)]
     pub(crate) fn shipped_guest(app: &str) -> (CapsuleManifest, Vec<u8>) {
-        static WASM: std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>> =
-            std::sync::Mutex::new(std::collections::BTreeMap::new());
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capsules");
-        let source = source.join(app);
-        let source_wasm = source.join(format!("{app}.component.wasm"));
-        let before = std::fs::read(&source_wasm).ok();
+        let source = crate::api::capsule_inventory::development_capsule_dir(app);
         let manifest: CapsuleManifest =
             serde_json::from_slice(&std::fs::read(source.join("capsule.json")).unwrap()).unwrap();
-        let mut built_before = WASM.lock().unwrap_or_else(|error| error.into_inner());
-        let bytes = built_before.entry(app.into()).or_insert_with(|| {
-            let built = tempfile::tempdir().unwrap();
-            build_guest_component(&source, built.path());
-            std::fs::read(built.path().join(&manifest.entrypoint)).unwrap()
-        });
+        let source_wasm = source.join(&manifest.entrypoint);
+        let before = std::fs::read(&source_wasm).ok();
+        let bytes = guest_program(&source);
         assert_eq!(
             std::fs::read(&source_wasm).ok(),
             before,
             "cargo test rewrote the source component"
         );
-        (manifest, bytes.clone())
+        (manifest, bytes)
     }
 
     /// Home names the page with the launch, and Sharing waits for it: it asks for
@@ -15878,9 +16051,9 @@ pub(crate) mod tests {
     pub(crate) async fn archive_runtime(
         dir: &Path,
         registry: Arc<ProviderRegistry>,
+        component: Arc<ComponentProvider>,
     ) -> (Runtime, PathBuf) {
         let storage = LocalFSProvider::new(dir.join("storage")).await.unwrap();
-        let component = Arc::new(ComponentProvider::new());
         let runtime =
             Runtime::with_providers_and_component(Arc::new(storage), Vec::new(), Some(component));
         runtime
@@ -15999,6 +16172,30 @@ pub(crate) mod tests {
             host_state: Some(component.host_state()),
             plan_book: None,
         };
+        // Nobody can sign the permission now, so the document is not used up.
+        let signer = crate::saved_permission::SignerThatLeaves::here([7; 32]);
+        signer.leaves(true);
+        let away = signer.manager();
+        let mut without_signer = probe_ctx.clone();
+        without_signer.capability_manager = Arc::new(away);
+        let refused = crate::resource_bridge::handle_component_resource_request_with_launch(
+            &serde_json::json!({
+                "id": 0,
+                "request": {
+                    "type": "request_capability",
+                    "resource": &uri,
+                    "action": "read",
+                    "reason": "show this document"
+                }
+            })
+            .to_string(),
+            without_signer,
+            Some(&component),
+        )
+        .await
+        .unwrap();
+        assert_eq!(refused["response"]["code"], "not_signed", "{refused}");
+        assert!(component.launch_document(&probe.id).await.is_some());
         let first_grant = crate::resource_bridge::handle_component_resource_request_with_launch(
             &serde_json::json!({
                 "id": 1,
@@ -16353,7 +16550,7 @@ pub(crate) mod tests {
                     .await
                 {
                     let shown = format!("{frame:?}");
-                    if shown.contains("over the read cap") {
+                    if shown.contains("is too large to show") {
                         break shown;
                     }
                 }
@@ -16368,7 +16565,10 @@ pub(crate) mod tests {
         })
         .await
         .unwrap();
-        assert!(refused.contains("over the read cap"), "{refused}");
+        assert!(
+            refused.contains("over.txt is too large to show"),
+            "{refused}"
+        );
         let still: Vec<_> = runtime
             .list_capsules()
             .await
@@ -16505,8 +16705,7 @@ pub(crate) mod tests {
         std::fs::create_dir(&folder).unwrap();
         let mut manifest: CapsuleManifest =
             serde_json::from_str(&component_manifest_json("people")).unwrap();
-        manifest.bus_contract = Some(ELASTOS_BUS_V2_CONTRACT.into());
-        manifest.wit_world_sha256 = Some(elastos_bus_v2_wit_sha256());
+        elastos_common::name_app_interfaces(&mut manifest);
         manifest.window_policy = policy;
         let bytes = serde_json::to_vec(&manifest).unwrap();
         std::fs::write(folder.join("capsule.json"), bytes).unwrap();
@@ -16735,6 +16934,89 @@ pub(crate) mod tests {
             *model.0.lock().unwrap() = ends;
             assert!(runtime.lock_active_home_state().await);
         }
+    }
+
+    /// Delete of a capsule, and Stop of a later session, stay 202 while an
+    /// earlier session of the same principal still has a model run going.
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    #[tokio::test]
+    async fn stop_stays_open_while_a_model_run_may_still_go_on() {
+        let (runtime, dir, _providers) = connected_people_runtime().await;
+        let runtime = Arc::new(runtime);
+        let folder = dir.path().join("people");
+        let who = BridgePrincipal::for_test("person:local:visitor");
+        let start =
+            runtime.start_local_with_signer(&folder, vec![], Some(who), Some("people"), None);
+        let id = Box::pin(start).await.unwrap().0.id.0;
+        wait_v2_status(&runtime, &id, true).await;
+        let model = Arc::new(OneRun::default());
+        let registry = Arc::new(elastos_runtime::provider::ProviderRegistry::new());
+        registry
+            .register_sub_provider("model", model.clone())
+            .await
+            .unwrap();
+        let stop = runtime.activation_stops.read().unwrap().get(&id).cloned();
+        let binding = |name: &str| (name.to_string(), serde_json::json!("x"));
+        let names = ["principal_id", "session_id", "capsule_id", "grant_id"];
+        let mut bound: serde_json::Map<_, _> = names.map(binding).into_iter().collect();
+        bound.extend([binding("request_id")]);
+        let request = serde_json::json!({"op": "runs_create", "runtime_binding": bound});
+        stop.unwrap()
+            .flag
+            .model_runs
+            .create(registry, request)
+            .await
+            .unwrap();
+
+        let row = runtime.stop_capsule_by_id(&id).await.unwrap().unwrap();
+        assert!(row.has_a_run_left(), "{:?}", row.cause);
+
+        let deleted = crate::api::routes::stop_capsule(
+            axum::Extension(runtime.clone()),
+            axum::extract::Path(id.clone()),
+            axum::body::Bytes::new(),
+        )
+        .await;
+        assert_eq!(
+            deleted.status(),
+            axum::http::StatusCode::ACCEPTED,
+            "Delete said stopped while a model run may still go on"
+        );
+
+        let later = "session-later";
+        let agent = "person:local:visitor";
+        runtime
+            .register_capsule(RunningCapsuleInfo {
+                bundle_cid: None,
+                id: later.to_string(),
+                name: "people".to_string(),
+                status: CAPSULE_RUNNING.to_string(),
+                capsule_type: elastos_common::CapsuleType::Wasm,
+                handle: None,
+                session_id: later.to_string(),
+                principal: Some(agent.to_string()),
+                cause: None,
+                authority_settled: false,
+                wipe_failed: false,
+                ended_at: None,
+            })
+            .await;
+        runtime
+            .insert_agent_session_for_test(AgentSessionRecord {
+                agent_id: agent.to_string(),
+                owner: agent.to_string(),
+                host_cid: "people".to_string(),
+                launch_id: later.to_string(),
+                session_id: later.to_string(),
+            })
+            .await;
+        let stopped = crate::api::routes::stop_collected_agent_rows(&runtime, agent, None).await;
+        assert_eq!(
+            stopped.status(),
+            axum::http::StatusCode::ACCEPTED,
+            "Stop of a later session said stopped while an earlier run may still go on"
+        );
+        *model.0.lock().unwrap() = "cancelled";
     }
 
     #[tokio::test]
@@ -17160,6 +17442,8 @@ pub(crate) mod tests {
             ("POST", "frame/submit"),
             ("POST", "frame/picker"),
             ("POST", "frame/press"),
+            ("GET", "desk?app=people&page=tab-1"),
+            ("POST", "desk"),
         ] {
             let (status, body) = ask(method, path).await;
             assert_eq!(
@@ -17450,6 +17734,52 @@ pub(crate) mod tests {
         runtime.stop_capsule_by_id(other).await.unwrap();
     }
 
+    /// The right to a person's wallet stays in the bounds of the release's own
+    /// Wallet, and of no app that somebody else signed or that has another name.
+    #[tokio::test]
+    async fn only_homes_wallet_keeps_the_right_to_the_wallet() {
+        let temp = tempfile::tempdir().unwrap();
+        let storage = LocalFSProvider::new(temp.path().to_path_buf())
+            .await
+            .unwrap();
+        let runtime = Runtime::with_providers_and_component(Arc::new(storage), Vec::new(), None);
+        let ask = |resource: String| elastos_common::ManifestAsk {
+            resource,
+            actions: vec![elastos_common::AskAction::Read],
+        };
+        let other = "elastos://home/contacts".to_string();
+        let signed = Some("did:key:z6MkSomebody".to_string());
+        for (name, publisher_did, keeps) in [
+            ("wallet", None, true),
+            ("wallet", signed.clone(), false),
+            ("wallet-walletconnect", None, true),
+            ("wallet-walletconnect", signed, false),
+            ("purse", None, false),
+        ] {
+            let mut manifest: CapsuleManifest =
+                serde_json::from_str(&component_manifest_json(name)).unwrap();
+            let wallet = "elastos://home/wallet".to_string();
+            manifest.asks = vec![ask(wallet.clone()), ask(other.clone())];
+            let id = elastos_common::CapsuleId::new("run-1");
+            let handle = CapsuleHandle {
+                id,
+                manifest,
+                args: Vec::new(),
+            };
+            let running = RunningIdentity {
+                publisher_did,
+                ..Default::default()
+            };
+            runtime
+                .hold_launch_context(&handle, None, running, None)
+                .await;
+            let bounds = runtime.bridge_bounds_for_capsule("run-1").unwrap();
+            let holds = |resource: &str| bounds.iter().any(|bound| bound.resource == resource);
+            assert_eq!(holds(&wallet), keeps, "{name}");
+            assert!(holds(&other), "{name}");
+        }
+    }
+
     /// A Documents resident whose watcher is held before it records the end.
     /// The pause is armed before the watcher starts, so `ended_at` stays empty
     /// through a stop that is staged and then committed.
@@ -17468,8 +17798,7 @@ pub(crate) mod tests {
         let pause = runtime.arm_watch_pause_for_test("outcome");
         let mut manifest: CapsuleManifest =
             serde_json::from_str(&component_manifest_json("documents")).unwrap();
-        manifest.bus_contract = Some(ELASTOS_BUS_V2_CONTRACT.into());
-        manifest.wit_world_sha256 = Some(elastos_bus_v2_wit_sha256());
+        elastos_common::name_app_interfaces(&mut manifest);
         let handle = component
             .load_admitted(v2_home_bytes("stay"), manifest)
             .await
@@ -17703,8 +18032,7 @@ pub(crate) mod tests {
         let runtime = Arc::new(runtime);
         let mut manifest: CapsuleManifest =
             serde_json::from_str(&component_manifest_json("documents")).unwrap();
-        manifest.bus_contract = Some(ELASTOS_BUS_V2_CONTRACT.into());
-        manifest.wit_world_sha256 = Some(elastos_bus_v2_wit_sha256());
+        elastos_common::name_app_interfaces(&mut manifest);
         let mut second = component
             .load_admitted(v2_home_bytes("stay"), manifest)
             .await
@@ -17793,8 +18121,7 @@ pub(crate) mod tests {
             Runtime::with_providers_and_component(storage, Vec::new(), Some(component.clone()));
         let mut manifest: CapsuleManifest =
             serde_json::from_str(&component_manifest_json(name)).unwrap();
-        manifest.bus_contract = Some(ELASTOS_BUS_V2_CONTRACT.into());
-        manifest.wit_world_sha256 = Some(elastos_bus_v2_wit_sha256());
+        elastos_common::name_app_interfaces(&mut manifest);
         let handle = component.load_admitted(bytes, manifest).await.unwrap();
         let id = handle.id.0.clone();
         runtime
@@ -17835,6 +18162,27 @@ pub(crate) mod tests {
             opened,
         );
         (runtime, component, handle, temp)
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn start_watched_resident(
+        runtime: &Runtime,
+        handle: &mut CapsuleHandle,
+        principal: &str,
+    ) {
+        runtime
+            .start_loaded(
+                runtime.component_guests().unwrap(),
+                handle,
+                Vec::new(),
+                Some(principal.to_owned()),
+                None,
+                LaunchMode::Detached,
+            )
+            .await
+            .unwrap();
+        let row = wait_v2_status(runtime, handle.id.as_str(), true).await;
+        assert_eq!(row.status, CAPSULE_RUNNING);
     }
 
     pub async fn wait_v2_status(runtime: &Runtime, id: &str, running: bool) -> RunningCapsuleInfo {
@@ -17961,8 +18309,7 @@ pub(crate) mod tests {
         }));
         let mut manifest: CapsuleManifest =
             serde_json::from_str(&component_manifest_json("parked-plan")).unwrap();
-        manifest.bus_contract = Some(ELASTOS_BUS_V2_CONTRACT.into());
-        manifest.wit_world_sha256 = Some(elastos_bus_v2_wit_sha256());
+        elastos_common::name_app_interfaces(&mut manifest);
         let handle = component
             .load_admitted(parked_plan_guest(), manifest)
             .await
@@ -18044,8 +18391,7 @@ pub(crate) mod tests {
             Runtime::with_providers_and_component(storage, Vec::new(), Some(component.clone()));
         let mut manifest: CapsuleManifest =
             serde_json::from_str(&component_manifest_json("gap")).unwrap();
-        manifest.bus_contract = Some(ELASTOS_BUS_V2_CONTRACT.into());
-        manifest.wit_world_sha256 = Some(elastos_bus_v2_wit_sha256());
+        elastos_common::name_app_interfaces(&mut manifest);
         let handle = component
             .load_admitted(v2_home_bytes("stay"), manifest)
             .await

@@ -48,7 +48,7 @@ pub fn local_apps_health_line(sentence: &str) -> String {
 }
 
 /// What a caller who is not the owner's shell is told. The file name stays out.
-pub const LOCAL_APPS_OFF_TO_OTHERS: &str = "Local apps are off.";
+pub const LOCAL_APPS_OFF_TO_OTHERS: &str = say!("server.local_apps_are_off");
 
 pub fn local_apps_refusal_body(sentence: &str, owner_shell: bool) -> String {
     if owner_shell {

@@ -13,7 +13,7 @@ import { extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const repoRoot = resolve(fileURLToPath(new URL("../", import.meta.url)));
-const browserRoot = join(repoRoot, "capsules/marketplace/browser");
+const browserRoot = join(repoRoot, "scripts/fixtures/former-pages/marketplace/browser");
 const { chromium } = requireProductSmokePlaywright();
 
 function assert(condition, message, details = undefined) {

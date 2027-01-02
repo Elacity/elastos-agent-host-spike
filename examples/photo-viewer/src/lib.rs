@@ -2,11 +2,11 @@
 //!
 //! Runtime calls `lifecycle.run`. The guest reads one album object, then the
 //! header of each image it names, through `providers.invoke` with a grant it
-//! requested for that object. It reads headers only, with the offset/length
+//! requested for that object. Stored photos use the offset/length
 //! read window: the magic bytes name the type (PNG, JPEG, WebP), the frame
 //! header gives the dimensions, and one byte past the size limit tells an
-//! oversize object. Image bodies are never read; Runtime is to name the bytes
-//! by CID (roadmap 2.2).
+//! oversize object. For launch content the kit serves those same windows
+//! from one bounded whole read per photo.
 //!
 //! An authority failure (no grant, a refused or failed call, an album that
 //! cannot be read or parsed) stops the run before anything is written, and
@@ -14,10 +14,8 @@
 //! content failure (wrong type, truncated or malformed header, oversize,
 //! frame too large) skips that item; the playlist lists it with its reason.
 //!
-//! The Component ABI has no input argument and no return value
-//! (`elastos/wit/elastos-bus-v1.wit:84-88`), so the album and the playlist are
-//! principal-scoped objects at fixed paths. The guest imports only
-//! `elastos:bus@v1`. It has no files, sockets, clock or environment.
+//! Each run uses the album and playlist at fixed paths. The guest uses
+//! the `elastos:core@0.1` package and finishes after one run.
 
 mod album;
 
@@ -42,12 +40,12 @@ pub const PLAYLIST_SCHEMA: &str = "elastos.photo-viewer.playlist/v1";
 /// A photo set the run was launched with by its CID. The Runtime answers
 /// these names itself, for this run only: `not_found` on the first means the
 /// run was not launched with content.
-pub const LAUNCH_CONTENT: &str = "elastos://launch/content/";
-pub const LAUNCH_CONTENT_PATTERN: &str = "elastos://launch/content/*";
+pub const LAUNCH_CONTENT: &str = "localhost://launch/content/";
+pub const LAUNCH_CONTENT_PATTERN: &str = "localhost://launch/content/*";
 /// Where the playlist goes on a content launch: the launch's own output,
 /// kept by the Runtime for the launch, not the person's storage.
-pub const LAUNCH_OUTPUT_PATTERN: &str = "elastos://launch/output/*";
-pub const LAUNCH_PLAYLIST_URI: &str = "elastos://launch/output/playlist.json";
+pub const LAUNCH_OUTPUT_PATTERN: &str = "localhost://launch/output/*";
+pub const LAUNCH_PLAYLIST_URI: &str = "localhost://launch/output/playlist.json";
 /// The Runtime's listing of the launched content: each file's path and size.
 pub const LISTING_SCHEMA: &str = "elastos.launch.content-listing/v1";
 /// The core reads at most this much of the set's listing. The listing plays
@@ -61,8 +59,8 @@ pub const LAUNCH_IMAGES: &str = "images/";
 /// The album is read whole, so it keeps a small cap.
 pub const MAX_ALBUM_BYTES: u64 = 16 * 1024;
 pub const MAX_ALBUM_ITEMS: usize = 64;
-/// Checked with one byte past it; the body is not read.
-pub const MAX_OBJECT_BYTES: u64 = 64 * 1024 * 1024;
+/// The bridge bounds reads from whole-object storage at 16 MiB.
+pub const MAX_OBJECT_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_SIDE: u32 = 8192;
 pub const MAX_PIXELS: u64 = 40_000_000;
 pub const DEFAULT_DURATION_MS: u64 = 5_000;
@@ -243,6 +241,20 @@ fn launch_album(bus: &mut dyn Bus, content: &str) -> Result<Vec<AlbumItem>, Refu
     Ok(images.into_iter().map(item).collect())
 }
 
+// The bridge reports both limits as Invalid. Match only its size refusals.
+fn size_refusal(message: &str, launched: bool) -> bool {
+    if launched {
+        // The host reads one byte past max_bytes to detect overflow.
+        message
+            == format!(
+                "object is {} bytes, over the cap of {MAX_OBJECT_BYTES}",
+                MAX_OBJECT_BYTES + 1
+            )
+    } else {
+        message == "ranged read of a whole-object store is limited to 16 MiB until a chunked format exists"
+    }
+}
+
 /// The outer error stops the run; the inner one skips the item.
 fn check_item(
     bus: &mut dyn Bus,
@@ -258,8 +270,15 @@ fn check_item(
         None => grant(bus, uri, "read", "read the header of an image in the album")?,
     };
 
-    // Type first, from the header alone.
-    let header = read_at(bus, uri, &item_grant, 0, HEADER_BYTES)?;
+    // A whole-object store can refuse even the first window on size.
+    // Other errors still stop the run.
+    let header = match read_at(bus, uri, &item_grant, 0, HEADER_BYTES) {
+        Err(Refusal::Call {
+            error: CallError::Bus(BusFailure::Invalid(message)),
+            ..
+        }) if size_refusal(&message, launch.is_some()) => return Ok(Err(Skip::Oversize)),
+        header => header?,
+    };
     let kind = match image::sniff(&header) {
         Ok(kind) => kind,
         Err(err) => return Ok(Err(err.into())),
@@ -334,8 +353,10 @@ pub fn playlist_json(album: &str, items: &[PlaylistItem], skipped: &[Skipped]) -
 struct PhotoViewer;
 
 #[cfg(target_arch = "wasm32")]
-impl capsule_kit_guest::wit::exports::elastos::bus::lifecycle::Guest for PhotoViewer {
-    fn run() -> Result<(), capsule_kit_guest::wit::elastos::bus::types::BusError> {
+impl capsule_kit_guest::wit::exports::elastos::core::lifecycle::Guest for PhotoViewer {
+    async fn run(
+        _events: capsule_kit_guest::component::Events,
+    ) -> Result<(), capsule_kit_guest::wit::elastos::core::types::BusError> {
         capsule_kit_guest::component::lifecycle_run(&APP, |bus| run(bus).map(|_| ()))
     }
 }

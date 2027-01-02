@@ -1,21 +1,46 @@
 {
   "schema": "elastos.capsule/v1",
   "name": "archive-manager",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "See what is inside an archive and copy files out of it",
   "role": "viewer",
-  "window_policy": "single",
+  "window_policy": "hybrid",
   "type": "wasm",
   "runtime_abi": "elastos.component/v1",
-  "bus_contract": "elastos:bus@2.0.0",
+  "wit_interfaces": {
+    "elastos:core@0.1": "0debcb613a5885b67cdd6cfc38dc176b7322cad5d199e2d044089d5fb5bfe8b5",
+    "elastos:ui@0.3": "29779ab894ee0abd256fa24571644732544955b918634d14a849470e37c0468c"
+  },
   "execution": "component",
   "author": "elastos",
   "entrypoint": "archive-manager.component.wasm",
   "icon": "icons",
   "asks": [
-    { "resource": "localhost://object/archive_entries", "actions": ["read"] },
-    { "resource": "localhost://object/archive_preview_entry", "actions": ["read"] },
-    { "resource": "localhost://object/archive_extract_entries", "actions": ["write"] }
+    {
+      "resource": "localhost://object/archive_entries",
+      "actions": [
+        "read"
+      ]
+    },
+    {
+      "resource": "localhost://object/archive_preview_entry",
+      "actions": [
+        "read"
+      ]
+    },
+    {
+      "resource": "localhost://object/archive_extract_entries",
+      "actions": [
+        "write"
+      ]
+    },
+    {
+      "resource": "elastos://home/library",
+      "actions": [
+        "read",
+        "write"
+      ]
+    }
   ],
   "interfaces": [
     {
@@ -25,7 +50,7 @@
       "methods": [
         {
           "id": "archive.open",
-          "description": "Open an archive from Library",
+          "description": "Show the contents of the selected archive. No charge, sharing or deletion.",
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "event",
@@ -59,24 +84,68 @@
                 ],
                 "mode": "unsupported_family_diagnostic"
               }
-            ]
-          }
+            ],
+            "type": "object",
+            "properties": {
+              "archive": {"type": "string", "minLength": 1, "examples": ["localhost://Users/self/Downloads/Trip.zip"]}
+            },
+            "required": ["archive"],
+            "additionalProperties": false
+          },
+          "output_schema": {"type": "null"}
         },
         {
           "id": "entry.extract",
-          "description": "Copy items into a folder of the person, after they confirmed it",
+          "description": "Copy the confirmed items to a folder. Replace can overwrite files with the same name. A shared folder can send copies to others. No charge.",
           "risk": "write",
           "approval": "user",
           "audit": "event",
           "resource": "localhost://archive/entry",
-          "operation": "extract"
+          "operation": "extract",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "uri": {"type": "string"},
+              "items": {
+                "type": "array",
+                "items": {
+                  "type": "array",
+                  "items": {"type": "integer", "minimum": 0},
+                  "minItems": 2,
+                  "maxItems": 2,
+                  "examples": [[0, 1]]
+                },
+                "description": "Inclusive pairs of first and last item numbers."
+              },
+              "everything": {"type": "boolean"},
+              "folder": {"type": "string"},
+              "inside": {"type": "string"},
+              "same_name": {"type": "string", "enum": ["keep_both", "skip", "replace"]},
+              "revision": {"type": "string"}
+            },
+            "required": ["uri", "items", "everything", "folder", "inside", "same_name", "revision"],
+            "additionalProperties": false
+          },
+          "output_schema": {
+            "type": "object",
+            "properties": {
+              "folder": {"type": "string"},
+              "written": {"type": "integer", "minimum": 0},
+              "skipped": {"type": "integer", "minimum": 0},
+              "blocked": {"type": "integer", "minimum": 0},
+              "first_blocked": {"type": ["object", "null"]},
+              "stopped": {"type": "boolean"},
+              "why": {"type": ["string", "null"]}
+            },
+            "required": ["folder", "written", "skipped", "blocked", "first_blocked", "stopped", "why"],
+            "additionalProperties": false
+          }
         }
       ]
     }
   ],
   "resources": {
-    "memory_mb": 24,
+    "memory_mb": 128,
     "gpu": false
-  },
-  "wit_world_sha256": "b4b374a595db6eaa8723aa6df8d5e9886620b46a07f599b94cf49053a75f2e28"
+  }
 }

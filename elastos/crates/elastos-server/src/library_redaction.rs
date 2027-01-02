@@ -5,23 +5,20 @@ use super::*;
 
 /// For every request. It does not name Trash: what a person restores is there.
 pub(super) const FULL_DISK_MESSAGE: &str =
-    "The disk of this Home is full. Make room on it, then try again.";
+    say!("server.the_disk_of_this_home_is_full_make_room_on_it");
 
 /// What goes to Trash is saved there anew before the old file is removed.
 pub(super) const TRASH_ON_A_FULL_DISK_MESSAGE: &str =
-    "The disk of this Home is full. Moving something to \
-     Trash needs room for it too. Empty Trash or delete smaller files first, then try again.";
+    say!("server.the_disk_of_this_home_is_full_moving");
 
 /// The way back into the old folder did not end either. Home has not looked which
 /// files are where: this holds for a part, for a whole folder and for two copies.
 /// Only for `move_library_file_in_context`: it removes a file when its copy is
 /// saved whole, so no stop on the way there or back loses one.
 pub(super) const PART_IN_TRASH_MESSAGE: &str =
-    "Home could not finish moving this folder. Some files may be in Trash and some in the folder. \
-     No file is lost. If the disk is full, make room on it. Then restore this folder from Trash. \
-     Empty Trash leaves it there.";
+    say!("server.home_could_not_finish_moving_this_folder_some");
 
-pub(super) fn is_full_disk(error: &anyhow::Error) -> bool {
+pub(crate) fn is_full_disk(error: &anyhow::Error) -> bool {
     use std::io::ErrorKind::{QuotaExceeded, StorageFull};
     let mut causes = error.chain().filter_map(|cause| cause.downcast_ref());
     causes.any(|io: &std::io::Error| matches!(io.kind(), StorageFull | QuotaExceeded))

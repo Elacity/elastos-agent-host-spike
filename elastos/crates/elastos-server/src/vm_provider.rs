@@ -652,6 +652,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_program_that_starts_later_finds_no_socket_to_a_machine() {
+        use elastos_common::test_process::TestCommand as _;
         use std::os::{fd::FromRawFd as _, unix::fs::MetadataExt as _};
         let fd = vsock_socket();
         if fd < 0 {
@@ -663,7 +664,11 @@ mod tests {
         }
         let socket = unsafe { std::fs::File::from_raw_fd(fd) };
         let mut list = std::process::Command::new("/bin/ls");
-        let list = list.args(["-l", "/proc/self/fd"]).output().unwrap().stdout;
+        let list = list
+            .args(["-l", "/proc/self/fd"])
+            .test_output()
+            .unwrap()
+            .stdout;
         let list = String::from_utf8(list).unwrap();
         assert!(list.contains("pipe:["), "the list names its own output");
         let inode = socket.metadata().unwrap().ino();

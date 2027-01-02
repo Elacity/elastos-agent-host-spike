@@ -49,9 +49,9 @@ def until(what, check, seconds=60):
 
 
 def processes():
-    rows = subprocess.run(["ps", "-axwwo", "pid=,ppid=,command="], capture_output=True, text=True, check=True)
+    rows = subprocess.run(["ps", "-axwwo", "pid=,ppid=,command="], capture_output=True, text=True, errors="replace", check=True)
     return [(int(pid), int(parent), command) for pid, parent, command in
-            (line.split(None, 2) for line in rows.stdout.splitlines() if len(line.split(None, 2)) == 3)]
+            (line.split(None, 2) for line in rows.stdout.split("\n") if len(line.split(None, 2)) == 3)]
 
 
 class InstalledHome(unittest.TestCase):

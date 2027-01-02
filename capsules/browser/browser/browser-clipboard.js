@@ -1,3 +1,4 @@
+import "./words.js";
 import { DATACHANNEL_INPUT_SETTLE_MS } from "./browser-input.js?v=browser-20261225a";
 
 export const MAX_CLIPBOARD_TEXT_UTF8_BYTES = 65_536;
@@ -19,7 +20,7 @@ export function clipboardTextUtf8Bytes(
   TextEncoderConstructor = globalThis.TextEncoder,
 ) {
   if (typeof text !== "string") {
-    throw new TypeError("Clipboard text must be a string.");
+    throw new TypeError(say.english("browser.clipboard_text_must_be_a_string"));
   }
   return new TextEncoderConstructor().encode(text).byteLength;
 }
@@ -28,7 +29,7 @@ export function assertBoundedClipboardText(text) {
   const byteLength = clipboardTextUtf8Bytes(text);
   if (byteLength > MAX_CLIPBOARD_TEXT_UTF8_BYTES) {
     throw new Error(
-      `Clipboard text exceeds ${CLIPBOARD_TEXT_LIMIT_LABEL} UTF-8 bytes.`,
+      say.english("browser.clipboard_text_exceeds_clipboard_text_limit", { clipboard_text_limit_label: CLIPBOARD_TEXT_LIMIT_LABEL }),
     );
   }
   return text;
@@ -48,16 +49,16 @@ export function decodeClipboardBase64Text(
     content.length > MAX_CLIPBOARD_ENCODED_BYTES ||
     !BASE64_PATTERN.test(content)
   ) {
-    throw new Error("Clipboard content is not canonical bounded base64.");
+    throw new Error(say.english("browser.clipboard_content_is_not_canonical_bounded"));
   }
 
   const binary = atobFn(content);
   if (btoaFn(binary) !== content) {
-    throw new Error("Clipboard content is not canonical bounded base64.");
+    throw new Error(say.english("browser.clipboard_content_is_not_canonical_bounded"));
   }
   if (binary.length > MAX_CLIPBOARD_TEXT_UTF8_BYTES) {
     throw new Error(
-      `Clipboard text exceeds ${CLIPBOARD_TEXT_LIMIT_LABEL} UTF-8 bytes.`,
+      say.english("browser.clipboard_text_exceeds_clipboard_text_limit", { clipboard_text_limit_label: CLIPBOARD_TEXT_LIMIT_LABEL }),
     );
   }
 
@@ -83,7 +84,7 @@ export function createBrowserClipboardBridge({
     typeof writeHostClipboardTextFn !== "function" ||
     typeof createClipboardRequestIdFn !== "function"
   ) {
-    throw new TypeError("Trusted Home Clipboard functions are required");
+    throw new TypeError(say.english("browser.trusted_home_clipboard_functions_are_required"));
   }
   let remoteClipboardChunks = null;
   let pendingRemoteCopy = null;
@@ -158,11 +159,11 @@ export function createBrowserClipboardBridge({
       if (pendingRemoteCopy !== intent) {
         return false;
       }
-      showStatus("Copied from Browser.", { sticky: false });
+      showStatus(say("browser.copied_from_browser"), { sticky: false });
       return true;
     } catch {
       if (pendingRemoteCopy === intent) {
-        showStatus("Clipboard copy was cancelled or unavailable.", {
+        showStatus(say("browser.clipboard_copy_was_cancelled_or_unavailable"), {
           sticky: true,
         });
       }
@@ -383,7 +384,7 @@ export function createBrowserClipboardBridge({
     intent.timeoutId = setTimeoutFn(() => {
       if (pendingRemoteCopy === intent) {
         resetRemoteCopyIntent({ cancelHost: true });
-        showStatus("Browser copy timed out.", { sticky: true });
+        showStatus(say("browser.browser_copy_timed_out"), { sticky: true });
       }
     }, CLIPBOARD_COPY_INTENT_TIMEOUT_MS);
     try {

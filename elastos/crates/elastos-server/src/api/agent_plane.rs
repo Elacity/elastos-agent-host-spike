@@ -1763,10 +1763,7 @@ pub(crate) fn remote_plane_coords(
 
 #[cfg(unix)]
 async fn health_probes(url: &str, attempts: usize, mut keep_trying: impl FnMut() -> bool) -> bool {
-    let Ok(client) = crate::tls_provider::reqwest_loopback_client_builder()
-        .timeout(Duration::from_secs(2))
-        .build()
-    else {
+    let Ok(client) = crate::tls_provider::short_loopback_client() else {
         return false;
     };
     for attempt in 0..attempts {
@@ -1923,6 +1920,9 @@ mod tests {
     #[tokio::test]
     async fn health_probes_retry_a_transient_failure() {
         assert_eq!(probe_fixture(5, || true, true).await, 2);
+        let made = crate::tls_provider::LOOPBACK_CLIENTS.get();
+        assert_eq!(probe_fixture(5, || true, true).await, 2);
+        assert_eq!(crate::tls_provider::LOOPBACK_CLIENTS.get(), made);
     }
 
     #[cfg(unix)]

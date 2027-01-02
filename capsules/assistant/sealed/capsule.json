@@ -1,0 +1,416 @@
+{
+  "schema": "elastos.capsule/v1",
+  "name": "assistant",
+  "version": "0.2.0",
+  "description": "Chat with an AI model you choose.",
+  "role": "app",
+  "window_policy": "multiple",
+  "type": "wasm",
+  "runtime_abi": "elastos.component/v1",
+  "wit_interfaces": {
+    "elastos:core@0.1": "0debcb613a5885b67cdd6cfc38dc176b7322cad5d199e2d044089d5fb5bfe8b5",
+    "elastos:ui@0.3": "29779ab894ee0abd256fa24571644732544955b918634d14a849470e37c0468c"
+  },
+  "execution": "component",
+  "author": "elastos",
+  "entrypoint": "assistant.component.wasm",
+  "icon": "icons",
+  "asks": [
+    {
+      "resource": "elastos://home/assistant",
+      "actions": [
+        "read",
+        "write"
+      ]
+    },
+    {
+      "resource": "localhost://assistant/workspace-v2",
+      "actions": [
+        "read",
+        "write"
+      ]
+    },
+    {
+      "resource": "elastos://home/inbox",
+      "actions": [
+        "read",
+        "write"
+      ]
+    },
+    {
+      "resource": "elastos://home/settings",
+      "actions": [
+        "write"
+      ]
+    },
+    {
+      "resource": "localhost://Users/self/*",
+      "actions": [
+        "read"
+      ]
+    }
+  ],
+  "interfaces": [
+    {
+      "id": "elastos.assistant.model",
+      "version": "0.1.0",
+      "description": "Lets Assistant list the models on this Home and run them.",
+      "methods": [
+        {
+          "id": "offers.list",
+          "description": "Read the available models, supported inputs and limits. This starts no run. No charge, sharing or deletion.",
+          "risk": "read",
+          "approval": "runtime_policy",
+          "audit": "summary",
+          "resource": "localhost://model/offers",
+          "operation": "offers_list",
+          "input_schema": {"type": "object", "properties": {}, "additionalProperties": false},
+          "output_schema": {
+            "type": "object",
+            "properties": {
+              "schema": {"type": "string"},
+              "provider": {"type": "string"},
+              "protocol_version": {"type": "string"},
+              "offers": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "id": {"type": "string"},
+                    "title": {"type": "string"},
+                    "operation": {"type": "string"},
+                    "input_schemas": {"type": "array", "items": {"type": "string"}},
+                    "input_modalities": {"type": "array", "items": {"type": "string"}},
+                    "output_modalities": {"type": "array", "items": {"type": "string"}},
+                    "stream_output": {"type": "boolean"},
+                    "policy": {"type": "object"}
+                  },
+                  "required": ["id", "title", "operation"]
+                }
+              },
+              "offer_revisions": {"type": "object"}
+            },
+            "required": ["offers"]
+          }
+        },
+        {
+          "id": "run.create",
+          "description": "Start a model run and save its progress. A remote model receives the input and can charge for use. It deletes nothing.",
+          "risk": "privileged",
+          "approval": "runtime_policy",
+          "audit": "full",
+          "resource": "localhost://model/*",
+          "operation": "runs_create",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "offer_id": {"type": "string"},
+              "operation": {"type": "string"},
+              "input": {
+                "type": "object",
+                "description": "Use an input format supported by the selected offer.",
+                "examples": [
+                  {
+                    "schema": "elastos.model.input.text/v2",
+                    "messages": [{"role": "user", "content": "Hello"}]
+                  }
+                ]
+              },
+              "request_id": {
+                "type": "string",
+                "description": "For a new run use model-v1, current time in milliseconds and a fresh value, separated by colons."
+              }
+            },
+            "required": ["offer_id", "operation", "input", "request_id"],
+            "additionalProperties": false
+          },
+          "output_schema": {
+            "type": "object",
+            "properties": {
+              "schema": {"type": "string"},
+              "run_id": {"type": "string"},
+              "offer_id": {"type": "string"},
+              "operation": {"type": "string"},
+              "status": {"type": "string"},
+              "sequence_cursor": {"type": "integer", "minimum": 0},
+              "terminal": {
+                "type": "object",
+                "properties": {
+                  "status": {"type": "string"},
+                  "output": {"type": "object"},
+                  "error": {"type": "object"},
+                  "backend_report": {"type": "object"}
+                },
+                "required": ["status"]
+              }
+            },
+            "required": ["schema", "run_id", "offer_id", "operation", "status", "sequence_cursor"]
+          }
+        },
+        {
+          "id": "run.get",
+          "description": "Check a run and read its result. Home can ask the model service for progress. Checking is free. Earlier charges still apply. It deletes nothing.",
+          "risk": "read",
+          "approval": "runtime_policy",
+          "audit": "summary",
+          "resource": "localhost://model/*",
+          "operation": "runs_get",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "run_id": {
+                "type": "string",
+                "pattern": "^run:sha256:[0-9a-f]{64}$",
+                "examples": [
+                  "run:sha256:1111111111111111111111111111111111111111111111111111111111111111"
+                ]
+              },
+              "request_id": {
+                "type": "string",
+                "description": "Use a new request identifier for each call. Keep it for a retry."
+              }
+            },
+            "required": ["run_id", "request_id"],
+            "additionalProperties": false
+          },
+          "output_schema": {
+            "type": "object",
+            "properties": {
+              "schema": {"type": "string"},
+              "run_id": {"type": "string"},
+              "offer_id": {"type": "string"},
+              "operation": {"type": "string"},
+              "status": {"type": "string"},
+              "sequence_cursor": {"type": "integer", "minimum": 0},
+              "terminal": {
+                "type": "object",
+                "properties": {
+                  "status": {"type": "string"},
+                  "output": {"type": "object"},
+                  "error": {"type": "object"},
+                  "backend_report": {"type": "object"}
+                },
+                "required": ["status"]
+              }
+            },
+            "required": ["schema", "run_id", "offer_id", "operation", "status", "sequence_cursor"]
+          }
+        },
+        {
+          "id": "run.events",
+          "description": "Read a page of events after the given number. Home can ask the model service for updates. This is free. It deletes nothing.",
+          "risk": "read",
+          "approval": "runtime_policy",
+          "audit": "summary",
+          "resource": "localhost://model/*",
+          "operation": "runs_events",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "run_id": {
+                "type": "string",
+                "pattern": "^run:sha256:[0-9a-f]{64}$",
+                "examples": [
+                  "run:sha256:1111111111111111111111111111111111111111111111111111111111111111"
+                ]
+              },
+              "request_id": {
+                "type": "string",
+                "description": "Use a new request identifier for each call. Keep it for a retry."
+              },
+              "after_sequence": {"type": ["integer", "null"], "minimum": 0}
+            },
+            "required": ["run_id", "request_id"],
+            "additionalProperties": false
+          },
+          "output_schema": {
+            "type": "object",
+            "properties": {
+              "schema": {"type": "string"},
+              "run_id": {"type": "string"},
+              "next_cursor": {"type": "integer", "minimum": 0},
+              "has_more": {"type": "boolean"},
+              "events": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "schema": {"type": "string"},
+                    "sequence": {"type": "integer", "minimum": 0},
+                    "kind": {"type": "string"},
+                    "data": {},
+                    "terminal": {"type": "boolean"},
+                    "backend_report": {"type": "object"}
+                  },
+                  "required": ["schema", "sequence", "kind", "data", "terminal"]
+                }
+              }
+            },
+            "required": ["schema", "run_id", "next_cursor", "has_more", "events"]
+          }
+        },
+        {
+          "id": "run.cancel",
+          "description": "Ask the model service to stop a run. Check the returned state. Work already done can still cost money. It deletes nothing.",
+          "risk": "privileged",
+          "approval": "runtime_policy",
+          "audit": "full",
+          "resource": "localhost://model/*",
+          "operation": "runs_cancel",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "run_id": {
+                "type": "string",
+                "pattern": "^run:sha256:[0-9a-f]{64}$",
+                "examples": [
+                  "run:sha256:1111111111111111111111111111111111111111111111111111111111111111"
+                ]
+              },
+              "request_id": {
+                "type": "string",
+                "description": "Use a new request identifier for each call. Keep it for a retry."
+              }
+            },
+            "required": ["run_id", "request_id"],
+            "additionalProperties": false
+          },
+          "output_schema": {
+            "type": "object",
+            "properties": {
+              "schema": {"type": "string"},
+              "run_id": {"type": "string"},
+              "offer_id": {"type": "string"},
+              "operation": {"type": "string"},
+              "status": {"type": "string"},
+              "sequence_cursor": {"type": "integer", "minimum": 0},
+              "terminal": {
+                "type": "object",
+                "properties": {
+                  "status": {"type": "string"},
+                  "output": {"type": "object"},
+                  "error": {"type": "object"},
+                  "backend_report": {"type": "object"}
+                },
+                "required": ["status"]
+              }
+            },
+            "required": ["schema", "run_id", "offer_id", "operation", "status", "sequence_cursor"]
+          }
+        },
+        {
+          "id": "content.retention",
+          "description": "Set or clear your choice to keep this model. Clearing the choice leaves the files in place. No charge, sharing or deletion.",
+          "risk": "write",
+          "approval": "runtime_policy",
+          "audit": "summary",
+          "resource": "localhost://capsules/*",
+          "operation": "retention",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "cid": {
+                "type": "string",
+                "description": "Use the model package address from the catalog."
+              },
+              "keep": {"type": "boolean"}
+            },
+            "required": ["cid", "keep"],
+            "additionalProperties": false
+          },
+          "output_schema": {
+            "type": "object",
+            "properties": {
+              "cid": {"type": "string"},
+              "admitted": {"type": "boolean"},
+              "kept": {"type": "boolean"},
+              "dispatch_ready": {"type": "boolean"},
+              "dispatch_unavailable_reason": {"type": ["string", "null"]},
+              "offer_id": {"type": ["string", "null"]}
+            },
+            "required": [
+              "cid",
+              "admitted",
+              "kept",
+              "dispatch_ready",
+              "dispatch_unavailable_reason",
+              "offer_id"
+            ]
+          }
+        },
+        {
+          "id": "content.reclaim",
+          "description": "Remove the model files from this Home when the model is idle and nobody else keeps it. This is free. It sends nothing.",
+          "risk": "write",
+          "approval": "runtime_policy",
+          "audit": "summary",
+          "resource": "localhost://capsules/*",
+          "operation": "reclaim",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "cid": {
+                "type": "string",
+                "description": "Use the model package address from the catalog."
+              }
+            },
+            "required": ["cid"],
+            "additionalProperties": false
+          },
+          "output_schema": {
+            "type": "object",
+            "properties": {
+              "operation_id": {"type": "string"},
+              "state": {
+                "type": "string",
+                "enum": [
+                  "capacity_pending",
+                  "reserved",
+                  "preparing",
+                  "verifying",
+                  "admission_pending",
+                  "admitted",
+                  "reclaimed",
+                  "failed",
+                  "uncertain",
+                  "cancelled",
+                  "expired"
+                ]
+              },
+              "total_bytes": {"type": "integer", "minimum": 0},
+              "completed_bytes": {"type": "integer", "minimum": 0},
+              "cancel_requested": {"type": "boolean"},
+              "activation_pending": {"type": "boolean"},
+              "failure_class": {"type": ["string", "null"]},
+              "cid": {"type": "string"},
+              "admitted": {"type": "boolean"},
+              "kept": {"type": "boolean"},
+              "dispatch_ready": {"type": "boolean"},
+              "dispatch_unavailable_reason": {"type": ["string", "null"]},
+              "offer_id": {"type": ["string", "null"]}
+            },
+            "required": [
+              "operation_id",
+              "state",
+              "total_bytes",
+              "completed_bytes",
+              "cancel_requested",
+              "activation_pending",
+              "failure_class",
+              "cid",
+              "admitted",
+              "kept",
+              "dispatch_ready",
+              "dispatch_unavailable_reason",
+              "offer_id"
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "resources": {
+    "memory_mb": 128,
+    "gpu": false
+  }
+}

@@ -48,22 +48,28 @@ fn address(device: &iroh::Endpoint) -> iroh::EndpointAddr {
     address.with_ip_addr(([127, 0, 0, 1], port).into())
 }
 
+/// The folder of one version, as its maker built it.
+fn draft(dir: &std::path::Path, version: &str, asks: Value) -> Result<PathBuf> {
+    let folder = dir.join("drafts").join(version);
+    fs::create_dir_all(&folder)?;
+    let mut app: Value =
+        serde_json::from_str(&crate::runtime::tests::component_manifest_json("notes"))?;
+    app["version"] = json!(version);
+    app["asks"] = asks;
+    elastos_common::name_app_interfaces_in(&mut app);
+    fs::write(folder.join("capsule.json"), app.to_string())?;
+    let wat = include_str!("../../../../../tests/fixtures/components/v2-resident.wat");
+    fs::write(folder.join("app.component.wasm"), wat::parse_str(wat)?)?;
+    Ok(folder)
+}
+
 /// The publisher signs a version and offers it from this device.
 fn publish(
     dir: &std::path::Path,
     device: &CarrierNode,
     version: &str,
 ) -> Result<CapsuleAnnouncementV1> {
-    let folder = dir.join("drafts").join(version);
-    fs::create_dir_all(&folder)?;
-    let mut app: Value =
-        serde_json::from_str(&crate::runtime::tests::component_manifest_json("notes"))?;
-    app["version"] = json!(version);
-    app["bus_contract"] = json!(elastos_common::ELASTOS_BUS_V2_CONTRACT);
-    app["wit_world_sha256"] = json!(elastos_common::elastos_bus_v2_wit_sha256());
-    fs::write(folder.join("capsule.json"), app.to_string())?;
-    let wat = include_str!("../../../../../tests/fixtures/components/v2-resident.wat");
-    fs::write(folder.join("app.component.wasm"), wat::parse_str(wat)?)?;
+    let folder = draft(dir, version, json!([]))?;
     let holder = carrier::public_key_to_did(&device.endpoint.id())?;
     publish_signed_third_party_bundle(dir, holder, &folder)
 }
@@ -154,6 +160,26 @@ impl Owner {
             .header(CONTENT_TYPE, "application/json")
             .body(Body::from(json!({"publisher_did": publisher}).to_string()));
         answer(self.router(), request).await
+    }
+
+    /// The installed apps, as Marketplace reads them.
+    async fn catalog(&self) -> Result<Value> {
+        let request = Request::get("/api/capsules/catalog")
+            .header(HOST, "localhost")
+            .header("origin", "null")
+            .header("x-elastos-home-token", self.marketplace.as_str())
+            .body(Body::empty());
+        let response = self.router().oneshot(request?).await?;
+        ensure!(response.status() == StatusCode::OK, "{}", response.status());
+        let bytes = axum::body::to_bytes(response.into_body(), 4 << 20).await?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    /// What Marketplace offers now.
+    async fn offers(&self) -> Result<Vec<Value>> {
+        let (status, body) = self.press("", json!({})).await?;
+        ensure!(status == 200, "{body}");
+        Ok(body["capsules"].as_array().context("no list")?.clone())
     }
 
     fn installed(&self) -> Result<Vec<(String, String, u64)>> {
@@ -378,6 +404,60 @@ async fn an_app_whose_stored_files_changed_is_installed_again() -> Result<()> {
         assert!(kept.any(|kept| fs::read(kept).is_ok_and(|found| found == bytes.as_bytes())));
         owner.remove().await?;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_an_admitted_app_stores_and_repairs_its_dependency() -> Result<()> {
+    use crate::bundle_admission::BundleRefusal;
+    use crate::marketplace_capsule_publish::tests::built_from_init;
+    use crate::third_party_install::fetch_offered;
+
+    let (publisher, owner) = homes().await?;
+    let holder = carrier::public_key_to_did(&publisher.node.endpoint.id())?;
+    let offer = |folder: &std::path::Path| {
+        publish_signed_third_party_bundle(&publisher.dir, holder.clone(), folder)
+    };
+    let work = tempfile::tempdir()?;
+    let part = offer(&built_from_init(work.path(), "notes-tools")?)?;
+    let pin = part.bundle_cid();
+    let app = |name: &str, paid: bool| -> Result<_> {
+        let folder = built_from_init(work.path(), name)?;
+        let file = folder.join("capsule.json");
+        let mut card: Value = serde_json::from_slice(&fs::read(&file)?)?;
+        card["requires"] = json!([{"kind":"capsule","name":"notes-tools","cid":pin}]);
+        if paid {
+            card["access"] = json!({"chain":"base-mainnet","contract":listing_object::LISTING_LEDGER,"item_id":"7"});
+        }
+        fs::write(file, card.to_string())?;
+        offer(&folder)
+    };
+    let paid = app("paid-notes", true)?;
+    let runtime = installing_runtime(&owner.dir).await?;
+    let endpoint = &owner.node.endpoint;
+    let store = owner.dir.join("capsules/by-cid");
+    fetch_offered(&runtime, endpoint, &owner.dir, &paid.payload, true).await?;
+    assert!(!store.exists());
+    let refused = install_discovered_capsule(&runtime, endpoint, &owner.dir, &paid).await;
+    let error = refused.err().context("installed without a pass")?;
+    assert!(
+        matches!(
+            error.downcast_ref::<BundleRefusal>(),
+            Some(BundleRefusal::PaidAppNotInstallable)
+        ),
+        "{error:#}"
+    );
+    assert!(!store.exists());
+
+    let free = app("notes", false)?;
+    let slot = store.join(pin);
+    fs::create_dir_all(&slot)?;
+    fs::write(slot.join("damaged"), "old")?;
+    owner.install(&free).await?;
+    assert_eq!(crate::stage_cmd::bundle_cid(&slot)?, pin);
+    assert!(fs::read_dir(&store)?.flatten().any(|entry| {
+        fs::read(entry.path().join(pin).join("damaged")).is_ok_and(|bytes| bytes == b"old")
+    }));
     Ok(())
 }
 
@@ -773,10 +853,12 @@ async fn a_slow_computer_does_not_hold_a_withdrawal_back() -> Result<()> {
 async fn a_found_app_is_there_when_home_starts_again() -> Result<()> {
     let (publisher, mut owner) = homes().await?;
     let list = |owner: &Owner| owner.press("", Value::Null);
-    let (_, none) = list(&owner).await?;
+    let (_, mut none) = list(&owner).await?;
+    let lists = none.as_object_mut().context("no answer")?.remove("lists");
+    assert!(lists.is_some_and(|lists| lists.is_string()));
     assert_eq!(
         none,
-        json!({"capsules": [], "looking": true, "other_homes": false})
+        json!({"capsules": [], "looking": true, "services": [], "webspaces": [], "other_homes": false})
     );
 
     let offer = publisher.publish("0.1.0")?;
@@ -814,5 +896,156 @@ async fn a_found_app_is_there_when_home_starts_again() -> Result<()> {
     let again = device(&owner.dir).await?;
     std::mem::replace(&mut owner.node, again).shutdown().await;
     assert_eq!(list(&owner).await?.1["capsules"], json!([]));
+    Ok(())
+}
+
+/// `elastos catalog publish` only puts a version on the publisher's list. The
+/// owner's Home reads that list by itself, and Marketplace offers the version
+/// with its Update button, also to an owner who put the card in Inbox away.
+#[tokio::test]
+async fn marketplace_offers_a_version_that_only_the_publishers_list_names() -> Result<()> {
+    let (publisher, owner) = homes().await?;
+    owner.install(&publisher.publish("0.1.0")?).await?;
+    let list = |version: &str, asks: Value| {
+        let folder = draft(&publisher.dir, version, asks)?;
+        crate::app_catalog::publish_catalog_app(&publisher.dir, &folder)
+    };
+    let look = || {
+        let looks = crate::app_catalog_sync::ask_for_withdrawals;
+        Box::pin(looks(&owner.dir, Some(&owner.node.endpoint)))
+    };
+    let update = |offers: Vec<Value>| -> Vec<Value> {
+        let mut offers = offers;
+        offers.retain(|row| row["install_state"] == "update");
+        offers
+    };
+    look().await?;
+    assert!(update(owner.offers().await?).is_empty());
+
+    let before = owner.press("", json!({})).await?.1["lists"].clone();
+    // An open page hears of the news by the name of the lists.
+    crate::app_update_news::learned(&owner.dir, &list("0.2.0", json!([]))?)?;
+    assert_ne!(owner.press("", json!({})).await?.1["lists"], before);
+    look().await?;
+    let rows = update(owner.offers().await?);
+    let [row] = &rows[..] else {
+        panic!("Marketplace offers {rows:?}")
+    };
+    assert_eq!(
+        (&row["name"], &row["version"]),
+        (&json!("notes"), &json!("0.2.0"))
+    );
+    assert_eq!(row["publisher_did"], json!(publisher.did));
+    let told = row["description"].as_str().unwrap_or_default();
+    assert!(told.starts_with("You have 0.1.0. Update loads"), "{told}");
+    assert_eq!(owner.installed()?, [("notes".into(), "0.1.0".into(), 1)]);
+
+    // "Not now" is about the card in Inbox.
+    let id = row["announcement"]["update"].as_str().context("no name")?;
+    let person = crate::auth::load_auth_state(&owner.dir)?.sessions.remove(0);
+    crate::app_update_news::seen(&owner.dir, &person.grant.principal_id, id, true)?;
+    assert_eq!(update(owner.offers().await?), rows);
+    // Nobody is asked for a publisher whom the owner does not trust any more.
+    let trust = fs::read(owner.dir.join("config.toml"))?;
+    fs::write(owner.dir.join("config.toml"), "")?;
+    assert!(update(owner.offers().await?).is_empty());
+    let (status, body) = owner.press("/install", row["announcement"].clone()).await?;
+    assert_eq!((status, body["message"].is_string()), (409, true), "{body}");
+    fs::write(owner.dir.join("config.toml"), trust)?;
+
+    let (status, body) = owner.press("/install", row["announcement"].clone()).await?;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(owner.installed()?, [("notes".into(), "0.2.0".into(), 1)]);
+    assert!(update(owner.offers().await?).is_empty());
+    // The same button in another window finds nothing left to do, and says so.
+    let (status, body) = owner.press("/install", row["announcement"].clone()).await?;
+    assert_eq!((status, body["message"].is_string()), (409, true), "{body}");
+
+    // One that wants more is loaded, and waits for the yes in Inbox.
+    let documents =
+        json!([{"resource": "localhost://Users/self/Documents/*", "actions": ["read"]}]);
+    list("0.3.0", documents)?;
+    look().await?;
+    let row = update(owner.offers().await?).pop().context("no offer")?;
+    let (status, body) = owner.press("/install", row["announcement"].clone()).await?;
+    assert_eq!(
+        (status, &body["code"]),
+        (409, &json!("app_update_pending")),
+        "{body}"
+    );
+    assert_eq!(owner.installed()?, [("notes".into(), "0.2.0".into(), 1)]);
+    assert!(update(owner.offers().await?).is_empty());
+    Ok(())
+}
+
+/// `elastos publish --bundle` puts a version on the list and offers it from the
+/// publisher's Home. Marketplace has one Update for it, and always the newest.
+#[tokio::test]
+async fn marketplace_has_one_update_for_an_app_and_it_is_the_newest() -> Result<()> {
+    let (publisher, owner) = homes().await?;
+    owner.install(&publisher.publish("0.1.0")?).await?;
+    let look = || {
+        let looks = crate::app_catalog_sync::ask_for_withdrawals;
+        Box::pin(looks(&owner.dir, Some(&owner.node.endpoint)))
+    };
+    let updates = async || {
+        let mut rows = owner.offers().await?;
+        rows.retain(|row| row["install_state"] == "update");
+        let rows = rows.into_iter();
+        let shown = rows.map(|row| {
+            (
+                row["version"].clone(),
+                row["announcement"]["update"].is_string(),
+            )
+        });
+        anyhow::Ok(shown.collect::<Vec<_>>())
+    };
+    let offered = publisher.publish("0.2.0")?;
+    look().await?;
+    assert_eq!(updates().await?, [(json!("0.2.0"), true)]);
+    let market = carrier::market(&owner.node.endpoint).await?;
+    market
+        .0
+        .lock()
+        .await
+        .receive(&serde_json::to_string(&offered)?)?;
+    assert_eq!(updates().await?, [(json!("0.2.0"), false)]);
+    let folder = draft(&publisher.dir, "0.3.0", json!([]))?;
+    crate::app_catalog::publish_catalog_app(&publisher.dir, &folder)?;
+    look().await?;
+    assert_eq!(updates().await?, [(json!("0.3.0"), true)]);
+    Ok(())
+}
+
+/// A Marketplace that stands open looks at the offers now and then. The name of
+/// the lists in that answer says when the installed apps changed as well.
+#[tokio::test]
+async fn an_open_marketplace_learns_that_an_installed_app_changed() -> Result<()> {
+    let (publisher, owner) = homes().await?;
+    let app = publisher.publish("0.1.0")?;
+    owner.install(&app).await?;
+    let lists = async || anyhow::Ok(owner.press("", json!({})).await?.1["lists"].clone());
+    let row = |catalog: &Value| {
+        let mut rows = catalog["capsules"].as_array().into_iter().flatten();
+        rows.find(|row| row["name"] == "notes").cloned()
+    };
+    let shown = owner.catalog().await?;
+    assert_eq!(row(&shown).context("not listed")?["launchable"], true);
+    assert!(shown["lists"].is_string(), "{}", shown["lists"]);
+    assert_eq!(lists().await?, shown["lists"]);
+
+    let revoke = crate::app_catalog::publish_catalog_revocation;
+    let catalog = revoke(&publisher.dir, app.bundle_cid(), "A fault")?;
+    crate::bundle_revocation::record_revocations(&owner.dir, &catalog.revocations)?;
+    assert_ne!(lists().await?, shown["lists"]);
+    let after = owner.catalog().await?;
+    assert_eq!(row(&after).context("not listed")?["launchable"], false);
+    assert_eq!(lists().await?, after["lists"]);
+    assert!(after["apps_unread"].is_null());
+
+    // A list that cannot be read is no empty one, and the answer says so.
+    fs::write(owner.dir.join(crate::app_install::FILE), "{")?;
+    let unread = owner.catalog().await?;
+    assert_eq!((row(&unread), &unread["apps_unread"]), (None, &json!(true)));
     Ok(())
 }

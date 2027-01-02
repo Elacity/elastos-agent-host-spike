@@ -16,8 +16,8 @@ use super::gateway::{
     content_type, gateway_attach_runtime_token, issue_home_projection_launch_token_with_context,
     issue_launch_page_token, load_live_runtime_coords, require_home_page_or_cli_launch_context,
     require_home_projection_launch_token_context, require_home_viewer_launch_token_context,
-    require_launch_bound_token, viewer_object_shell_description, viewer_object_shell_title,
-    GatewayState, HomeLaunchTokenContext,
+    require_launch_bound_token, revision_in_tab, viewer_object_shell_description,
+    viewer_object_shell_title, GatewayState, HomeLaunchTokenContext,
 };
 
 #[derive(Debug, Serialize)]
@@ -105,24 +105,9 @@ pub async fn viewer_content(
     else {
         return (StatusCode::NOT_FOUND, "viewer content capsule not found").into_response();
     };
-    let Some(capsule_dir) =
-        super::capsule_inventory::installed_active_capsule_dir(&state.data_dir, &capsule.name)
-    else {
-        return (StatusCode::NOT_FOUND, "viewer content file not found").into_response();
-    };
-    // The same gate as a browser page. A refusal is an empty 404, with no
-    // bytes of the content capsule.
-    let Ok(admission) =
-        crate::setup::admit_browser_capsule_folder(&state.data_dir, &capsule.name).await
-    else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let asset_path = match tokio::fs::canonicalize(capsule_dir.join(&capsule.entrypoint)).await {
-        Ok(path) => path,
-        Err(_) => return StatusCode::NOT_FOUND.into_response(),
-    };
-    let Ok(bytes) = admission.read_asset(asset_path).await else {
-        return StatusCode::NOT_FOUND.into_response();
+    let bytes = match read_bound_content(&state.data_dir, &capsule).await {
+        Ok(bytes) => bytes,
+        Err(refusal) => return (StatusCode::NOT_FOUND, refusal).into_response(),
     };
     (
         StatusCode::OK,
@@ -133,6 +118,24 @@ pub async fn viewer_content(
         bytes,
     )
         .into_response()
+}
+
+/// The bytes of an installed content package, for a page and for a sealed app.
+/// The same gate as for a browser page. A refusal has no bytes of the package,
+/// and no words except when it is not installed.
+pub(crate) async fn read_bound_content(
+    data_dir: &FsPath,
+    capsule: &super::browser_capsules::ViewerBoundCapsule,
+) -> Result<Vec<u8>, &'static str> {
+    let folder = super::capsule_inventory::installed_active_capsule_dir(data_dir, &capsule.name)
+        .ok_or("viewer content file not found")?;
+    let admission = crate::setup::admit_browser_capsule_folder(data_dir, &capsule.name)
+        .await
+        .map_err(|_| "")?;
+    let asset_path = tokio::fs::canonicalize(folder.join(&capsule.entrypoint))
+        .await
+        .map_err(|_| "")?;
+    admission.read_asset(asset_path).await.map_err(|_| "")
 }
 
 pub async fn viewer_library_object_get(
@@ -348,12 +351,13 @@ pub(super) async fn viewer_object_request(
         "requested",
         &format!("Viewer requested Library object operation {op}"),
     )?;
-    let response = crate::library::handle_object_provider_runtime_request(
+    let answer = crate::library::handle_object_provider_runtime_request(
         data_dir,
         Arc::clone(registry),
         &request,
-    )
-    .await;
+    );
+    let person = Some(context.principal_id());
+    let response = crate::built_webspaces::asked_by(person, None, answer).await;
     let completed = response.get("status").and_then(Value::as_str) == Some("ok");
     if completed && matches!(op, "write" | "archive_extract_entries") {
         crate::library::library_event_notifier().notify_waiters();
@@ -408,6 +412,174 @@ pub(super) async fn read_viewer_library_object_bytes(
     base64::engine::general_purpose::STANDARD
         .decode(encoded)
         .map_err(|_| anyhow::anyhow!("Library object read returned invalid base64"))
+}
+
+/// Library's record of a file that this person has and that Viewer opens.
+pub(super) async fn opened_library_file(
+    state: &GatewayState,
+    context: &HomeLaunchTokenContext,
+    uri: &str,
+) -> anyhow::Result<Value> {
+    let viewer = crate::file_viewer::FILE_VIEWER_APP;
+    let mut stat =
+        viewer_object_provider_request(state, context, viewer, "stat", json!({ "uri": uri }))
+            .await?;
+    ensure_viewer_can_view_library_object(&stat, viewer)?;
+    let object = stat["data"]["object"].take();
+    if object["uri"] != uri || object["kind"] != "file" || !object["blocked_reason"].is_null() {
+        anyhow::bail!("library object not found");
+    }
+    Ok(object)
+}
+
+/// The file a launch of Viewer was opened for, and who opened it. The grant
+/// names the file, so a request has no place for a name.
+fn require_opened_file(
+    data_dir: &FsPath,
+    headers: &HeaderMap,
+    viewer: &str,
+) -> anyhow::Result<(String, HomeLaunchTokenContext)> {
+    let viewer = clean_capsule_ref(viewer, "viewer")?;
+    if viewer != crate::file_viewer::FILE_VIEWER_APP
+        || !super::browser_capsules::is_viewer_capsule(data_dir, &viewer)
+    {
+        anyhow::bail!("viewer capsule not found");
+    }
+    let (uri, context) = require_home_viewer_launch_token_context(data_dir, headers, &viewer)?;
+    if !crate::file_viewer::may_be_opened(&uri) {
+        anyhow::bail!("this launch opened no file: not found");
+    }
+    Ok((uri, context))
+}
+
+/// `GET /api/viewers/file-viewer/opened-file`: what a page shows about the
+/// file before it has the file.
+pub async fn viewer_opened_file(
+    State(state): State<GatewayState>,
+    Path(viewer): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let (uri, context) = match require_opened_file(&state.data_dir, &headers, &viewer) {
+        Ok(opened) => opened,
+        Err(err) => return viewer_error_response(err),
+    };
+    let pinned = revision_in_tab(&state.data_dir, &headers);
+    match opened_version(&state, &context, &uri, pinned.as_deref()).await {
+        Ok(object) => (
+            [("cache-control", "no-store")],
+            Json(json!({
+                "name": object["name"],
+                "size": object["size"],
+                "media_type": object["mime"],
+                "modified_at": object["modified_at"],
+            })),
+        )
+            .into_response(),
+        Err(err) => viewer_error_response(err),
+    }
+}
+
+/// `GET /api/viewers/file-viewer/opened-file/content`: the bytes of that file.
+pub async fn viewer_opened_file_content(
+    State(state): State<GatewayState>,
+    Path(viewer): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let (uri, context) = match require_opened_file(&state.data_dir, &headers, &viewer) {
+        Ok(opened) => opened,
+        Err(err) => return viewer_error_response(err),
+    };
+    let pinned = revision_in_tab(&state.data_dir, &headers);
+    match read_opened_file(&state, &context, &uri, pinned.as_deref()).await {
+        Ok(bytes) => (
+            [
+                ("content-type", "application/octet-stream"),
+                ("cache-control", "no-store"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(err) => viewer_error_response(err),
+    }
+}
+
+/// The same bytes that Library's own download gives this person. The question
+/// and how it ended are on record, as for every other question of a viewer.
+async fn read_opened_file(
+    state: &GatewayState,
+    context: &HomeLaunchTokenContext,
+    uri: &str,
+    pinned: Option<&str>,
+) -> anyhow::Result<Vec<u8>> {
+    let viewer = crate::file_viewer::FILE_VIEWER_APP;
+    opened_version(state, context, uri, pinned).await?;
+    let registry = state
+        .provider_registry
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("object provider unavailable"))?;
+    let request_id = format!("viewer-library:content:{}", crate::auth::now_ts());
+    let record = |event: &str, result: &str| {
+        append_viewer_library_audit(
+            &state.data_dir,
+            context,
+            viewer,
+            &request_id,
+            &format!("library.viewer.{event}"),
+            result,
+            "Viewer read the file that was opened with it",
+        )
+    };
+    record("requested", "requested")?;
+    let read = crate::library::handle_library_download_bytes_runtime(
+        &state.data_dir,
+        registry,
+        context.principal_id(),
+        uri,
+        crate::library::LibraryArchiveFormat::Zip,
+    )
+    .await;
+    if read.is_ok() {
+        record("completed", "completed")?;
+    } else {
+        record("failed", "failed")?;
+    }
+    let bytes = read?.bytes;
+    // It can change while it is read.
+    if pinned.is_some() {
+        opened_version(state, context, uri, pinned).await?;
+    }
+    Ok(bytes)
+}
+
+const CHANGED: &str = "this file has changed since it was opened";
+
+/// The file as the person opened it. A tab stays open for long, and never shows
+/// another version under the same name without saying so.
+async fn opened_version(
+    state: &GatewayState,
+    context: &HomeLaunchTokenContext,
+    uri: &str,
+    pinned: Option<&str>,
+) -> anyhow::Result<Value> {
+    let object = opened_library_file(state, context, uri).await?;
+    if pinned.is_some_and(|pinned| object["revision"] != pinned) {
+        anyhow::bail!(CHANGED);
+    }
+    Ok(object)
+}
+
+/// Whether the file that this tab of Viewer opened is there, and the same.
+pub(super) async fn opened_file_is_there(state: &GatewayState, headers: &HeaderMap) -> StatusCode {
+    let viewer = crate::file_viewer::FILE_VIEWER_APP;
+    let there = async {
+        let (uri, context) = require_opened_file(&state.data_dir, headers, viewer)?;
+        let pinned = revision_in_tab(&state.data_dir, headers);
+        opened_version(state, &context, &uri, pinned.as_deref()).await
+    };
+    match there.await {
+        Ok(_) => StatusCode::OK,
+        Err(error) => viewer_error_response(error).status(),
+    }
 }
 
 fn ensure_viewer_can_view_library_object(response: &Value, viewer_id: &str) -> anyhow::Result<()> {
@@ -636,11 +808,48 @@ fn viewer_storage_root_uri(
     viewer: &str,
     capsule: &str,
 ) -> anyhow::Result<String> {
+    viewer_storage_root(data_dir, context.root(), viewer, capsule)
+}
+
+/// Where the games of one package are kept for this person: the same folder for
+/// the page of a viewer and for a sealed one. Agents' folders are no such place.
+pub(crate) fn saved_games_root(
+    data_dir: &FsPath,
+    person: &crate::auth::ResolvedPrincipalRoot,
+    viewer: &str,
+    capsule: &str,
+) -> anyhow::Result<String> {
+    let root = viewer_storage_root(data_dir, person, viewer, capsule)?;
+    if crate::provider_resource::in_agents_area(&root)
+        || crate::provider_resource::in_agent_signing_custody(&root)
+    {
+        anyhow::bail!("saved games are not kept in an agent's folder");
+    }
+    Ok(root)
+}
+
+/// The storage a viewer's manifest names. A manifest with asks names it there,
+/// as the folder below `.AppData` that it writes to.
+fn viewer_own_storage(manifest: elastos_common::CapsuleManifest) -> Option<String> {
+    let mut asks = manifest.asks.into_iter().filter(|ask| {
+        ask.resource.starts_with("localhost://Users/self/.AppData/")
+            && ask.actions.contains(&elastos_common::AskAction::Write)
+    });
+    let storage = manifest.permissions.storage.into_iter().next();
+    storage.or_else(|| asks.next().map(|ask| ask.resource))
+}
+
+fn viewer_storage_root(
+    data_dir: &FsPath,
+    person: &crate::auth::ResolvedPrincipalRoot,
+    viewer: &str,
+    capsule: &str,
+) -> anyhow::Result<String> {
     let storage = if capsule == viewer {
         super::capsule_inventory::list_active_capsule_manifests(data_dir)
             .into_iter()
             .find(|manifest| manifest.name == viewer)
-            .and_then(|manifest| manifest.permissions.storage.into_iter().next())
+            .and_then(viewer_own_storage)
             .ok_or_else(|| anyhow::anyhow!("viewer capsule has no storage grant"))?
     } else {
         super::browser_capsules::resolve_viewer_bound_capsule(data_dir, capsule, viewer)
@@ -650,11 +859,12 @@ fn viewer_storage_root_uri(
     // One canonical string for every check and for the filesystem path: the
     // path resolver trims surrounding whitespace and slashes, so a check on
     // the raw grant could see "Agents " and resolve "Agents".
-    let root_uri = elastos_common::localhost::rooted_localhost_uri(&principal_scoped_storage_uri(
-        &storage, context,
-    ))
+    let localhost_root = person.localhost_root();
+    let root_uri = elastos_common::localhost::rooted_localhost_uri(
+        &principal_scoped_storage_uri_for_root(&storage, localhost_root),
+    )
     .ok_or_else(|| anyhow::anyhow!("invalid viewer storage root"))?;
-    if !viewer_storage_root_matches(&root_uri, context) {
+    if !viewer_storage_root_matches(&root_uri, localhost_root) {
         anyhow::bail!("viewer storage must be scoped to the launch principal root");
     }
     Ok(root_uri)
@@ -692,17 +902,12 @@ pub(super) fn principal_root_protected_object_inventory(
     inventory
 }
 
-fn principal_scoped_storage_uri(storage: &str, context: &HomeLaunchTokenContext) -> String {
-    principal_scoped_storage_uri_for_root(storage, context.root().localhost_root())
-}
-
 #[cfg(test)]
 fn viewer_target_root(context: &HomeLaunchTokenContext) -> String {
     context.root().localhost_root().to_string()
 }
 
-fn viewer_storage_root_matches(root_uri: &str, context: &HomeLaunchTokenContext) -> bool {
-    let localhost_root = context.root().localhost_root();
+fn viewer_storage_root_matches(root_uri: &str, localhost_root: &str) -> bool {
     root_uri == localhost_root
         || root_uri
             .strip_prefix(localhost_root)
@@ -961,6 +1166,14 @@ pub async fn home_launch_resident(
                 &context,
             );
         }
+        // The wallet has to say yes first, so the request goes there now.
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if status == StatusCode::SERVICE_UNAVAILABLE {
+            let wanted = crate::access_gate::AccessDenial::WalletYes.to_string();
+            if String::from_utf8_lossy(&bytes).contains(&wanted) {
+                super::gateway::ask_wallet_for_bundle(&state, &context, &request.cid).await?;
+            }
+        }
         let mut response = (status, bytes).into_response();
         if let Some(content_type) = content_type {
             response.headers_mut().insert("content-type", content_type);
@@ -1115,12 +1328,15 @@ pub(super) fn viewer_error_response(err: anyhow::Error) -> Response {
     let shown = super::gateway::gateway_shown_text("viewer", text.clone(), &err);
     let status = if text == "home_page_only" || text == "home_cli_launch_grant_mismatch" {
         StatusCode::FORBIDDEN
+    } else if text == CHANGED {
+        StatusCode::CONFLICT
     } else if text.contains("not found") {
         StatusCode::NOT_FOUND
     } else if text.contains("home launch token") {
         StatusCode::UNAUTHORIZED
     } else if text.contains("does not support")
         || text.contains("not viewable")
+        || text.contains("is not bound to")
         || text.contains("metadata only")
         || text.contains("cannot open an agent's signing key")
     {
@@ -1475,12 +1691,18 @@ mod r4_root_tests {
                 "R4 viewer target root"
             );
             assert_eq!(
-                principal_scoped_storage_uri("localhost://Users/self/Documents/*", &context),
+                principal_scoped_storage_uri_for_root(
+                    "localhost://Users/self/Documents/*",
+                    context.root().localhost_root()
+                ),
                 format!("{expected}/Documents"),
                 "R4 viewer scoped URI"
             );
             assert!(
-                viewer_storage_root_matches(&format!("{expected}/Documents"), &context),
+                viewer_storage_root_matches(
+                    &format!("{expected}/Documents"),
+                    context.root().localhost_root()
+                ),
                 "R4 viewer root check"
             );
         }
@@ -1568,7 +1790,7 @@ mod r8d_passkey_rows {
     const GBA_RELATIVE: &str = ".AppData/LocalHost/GBA/r8d-note.gba";
 
     /// The `gba-emulator` viewer: the name, role and storage grant that
-    /// `capsules/gba-emulator/capsule.json` ships. No capsule bytes run.
+    /// `examples/gba-viewer/page/capsule.json` has. No capsule bytes run.
     fn gba_viewer(data_dir: &FsPath) {
         let capsule = data_dir.join("capsules/gba-emulator");
         std::fs::create_dir_all(capsule.join("browser")).unwrap();

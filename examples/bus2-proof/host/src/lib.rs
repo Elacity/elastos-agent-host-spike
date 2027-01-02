@@ -23,12 +23,18 @@ pub mod run;
 pub mod ui;
 
 wasmtime::component::bindgen!({
-    path: "../wit",
-    world: "product-capsule-v2",
+    path: [
+        "../../../elastos/wit/packages-earlier/core-0.1",
+        "../../../elastos/wit/packages-earlier/ui-0.2",
+        "../../../elastos/wit/packages-earlier/modules-0.1",
+        "../wit",
+    ],
+    world: "elastos:bus2-proof/proof",
     additional_derives: [PartialEq],
 });
 
-pub use elastos::bus::types::{BusError, Credential, Event, Grant};
+pub use elastos::bus2_proof::credentials::Credential;
+pub use elastos::core::types::{BusError, Event, Grant};
 pub use objects::{ReadRecord, StubObject, HOST_MAX_READ_BYTES, READ_CHUNK};
 pub use run::{run_resident, run_resident_watched, Ending, Events, Limits, Outcome, Progress};
 pub use ui::{Frame, ListItem, Node, Piece};
@@ -119,7 +125,7 @@ pub fn componentize(core: &[u8]) -> Result<Vec<u8>> {
 
 pub fn linker(engine: &Engine) -> Result<Linker<HostState>> {
     let mut linker = Linker::new(engine);
-    ProductCapsuleV2::add_to_linker::<HostState, HasSelf<HostState>>(&mut linker, |state| state)?;
+    Proof::add_to_linker::<HostState, HasSelf<HostState>>(&mut linker, |state| state)?;
     Ok(linker)
 }
 

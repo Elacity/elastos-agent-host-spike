@@ -83,6 +83,7 @@ qaoTPELg2sRzpsxxi1o79PfmGSXeSqpg8yg=
 -----END CERTIFICATE-----
 ";
 
+    // Made for this test. It signs only for localhost and is used nowhere else.
     const LOCALHOST_KEY_PEM: &str = "-----BEGIN PRIVATE KEY-----
 MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgORTR84Ly3b3df6dD
 ZC8a+15gg0n8DCOlpqcVI1PLnMahRANCAAS56ZVGerCEABeFQpktL/6F4e1uchM9

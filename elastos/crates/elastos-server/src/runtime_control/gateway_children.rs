@@ -358,7 +358,7 @@ pub(super) async fn end_own_child(pid: u32) -> anyhow::Result<()> {
     if !direct_child_anchor(&record)? {
         return Ok(());
     }
-    eprintln!("Closing Home...");
+    tell_error!("cli.closing_home");
     checked_signal(&record, libc::SIGTERM)?;
     let mut entry = Pending {
         path: PathBuf::new(),
@@ -375,7 +375,8 @@ pub(super) async fn end_own_child(pid: u32) -> anyhow::Result<()> {
         }
         anyhow::ensure!(
             now < force + Duration::from_secs(2),
-            "Home's program for this terminal did not stop (process {pid})"
+            say!("cli.homes_program_for_this_terminal_did_not_stop"),
+            pid = pid
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -1440,6 +1441,7 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn only_a_recorded_runtime_of_the_same_kind_is_ever_stopped() {
+        use elastos_common::test_process::TestCommand as _;
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path();
         let home = managed_runtime_coord_path(data, RUNTIME_KIND_MANAGED_HOME);
@@ -1506,7 +1508,7 @@ mod tests {
             .arg("-Rp")
             .arg(data.join("."))
             .arg(copy.path())
-            .status();
+            .test_status();
         assert!(copied.unwrap().success());
         let theirs = managed_runtime_coord_path(copy.path(), RUNTIME_KIND_MANAGED_HOME);
         assert!(Owner::read(copy.path()).is_ok());
@@ -1661,7 +1663,7 @@ mod tests {
         // A child that has ended and was waited for has no process any more.
         let mut child = Command::new("true").spawn().unwrap();
         let gone = child.id();
-        child.wait().unwrap();
+        elastos_common::test_process::finish(&mut child, None).unwrap();
         for name in [
             format!("{gone}.tmp"),
             format!("{gone}.json"),

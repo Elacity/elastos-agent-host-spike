@@ -102,13 +102,28 @@ pub(crate) fn read_model_catalog_file(
     Ok(bytes)
 }
 
+fn offered_model_catalog(
+    data_dir: &Path,
+) -> anyhow::Result<Option<crate::setup::ModelCatalogConfig>> {
+    use crate::release_left_out::{left_out_from_list, MODELS};
+    let listed = read_model_catalog_file(data_dir, "components.json", 4 * 1024 * 1024)?;
+    let config: crate::setup::ComponentsManifest = serde_json::from_slice(&listed)?;
+    let Some(trust) = config.model_catalog else {
+        return Ok(None);
+    };
+    if left_out_from_list(&listed)
+        .iter()
+        .any(|part| part == MODELS)
+    {
+        return Ok(None);
+    }
+    Ok(Some(trust))
+}
+
 pub(crate) fn model_catalog_entries(
     data_dir: &Path,
 ) -> anyhow::Result<Option<Vec<VerifiedModelCatalogEntry>>> {
-    let config: crate::setup::ComponentsManifest = serde_json::from_slice(
-        &read_model_catalog_file(data_dir, "components.json", 4 * 1024 * 1024)?,
-    )?;
-    let Some(trust) = config.model_catalog else {
+    let Some(trust) = offered_model_catalog(data_dir)? else {
         return Ok(None);
     };
     let bytes = read_model_catalog_file(data_dir, MODEL_CATALOG_FILE, MAX_MODEL_CATALOG_BYTES)?;
@@ -222,6 +237,32 @@ pub(crate) fn development_capsules_root() -> PathBuf {
     PathBuf::from(DEV_CAPSULES_ROOT)
 }
 
+/// Publishing and the first-party audit read the same source directory.
+/// Installed capsules keep their top-level name.
+pub fn capsule_source(path: PathBuf) -> PathBuf {
+    match path.file_name().and_then(|name| name.to_str()) {
+        Some("chat-room") => path.join("app"),
+        Some("inbox" | "library" | "marketplace" | "assistant" | "wallet-walletconnect") => {
+            path.join("sealed")
+        }
+        _ => path,
+    }
+}
+
+pub(crate) fn development_capsule_dir(name: &str) -> PathBuf {
+    capsule_source(development_capsules_root().join(name))
+}
+
+pub(crate) fn development_capsule_names() -> BTreeSet<String> {
+    std::fs::read_dir(development_capsules_root())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().to_string())
+        .filter(|name| development_capsule_dir(name).join("capsule.json").is_file())
+        .collect()
+}
+
 fn components_manifest(data_dir: &Path) -> Option<crate::setup::ComponentsManifest> {
     let bytes = std::fs::read(data_dir.join("components.json")).ok()?;
     let mut value: Value = serde_json::from_slice(&bytes).ok()?;
@@ -277,7 +318,7 @@ impl<'a> InstalledApps<'a> {
     /// The manifests of all of them, by name.
     pub(crate) fn manifests(&self) -> Vec<CapsuleManifest> {
         let names = self.component_names();
-        list_manifests(&installed_capsules_root(self.data_dir), Some(&names))
+        list_manifests(&installed_capsules_root(self.data_dir), &names)
     }
 }
 
@@ -330,12 +371,19 @@ pub(crate) fn installed_active_capsule_dir(data_dir: &Path, name: &str) -> Optio
     InstalledApps::read(data_dir)?.app(name).map(|(dir, _)| dir)
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static MANIFEST_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) fn load_capsule_manifest(dir: &Path, expected_name: &str) -> Option<CapsuleManifest> {
     if !dir.is_dir() {
         return None;
     }
 
     let manifest_path = dir.join("capsule.json");
+    #[cfg(test)]
+    MANIFEST_READS.set(MANIFEST_READS.get() + 1);
     let bytes = elastos_common::capsule_manifest_file::read(&manifest_path).ok()?;
     let manifest: CapsuleManifest = serde_json::from_slice(&bytes).ok()?;
     if manifest.validate().is_err() || manifest.name != expected_name {
@@ -344,7 +392,7 @@ pub(crate) fn load_capsule_manifest(dir: &Path, expected_name: &str) -> Option<C
     Some(manifest)
 }
 
-fn list_manifests(root: &Path, allowed_names: Option<&BTreeSet<String>>) -> Vec<CapsuleManifest> {
+fn list_manifests(root: &Path, allowed_names: &BTreeSet<String>) -> Vec<CapsuleManifest> {
     let mut capsules = BTreeMap::new();
     let Ok(entries) = std::fs::read_dir(root) else {
         return Vec::new();
@@ -357,7 +405,7 @@ fn list_manifests(root: &Path, allowed_names: Option<&BTreeSet<String>>) -> Vec<
         let Some(name) = dir.file_name().and_then(|value| value.to_str()) else {
             continue;
         };
-        if allowed_names.is_some_and(|allowed| !allowed.contains(name)) {
+        if !allowed_names.contains(name) {
             continue;
         }
         let Some(manifest) = load_capsule_manifest(&dir, name) else {
@@ -387,7 +435,10 @@ pub(crate) fn read_active_storage_grants(data_dir: &Path) -> Result<Vec<String>,
 
 #[cfg(test)]
 pub(crate) fn list_development_capsule_manifests() -> Vec<CapsuleManifest> {
-    list_manifests(&development_capsules_root(), None)
+    development_capsule_names()
+        .iter()
+        .filter_map(|name| load_capsule_manifest(&development_capsule_dir(name), name))
+        .collect()
 }
 
 #[cfg(test)]
@@ -870,8 +921,8 @@ pub(crate) mod tests {
                         "install_path": "capsules/gba-emulator",
                         "platforms": {}
                     },
-                    "gba-ucity": {
-                        "install_path": "capsules/gba-ucity",
+                    "gba-nonogram": {
+                        "install_path": "capsules/gba-nonogram",
                         "platforms": {}
                     },
                     "binary-only": {
@@ -916,7 +967,8 @@ pub(crate) mod tests {
             .map(|manifest| manifest.name)
             .collect::<BTreeSet<_>>();
         assert!(development_names.contains("gba-emulator"));
-        assert!(development_names.contains("gba-ucity"));
+        assert!(development_names.contains("gba-nonogram"));
+        assert!(development_capsule_dir("wallet-walletconnect").ends_with("sealed"));
     }
 
     #[test]

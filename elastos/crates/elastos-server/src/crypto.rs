@@ -9,6 +9,19 @@ use std::sync::{Mutex, OnceLock};
 // of truth for collaboration Profile identities.
 pub use elastos_identity::{decode_did_key, encode_did_key, encode_signing_key_did};
 
+/// The key that seals a `localhost://` file outside the protected folder of a
+/// person: HKDF-SHA256 of the device key of the data folder that the file is in.
+pub fn localhost_file_key(device_key: &[u8; 32]) -> anyhow::Result<[u8; 32]> {
+    if *device_key == [0u8; 32] {
+        anyhow::bail!(say!("cli.identity_device_key_is_all_zero_restore_a"));
+    }
+    let hk = hkdf::Hkdf::<sha2::Sha256>::new(None, device_key);
+    let mut okm = [0u8; 32];
+    hk.expand(b"elastos-localhost-file-v1", &mut okm)
+        .map_err(|_| anyhow::anyhow!("localhost file key expansion failed"))?;
+    Ok(okm)
+}
+
 // A retained 200-message history plus its receipts and current authority
 // evidence can exceed 64 immutable mathematical inputs. This positive-only
 // bound uses about 64 KiB for public key/signature/digest tuples.
@@ -103,6 +116,76 @@ pub fn domain_separated_sign(
     let sig = sk.sign(&digest);
     let did = encode_signing_key_did(sk);
     (hex::encode(sig.to_bytes()), did)
+}
+
+/// A key that signs, wherever it is: one that this process holds, or one that it
+/// asks another process to use.
+pub trait DomainSigner: Clone + Send + Sync {
+    fn signer_did(&self) -> String;
+    /// The same key. What it signs from here on is for this person.
+    fn on_behalf_of(&self, person: &str) -> Self;
+    fn public_key(&self) -> [u8; 32];
+    fn sign_what(&self, what: elastos_identity::Signable<'_>) -> anyhow::Result<[u8; 64]>;
+
+    /// Canonical bytes that begin with their own domain.
+    fn sign_statement(&self, bytes: &[u8]) -> anyhow::Result<[u8; 64]> {
+        self.sign_what(elastos_identity::Signable::Statement(bytes))
+    }
+
+    /// For a caller that takes no refusal and checks the signature itself. When
+    /// there is none it gets zeros, which verify nowhere.
+    fn sign_statement_or_zeros(&self, bytes: &[u8]) -> [u8; 64] {
+        self.sign_statement(bytes)
+            .inspect_err(|error| tracing::warn!(%error, "a statement got no signature"))
+            .unwrap_or([0; 64])
+    }
+}
+
+impl DomainSigner for signature::SigningKey {
+    fn signer_did(&self) -> String {
+        encode_signing_key_did(self)
+    }
+
+    fn on_behalf_of(&self, _: &str) -> Self {
+        self.clone()
+    }
+
+    fn public_key(&self) -> [u8; 32] {
+        self.verifying_key().to_bytes()
+    }
+
+    fn sign_what(&self, what: elastos_identity::Signable<'_>) -> anyhow::Result<[u8; 64]> {
+        what.sign_with(self)
+    }
+}
+
+impl DomainSigner for elastos_identity::DidSigner {
+    fn signer_did(&self) -> String {
+        self.did().to_string()
+    }
+
+    fn on_behalf_of(&self, person: &str) -> Self {
+        self.for_person(person)
+    }
+
+    fn public_key(&self) -> [u8; 32] {
+        self.verifying_key().to_bytes()
+    }
+
+    fn sign_what(&self, what: elastos_identity::Signable<'_>) -> anyhow::Result<[u8; 64]> {
+        self.sign(what)
+    }
+}
+
+/// [`domain_separated_sign`] for a key that may be in another process, which can
+/// refuse. Returns the signature and the signer's public name.
+pub fn sign_in_domain(
+    signer: &impl DomainSigner,
+    domain: &str,
+    payload: &[u8],
+) -> anyhow::Result<(String, String)> {
+    let signature = signer.sign_what(elastos_identity::Signable::Domain { domain, payload })?;
+    Ok((hex::encode(signature), signer.signer_did()))
 }
 
 /// The digest a domain-separated signature covers:
@@ -240,10 +323,114 @@ pub fn verify_release_envelope(
         .map(|(envelope, _)| envelope)
 }
 
+/// AES-256-GCM for a person's files, with the processor's own instructions on every system. The
+/// `aes-gcm` crate has them on Intel only: on an ARM Mac or ARM Linux it took 53 ms to open 10 MB,
+/// and this takes 1.3 ms. The bytes on the disk are the same.
+pub(crate) struct FileCipher(aws_lc_rs::aead::LessSafeKey);
+
+impl FileCipher {
+    pub(crate) fn new(key: &[u8]) -> anyhow::Result<Self> {
+        let key = aws_lc_rs::aead::UnboundKey::new(&aws_lc_rs::aead::AES_256_GCM, key)
+            .map_err(|_| anyhow::anyhow!("AES-256 needs a key of 32 bytes"))?;
+        Ok(Self(aws_lc_rs::aead::LessSafeKey::new(key)))
+    }
+
+    /// With the tag of 16 bytes after it. Never call it twice with one nonce.
+    pub(crate) fn seal(&self, nonce: &[u8], plain: &[u8], aad: &[u8]) -> anyhow::Result<Vec<u8>> {
+        let nonce = aws_lc_rs::aead::Nonce::try_assume_unique_for_key(nonce)
+            .map_err(|_| anyhow::anyhow!("AES-GCM needs a nonce of 12 bytes"))?;
+        let mut sealed = Vec::with_capacity(plain.len() + 16);
+        sealed.extend_from_slice(plain);
+        self.0
+            .seal_in_place_append_tag(nonce, aws_lc_rs::aead::Aad::from(aad), &mut sealed)
+            .map_err(|_| anyhow::anyhow!("encryption failed"))?;
+        Ok(sealed)
+    }
+
+    /// Takes the sealed bytes and opens them where they are. Nothing of them comes back when the
+    /// tag, the key, the nonce or `aad` is another one.
+    pub(crate) fn open(
+        &self,
+        nonce: &[u8],
+        sealed: Vec<u8>,
+        aad: &[u8],
+    ) -> anyhow::Result<zeroize::Zeroizing<Vec<u8>>> {
+        let mut bytes = zeroize::Zeroizing::new(sealed);
+        let nonce = aws_lc_rs::aead::Nonce::try_assume_unique_for_key(nonce)
+            .map_err(|_| anyhow::anyhow!("AES-GCM needs a nonce of 12 bytes"))?;
+        let length = self
+            .0
+            .open_in_place(nonce, aws_lc_rs::aead::Aad::from(aad), &mut bytes)
+            .map_err(|_| anyhow::anyhow!("decryption failed"))?
+            .len();
+        bytes.truncate(length);
+        Ok(bytes)
+    }
+}
+
+/// SHA-256 of a person's file, also with the processor's own instructions.
+pub(crate) fn sha256_of_file_bytes(bytes: &[u8]) -> [u8; 32] {
+    let mut hash = FileHash::new();
+    hash.update(bytes);
+    hash.finalize()
+}
+
+/// The same for a file that is read in parts.
+pub(crate) struct FileHash(aws_lc_rs::digest::Context);
+
+impl FileHash {
+    pub(crate) fn new() -> Self {
+        Self(aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256))
+    }
+
+    pub(crate) fn update(&mut self, part: impl AsRef<[u8]>) {
+        self.0.update(part.as_ref());
+    }
+
+    pub(crate) fn finalize(self) -> [u8; 32] {
+        let digest = self.0.finish();
+        digest.as_ref().try_into().expect("SHA-256 has 32 bytes")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use elastos_runtime::signature::generate_keypair;
+    use sha2::{Digest, Sha256};
+
+    /// Files that an earlier Home wrote open, an earlier Home opens what this one writes, and a
+    /// changed byte opens nowhere.
+    #[test]
+    fn files_are_sealed_as_the_earlier_cipher_sealed_them() {
+        use aes_gcm::aead::{Aead, Payload};
+        use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
+        let (key, nonce, aad) = ([7u8; 32], [9u8; 12], b"the place of the file".as_slice());
+        let cipher = FileCipher::new(&key).unwrap();
+        let earlier = Aes256Gcm::new_from_slice(&key).unwrap();
+        for size in [0, 1, 15, 16, 17, 4096, 100_003] {
+            let msg: Vec<u8> = (0..size).map(|place| (place * 31 % 251) as u8).collect();
+            let payload = Payload { msg: &msg, aad };
+            let sealed = earlier.encrypt(Nonce::from_slice(&nonce), payload).unwrap();
+            assert_eq!(cipher.seal(&nonce, &msg, aad).unwrap(), sealed);
+            assert_eq!(*cipher.open(&nonce, sealed.clone(), aad).unwrap(), msg);
+            for place in [0, sealed.len() / 2, sealed.len() - 1] {
+                let mut changed = sealed.clone();
+                changed[place] ^= 1;
+                assert!(cipher.open(&nonce, changed, aad).is_err());
+            }
+            assert!(cipher
+                .open(&nonce, sealed.clone(), b"another place")
+                .is_err());
+            assert!(cipher.open(&[8u8; 12], sealed.clone(), aad).is_err());
+            let other = FileCipher::new(&[8u8; 32]).unwrap();
+            assert!(other.open(&nonce, sealed.clone(), aad).is_err());
+            assert!(cipher.open(&nonce, sealed[..15].to_vec(), aad).is_err());
+            assert_eq!(sha256_of_file_bytes(&msg)[..], Sha256::digest(&msg)[..]);
+        }
+        assert!(cipher.seal(&nonce[..11], b"", aad).is_err());
+        assert!(FileCipher::new(&key[..31]).is_err());
+    }
 
     #[test]
     fn test_encode_decode_did_roundtrip() {

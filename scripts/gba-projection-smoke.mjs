@@ -4,16 +4,16 @@ import { createHash } from "node:crypto";
 import { readdir, readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
-import { BUTTON_BITS, gamepadMask } from "../capsules/gba-emulator/browser/gba-input.js";
+import { BUTTON_BITS, gamepadMask } from "../examples/gba-viewer/page/browser/gba-input.js";
+import { spoken } from "./words.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const browserRoot = path.join(root, "capsules/gba-emulator/browser");
+const browserRoot = path.join(root, "examples/gba-viewer/page/browser");
 const provenance = await readFile(path.join(browserRoot, "UPSTREAM.md"), "utf8");
-const emulator = await readFile(path.join(browserRoot, "emulator.js"), "utf8");
-const projection = await readFile(path.join(browserRoot, "index.html"), "utf8");
+const emulator = spoken(await readFile(path.join(browserRoot, "emulator.js"), "utf8"));
+const projection = spoken(await readFile(path.join(browserRoot, "index.html"), "utf8"));
 const style = await readFile(path.join(browserRoot, "style.css"), "utf8");
-const manifest = JSON.parse(await readFile(path.join(root, "capsules/gba-emulator/capsule.json")));
-const ucityManifest = JSON.parse(await readFile(path.join(root, "capsules/gba-ucity/capsule.json")));
+const manifest = JSON.parse(await readFile(path.join(root, "examples/gba-viewer/page/capsule.json")));
 const nonogramManifest = JSON.parse(
   await readFile(path.join(root, "capsules/gba-nonogram/capsule.json")),
 );
@@ -22,14 +22,14 @@ const nonogramAttribution = await readFile(
   path.join(root, "capsules/gba-nonogram/ATTRIBUTION.md"),
   "utf8",
 );
-const nonogramLicense = await readFile(path.join(root, "capsules/gba-nonogram/LICENSE"), "utf8");
-const nonogramIconSvg = await readFile(
+const nonogramLicense = spoken(await readFile(path.join(root, "capsules/gba-nonogram/LICENSE"), "utf8"));
+const nonogramIconSvg = spoken(await readFile(
   path.join(root, "capsules/gba-nonogram/icons/icon.svg"),
   "utf8",
-);
+));
 const mgbaJs = await readFile(path.join(browserRoot, "mgba.js"));
 const mgbaWasm = await readFile(path.join(browserRoot, "mgba.wasm"));
-const normalizer = await readFile(path.join(root, "scripts/normalize-gba-engine-imports.mjs"), "utf8");
+const normalizer = spoken(await readFile(path.join(root, "scripts/normalize-gba-engine-imports.mjs"), "utf8"));
 const gbaAssetVersion = "gba-20260826a";
 
 function assert(condition, message) {
@@ -156,7 +156,7 @@ for (const size of [32, 64, 128, 256]) {
 }
 const homeIconFiles = [
   ...(await listFilesRecursive(path.join(root, "capsules/home/browser"))),
-  ...(await listFilesRecursive(path.join(root, "capsules/home-gui/browser"))),
+  ...(await listFilesRecursive(path.join(root, "capsules/home/browser/gui"))),
 ];
 assert(
   homeIconFiles.every((file) => !file.includes("gba-nonogram")),
@@ -233,10 +233,10 @@ assert(
   "the viewer lacks principal-scoped save storage",
 );
 assert(
-  ucityManifest.permissions?.storage?.includes(
-    "localhost://Users/self/.AppData/LocalHost/GBA/ucity/*",
+  nonogramManifest.permissions?.storage?.includes(
+    "localhost://Users/self/.AppData/LocalHost/GBA/nonogram/*",
   ),
-  "uCity lacks its principal-scoped save storage",
+  "Nonogram lacks its principal-scoped save storage",
 );
 assert(
   !/http-equiv=["']Content-Security-Policy["']/i.test(projection),

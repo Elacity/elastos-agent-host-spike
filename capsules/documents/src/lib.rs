@@ -1,15 +1,39 @@
 //! Documents component. Derived from examples/docs-viewer/bus2/guests/docs.
 //! Runtime sends one authorized localhost URI; presses repaint the retained blocks.
 //! An empty message says that no file was chosen, and Documents says how to open one.
-wit_bindgen::generate!({ path: "../../elastos/wit-bus-v2", world: "product-capsule-v2" });
+wit_bindgen::generate!({
+    path: ["../../elastos/wit/packages/core-0.1", "../../elastos/wit/packages/ui-0.2"],
+    inline: "package elastos:documents-app; world app { include elastos:core/core@0.1.0; import elastos:ui/ui@0.2.0; }",
+    world: "elastos:documents-app/app",
+    generate_all,
+    // What owns a handle has no copy.
+    additional_derives: [Clone, PartialEq],
+    additional_derives_ignore: ["event", "input", "deed"],
+});
+
+#[macro_use]
+mod words_en;
 
 use docs_model::text;
 use docs_model::{Block, Kind, ModelError, Span, Style};
-use elastos::bus::types::{BusError, Event, InvokeRequest};
-use elastos::bus::ui::{Block as UiBlock, Button, Image, Item, Nested, Span as UiSpan};
-use elastos::bus::{capabilities, providers, ui};
+use elastos::core::providers::InvokeRequest;
+use elastos::core::types::BusError;
+use elastos::core::{handles, providers};
+use elastos::ui::ui;
+use exports::elastos::core::lifecycle::{Deed, Event};
+use ui::Block::{Card, FilePickerIntent, MediaSurface, ModalConfirm, StatusBadge, Table, Tabs};
+use ui::{Button, Image, Item, Nested, Span as UiSpan};
 use wit_bindgen::StreamResult;
-use UiBlock::{Card, FilePickerIntent, MediaSurface, ModalConfirm, StatusBadge, Table, Tabs};
+
+/// A block of this app. It borrows no right: Documents shows text alone.
+type UiBlock = ui::Block<'static>;
+
+/// Two handles are the same when they are for the same right.
+impl PartialEq for handles::Grant {
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
 
 pub use elastos_frame_rules::{
     control_refusal, ANSWER_DOES_NOT_FIT, MAX_ANSWER_BYTES, MAX_BLOCKS, MAX_DEPTH,
@@ -20,11 +44,11 @@ pub use elastos_frame_rules::{
 const READ_BUFFER: usize = 16 * 1024;
 /// The same block cap as `elastos_frame_rules`, which the Runtime and the proof host use.
 const MAX_NODES: usize = MAX_BLOCKS;
-const TRUNCATION_NOTICE: &str = "… more content is not shown here. Choose Next.";
-const EMPTY: &str = "This document is empty. Documents shows text and cannot change it yet.";
+const TRUNCATION_NOTICE: &str = say!("documents.more_content_is_not_shown_here_choose_next");
+const EMPTY: &str = say!("documents.this_document_is_empty_documents_shows_text");
 /// The control on each page but the last. Its action is `document.2` or
 /// `outline.2`: the view and the page that it opens.
-const NEXT_LABEL: &str = "Next";
+const NEXT_LABEL: &str = say!("documents.next");
 const NEXT_BUTTON_BYTES: usize = "document.".len() + 5 + NEXT_LABEL.len();
 /// The controls every document frame appends. Room reserves their action and
 /// label bytes, because the host counts both against the document cap.
@@ -64,23 +88,35 @@ struct Reader;
 fn not_shown(uri: &str, why: &str) -> Vec<UiBlock> {
     // The person knows the file by its name.
     let name = uri.rsplit('/').next().unwrap_or(uri);
-    vec![paragraph(&format!("Not shown: {name} {why}"))]
+    vec![says(&format!(
+        say!("documents.not_shown_name_why"),
+        name = name,
+        why = why
+    ))]
+}
+
+/// A sentence of this app. The empty piece at its end tells Home's page that it
+/// is no text of the document, which stays as it is in every language.
+fn says(text: &str) -> UiBlock {
+    UiBlock::Paragraph(vec![
+        UiSpan::Plain(cut_bytes(text)),
+        UiSpan::Plain(String::new()),
+    ])
 }
 
 /// The whole object, a refusal that ends the run (`Err`), or one that only
 /// means this document is not shown (`Ok(Err)`). Nothing partial is returned.
-async fn read_document(uri: &str) -> Result<Result<(String, Vec<u8>), String>, BusError> {
-    let grant = capabilities::request(
+async fn read_document(uri: &str) -> Result<Result<Vec<u8>, String>, BusError> {
+    let grant = handles::request(
         uri.to_string(),
         vec!["read".to_string()],
         "show this document".to_string(),
     )
     .await?;
-    let grant_id = grant.id.clone();
     let request = InvokeRequest {
         resource: uri.to_string(),
         operation: "read".to_string(),
-        grant: Some(grant.id),
+        on: &grant,
         params: format!(r#"{{"max_bytes":{MAX_DOCUMENT_BYTES}}}"#).into_bytes(),
     };
     let (_status, mut stream, trailer) = match providers::invoke(request, None).await {
@@ -92,36 +128,46 @@ async fn read_document(uri: &str) -> Result<Result<(String, Vec<u8>), String>, B
     loop {
         let (result, chunk) = stream.read(Vec::with_capacity(READ_BUFFER)).await;
         if bytes.len() + chunk.len() > MAX_DOCUMENT_BYTES {
-            return Ok(Err(format!(
-                "sent more than the {MAX_DOCUMENT_BYTES} bytes asked for; none are used"
-            )));
+            return Ok(Err(TOO_LARGE.into()));
         }
         bytes.extend_from_slice(&chunk);
         match result {
             StreamResult::Complete(_) => continue,
             StreamResult::Dropped => break,
-            StreamResult::Cancelled => return Ok(Err("could not be read whole".to_string())),
+            StreamResult::Cancelled => {
+                return Ok(Err(
+                    "could not be read in full. Open it again from Library.".into(),
+                ))
+            }
         }
     }
     // Only the trailing future says whether these bytes are the document.
     match trailer.await {
-        Ok(()) => Ok(Ok((grant_id, bytes))),
+        Ok(()) => Ok(Ok(bytes)),
         Err(BusError::Denied(why)) => Err(BusError::Denied(why)),
         Err(other) => Ok(Err(reason(&other))),
     }
 }
 
+const TOO_LARGE: &str = "is too large to show. Download it from Library.";
+
 fn reason(error: &BusError) -> String {
     match error {
-        // Bus v2 names a conflict; it is not one of the read failures.
-        BusError::Conflict(why) => format!("in conflict: {why}"),
-        BusError::Denied(why)
-        | BusError::NotFound(why)
-        | BusError::Invalid(why)
-        | BusError::Unavailable(why)
-        | BusError::Timeout(why)
-        | BusError::Internal(why) => format!("could not be read: {why}"),
+        // Home measures the file first. Opening it again changes nothing.
+        BusError::Invalid(why)
+            if ["over the read cap", "over the cap of"]
+                .iter()
+                .any(|it| why.contains(it)) =>
+        {
+            TOO_LARGE
+        }
+        BusError::Invalid(_) => "cannot be shown in Documents. Look at it in Library.",
+        BusError::NotFound(_) => "is no longer here. Look for it in Library.",
+        BusError::Conflict(_) => "changed while it was open. Open it again from Library.",
+        BusError::Timeout(_) => "took too long to open. Try again from Library.",
+        _ => "could not be read. Try opening it again from Library.",
     }
+    .into()
 }
 
 fn cut_bytes(text: &str) -> String {
@@ -134,10 +180,6 @@ fn cut_bytes(text: &str) -> String {
         end -= 1;
     }
     format!("{}{mark}", &text[..end])
-}
-
-fn paragraph(text: &str) -> UiBlock {
-    UiBlock::Paragraph(vec![UiSpan::Plain(cut_bytes(text))])
 }
 
 /// The same text in pieces that Home takes, cut after a line or a word where
@@ -167,6 +209,7 @@ fn restyled(like: &UiSpan, text: String) -> UiSpan {
     }
 }
 
+/// No piece of a document is empty: see [`says`].
 fn ui_spans(spans: &[Span]) -> Vec<UiSpan> {
     let styled = |style: Style, text| match style {
         Style::Plain => UiSpan::Plain(text),
@@ -176,6 +219,7 @@ fn ui_spans(spans: &[Span]) -> Vec<UiSpan> {
     };
     spans
         .iter()
+        .filter(|span| !span.text.is_empty())
         .flat_map(|span| {
             pieces(&span.text)
                 .into_iter()
@@ -211,9 +255,17 @@ fn ui_block(block: &Block) -> UiBlock {
 /// What a person sees who opens Documents itself and not a file.
 fn nothing_open() -> Vec<UiBlock> {
     vec![
-        UiBlock::Heading((1, vec![UiSpan::Plain("No document is open".into())])),
-        paragraph("Documents shows Markdown and text files."),
-        paragraph("To read one, open it in Library. Its name ends in .md or .txt."),
+        UiBlock::Heading((
+            1,
+            vec![
+                UiSpan::Plain(say!("documents.no_document_is_open").into()),
+                UiSpan::Plain(String::new()),
+            ],
+        )),
+        says(say!("documents.documents_shows_markdown_and_text_files")),
+        says(say!(
+            "documents.to_read_one_open_it_in_library_its_name_ends"
+        )),
     ]
 }
 
@@ -239,7 +291,7 @@ fn document_blocks(uri: &str, text: &str) -> Vec<UiBlock> {
         }
     }
     if blocks.is_empty() {
-        nodes.push(paragraph(EMPTY));
+        nodes.push(says(EMPTY));
     }
     nodes.extend(blocks.iter().flat_map(ui_blocks));
     nodes
@@ -260,7 +312,8 @@ impl Room {
         let reserve = usize::from(notice);
         Self {
             nodes: MAX_NODES - 2 * reserve - 2,
-            spans: MAX_SPANS - 2 * reserve - 2,
+            // The notice is a sentence of the app, which has two pieces.
+            spans: MAX_SPANS - 3 * reserve - 2,
             items: MAX_ITEMS,
             paragraphs: MAX_QUOTE_PARAGRAPHS,
             bytes: MAX_DOCUMENT_BYTES
@@ -413,15 +466,15 @@ impl Room {
             }
             UiBlock::Rule => UiBlock::Rule,
             UiBlock::Image(image) => {
-                // nodes_for supplies the pending URI or the resolved grant,
-                // and the resource byte cost, before each fit.
-                if image.grant.is_empty() || extra > MAX_TEXT_BYTES || extra > self.bytes {
+                // nodes_for supplies the grant and the resource byte cost
+                // before each fit.
+                if extra > MAX_TEXT_BYTES || extra > self.bytes {
                     self.cut = true;
                     return None;
                 }
                 self.bytes -= extra;
                 UiBlock::Image(Image {
-                    grant: image.grant.clone(),
+                    grant: image.grant,
                     alt: self.text(&image.alt),
                 })
             }
@@ -437,7 +490,7 @@ impl Room {
     }
 }
 
-fn nested_block(block: &Nested) -> UiBlock {
+fn nested_block(block: &Nested<'static>) -> UiBlock {
     match block {
         Nested::Heading(v) => UiBlock::Heading(v.clone()),
         Nested::Paragraph(v) => UiBlock::Paragraph(v.clone()),
@@ -454,7 +507,7 @@ fn nested_block(block: &Nested) -> UiBlock {
     }
 }
 
-fn as_nested(block: UiBlock) -> Nested {
+fn as_nested(block: UiBlock) -> Nested<'static> {
     match block {
         UiBlock::Heading(v) => Nested::Heading(v),
         UiBlock::Paragraph(v) => Nested::Paragraph(v),
@@ -511,14 +564,14 @@ fn prefix(blocks: &[(UiBlock, usize)], notice: bool) -> (Vec<UiBlock>, bool) {
 /// Nested images have no resource metadata here, so they end the prefix.
 fn fit(blocks: Vec<(UiBlock, usize)>) -> Vec<UiBlock> {
     if blocks.is_empty() {
-        return vec![paragraph(EMPTY)];
+        return vec![says(EMPTY)];
     }
     let (whole, cut) = prefix(&blocks, false);
     if !cut {
         return whole;
     }
     let (mut out, _) = prefix(&blocks, true);
-    out.push(paragraph(TRUNCATION_NOTICE));
+    out.push(says(TRUNCATION_NOTICE));
     out
 }
 
@@ -654,7 +707,7 @@ impl Session {
         let blocks = match view {
             "document" => self.blocks.clone(),
             "outline" => {
-                let mut outline = vec![paragraph("Document outline")];
+                let mut outline = vec![says(say!("documents.document_outline"))];
                 outline.extend(
                     self.blocks
                         .iter()
@@ -693,7 +746,7 @@ impl Session {
     }
 }
 
-impl exports::elastos::bus::lifecycle::Guest for Reader {
+impl exports::elastos::core::lifecycle::Guest for Reader {
     async fn run(mut events: wit_bindgen::StreamReader<Event>) -> Result<(), BusError> {
         let mut session = Session::default();
         while let Some(event) = events.next().await {
@@ -704,16 +757,16 @@ impl exports::elastos::bus::lifecycle::Guest for Reader {
                 Event::Message(bytes) => {
                     let uri = session.accept_uri(bytes)?;
                     session.blocks = match read_document(&uri).await? {
-                        Ok((_, bytes)) => match text::check_whole(&bytes) {
+                        Ok(bytes) => match text::check_whole(&bytes) {
                             Ok(text) => document_blocks(&uri, text),
-                            Err(_) => not_shown(&uri, "is not UTF-8 text"),
+                            Err(_) => not_shown(&uri, "cannot be shown as text. Download it from Library to open it in another app."),
                         },
                         Err(why) => not_shown(&uri, &why),
                     };
                     ui::present(session.frame("view.document")?).await?;
                 }
-                Event::Pressed(action) if session.opened => {
-                    ui::present(session.frame(&action)?).await?;
+                Event::Input(input) if session.opened && matches!(input.deed, Deed::Pressed) => {
+                    ui::present(session.frame(&input.action)?).await?;
                 }
                 _ => {}
             }
@@ -726,6 +779,37 @@ export!(Reader);
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn method_examples_document_open() {
+        // The single literal URI is also checked as JSON by capsule-methods.test.mjs.
+        let examples = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/legacy-capsule-methods.json"
+        ))
+        .unwrap();
+        let uri = examples
+            .split_once("\"documents/document.open\"")
+            .unwrap()
+            .1
+            .split_once("\n  }")
+            .unwrap()
+            .0
+            .split_once("\"examples\"")
+            .unwrap()
+            .1
+            .split('"')
+            .nth(1)
+            .unwrap();
+        assert_eq!(
+            Session::default()
+                .accept_uri(uri.as_bytes().to_vec())
+                .unwrap(),
+            uri
+        );
+        let wrong = uri.replacen("localhost://", "elsewhere://", 1);
+        assert!(Session::default().accept_uri(wrong.into_bytes()).is_err());
+    }
+
     #[test]
     fn first_message_is_the_only_read_target() {
         let mut session = Session::default();
@@ -786,7 +870,8 @@ mod tests {
             let kept = fit(vec![(UiBlock::Rule, 0), (block, 0), (UiBlock::Rule, 0)]);
             assert!(
                 matches!(&kept[..], [UiBlock::Rule, UiBlock::Paragraph(spans)]
-                if matches!(&spans[..], [UiSpan::Plain(s)] if s == TRUNCATION_NOTICE))
+                if matches!(&spans[..], [UiSpan::Plain(s), UiSpan::Plain(end)]
+                    if s == TRUNCATION_NOTICE && end.is_empty()))
             );
         }
     }
@@ -837,6 +922,44 @@ mod tests {
     }
 
     #[test]
+    fn a_read_failure_names_the_file_and_gives_a_way_back() {
+        for (failure, step) in [
+            (BusError::NotFound("missing object".into()), "Library"),
+            (BusError::Conflict("stale_revision".into()), "again"),
+            (BusError::Internal("provider_error".into()), "again"),
+            (
+                BusError::Invalid("object is over the read cap".into()),
+                "too large",
+            ),
+            (
+                BusError::Invalid("object is 300000 bytes, over the cap of 262144".into()),
+                "too large",
+            ),
+        ] {
+            let blocks = not_shown(
+                "localhost://Users/self/Documents/plan.md",
+                &reason(&failure),
+            );
+            let UiBlock::Paragraph(spans) = &blocks[0] else {
+                panic!()
+            };
+            let message = span_text(&spans[0]);
+            assert!(
+                message.contains("plan.md") && message.contains(step),
+                "{message}"
+            );
+            assert!(!message.contains('_') && !message.contains("object"));
+        }
+    }
+
+    #[test]
+    fn a_refused_read_does_not_ask_to_try_again() {
+        let why = reason(&BusError::Invalid("path is not a regular file".into()));
+        assert!(!why.contains("again") && !why.contains("path"), "{why}");
+        assert!(why.contains("Library"), "{why}");
+    }
+
+    #[test]
     fn press_repaints_retained_document_and_refuses_unknown_action() {
         let session = Session {
             opened: true,
@@ -851,6 +974,49 @@ mod tests {
         );
         assert_eq!(session.frame("view.document").unwrap().len(), 4);
         assert!(session.frame("view.unknown").is_err());
+    }
+
+    /// Home says a paragraph that ends with an empty piece in the person's
+    /// language, and shows all the rest as it is written.
+    #[test]
+    fn only_a_sentence_of_the_app_ends_with_an_empty_piece() {
+        let own = |block: &UiBlock| {
+            matches!(block, UiBlock::Paragraph(spans)
+                if spans.len() > 1 && span_text(&spans[spans.len() - 1]).is_empty())
+        };
+        let text = "# Title\n\nDocument outline\n";
+        let session = Session {
+            opened: true,
+            blocks: document_blocks("localhost://Users/self/a.md", text),
+        };
+        let outline = session.frame("view.outline").unwrap();
+        assert!(own(&outline[0]));
+        assert!(!outline[1..].iter().any(own));
+        assert!(!session.frame("view.document").unwrap().iter().any(own));
+        assert!(own(&not_shown("localhost://Users/self/a.md", "is empty")[0]));
+        let style = Style::Plain;
+        let texts = ["Document outline", ""].map(String::from);
+        assert_eq!(ui_spans(&texts.map(|text| Span { style, text })).len(), 1);
+        for block in nothing_open() {
+            match block {
+                UiBlock::Heading((_, spans)) => {
+                    assert!(
+                        spans.len() > 1 && span_text(&spans[spans.len() - 1]).is_empty(),
+                        "the heading of an empty Documents is a sentence of the app"
+                    );
+                }
+                UiBlock::Paragraph(_) => assert!(own(&block)),
+                _ => {}
+            }
+        }
+        let empty = document_blocks("localhost://Users/self/a.md", "");
+        assert!(own(&empty[0]), "an empty document says so as the app");
+        assert!(own(&fit(Vec::new())[0]), "an empty page says so as the app");
+        let authored = document_blocks("localhost://Users/self/a.md", "Hello");
+        assert!(
+            !authored.iter().any(own),
+            "the person's text stays as written"
+        );
     }
 
     fn paragraphs(total: usize) -> String {
@@ -901,7 +1067,7 @@ mod tests {
         }
     }
 
-    fn item_len(item: &Item) -> usize {
+    fn item_len(item: &Item<'static>) -> usize {
         match item {
             Item::Spans(spans) => span_len(spans),
             Item::Blocks(blocks) => blocks
@@ -925,6 +1091,10 @@ mod tests {
                 _ => String::new(),
             })
             .collect()
+    }
+
+    fn paragraph(text: &str) -> UiBlock {
+        UiBlock::Paragraph(vec![UiSpan::Plain(cut_bytes(text))])
     }
 
     fn span_text(span: &UiSpan) -> &str {

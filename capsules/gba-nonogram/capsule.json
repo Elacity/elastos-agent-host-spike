@@ -8,6 +8,9 @@
   "author": "Emma Britton",
   "entrypoint": "nonogram.gba",
   "viewer": "gba-emulator",
+  "requires": [
+    { "name": "gba-emulator", "kind": "capsule" }
+  ],
   "icon": "icons",
   "permissions": {
     "storage": ["localhost://Users/self/.AppData/LocalHost/GBA/nonogram/*"]

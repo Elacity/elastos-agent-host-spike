@@ -1,0 +1,86 @@
+{
+  "schema": "elastos.capsule/v1",
+  "name": "people-commands",
+  "version": "0.1.0",
+  "description": "Messages, email, calls and streams with one contact: the example of the command set for people",
+  "author": "elastos",
+  "role": "app",
+  "type": "wasm",
+  "runtime_abi": "elastos.component/v1",
+  "execution": "component",
+  "projections": [
+    "facts"
+  ],
+  "entrypoint": "people-commands.component.wasm",
+  "wit_interfaces": {
+    "elastos:commands@0.1": "039e5d85fe88880d04a01e62a706499740355023bc5efb9b73617bd00f3c834c",
+    "elastos:core@0.1": "462ea00fa860b685541e9ebf9eef16f3cdf1d3aeda61e15f914d69b0263166f3",
+    "elastos:ui@0.2": "0090bfe0f995818c645fab183395999925d3ce4d2438caf5240b4c31bbf61db7"
+  },
+  "asks": [
+    {
+      "resource": "elastos://messaging:*",
+      "actions": [
+        "message"
+      ]
+    },
+    {
+      "resource": "elastos://messaging:self",
+      "actions": [
+        "message"
+      ]
+    },
+    {
+      "resource": "elastos://email:*",
+      "actions": [
+        "message"
+      ]
+    },
+    {
+      "resource": "elastos://email:self",
+      "actions": [
+        "message"
+      ]
+    },
+    {
+      "resource": "elastos://voicecall:*",
+      "actions": [
+        "message"
+      ]
+    },
+    {
+      "resource": "elastos://voicecall:self",
+      "actions": [
+        "message"
+      ]
+    },
+    {
+      "resource": "elastos://videocall:*",
+      "actions": [
+        "message"
+      ]
+    },
+    {
+      "resource": "elastos://videocall:self",
+      "actions": [
+        "message"
+      ]
+    },
+    {
+      "resource": "elastos://streaming:*",
+      "actions": [
+        "message"
+      ]
+    },
+    {
+      "resource": "elastos://streaming:self",
+      "actions": [
+        "message"
+      ]
+    }
+  ],
+  "resources": {
+    "memory_mb": 16,
+    "gpu": false
+  }
+}

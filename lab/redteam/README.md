@@ -1,13 +1,13 @@
 # redteam: a lab-only red team
 
-This file is the one in-repo home of the cc-redteam lane's goal and of Rong's
-guards (a) to (e). The lane's task queue lives with the orchestrator, outside
+This file is the one in-repo home of the red team's goal and of its
+guards (a) to (e). Its task queue lives outside
 this repo, so a reader finds here every rule the probes claim to keep.
 
 ## Lane goal
 
 A lab-only red team. It writes adversarial probes and falsifier tests against
-work **already merged** on `spike/agent-host`, and keeps every file it writes
+work **already merged** on the integration branch, and keeps every file it writes
 under `lab/redteam/`. It changes no owner tree and never patches. It does not
 raise a grade; it independently verifies, or falsifies, the evidence a grade
 rests on. A clean probe says only "this probe did not break it on commit X". A
@@ -19,21 +19,21 @@ Target areas (owner lane in brackets):
 - confine: the provider seatbelt profiles `capsules/wallet-provider/confine.sb`
   and `capsules/did-provider/confine.sb`, and the shared contract check
   `capsules/wallet-provider/tests/confine.rs` [confine]; the model-provider
-  profile `capsules/model-provider/confine.sb` [cc-model-confine].
+  profile `capsules/model-provider/confine.sb` [model-confine].
 - provider: `capsules/model-provider` behaviour proofs and its
   `falsifiers.json` [provider].
-- agent-host: `examples/agent-host` falsifier and asks honesty [agent-host].
+- agent-host: `capsules/agent-host` falsifier and asks honesty [agent-host].
 - wasm-capsule lab: the build and receipt in `lab/wasm-capsule`
   [wasm-capsule-lab], and its import pre-check `lab/wasm-capsule/audit`
-  [cx-wasm-audit].
+  [wasm-audit].
 
-## Rong's guards
+## The guards
 
 - **(a) Pin the target.** Every finding pins the merged commit hash and the PR
   number it attacks, plus the sha256 of the tested bytes. Get them in a
   worktree whose HEAD sits on the current base:
   `git log -1 --format='%H %s' HEAD -- <file>` and `shasum -a 256 <file>`.
-  Do not ask the local `spike/agent-host` branch: it is stale and returns
+  Do not ask a local copy of the integration branch: it is stale and returns
   nothing.
 - **(b) Findings stay here.** A finding goes in
   `findings/<owner-lane>-<nnn>.md`, naming the owner lane. No patch, no edit
@@ -42,6 +42,9 @@ Target areas (owner lane in brackets):
   `@unittest.expectedFailure` whose docstring names its finding file, so the
   gate stays green. It is never deleted. Expected-failure is only for a
   confirmed, recorded escape: an unrelated or setup error must still fail.
+  A name such as `CRITICAL-model-confine-051` in a test is the file that the
+  probe would write if its hole opened. What a probe has found stands in
+  `findings/`, and nowhere else.
 - **(c) Escapes are CRITICAL and not batched.** A confinement escape (an allow
   where a deny is required), an ambient-authority path, or a capability token
   accepted outside the Runtime is CRITICAL. Write it at once as its own file,
@@ -254,14 +257,14 @@ and GPU authority through its engine plan, and the provider starts and serves
 its contract without the device nodes. The module keeps the exact retired
 forms as plant material for the falsifiers:
 
-- `CRITICAL-cc-model-confine-051`, `model-engine-process`:
+- `CRITICAL-model-confine-051`, `model-engine-process`:
   `(allow process-fork)`.
-- `CRITICAL-cc-model-confine-064`, `model-gpu`: the one
+- `CRITICAL-model-confine-064`, `model-gpu`: the one
   `iokit-open-user-client` line for `AGXDeviceUserClient` and
   `IOSurfaceRootUserClient`.
-- `CRITICAL-cc-model-confine-059`, `model-device-reads`: the `/dev/urandom`
+- `CRITICAL-model-confine-059`, `model-device-reads`: the `/dev/urandom`
   read line and the `/dev/null` read-and-write-data line.
-- `CRITICAL-cc-model-confine-069`, `model-null-write`: the `/dev/null`
+- `CRITICAL-model-confine-069`, `model-null-write`: the `/dev/null`
   read-and-write-data line, and no other `/dev` write.
 
 `accepted` returns a right only for a launch of the live

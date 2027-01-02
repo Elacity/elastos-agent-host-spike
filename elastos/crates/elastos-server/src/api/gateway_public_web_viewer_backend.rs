@@ -33,6 +33,8 @@ use rand::rngs::OsRng;
 use rand::RngCore as _;
 use serde_json::json;
 
+use crate::crypto::DomainSigner as _;
+
 use super::gateway_public_web_viewer::{
     backend_failure, backend_step, CustodyOpenResult, CustodyPartRequest, CustodyPrepareResult,
     CustodySessionScope, MediaRequest, PendingLimits, PublicWebViewerBackend, PublicWebViewerError,
@@ -80,100 +82,9 @@ pub(crate) struct GatewayPublicWebViewerBackend {
     sessions: Mutex<SessionStore>,
 }
 
-/// Prepared-but-unopened custody viewers. Live entries are never evicted to
-/// make room: a full store, or a wallet at its own cap, refuses the newcomer.
-/// Opening checks the caller's scope and takes the entry under one lock, so a
-/// caller outside the scope leaves the buyer's prepare untouched.
-struct PendingStore<T> {
-    entries: HashMap<String, T>,
-    order: VecDeque<String>,
-}
-
-impl<T> Default for PendingStore<T> {
-    fn default() -> Self {
-        Self {
-            entries: HashMap::new(),
-            order: VecDeque::new(),
-        }
-    }
-}
-
-trait PendingEntry {
-    fn wallet(&self) -> &str;
-    fn mint_id_hex(&self) -> &str;
-    fn expires_at(&self) -> u64;
-    fn handle(&self) -> PoolViewerHandle;
-}
-
-impl<T: PendingEntry> PendingStore<T> {
-    /// Drops expired entries and returns their handles for closing.
-    fn purge_expired(&mut self, now: u64) -> Vec<PoolViewerHandle> {
-        let mut expired = Vec::new();
-        let previous = self.order.drain(..).collect::<Vec<_>>();
-        for id in previous {
-            match self.entries.get(&id) {
-                Some(entry) if entry.expires_at() > now => self.order.push_back(id),
-                Some(_) => {
-                    if let Some(entry) = self.entries.remove(&id) {
-                        expired.push(entry.handle());
-                    }
-                }
-                None => {}
-            }
-        }
-        expired
-    }
-
-    fn has_room(&self, wallet: &str, limits: PendingLimits) -> bool {
-        let total = limits.total.clamp(1, MAX_PUBLIC_VIEWER_SESSIONS);
-        let per_wallet = limits.per_wallet.clamp(1, total);
-        self.entries.len() < total
-            && self
-                .entries
-                .values()
-                .filter(|entry| entry.wallet() == wallet)
-                .count()
-                < per_wallet
-    }
-
-    fn insert(
-        &mut self,
-        prepare_id: String,
-        entry: T,
-        limits: PendingLimits,
-        now: u64,
-    ) -> (Result<(), T>, Vec<PoolViewerHandle>) {
-        let expired = self.purge_expired(now);
-        if !self.has_room(entry.wallet(), limits) {
-            return (Err(entry), expired);
-        }
-        self.order.push_back(prepare_id.clone());
-        self.entries.insert(prepare_id, entry);
-        (Ok(()), expired)
-    }
-
-    /// Takes the entry only when `session` covers its wallet and mint; any
-    /// refusal leaves it in place.
-    fn take(
-        &mut self,
-        prepare_id: &str,
-        session: CustodySessionScope<'_>,
-        now: u64,
-    ) -> (
-        Result<Option<T>, PublicWebViewerError>,
-        Vec<PoolViewerHandle>,
-    ) {
-        let expired = self.purge_expired(now);
-        let Some(entry) = self.entries.get(prepare_id) else {
-            return (Ok(None), expired);
-        };
-        if !session.covers(entry.wallet(), entry.mint_id_hex()) {
-            return (Err(PublicWebViewerError::Forbidden), expired);
-        }
-        self.order.retain(|id| id != prepare_id);
-        (Ok(self.entries.remove(prepare_id)), expired)
-    }
-}
+#[path = "gateway_public_web_viewer_pending.rs"]
+mod pending;
+use pending::{PendingEntry, PendingStore};
 
 impl PendingEntry for PendingCustodyOpen {
     fn wallet(&self) -> &str {
@@ -919,7 +830,7 @@ struct PrepareCapture {
 struct PreparePorts<'a> {
     policy_body: RightsPolicyBodyV1,
     policy_identity: RightsPolicyIdentityV1,
-    device_key: &'a ed25519_dalek::SigningKey,
+    device_key: &'a elastos_identity::DidSigner,
     wallet: &'a str,
     prepare_id: &'a str,
     handle: PoolViewerHandle,
@@ -1027,7 +938,7 @@ impl PoolOpenPorts for PreparePorts<'_> {
 struct OpenPorts<'a> {
     data_dir: &'a Path,
     registry: Arc<ProviderRegistry>,
-    device_key: &'a ed25519_dalek::SigningKey,
+    device_key: &'a elastos_identity::DidSigner,
     runtime_issuer: RuntimeOperationIssuerKeyV1,
     policy_body: &'a RightsPolicyBodyV1,
     policy_identity: &'a RightsPolicyIdentityV1,
@@ -1474,7 +1385,7 @@ async fn listing_policy(
     Ok((policy.body().clone(), policy.identity().clone()))
 }
 
-fn load_device_key(data_dir: &Path) -> Result<ed25519_dalek::SigningKey, PublicWebViewerError> {
+fn load_device_key(data_dir: &Path) -> Result<elastos_identity::DidSigner, PublicWebViewerError> {
     crate::collaboration_profile_authority::load_existing_device_signing_key(data_dir)
         .map_err(backend_step("device key"))?
         .map(|(key, _)| key)
@@ -1482,7 +1393,7 @@ fn load_device_key(data_dir: &Path) -> Result<ed25519_dalek::SigningKey, PublicW
 }
 
 fn public_binding(
-    device_key: &ed25519_dalek::SigningKey,
+    device_key: &elastos_identity::DidSigner,
     wallet: &str,
     draft: &RuntimeMintDraft,
 ) -> Result<ProtectedContentBindingV1, PublicWebViewerError> {
@@ -1491,7 +1402,7 @@ fn public_binding(
     let wallet_bytes: [u8; 20] = wallet_bytes
         .try_into()
         .map_err(|_| PublicWebViewerError::BadRequest("invalid wallet address"))?;
-    let profile = ProfileIdentityV1::from_public_key_bytes(device_key.verifying_key().to_bytes())
+    let profile = ProfileIdentityV1::from_public_key_bytes(device_key.public_key())
         .map_err(backend_step("request binding"))?;
     let runtime_session_binding = RuntimeSessionBindingV1::new(Digest32::new(random_nonzero_32()))
         .map_err(backend_step("request binding"))?;

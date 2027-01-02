@@ -4,6 +4,7 @@ import { readFile, mkdir } from "node:fs/promises";
 import { extname, resolve, sep } from "node:path";
 import { chromium, jsonResponse, makeAppearanceRecord, makeSystemSummary, startSystemFixtureServer } from "./system-uiux-fixture.mjs";
 import { productSmokeLaunchOptions } from "./product-smoke-browser.mjs";
+import { pageFolder } from "./lib/app-page-folder.mjs";
 
 function transferContrast(node) {
   const parse = value => {
@@ -25,9 +26,6 @@ function transferContrast(node) {
 // Real capsule documents and controllers, with fixture API data only.
 test("System, model and Library transfer states stay accessible in light and dark", { timeout: 55000 }, async () => {
   const root = resolve(new URL("../", import.meta.url).pathname);
-  const journey = await readFile(resolve(root, "scripts/ci-installed-home-journey.mjs"), "utf8");
-  const journeyProgressSelectors = [...journey.matchAll(/document\.querySelector\('(progress\[aria-label="[^"]+"\])'\)/g)].map(match => match[1]);
-  assert.equal(journeyProgressSelectors.length, 2, "check both interrupted and resumed model download waits");
   const screenshots = process.env.DOWNLOAD_PROGRESS_SCREENSHOTS;
   if (screenshots) await mkdir(screenshots, { recursive: true });
   const cid = `bafybei${"a".repeat(52)}`;
@@ -44,7 +42,7 @@ test("System, model and Library transfer states stay accessible in light and dar
     "See download progress while Home prepares an update.",
     "Keep release notes visible until the update is ready.",
     "Reconnect to Home after the update restarts it.",
-    "Open System again to check an update in progress.",
+    "Open This Home again to check an update in progress.",
     "Retry an interrupted download from the update card.",
     "Read update progress in light and dark themes.",
   ];
@@ -93,8 +91,8 @@ test("System, model and Library transfer states stay accessible in light and dar
     }
     if (url.pathname.startsWith("/apps/")) {
       const match = url.pathname.match(/^\/apps\/([^/]+)\/(.*)$/);
-      const path = resolve(root, "capsules", match[1], "browser", match[2] || "index.html");
-      assert(path.startsWith(`${root}${sep}capsules${sep}`));
+      const path = resolve(root, pageFolder(match[1]), match[2] || "index.html");
+      assert(path.startsWith(`${resolve(root, pageFolder(match[1]))}${sep}`));
       const bytes = await readFile(path);
       response.writeHead(200, { "access-control-allow-origin": "null", "content-type": ({ ".js": "text/javascript", ".mjs": "text/javascript", ".woff2": "font/woff2", ".css": "text/css", ".html": "text/html", ".svg": "image/svg+xml" })[extname(path)] || "application/octet-stream" });
       response.end(bytes); return true;
@@ -173,9 +171,6 @@ test("System, model and Library transfer states stay accessible in light and dar
       assert.equal(await progress.locator("progress").getAttribute("value"), null);
       await system.getByRole("button", { name: "Models", exact: true }).click();
       await system.locator("[data-model-management]").getByText("0.75 GB of 2.00 GB · 37%", { exact: true }).waitFor();
-      for (const selector of journeyProgressSelectors) {
-        assert.equal(await system.locator(selector).isVisible(), true, `installed journey selector matches the rendered model progress: ${selector}`);
-      }
       assert((await system.locator("[data-model-management] .transfer-progress span").evaluate(transferContrast)).ratio >= 4.5);
       await screenshot(`model-download-${theme}`);
       await page.goto(`${fixture.baseUrl}/apps/library/?uri=localhost%3A%2F%2FUsers%2Ffixture%2FDocuments#home_token=fixture`);

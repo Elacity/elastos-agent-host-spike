@@ -39,10 +39,8 @@ manifest_path = pathlib.Path(sys.argv[1])
 root = pathlib.Path(sys.argv[2])
 manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 
-wits = {
-    "elastos:bus@v1": root / "elastos/wit/elastos-bus-v1.wit",
-    "elastos:bus@2.0.0": root / "elastos/wit-bus-v2/elastos-bus-v2.wit",
-}
+# An app of ElastOS 2.0.2 names its one interface file. Every other app names each package that it uses.
+wits = {"elastos:bus@v1": root / "elastos/wit/elastos-bus-v1.wit"}
 
 if manifest.get("runtime_abi") != "elastos.component/v1":
     raise SystemExit("manifest runtime_abi must be elastos.component/v1")
@@ -51,7 +49,7 @@ pins = manifest.get("wit_interfaces", {})
 if not isinstance(pins, dict):
     raise SystemExit("wit_interfaces must be an object")
 if not pins and contract not in wits:
-    raise SystemExit(f"manifest bus_contract {contract!r} must be one of: {', '.join(sorted(wits))}")
+    raise SystemExit("the manifest must name its interfaces in wit_interfaces")
 if manifest.get("execution") != "component":
     raise SystemExit("manifest execution must be component")
 
@@ -62,15 +60,19 @@ if pathlib.PurePosixPath(entrypoint).is_absolute() or ".." in pathlib.PurePosixP
     raise SystemExit("component entrypoint must stay within the capsule directory")
 
 if pins:
-    packages = {"elastos:core@0.1": "core-0.1", "elastos:ui@0.2": "ui-0.2",
-                "elastos:modules@0.1": "modules-0.1", "elastos:messaging@0.1": "messaging-0.1"}
+    packages = {"elastos:core@0.1": "core-0.1", "elastos:ui@0.2": "ui-0.2", "elastos:ui@0.3": "ui-0.3",
+                "elastos:modules@0.1": "modules-0.1", "elastos:messaging@0.1": "messaging-0.1",
+                "elastos:home-view@0.1": "home-view-0.1", "elastos:webspace@0.1": "webspace-0.1",
+                "elastos:carrier@0.1": "carrier-0.1", "elastos:access@0.1": "access-0.1"}
     if "elastos:core@0.1" not in pins or "bus_contract" in manifest or "wit_world_sha256" in manifest:
         raise SystemExit("pin core and omit the legacy contract and hash")
     for pin, digest in pins.items():
         if pin not in packages:
             raise SystemExit(f"unknown WIT package {pin}")
-        path = root / "elastos/wit/packages" / packages[pin] / "package.wit"
-        if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+        # Apps of this release that have not moved yet name the earlier text.
+        # Home refuses an app that mixes the two.
+        texts = [root / "elastos/wit" / folder / packages[pin] / "package.wit" for folder in ("packages", "packages-earlier")]
+        if digest not in [hashlib.sha256(path.read_bytes()).hexdigest() for path in texts]:
             raise SystemExit(f"incorrect WIT digest for {pin}")
     contract = "+".join(sorted(pins))
     print(f"{entrypoint}\t{contract}")
@@ -142,10 +144,11 @@ CORE_WASM="$CAPSULE_TARGET_DIR/$TARGET/release/$TARGET_NAME.wasm"
 # Production builds write beside the sources. A test sets this so `cargo test`
 # can componentize without rewriting the source tree.
 OUT_DIR="${COMPONENT_CAPSULE_OUT_DIR:-$CAPSULE_DIR}"
-COMPONENTIZE_ARGS=("$CORE_WASM" "$OUT_DIR/$ENTRYPOINT")
+# Write beside the build, not over an earlier program: a refusal must leave that one.
+BUILT="$BUILD_ROOT/$ENTRYPOINT"
+mkdir -p "$(dirname "$BUILT")"
+COMPONENTIZE_ARGS=("$CORE_WASM" "$BUILT")
 if [[ "$BUS_CONTRACT" != "elastos:bus@v1" ]]; then
-    # The v2 encoder accepts the optional proof interface. Runtime checks
-    # manifest.access at admission. Both kinds of guest pin the same Bus WIT.
     COMPONENTIZE_ARGS+=("$BUS_CONTRACT")
 fi
 if [[ -n "$sign_file" ]]; then
@@ -171,8 +174,8 @@ CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$BUILD_ROOT/componentize}" "$CARGO_BIN" ru
     --manifest-path "$ROOT/elastos/tools/componentize/Cargo.toml" \
     -- "${COMPONENTIZE_ARGS[@]}"
 
-python3 - "$OUT_DIR/$ENTRYPOINT" "$ROOT" "$HOME" <<'PY'
-import hashlib
+python3 "$ROOT/scripts/app-size.py" --built "$BUILT" "$CAPSULE_DIR"
+python3 - "$BUILT" "$ROOT" "$HOME" <<'PY'
 import pathlib
 import sys
 
@@ -181,5 +184,14 @@ data = artifact.read_bytes()
 for forbidden in (sys.argv[2].encode(), sys.argv[3].encode()):
     if forbidden and forbidden in data:
         raise SystemExit(f"{artifact} contains an unremapped host path")
-print(f"{hashlib.sha256(data).hexdigest()}  {artifact}")
+PY
+mkdir -p "$OUT_DIR/$(dirname "$ENTRYPOINT")"
+mv "$BUILT" "$OUT_DIR/$ENTRYPOINT"
+python3 - "$OUT_DIR/$ENTRYPOINT" <<'PY'
+import hashlib
+import pathlib
+import sys
+
+artifact = pathlib.Path(sys.argv[1])
+print(f"{hashlib.sha256(artifact.read_bytes()).hexdigest()}  {artifact}")
 PY

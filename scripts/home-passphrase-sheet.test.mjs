@@ -36,7 +36,7 @@ describe("Keep your Home safe", () => {
       const sheet = await signUp(page);
       await page.locator("#home-unlock").waitFor({ state: "hidden" });
       assert.deepEqual(await page.evaluate(() => [window.seen.length > 0, window.seen.includes(true)]), [true, false], "no app is seen before the sheet");
-      assert.ok(await brightness(page) > 60, "the landscape stands behind the sheet");
+      assert.ok(await brightness(page, [0.04, 0.5, 0.96]) > 60, "the landscape stands behind the sheet");
       assert.doesNotMatch(await words(page), NEVER);
       assert.equal(await sheet.getByRole("button", { name: "Cancel" }).isVisible(), false);
       await page.keyboard.press("Escape");
@@ -56,7 +56,7 @@ describe("Keep your Home safe", () => {
       await field.press("Enter");
       await hasTheFile(page);
       await loaded;
-      await desktop.locator('body[data-home-status="ready"]').waitFor();
+      await desktop.locator('body[data-home-status="ready"] #desktop').waitFor();
       assert.deepEqual(home.asked.slice(1, 3), [["wrap-keys", PHRASE], ["unlock", PHRASE]]);
       assert.equal(home.locked, false);
       assert.deepEqual(errors, []);
@@ -98,7 +98,7 @@ describe("Keep your Home safe", () => {
       await proof.press("Enter");
       await hasTheFile(page);
       await loaded;
-      await desktop.locator('body[data-home-status="ready"]').waitFor();
+      await desktop.locator('body[data-home-status="ready"] #desktop').waitFor();
       assert.deepEqual(home.asked.slice(1, 3), [["wrap-keys", phrase], ["unlock", phrase]]);
       assert.equal(await page.evaluate((kept) => JSON.stringify([{ ...localStorage }, { ...sessionStorage }]).includes(kept), phrase), false, "nothing keeps it");
       assert.deepEqual(errors, []);
@@ -149,7 +149,7 @@ describe("Keep your Home safe", () => {
     await sheet.getByRole("status").getByText("The wallet did not answer. Without a passphrase you cannot create your Profile or save a kit. Home asks again when you reload.").waitFor();
     assert.equal(await field.inputValue(), PHRASE, "what the owner wrote is still there");
     await sheet.getByRole("button", { name: "Cancel" }).click();
-    await desktop.locator('body[data-home-status="ready"]').waitFor();
+    await desktop.locator('body[data-home-status="ready"] #desktop').waitFor();
     await page.waitForLoadState("networkidle");
     assert.equal(await sheet.isVisible(), false, "the same page asks once");
     assert.equal(home.kek, "none");

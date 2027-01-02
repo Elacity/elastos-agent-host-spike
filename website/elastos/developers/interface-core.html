@@ -1,0 +1,313 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src &#x27;none&#x27;; style-src &#x27;self&#x27;; font-src &#x27;self&#x27;; img-src &#x27;self&#x27;; base-uri &#x27;none&#x27;; form-action &#x27;none&#x27;">
+  <meta name="referrer" content="no-referrer">
+  <title>The core interface | ElastOS for developers</title>
+  <link rel="icon" href="../assets/elastos-mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="developers.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header><a href="index.html"><img src="../assets/elastos-mark.svg" width="28" height="28" alt="">ElastOS for developers</a></header>
+  <div class="sides">
+    <nav class="menu" aria-label="Pages">
+<h2>Begin</h2><ul><li><a href="index.html">Make an app for ElastOS</a></li><li><a href="start.html">Your first app</a></li><li><a href="app.html">How an app works</a></li><li><a href="files.html">Files and saved data</a></li><li><a href="test.html">Test an app</a></li></ul>
+<h2>The interface</h2><ul><li><a href="interfaces.html">Overview</a></li><li><a href="interface-core.html" aria-current="page">Core</a></li><li><a href="interface-ui.html">Screen</a></li><li><a href="interface-modules.html">Parts</a></li><li><a href="interface-messaging.html">Messages</a></li><li><a href="interface-access.html">Proof of a paid item</a></li></ul>
+<h2>Rules</h2><ul><li><a href="permissions.html">Asking for permissions</a></li><li><a href="manifest.html">capsule.json</a></li><li><a href="limits.html">Limits</a></li></ul>
+<h2>Give it to people</h2><ul><li><a href="publish.html">Publish an app</a></li><li><a href="updates.html">Bring out an update</a></li><li><a href="withdraw.html">Withdraw an app</a></li><li><a href="paid.html">Sell an app</a></li></ul>
+<h2>Look up</h2><ul><li><a href="commands.html">The commands</a></li><li><a href="bus-v1.html">From Bus v1</a></li><li><a href="refusals.html">Every refusal</a></li><li><a href="examples.html">Examples</a></li></ul>
+    </nav>
+    <main id="main">
+      <h1>The core interface</h1>
+<nav class="here" aria-label="On this page"><ul><li><a href="#lifecyclerun">lifecycle.run</a></li><li><a href="#runtimeinfo">runtime.info</a></li><li><a href="#identitycontext">identity.context</a></li><li><a href="#randomfill">random.fill</a></li><li><a href="#clocknow-ms">clock.now-ms</a></li><li><a href="#clocksleep-until-ms">clock.sleep-until-ms</a></li><li><a href="#handlesrequest">handles.request</a></li><li><a href="#providersinvoke">providers.invoke</a></li><li><a href="#the-errors">The errors</a></li><li><a href="#try-it">Try it</a></li></ul></nav>
+<p><code>elastos:core@0.1</code>. Every app names it.</p>
+<h2 id="lifecyclerun"><a href="#lifecyclerun">lifecycle.run</a></h2>
+<figure class="from"><figcaption>The interface</figcaption><pre tabindex="0"><code>interface lifecycle {
+  use types.{bus-error};
+  use handles.{grant, grant-key};
+
+  // What a person did on the screen of elastos:ui@0.2.
+  variant deed {
+    pressed,
+    // A text field was sent.
+    text(string),
+    tab-selected,
+    // The yes to a confirmation.
+    confirmed,
+    toggled(bool),
+    selected(string),
+    // A file for the app, read through localhost://picker/selection.
+    file-picked(grant),
+    // The list of files was closed without a choice.
+    cancelled,
+  }
+
+  // `revision` is the screen that the person had in front of them, as
+  // ui.present answered it. Home takes an input only for the screen of that
+  // moment. When the app has shown another one since, this input is not meant
+  // for it.
+  record input { revision: u64, action: string, deed: deed }
+
+  variant event {
+    // Home ends the app now. Nothing comes after it.
+    stop-requested,
+    opened,
+    closed,
+    message(list&lt;u8&gt;),
+    // The right with this key is over. Its handle is worth nothing any more.
+    grant-revoked(grant-key),
+    input(input),
+  }
+
+  run: async func(events: stream&lt;event&gt;) -&gt; result&lt;_, bus-error&gt;;
+}</code></pre></figure>
+<p>The one function that an app gives to Home. It starts the app, brings it the events, and the app ends when it returns. The library writes it for you. This is an app without the library:</p>
+<figure class="from"><pre tabindex="0"><code>wit_bindgen::generate!({
+    path: ["wit/core-0.1", "wit/ui-0.2"],
+    inline: "package my:bare; world app { include elastos:core/core@0.1.0; import elastos:ui/ui@0.2.0; }",
+    world: "my:bare/app",
+    generate_all,
+});
+
+use elastos::core::types::BusError;
+use elastos::ui::ui::{present, Block, Button, Span};
+use exports::elastos::core::lifecycle::{Deed, Event, Guest, Input};
+
+struct Bare;
+
+impl Guest for Bare {
+    /// Home starts the app here. The app ends when this returns.
+    async fn run(mut events: wit_bindgen::StreamReader&lt;Event&gt;) -&gt; Result&lt;(), BusError&gt; {
+        let mut presses = 0;
+        let mut shown = show(presses).await?;
+        while let Some(event) = events.next().await {
+            match event {
+                // A press for an earlier screen is not one for this screen.
+                Event::Input(Input {
+                    revision,
+                    deed: Deed::Pressed,
+                    ..
+                }) if revision == shown =&gt; {
+                    presses += 1;
+                    shown = show(presses).await?;
+                }
+                Event::StopRequested =&gt; break, // Home gives the app a moment to return
+                _ =&gt; {}
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The answer is the revision of this screen. Every input names the one it was made on.
+async fn show(presses: u32) -&gt; Result&lt;u64, BusError&gt; {
+    present(vec![
+        Block::Paragraph(vec![Span::Plain(format!("Presses: {presses}"))]),
+        Block::Button(Button {
+            action: "add".into(),
+            label: vec![Span::Plain("Add one".into())],
+            grant: None,
+        }),
+    ])
+    .await
+}
+
+export!(Bare);</code></pre></figure>
+<p>An error that <code>run</code> returns is what the person reads as the reason for the end.</p>
+<h3 id="the-events"><a href="#the-events">The events</a></h3>
+<figure class="from"><figcaption>The interface</figcaption><pre tabindex="0"><code>variant event {
+  // Home ends the app now. Nothing comes after it.
+  stop-requested,
+  opened,
+  closed,
+  message(list&lt;u8&gt;),
+  // The right with this key is over. Its handle is worth nothing any more.
+  grant-revoked(grant-key),
+  input(input),
+}</code></pre></figure>
+<div class="table" tabindex="0"><table><thead><tr><th scope="col">Event</th><th scope="col">When it comes</th></tr></thead><tbody>
+<tr><td><code>opened</code>, <code>closed</code></td><td>The screen comes to the front, or leaves it. The app goes on running.</td></tr>
+<tr><td><code>input</code></td><td>The person did something on the screen, see below</td></tr>
+<tr><td><code>grant-revoked</code></td><td>A permission is over. The number is the <code>key</code> of its handle, and is no right itself.</td></tr>
+<tr><td><code>stop-requested</code></td><td>Home ends the app. It has a moment to return. The library returns by itself.</td></tr>
+<tr><td><code>message</code></td><td>Bytes from Home itself, such as the item to open</td></tr>
+</tbody></table></div>
+<h3 id="what-the-person-did"><a href="#what-the-person-did">What the person did</a></h3>
+<figure class="from"><figcaption>The interface</figcaption><pre tabindex="0"><code>record input { revision: u64, action: string, deed: deed }</code></pre></figure>
+<figure class="from"><figcaption>The interface</figcaption><pre tabindex="0"><code>variant deed {
+  pressed,
+  // A text field was sent.
+  text(string),
+  tab-selected,
+  // The yes to a confirmation.
+  confirmed,
+  toggled(bool),
+  selected(string),
+  // A file for the app, read through localhost://picker/selection.
+  file-picked(grant),
+  // The list of files was closed without a choice.
+  cancelled,
+}</code></pre></figure>
+<div class="table" tabindex="0"><table><thead><tr><th scope="col">Deed</th><th scope="col">What it is</th></tr></thead><tbody>
+<tr><td><code>pressed</code></td><td>A button</td></tr>
+<tr><td><code>text</code></td><td>A text field was sent, with the text</td></tr>
+<tr><td><code>toggled</code>, <code>selected</code></td><td>A switch or a choice, with the new value</td></tr>
+<tr><td><code>tab-selected</code></td><td>A tab that has an action</td></tr>
+<tr><td><code>confirmed</code></td><td>The person said yes to a question. A no sends nothing.</td></tr>
+<tr><td><code>file-picked</code>, <code>cancelled</code></td><td>The person chose a file for the app, which comes as a handle, or none</td></tr>
+</tbody></table></div>
+<p><code>revision</code> names the screen that the person had in front of them, as <code>ui.present</code> answered it. If your app has shown another one since, this press is not meant for the new one: "Yes" to one question is no "Yes" to the next. The library looks at that for you. What comes too late goes to <code>App::late</code>, so you can keep what somebody wrote, and never to <code>on_event</code>.</p>
+<h2 id="runtimeinfo"><a href="#runtimeinfo">runtime.info</a></h2>
+<figure class="from"><figcaption>The interface</figcaption><pre tabindex="0"><code>interface runtime { record runtime-info { abi: string, runtime-version: string, capsule-cid: option&lt;string&gt; } info: func() -&gt; runtime-info; }</code></pre></figure>
+<p>What runs the app: the interface that it got, the version of ElastOS, and the app's own ID.</p>
+<h2 id="identitycontext"><a href="#identitycontext">identity.context</a></h2>
+<figure class="from"><figcaption>The interface</figcaption><pre tabindex="0"><code>interface identity { record identity-context { principal: option&lt;string&gt;, principal-did: option&lt;string&gt;, capsule: string, session: string, device: option&lt;string&gt; } context: func() -&gt; identity-context; }</code></pre></figure>
+<ul><li><code>principal</code> is a local name of the person who opened the app. It is good in this Home only.</li><li><code>principal-did</code> is the person's public name, or nothing. Home fills it in after the person allowed it.</li><li><code>session</code> names this one start, <code>capsule</code> the running app, and <code>device</code> this Home.</li></ul>
+<figure class="from"><pre tabindex="0"><code>/// These need no permission.
+fn look&lt;B: Bus&gt;(home: &amp;mut B) -&gt; Vec&lt;String&gt; {
+    let system = home.runtime_info();
+    let me = home.identity_context();
+    let dice = home.random_fill(1)[0] % 6 + 1;
+    vec![
+        format!("ElastOS {} runs {}", system.runtime_version, system.abi),
+        format!(
+            "The ID of this app is {}",
+            system.capsule_cid.unwrap_or_default()
+        ),
+        format!("This start is called {}", me.session),
+        format!("Somebody opened it: {}", me.principal.is_some()),
+        format!("A dice says {dice}"),
+    ]
+}</code></pre></figure>
+<p>To greet the person by name, the app asks for one place, <code>localhost://people/self/identity</code>, and names it in <code>asks</code>:</p>
+<figure class="from"><pre tabindex="0"><code>/// Home gives the person's public name only after the person allowed it.
+async fn who&lt;B: Bus&gt;(home: &amp;mut B) -&gt; String {
+    let asked = home.request_grant(WHO, &amp;["read"], "greet you by your name");
+    match asked.await {
+        // Nobody said no. The question waits in Inbox, and the next press asks for the answer.
+        Err(HostError::Timeout(why)) =&gt; format!("{why} Then press the button again."),
+        Err(why) =&gt; format!("You did not tell me: {why}"),
+        Ok(_) =&gt; match home.identity_context().principal_did {
+            Some(name) =&gt; format!("You are {name}"),
+            None =&gt; "You have no profile in this Home yet.".into(),
+        },
+    }
+}</code></pre></figure>
+<h2 id="randomfill"><a href="#randomfill">random.fill</a></h2>
+<figure class="from"><figcaption>The interface</figcaption><pre tabindex="0"><code>interface random { fill: func(len: u32) -&gt; list&lt;u8&gt;; }</code></pre></figure>
+<p>Random bytes from the computer's own source, good enough for keys. At most 64 KiB in one call; a larger number ends the app. The dice in <code>look</code> above is an example.</p>
+<h2 id="clocknow-ms"><a href="#clocknow-ms">clock.now-ms</a></h2>
+<figure class="from"><figcaption>The interface</figcaption><pre tabindex="0"><code>interface clock { now-ms: func() -&gt; u64; sleep-until-ms: async func(deadline: u64); }</code></pre></figure>
+<p>The app's own clock in milliseconds. It begins at 0 and moves only while the app sleeps. So it says neither the time of day nor how long something took.</p>
+<h2 id="clocksleep-until-ms"><a href="#clocksleep-until-ms">clock.sleep-until-ms</a></h2>
+<p>The interface waits until the app's clock reaches <code>deadline</code>. The library's <code>sleep</code> takes a duration in milliseconds and calculates that deadline for you. This example waits one second before it handles the next event.</p>
+<figure class="from"><pre tabindex="0"><code>async fn on_event&lt;B: Bus&gt;(&amp;mut self, event: Event, home: &amp;mut B) -&gt; Result&lt;(), HostError&gt; {
+    if let Event::Pressed(_) = event {
+        let start = home.now_ms();
+        home.sleep(1_000).await;
+        self.slept += home.now_ms() - start;
+        self.rings += 1;
+    }
+    Ok(())
+}</code></pre></figure>
+<h2 id="handlesrequest"><a href="#handlesrequest">handles.request</a></h2>
+<figure class="from"><figcaption>The interface</figcaption><pre tabindex="0"><code>request: async func(%resource: resource-uri, actions: list&lt;string&gt;, reason: string) -&gt; result&lt;grant, bus-error&gt;;</code></pre></figure>
+<figure class="from"><figcaption>The interface</figcaption><pre tabindex="0"><code>resource grant {
+  key: func() -&gt; grant-key;
+  %resource: func() -&gt; resource-uri;
+  actions: func() -&gt; list&lt;string&gt;;
+  // Milliseconds since 1970, to show it. Home itself decides when it is over.
+  expires-at-ms: func() -&gt; option&lt;u64&gt;;
+}</code></pre></figure>
+<p>Asks the person for one action on one place, and waits up to 30 seconds for the answer. Without one it gives <code>timeout</code>, and the question stays in Inbox: the next call for the same place and action waits for it again, or gets the answer that came. After an answer the next call is a new question, so keep the grant. Everything about good questions is under <a href="permissions.html">Asking for permissions</a>.</p>
+<p>A grant is a handle. Your app cannot make one, write one down or give one to another app, and it is good for this start only: the next time the app asks again. The library keeps the handle and gives you a word for it, the <code>id</code> of its <code>Grant</code>. The word works in the functions of the library and nowhere else. <code>actions</code> and <code>resource</code> say what it is for, and <code>expires-at-ms</code> when it ends by itself. The <code>key</code> tells you which one it is when <code>grant-revoked</code> comes.</p>
+<p>A person is a handle, too, with a <code>conversation</code> and a <code>name</code>: <a href="interface-messaging.html">Messages</a>.</p>
+<figure class="from"><pre tabindex="0"><code>/// Each question disturbs the person, so the app keeps the answer while it runs.
+async fn keep&lt;B: Bus&gt;(
+    kept: &amp;mut Option&lt;String&gt;,
+    home: &amp;mut B,
+    action: &amp;str,
+    why: &amp;str,
+) -&gt; Result&lt;String, HostError&gt; {
+    if kept.is_none() {
+        *kept = Some(home.request_grant(PAGE, &amp;[action], why).await?.id);
+    }
+    Ok(kept.clone().unwrap_or_default())
+}</code></pre></figure>
+<ul><li><code>resource</code> has to lie under an entry of <code>asks</code> in <code>capsule.json</code>.</li><li><code>actions</code> has exactly one entry.</li><li><code>reason</code> goes along to Home with the question. Inbox does not show it yet, so say why on your own screen too.</li></ul>
+<h2 id="providersinvoke"><a href="#providersinvoke">providers.invoke</a></h2>
+<figure class="from"><figcaption>The interface</figcaption><pre tabindex="0"><code>interface providers {
+  use types.{bus-error, request-id, resource-uri};
+  use handles.{grant};
+  record invoke-request { on: borrow&lt;grant&gt;, %resource: resource-uri, operation: string, params: list&lt;u8&gt; }
+  record invoke-status { status: string, audit: option&lt;request-id&gt; }
+  invoke: async func(request: invoke-request, body: option&lt;stream&lt;u8&gt;&gt;)
+    -&gt; result&lt;tuple&lt;invoke-status, stream&lt;u8&gt;, future&lt;result&lt;_, bus-error&gt;&gt;&gt;, bus-error&gt;;
+}</code></pre></figure>
+<figure class="from"><figcaption>The interface</figcaption><pre tabindex="0"><code>record invoke-request { on: borrow&lt;grant&gt;, %resource: resource-uri, operation: string, params: list&lt;u8&gt; }</code></pre></figure>
+<figure class="from"><figcaption>The interface</figcaption><pre tabindex="0"><code>record invoke-status { status: string, audit: option&lt;request-id&gt; }</code></pre></figure>
+<p>Every call to a file, or to a service that has no interface of its own. <code>on</code> is the right that the app lends to this call: without one there is no call. What the call reaches is a closed list, in <a href="https://github.com/elastos/elastos-runtime/blob/main/docs/BUS_V2.md">BUS_V2</a>. Messages and the screen are not on it, because they have interfaces. A name of a chain, a wallet or a key is refused, and so is everything outside of Home, whatever the person allowed.</p>
+<p><code>params</code> is a JSON object, at most 1 MiB. The answer has three pieces: a status, a stream of bytes, and an ending that says whether all of it came. Use the bytes only after the ending is good.</p>
+<figure class="from"><pre tabindex="0"><code>async fn save&lt;B: Bus&gt;(&amp;mut self, home: &amp;mut B, text: &amp;str) -&gt; Result&lt;(), HostError&gt; {
+    let grant = keep(&amp;mut self.may_write, home, "write", "save your diary").await?;
+    let call = Call {
+        grant,
+        resource: PAGE.into(),
+        operation: "write".into(),
+        // The content is a text, or the list of its bytes: [104, 105]
+        params: format!(r#"{{"content":{:?}}}"#, text.as_bytes()).into_bytes(),
+    };
+    // It answers once the whole page is kept. A no comes as JSON that says why.
+    let said = String::from_utf8_lossy(&amp;home.call(call).await?).into_owned();
+    match said.contains(r#""status":"ok""#) {
+        true =&gt; Ok(()),
+        false =&gt; Err(HostError::Unavailable(said)),
+    }
+}</code></pre></figure>
+<p>An app has two operations for the person's files, in its own folder and wherever a permission reaches:</p>
+<div class="table" tabindex="0"><table><thead><tr><th scope="col">Operation</th><th scope="col">Action</th><th scope="col"><code>params</code></th></tr></thead><tbody>
+<tr><td><code>read</code></td><td><code>read</code></td><td><code>{"max_bytes": N}</code> for a whole file, or <code>{"offset": O, "length": L}</code> for a piece, and <code>"if_revision": "…"</code> with each next piece</td></tr>
+<tr><td><code>write</code></td><td><code>write</code></td><td><code>{"content": …}</code> with a text or a list of bytes; with <code>"create_only": true</code> only a new file, with <code>"if_revision": "…"</code> only over the version that you read</td></tr>
+</tbody></table></div>
+<p>The answer to a write is a JSON object whose <code>data</code> holds the new <code>revision</code>. To list a folder or delete a file, use <code>list</code> or <code>remove</code> from the <a href="files.html#by-name-with-the-package-for-files">package for files</a>.</p>
+<h2 id="the-errors"><a href="#the-errors">The errors</a></h2>
+<figure class="from"><figcaption>The interface</figcaption><pre tabindex="0"><code>variant bus-error { denied(string), not-found(string), invalid(string), unavailable(string), timeout(string), conflict(string), internal(string) }</code></pre></figure>
+<div class="table" tabindex="0"><table><thead><tr><th scope="col">Error</th><th scope="col">What it means for your app</th></tr></thead><tbody>
+<tr><td><code>denied</code></td><td>The person or the rules say no. Say so, and go on without it.</td></tr>
+<tr><td><code>not-found</code></td><td>It is not there. For a file: nobody has written it yet.</td></tr>
+<tr><td><code>invalid</code></td><td>The call itself is wrong. This is a mistake in the app.</td></tr>
+<tr><td><code>unavailable</code></td><td>Not now. Offer to try again.</td></tr>
+<tr><td><code>timeout</code></td><td>No answer in time. From <code>handles.request</code>: the person has not answered yet, and the question stays in Inbox. From a call: it may still have happened, so look before you repeat a write.</td></tr>
+<tr><td><code>conflict</code></td><td>Somebody else changed it. Read again, then write.</td></tr>
+<tr><td><code>internal</code></td><td>Home or this computer had a fault.</td></tr>
+</tbody></table></div>
+<p>The library calls them <code>HostError</code>, with the same names and texts. <a href="refusals.html">Every refusal</a> lists the texts.</p>
+<h2 id="try-it"><a href="#try-it">Try it</a></h2>
+<figure class="run"><figcaption>Terminal</figcaption><pre tabindex="0"><code>elastos capsule init bare
+elastos capsule init facts
+elastos capsule init timer</code></pre></figure>
+<p>Copy each <a href="examples.html">example</a> into the <code>src/lib.rs</code> of its project.</p>
+<figure class="run"><figcaption>Terminal</figcaption><pre tabindex="0"><code>cd bare
+elastos capsule build
+elastos capsule sign</code></pre></figure>
+<figure class="preview"><figcaption>Terminal</figcaption><pre tabindex="0"><code>elastos capsule dev</code></pre></figure>
+<figure class="run"><figcaption>Terminal</figcaption><pre tabindex="0"><code>cd ../facts
+cargo test
+elastos capsule build
+elastos capsule sign</code></pre></figure>
+<figure class="preview"><figcaption>Terminal</figcaption><pre tabindex="0"><code>elastos capsule dev</code></pre></figure>
+<p>The preview knows no people, so the second button gets a no, and the app says so:</p>
+<figure class="run"><figcaption>Terminal</figcaption><pre tabindex="0"><code>cd ../timer
+cargo test
+elastos capsule build
+elastos capsule sign</code></pre></figure>
+<figure class="preview"><figcaption>Terminal</figcaption><pre tabindex="0"><code>elastos capsule dev</code></pre></figure>
+      <nav class="turn" aria-label="Pages before and after"><a class="before" href="interfaces.html">The interface between an app and Home</a><a class="next" href="interface-ui.html">The screen</a></nav>
+    </main>
+  </div>
+  <footer>Built from the ElastOS source. These pages load nothing from other places and count nobody.</footer>
+</body>
+</html>

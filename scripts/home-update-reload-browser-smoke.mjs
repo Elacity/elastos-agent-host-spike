@@ -9,8 +9,9 @@
 // update finishing reloads System, which says to reload Home.
 // Screenshots: HOME_UPDATE_RELOAD_SCREENSHOTS=<dir> writes reload-bar-desktop.png
 // and reload-bar-phone.png there.
+import { pageFolder } from "./lib/app-page-folder.mjs";
 import assert from "node:assert/strict";
-import { createServer } from "node:http";
+import { realDesktop } from "./lib/home-desk-server.mjs";
 import { once } from "node:events";
 import { readFile } from "node:fs/promises";
 import { extname, join, resolve, sep } from "node:path";
@@ -18,7 +19,7 @@ import { fileURLToPath } from "node:url";
 import { chromium, jsonResponse, makeAppearanceRecord, makeSystemSummary, startSystemFixtureServer }
   from "./system-uiux-fixture.mjs";
 import { productSmokeLaunchOptions } from "./product-smoke-browser.mjs";
-import { pressTopPageControl } from "./lib/home-top-page-press.mjs";
+import { reloadUpdatedHome } from "./lib/update-hop-seen.mjs";
 
 const root = resolve(fileURLToPath(new URL("../", import.meta.url)));
 const screenshots = process.env.HOME_UPDATE_RELOAD_SCREENSHOTS || "";
@@ -46,11 +47,11 @@ const summary = () => ({
     : { signed_in: false },
   browser_state: {
     schema: "elastos.home.browser-state/v1", principal_id: principal, localhost_root: "localhost://fixture",
-    layout: null, recent_targets: [], session: { browser_context_id: "", root_shell: "home-gui", windows: [] },
+    layout: null, recent_targets: [], session: { browser_context_id: "", root_shell: "home-desk", windows: [] },
   },
   active_shell: {
-    schema: "elastos.home.active-shell/v1", active: "home-gui",
-    candidates: [{ name: "home-gui", title: "Desktop", description: "Fixture Desktop", route: "/apps/home-gui/",
+    schema: "elastos.home.active-shell/v1", active: "home-desk",
+    candidates: [{ name: "home-desk", title: "Desktop", description: "Fixture Desktop", route: "/apps/home/gui/",
       role: "shell", trust_state: "trusted", launchable: true }],
   },
   appearance: makeAppearanceRecord({ revision: 0, accent: "blue", dock_auto_hide: false }),
@@ -83,7 +84,7 @@ const summary = () => ({
     policy: { descriptor_state: "", descriptor_note: "", invocation_state: "", invocation_note: "" },
   },
   targets: [["documents", "Documents"], ["chat-room", "Chat"], ["library", "Library"], ["system", "System"]]
-    .map(([target, title]) => ({ target, title, description: title, role: "app", target_kind: "app", attach_kind: "iframe" })),
+    .map(([target, title]) => ({ target, title, description: title, role: "app", target_kind: "app", attach_kind: "screen", route: "" })),
 });
 
 // The Desktop shell is an opaque-sandboxed frame, so its module loads are CORS requests.
@@ -119,13 +120,6 @@ async function api(req, res, url) {
     res.on("close", () => streams.delete(res));
     return;
   }
-  if (route === "POST /api/apps/home/launch") {
-    const input = JSON.parse(await body(req) || "{}");
-    assert.equal(input.target, "home-gui", "only the Desktop shell launches here");
-    const query = new URLSearchParams({ ...input.query, home_origin: String(input.query?.home_origin || "") });
-    return json(res, { target: "home-gui", title: "Desktop", attach_kind: "iframe", launch_status: "launched",
-      route: `/apps/home-gui/?${query}#home_token=fixture-shell-token` });
-  }
   if (route === "POST /api/apps/home/state") { await body(req); return json(res, { saved: true }); }
   // Home asks for terminals waiting on a passkey approval (P2-4 slice 3); this fixture has none.
   if (route === "POST /api/home/cli-mint/waiting") {
@@ -155,14 +149,14 @@ const TYPES = { ".html": "text/html", ".js": "text/javascript", ".mjs": "text/ja
   ".svg": "image/svg+xml", ".png": "image/png", ".webp": "image/webp", ".woff2": "font/woff2", ".json": "application/json",
   ".webmanifest": "application/manifest+json" };
 
-const server = createServer(async (req, res) => {
+const server = realDesktop.createServer(async (req, res) => {
   const url = new URL(req.url, "http://fixture");
   try {
     if (url.pathname.startsWith("/api/")) { await api(req, res, url); return; }
     if (url.pathname === "/favicon.ico") { res.writeHead(204); res.end(); return; }
-    const match = url.pathname.match(/^\/apps\/(home|home-gui)\/(.*)$/);
+    const match = url.pathname.match(/^\/apps\/(home)\/(.*)$/);
     assert.ok(match, `Unexpected asset: ${url.pathname}`);
-    const base = join(root, "capsules", match[1], "browser");
+    const base = resolve(root, pageFolder(match[1]));
     const path = resolve(base, decodeURIComponent(match[2]) || "index.html");
     assert.ok(path.startsWith(`${base}${sep}`), `Asset outside its capsule: ${url.pathname}`);
     if (match[1] === "home" && !match[2]) counts.page += 1;
@@ -230,11 +224,7 @@ async function openHome(browser, origin, options) {
 
 // Home puts its own cards away until its Desktop is ready, so a card shown before that goes again.
 async function homeStands(page) {
-  await page.waitForFunction(() => document.body?.dataset.homeStatus === "ready"
-    && document.querySelector("#active-shell-frame")?.hidden === false, null, { timeout: 15_000 });
-  const shell = () => page.frames().find((frame) => frame.url().includes("/apps/home-gui/"));
-  await waitUntil(() => shell(), "Home mounted the Desktop shell");
-  await shell().waitForFunction(() => document.body?.dataset.homeStatus === "ready", null, { timeout: 15_000 });
+  await page.locator('body[data-home-status="ready"] #desktop').waitFor({ timeout: 15_000 });
 }
 
 const bar = (page) => page.locator("#home-update-bar");
@@ -253,10 +243,8 @@ async function assertOneBar(page, label) {
   const viewport = page.viewportSize();
   assert.ok(box.x >= 0 && box.y >= 0 && box.x + box.width <= viewport.width && box.y + box.height <= viewport.height,
     `${label}: the bar fits the screen ${JSON.stringify({ box, viewport })}`);
-  // The shell frame fills the page, so its boxes share the page's coordinates.
-  const shell = page.frameLocator("#active-shell-frame");
-  for (const chrome of ["header.toolbar", "footer.taskbar"]) {
-    const other = await shell.locator(chrome).boundingBox();
+  for (const chrome of [".toolbar", ".taskbar"]) {
+    const other = await page.locator(`${chrome}:visible`).first().boundingBox();
     if (!other) continue;
     const apart = box.y + box.height <= other.y || other.y + other.height <= box.y
       || box.x + box.width <= other.x || other.x + other.width <= box.x;
@@ -264,7 +252,7 @@ async function assertOneBar(page, label) {
   }
 }
 
-// This row uses the real Home host, active Desktop iframe and stylesheet.
+// This row uses the real Home host, the desktop and its stylesheet.
 // Visibility alone misses a covered button, so also test the actual hit target.
 async function assertPublisherApprovals(page) {
   publishers = [{ did: "did:key:fixture-publisher", fingerprint: "0123-4567-89ab-cdef" }];
@@ -282,6 +270,15 @@ async function assertPublisherApprovals(page) {
         && node.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
     }), true, "Publisher approvals receives the pointer above the active shell");
   }
+  // A new Home first asks what the person would like to do. The button waits behind that.
+  async function bareDesktop() {
+    const welcome = page.getByRole("dialog", { name: "What would you like to do first?" });
+    await welcome.waitFor();
+    assert.equal(await manage.isVisible(), false, "Publisher approvals gives way to the welcome");
+    await welcome.getByRole("button", { name: "Just look around" }).click();
+    await welcome.waitFor({ state: "detached" });
+  }
+  await bareDesktop();
   await reachable();
   await manage.click();
   await panel.waitFor({ state: "visible" });
@@ -289,12 +286,31 @@ async function assertPublisherApprovals(page) {
   await reachable();
   await page.reload();
   await homeStands(page);
+  await bareDesktop();
   await reachable();
   for (const overlay of ["#home-unlock", "#shell-host-recovery", "#home-link-prompt"]) {
     const sheet = page.locator(overlay);
     await sheet.evaluate((node) => { node.hidden = false; });
     assert.equal(await manage.isVisible(), false, `Publisher approvals gives way to ${overlay}`);
     await sheet.evaluate((node) => { node.hidden = true; });
+    await reachable();
+  }
+  // It lies above the desktop's layer, so what opens there has to send it away.
+  for (const [what, away] of [
+    ['<section class="window"></section>', '<section class="window hidden"></section>'],
+    ['<aside class="desk-rail" data-shown="true"></aside>', '<aside class="desk-rail" data-shown="false"></aside>'],
+    ['<div class="desk-panel-layer"><section class="desk-panel"></section></div>', ""],
+  ]) {
+    const put = (html) => page.locator("#home-desktop").evaluate((desktop, html) => {
+      desktop.querySelector(":scope > [data-test-over]")?.remove();
+      const over = document.createElement("div");
+      over.dataset.testOver = "";
+      over.innerHTML = html;
+      desktop.append(over);
+    }, html);
+    await put(what);
+    assert.equal(await manage.isVisible(), false, `Publisher approvals gives way to ${what}`);
+    await put(away);
     await reachable();
   }
   await manage.click();
@@ -355,14 +371,8 @@ try {
 
   stage = "Reload";
   const pagesBefore = counts.page;
-  await page.evaluate(() => { window.__beforeReload = true; });
-  // The bar is drawn over the shell frame and has just come back from under a
-  // sheet: the helper sees the pointer reach Home's page before the press.
-  await pressTopPageControl(bar(page).getByRole("button", { name: "Reload" }), { label: "Reload on the update bar" });
-  await page.waitForFunction(() => window.__beforeReload !== true && document.body?.dataset.homeStatus === "ready",
-    null, { timeout: 15_000 });
+  await reloadUpdatedHome(page);
   assert.equal(counts.page, pagesBefore + 1, "Reload loads the Home page again");
-  await page.waitForFunction(() => document.querySelector("#active-shell-frame")?.hidden === false, null, { timeout: 15_000 });
   await assertNoBar(page, "no bar once the page runs the updated code");
 
   stage = "signed out";
@@ -446,7 +456,7 @@ try {
   });
   await systemPage.goto(`${systemFixture.baseUrl}/fixture?settings=account`);
   const notice = system.locator(".system-error");
-  await notice.filter({ hasText: "Home is finishing the update. System opens when Home is ready." }).waitFor({ timeout: 10_000 });
+  await notice.filter({ hasText: "Home is finishing the update. This Home opens when Home is ready." }).waitFor({ timeout: 10_000 });
   home = "away";
   await new Promise((done) => setTimeout(done, 3_000));
   assert.equal(await notice.isVisible(), true, "System gave up while Home was away");
@@ -462,7 +472,7 @@ try {
   await systemPage.reload();
   await notice.filter({ hasText: "Home is finishing the update." }).waitFor({ timeout: 10_000 });
   home = "refusing";
-  await notice.filter({ hasText: "System could not be loaded." }).waitFor({ timeout: 20_000 });
+  await notice.filter({ hasText: "This Home could not be loaded." }).waitFor({ timeout: 20_000 });
   // Longer than one poll: a System that did not start asks no more.
   await new Promise((done) => setTimeout(done, 6_000));
   assert.equal(await system.locator('[data-field="community-status"]').filter({ hasText: "unavailable" }).count(), 0);

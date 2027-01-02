@@ -1,0 +1,20 @@
+[package]
+name = "postcard"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[lib]
+path = "postcard.rs"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+elastos-frame-rules = { path = "../../elastos/crates/elastos-frame-rules" }
+wit-bindgen = { version = "=0.60.0", default-features = false, features = ["macros", "async", "realloc"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true

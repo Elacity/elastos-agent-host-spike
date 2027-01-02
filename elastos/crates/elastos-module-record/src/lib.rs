@@ -96,6 +96,7 @@ pub enum ModuleRecordError {
     NotWasm,
     MissingRecordSection,
     DuplicateRecordSection,
+    OtherName,
 }
 
 impl ModuleRecordError {
@@ -124,6 +125,7 @@ impl ModuleRecordError {
             Self::NotWasm => "module is not wasm",
             Self::MissingRecordSection => "missing module record section",
             Self::DuplicateRecordSection => "duplicate elastos.module.v1 custom section",
+            Self::OtherName => "module signed under another name",
         }
     }
 }
@@ -402,6 +404,20 @@ pub fn verify_signed_wasm(
 ) -> Result<VerifiedModuleRecord, ModuleRecordError> {
     let (module, record) = split_module_record(wasm)?;
     verify_module_record(record, &module, dependencies, trusted_creator_dids)
+}
+
+/// Verify the record that a part of an app carries itself: made by a trusted
+/// creator, over exactly this part, under the name by which the app uses it.
+pub fn verify_signed_part(
+    wasm: &[u8],
+    name: &str,
+    trusted_creator_dids: &[&str],
+) -> Result<VerifiedModuleRecord, ModuleRecordError> {
+    let part = verify_signed_wasm(wasm, &[], trusted_creator_dids)?;
+    if part.name != name {
+        return Err(ModuleRecordError::OtherName);
+    }
+    Ok(part)
 }
 
 /// Why the guest refused a package. Root errors carry no record names.

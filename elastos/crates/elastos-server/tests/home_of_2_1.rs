@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use elastos_server::setup::verified_executable::VerifiedExecutable;
 
 struct Place {
-    _temp: tempfile::TempDir,
+    _temp: elastos_common::ProgramDir,
     root: PathBuf,
     data: PathBuf,
 }
@@ -21,7 +21,10 @@ struct Place {
 impl Place {
     /// An account whose Home is the one that 2.1.0-rc.4 wrote as `home`.
     fn new(home: &str) -> Self {
-        let temp = tempfile::tempdir().unwrap();
+        Self::in_folder(home, elastos_common::ProgramDir::scratch().unwrap())
+    }
+
+    fn in_folder(home: &str, temp: elastos_common::ProgramDir) -> Self {
         let root = fs::canonicalize(temp.path()).unwrap();
         let data = root.join(if cfg!(target_os = "macos") {
             "Library/Application Support/elastos"
@@ -125,20 +128,96 @@ fn candidate(place: &Place) -> PathBuf {
     path
 }
 
+/// The saved Homes contain user data only. Supply the installation the old updater owns.
+fn installed_home() -> Place {
+    let place = Place::in_folder("paying", elastos_common::ProgramDir::new().unwrap());
+    let binary = place.root.join("elastos");
+    fs::write(&binary, "installed 2.1.0-rc.4").unwrap();
+    let sources = serde_json::json!({"schema": "elastos.trusted-sources/v1",
+        "default_source": "default", "sources": [{"name": "default",
+        "installed_version": "2.1.0-rc.4", "install_path": binary}]});
+    fs::write(place.data.join("sources.json"), sources.to_string()).unwrap();
+    place
+}
+
+fn old_updater_version(place: &Place, candidate: &Path) -> Output {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(place.root.join(".elastos.install.lock"))
+        .unwrap();
+    lock.try_lock().unwrap();
+    // A short-lived parent lets the keeper observe the updater's exit.
+    let mut updater = place.command(Path::new("/bin/sh"), &["-c", r#""$0" --version; exit $?"#]);
+    updater.arg(candidate);
+    let result = place.finish(updater);
+    let kept = place.root.join(".elastos.first-update");
+    assert!(
+        kept.is_file() && place.data.join("first-update.json").is_file(),
+        "{result:?}"
+    );
+    drop(lock);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while kept.exists() {
+        assert!(Instant::now() < deadline, "the keeper did not clean up");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    result
+}
+
+#[test]
+fn first_update_version_requires_recovery_only_for_the_named_candidate() {
+    let place = Place::in_folder("paying", elastos_common::ProgramDir::new().unwrap());
+    let before = place.everything();
+    let candidate = candidate(&place);
+    let probe = |called: &Path| {
+        let mut command = place.command(&candidate, &["--version"]);
+        command.arg0(called);
+        place.finish(command)
+    };
+    let plain = place.run(&elastos(), &["--version"]);
+    assert!(plain.status.success() && !plain.stdout.is_empty());
+    for called in ["/proc/self/fd/7", "/private/copy/executable"] {
+        assert_eq!(probe(Path::new(called)), plain, "{called}");
+    }
+    // This Home has no installed release record. A matching name reaches prepare.
+    for (called, reason) in [
+        (
+            Path::new(".elastos.candidate-check-other"),
+            "the update candidate changed",
+        ),
+        (candidate.as_path(), "no installed release"),
+    ] {
+        let failed = probe(called);
+        let error = String::from_utf8_lossy(&failed.stderr);
+        assert!(
+            !failed.status.success() && failed.stdout.is_empty(),
+            "{failed:?}"
+        );
+        assert!(
+            error.contains("Home could not prepare recovery. The update stopped. Your current version is unchanged. Start Home and update in System > About."),
+            "{error}"
+        );
+        assert!(error.contains(reason), "{error}");
+    }
+    assert_eq!(place.everything(), before);
+}
+
 /// The updaters of 2.0.2 and 2.1 start the new program once, under a name of their
 /// own, before they change anything, and show what it says. This version's own
 /// updater does it from a private copy and in a box that shows no Home.
 #[test]
 fn the_check_before_an_update_passes_a_home_of_2_1() {
     use sha2::Digest as _;
-    let place = Place::new("paying");
+    let place = installed_home();
     let before = place.everything();
     let candidate = candidate(&place);
     let checksum = sha2::Sha256::digest(fs::read(&candidate).unwrap());
     let checksum = format!("sha256:{}", hex::encode(checksum));
     let plain = place.run(&elastos(), &["--version"]);
     assert!(plain.status.success() && plain.stderr.is_empty());
-    assert_eq!(place.run(&candidate, &["--version"]), plain, "by its name");
 
     let prepared = VerifiedExecutable::prepare_for_probe(&candidate, &checksum).unwrap();
     let mut command = place.command(prepared.exec_path(), &["--version"]);
@@ -166,6 +245,11 @@ fn the_check_before_an_update_passes_a_home_of_2_1() {
         .stdin(Stdio::null())
         .process_group(0);
     assert_eq!(place.finish(command), plain, "in a box");
+    assert_eq!(
+        old_updater_version(&place, &candidate),
+        plain,
+        "by its name"
+    );
     assert_eq!(place.everything(), before);
 }
 
@@ -233,7 +317,7 @@ fn the_pool_of_2_1_answers_a_command() {
 #[test]
 fn a_home_whose_rights_were_used_goes_on_and_keeps_every_count() {
     use elastos_runtime::capability::{token::TokenId, CapabilityStore};
-    let place = Place::new("paying");
+    let place = installed_home();
     fs::remove_dir_all(place.data.join("capability_store")).ok();
     fs::create_dir(place.data.join("capability_store")).unwrap();
     let line = |right: &str, rest: &str| right.repeat(16) + rest + "\n";
@@ -256,13 +340,10 @@ fn a_home_whose_rights_were_used_goes_on_and_keeps_every_count() {
 
     let before = place.everything();
     let candidate = candidate(&place);
-    for (program, words) in [
-        (&candidate, &["--version"][..]),
-        (&elastos(), &["identity", "show"]),
-    ] {
-        let started = place.run(program, words);
-        assert!(started.status.success(), "{words:?}: {started:?}");
-    }
+    let version = old_updater_version(&place, &candidate);
+    assert!(version.status.success(), "{version:?}");
+    let identity = place.run(&elastos(), &["identity", "show"]);
+    assert!(identity.status.success(), "{identity:?}");
     let after = place.everything();
     for (path, bytes) in before {
         assert_eq!(after.get(&path), Some(&bytes), "{path:?}");

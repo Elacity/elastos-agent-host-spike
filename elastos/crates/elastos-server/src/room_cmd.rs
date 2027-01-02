@@ -54,100 +54,102 @@ async fn run_show(data_dir: &Path, json: bool) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    println!("Chat:       {}", summary.room_control.title);
-    println!("Slug:       {}", summary.room_slug);
-    println!("Root:       {}", room_root_uri());
+    tell!("cli.chat_title_2", title = summary.room_control.title);
+    tell!("cli.slug_room_slug_2", room_slug = summary.room_slug);
+    tell!("cli.root_room_root_uri_2", room_root_uri = room_root_uri());
     if let Some(role) = summary.local_runtime_role.as_ref() {
-        println!("Role:       {}", role_label(role));
+        tell!("cli.role_role_2", role = role_label(role));
     } else {
-        println!("Access:     this device is not connected to this conversation");
+        tell!("cli.access_this_device_is_not_connected_to_this");
     }
-    println!(
-        "ElastOS:    {}",
-        summary
+    tell!(
+        "cli.elastos_local_runtime_did",
+        local_runtime_did = summary
             .local_runtime_did
             .as_deref()
-            .unwrap_or("(local DID unavailable)")
+            .unwrap_or(told!("cli.local_did_unavailable"))
     );
-    println!(
-        "Guests:     {}",
-        if summary.room_control.access_policy.allow_guest_invites {
-            "public join requests enabled"
+    tell!(
+        "cli.guests_allow_guest_invites",
+        allow_guest_invites = if summary.room_control.access_policy.allow_guest_invites {
+            told!("cli.public_join_requests_enabled")
         } else {
-            "public join requests disabled"
+            told!("cli.public_join_requests_disabled")
         }
     );
-    println!(
-        "ElastOS:    {}",
-        if summary.room_control.access_policy.allow_member_invites {
-            "user invites enabled"
+    tell!(
+        "cli.elastos_allow_member_invites",
+        allow_member_invites = if summary.room_control.access_policy.allow_member_invites {
+            told!("cli.user_invites_enabled")
         } else {
-            "user invites disabled"
+            told!("cli.user_invites_disabled")
         }
     );
-    println!(
-        "Approvals:  {}",
-        if summary
+    tell!(
+        "cli.approvals_allow_members_to_host_guests",
+        allow_members_to_host_guests = if summary
             .room_control
             .access_policy
             .allow_members_to_host_guests
         {
-            "trusted users may approve web guests"
+            told!("cli.trusted_users_may_approve_web_guests")
         } else {
-            "conversation managers approve web guests"
+            told!("cli.conversation_managers_approve_web_guests")
         }
     );
     if let Some(url) = summary.canonical_hosted_guest_url.as_deref() {
-        println!("Public URL: {}", url);
+        tell!("cli.public_url_url_2", url = url);
     }
     if let Some(url) = summary.ephemeral_hosted_guest_url.as_deref() {
-        println!("Quick URL:  {}", url);
+        tell!("cli.quick_url_url_2", url = url);
     }
-    println!(
-        "People:     {} trusted, {} active, {} manager",
-        summary.room_control.member_count,
-        summary.room_control.active_member_count,
-        summary.room_control.admin_count
+    tell!(
+        "cli.people_member_count_trusted_active_member_2",
+        member_count = summary.room_control.member_count,
+        active_member_count = summary.room_control.active_member_count,
+        admin_count = summary.room_control.admin_count
     );
     if summary.room_control.owner_did.is_none() {
-        println!("Owner:      not seeded yet");
+        tell!("cli.owner_not_seeded_yet");
     }
     if summary.pending_requests.is_empty() {
-        println!("Pairing:    no pending browser requests");
+        tell!("cli.pairing_no_pending_browser_requests");
     } else {
-        println!(
-            "Pairing:    {} pending browser request(s)",
-            summary.pending_requests.len()
+        tell!(
+            "cli.pairing_pending_requests_pending_browser",
+            pending_requests = summary.pending_requests.len()
         );
         for request in summary.pending_requests.iter().take(5) {
-            println!(
-                "  - {} on {} (id: {})",
-                request.display_name, request.device_label, request.request_id
+            tell!(
+                "cli.display_name_on_device_label_id_request_id_2",
+                display_name = request.display_name,
+                device_label = request.device_label,
+                request_id = request.request_id
             );
         }
     }
     if summary.room_control.pending_invites.is_empty() {
-        println!("Invites:    none pending");
+        tell!("cli.invites_none_pending");
     } else {
-        println!(
-            "Invites:    {} pending",
-            summary.room_control.pending_invites.len()
+        tell!(
+            "cli.invites_pending_invites_pending",
+            pending_invites = summary.room_control.pending_invites.len()
         );
         for invite in summary.room_control.pending_invites.iter().take(5) {
-            println!(
-                "  - {} as {} (id: {})",
-                invite.invited_did,
-                role_label(&invite.role),
-                invite.invite_id
+            tell!(
+                "cli.invited_did_as_role_id_invite_id",
+                invited_did = invite.invited_did,
+                role = role_label(&invite.role),
+                invite_id = invite.invite_id
             );
         }
     }
     if summary.room_control.owner_did.is_none() {
-        println!("Hint:       Use authenticated People or Chat to create room membership.");
+        tell!("cli.hint_use_authenticated_people_or_chat_to");
     } else {
-        println!("Hint:       Use authenticated People or Chat to manage room membership.");
-        println!("Next:       elastos room pending");
-        println!("Open:       elastos room open --addr 0.0.0.0:8090");
+        tell!("cli.hint_use_authenticated_people_or_chat_to_2");
+        tell!("cli.next_elastos_room_pending");
+        tell!("cli.open_elastos_room_open_addr_0_0_0_0_8090");
     }
     Ok(())
 }
@@ -166,22 +168,25 @@ async fn run_pending(data_dir: &Path, json: bool) -> anyhow::Result<()> {
     }
 
     if summary.pending_requests.is_empty() {
-        println!("No pending room browser requests.");
+        tell!("cli.no_pending_room_browser_requests");
         return Ok(());
     }
 
-    println!(
-        "Pending room browser requests: {}",
-        summary.pending_requests.len()
+    tell!(
+        "cli.pending_room_browser_requests_pending",
+        pending_requests = summary.pending_requests.len()
     );
     for request in &summary.pending_requests {
-        println!(
-            "- {} on {} (id: {}, requested: {})",
-            request.display_name, request.device_label, request.request_id, request.requested_at
+        tell!(
+            "cli.display_name_on_device_label_id_request_id",
+            display_name = request.display_name,
+            device_label = request.device_label,
+            request_id = request.request_id,
+            requested_at = request.requested_at
         );
     }
-    println!("Approve: elastos room approve <request-id>");
-    println!("Deny:    elastos room deny <request-id> --reason \"Denied from CLI\"");
+    tell!("cli.approve_elastos_room_approve");
+    tell!("cli.deny_elastos_room_deny_reason_denied_from_cli");
     Ok(())
 }
 
@@ -210,19 +215,23 @@ async fn run_approve(
             device_label,
             expires_at,
         }) => {
-            println!("Approved Chat web guest request.");
-            println!("Request:    {}", request_id);
-            println!("Web guest:  {} on {}", display_name, device_label);
-            println!("Expires:    {}", expires_at);
+            tell!("cli.approved_chat_web_guest_request");
+            tell!("cli.request_request_id_2", request_id = request_id);
+            tell!(
+                "cli.web_guest_display_name_on_device_label_2",
+                display_name = display_name,
+                device_label = device_label
+            );
+            tell!("cli.expires_expires_at_2", expires_at = expires_at);
         }
         None => {
             if let Some(request_id) = request_id {
-                println!(
-                    "That Chat web guest request is no longer pending: {}",
-                    request_id
+                tell!(
+                    "cli.that_chat_web_guest_request_is_no_longer_2",
+                    request_id = request_id
                 );
             } else {
-                println!("No pending Chat web guest requests.");
+                tell!("cli.no_pending_chat_web_guest_requests");
             }
         }
     }
@@ -256,19 +265,23 @@ async fn run_deny(
             device_label,
             reason,
         }) => {
-            println!("Denied Chat web guest request.");
-            println!("Request:    {}", request_id);
-            println!("Web guest:  {} on {}", display_name, device_label);
-            println!("Reason:     {}", reason);
+            tell!("cli.denied_chat_web_guest_request");
+            tell!("cli.request_request_id_2", request_id = request_id);
+            tell!(
+                "cli.web_guest_display_name_on_device_label_2",
+                display_name = display_name,
+                device_label = device_label
+            );
+            tell!("cli.reason_reason_2", reason = reason);
         }
         None => {
             if let Some(request_id) = request_id {
-                println!(
-                    "That Chat web guest request is no longer pending: {}",
-                    request_id
+                tell!(
+                    "cli.that_chat_web_guest_request_is_no_longer_2",
+                    request_id = request_id
                 );
             } else {
-                println!("No pending Chat web guest requests.");
+                tell!("cli.no_pending_chat_web_guest_requests");
             }
         }
     }
@@ -301,20 +314,35 @@ async fn run_reset(data_dir: &Path, json: bool) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    println!("Reset room live activity.");
-    println!("Cleared requests:    {}", reset.cleared_requests);
-    println!("Cleared sessions:    {}", reset.cleared_sessions);
-    println!("Cleared objects:     {}", reset.cleared_objects);
-    println!("Cleared uploads:     {}", reset.cleared_uploads);
-    println!("Cleared attachments: {}", reset.cleared_attachments);
-    println!(
-        "Preserved members:   {} active (owner: {})",
-        summary.room_control.active_member_count,
-        summary
+    tell!("cli.reset_room_live_activity");
+    tell!(
+        "cli.cleared_requests_cleared_requests",
+        cleared_requests = reset.cleared_requests
+    );
+    tell!(
+        "cli.cleared_sessions_cleared_sessions",
+        cleared_sessions = reset.cleared_sessions
+    );
+    tell!(
+        "cli.cleared_objects_cleared_objects",
+        cleared_objects = reset.cleared_objects
+    );
+    tell!(
+        "cli.cleared_uploads_cleared_uploads",
+        cleared_uploads = reset.cleared_uploads
+    );
+    tell!(
+        "cli.cleared_attachments_cleared_attachments",
+        cleared_attachments = reset.cleared_attachments
+    );
+    tell!(
+        "cli.preserved_members_active_member_count_active",
+        active_member_count = summary.room_control.active_member_count,
+        owner_did = summary
             .room_control
             .owner_did
             .as_deref()
-            .unwrap_or("(unseeded)")
+            .unwrap_or(told!("cli.unseeded"))
     );
     Ok(())
 }
@@ -367,13 +395,13 @@ fn load_persisted_room_identity_did(data_dir: &Path) -> anyhow::Result<String> {
 }
 
 fn print_local_room_open(opened: &elastos_server::operator_control::OperatorRoomOpen) {
-    println!("Local room gateway");
-    println!("Bind:       {}", opened.bind_addr);
+    tell!("cli.local_room_gateway");
+    tell!("cli.bind_bind_addr_2", bind_addr = opened.bind_addr);
     if let Some(room_url) = opened.room_urls.first() {
-        println!("Room:       {}", room_url);
+        tell!("cli.room_room_url_2", room_url = room_url);
     }
     for extra in opened.room_urls.iter().skip(1) {
-        println!("Also:       {}", extra);
+        tell!("cli.also_extra_2", extra = extra);
     }
 }
 

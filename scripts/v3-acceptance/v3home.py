@@ -14,6 +14,7 @@ import contextlib
 import ctypes
 import errno
 import hashlib
+import http.client
 import http.cookiejar
 import importlib.util
 import json
@@ -29,6 +30,7 @@ import stat
 import subprocess
 import sys
 import time
+import traceback
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -36,15 +38,21 @@ from pathlib import Path
 if not __debug__:
     raise SystemExit("Python runs without assertions here, so no test could fail; unset PYTHONOPTIMIZE")
 
+os.umask(0o077)  # as the runner does: Home refuses installed files that a group can change, and Ubuntu makes such files
 own_port = runpy.run_path(str(Path(__file__).resolve().parents[1] / "fixture_port.py"))["own_port"]
 ROOT = Path(os.environ.get("V3_TREE") or Path(__file__).resolve().parents[2])  # the tree under test
 LIMIT = 600  # seconds to wait for a real sign. A busy machine is slow, not wrong: running out is NO RESULT
 STOP_LIMIT = 15  # seconds that Home and its programs have to end
-PAGES = ("home", "home-gui", "system", "inbox")
+PAGES = ("home", "home-desk", "system", "inbox")
+# The release packs these from another folder than capsules/<name>, where some still have the page of an earlier version.
+SEALED_APPS = ("home-desk", "chat-room", "inbox", "library", "marketplace", "assistant", "wallet-walletconnect", "browser",
+               "wallet")
 PERSON = os.environ.get("V3_START", "gateway") == "home"
 PERSON_PORT = 8090  # fixed by the program for this start
 PASSPHRASE = "the passphrase of a test Home"
 HOMES = []  # every Home of this test
+# With ELASTOS_FIXED_HOST=1 in front of the run every Home is started with the written list of system calls in force.
+ONLY = {name: os.environ[name] for name in ("ELASTOS_FIXED_HOST",) if name in os.environ}
 # A stand-in for kubo, compiled, because the box of ipfs-provider starts no script. It writes each call into its storage
 # folder, the one place where that box lets it write.
 KUBO = r"""
@@ -80,10 +88,34 @@ int main(int count, char **words) {
 }
 """
 CURRENT = ["-"]  # the check that runs now
+SECOND_MAY = {"RUST_LOG"}  # what a second Home may have besides a person's settings: how much it writes into its log, nothing it does
+SECOND = "gba-second"  # a game that only these tests have
 
 
 def b64(data):
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def components_for(names):
+    """What a release brings, and the second game where a test has two."""
+    release = json.loads((ROOT / "components.json").read_text())
+    assert SECOND not in release["external"]
+    if SECOND in names:
+        row = json.dumps(release["external"]["gba-nonogram"])
+        release["external"][SECOND] = json.loads(row.replace("gba-nonogram", SECOND))
+    return release
+
+
+def second_game(folder):
+    """Nonogram on a longer cartridge, as an app of its own in this folder. For Home and for the engine it is another
+    game: another name, another checksum, another place for what a person saves."""
+    source, place = ROOT / "capsules/gba-nonogram", Path(folder) / SECOND
+    shutil.copytree(source / "icons", place / "icons")
+    card = (source / "capsule.json").read_text().replace("gba-nonogram", SECOND).replace("/GBA/nonogram/", "/GBA/second/")
+    card = dict(json.loads(card), entrypoint="second.gba", description="Second Game — the other cartridge of the tests")
+    (place / "capsule.json").write_text(json.dumps(card, indent=2) + "\n")
+    (place / "second.gba").write_bytes((source / "nonogram.gba").read_bytes().ljust(4 * 1024 * 1024, b"\0"))
+    return place
 
 
 def edit_manifest(folder, **changes):
@@ -96,7 +128,7 @@ def edit_manifest(folder, **changes):
 
 def let_macos_check(program):
     """macOS checks a program file that it has not seen before, and holds the started program until then. Its
-    service for that crashes when the program is ended and its folder deleted meanwhile, and for up to 20 minutes
+    service for that likely crashes when the program is ended and its folder deleted meanwhile, and for up to 20 minutes
     no new program starts on that Mac. So macOS checks this one now, as Home does before a start of its own."""
     if sys.platform == "darwin":
         with open(program, "rb") as file, contextlib.suppress(OSError):  # it is checked, not loaded
@@ -104,9 +136,13 @@ def let_macos_check(program):
 
 
 def stand_in_kubo(program, label="stand-in", says=""):
-    """Put that stand-in there. As a daemon it only runs, or says these words and ends."""
-    subprocess.run(["cc", "-x", "c", "-o", str(program), f'-DLABEL="{label}"', f'-DSAYS="{says}"', "-"], input=KUBO,
-                   text=True, check=True)
+    """Put that stand-in there. As a daemon it only runs, or says these words and ends. A home server has no compiler,
+    so scripts/home-server-check.py brings the plain one along."""
+    if os.environ.get("V3_KUBO") and (label, says) == ("stand-in", ""):
+        shutil.copyfile(os.environ["V3_KUBO"], program)
+    else:
+        subprocess.run(["cc", "-x", "c", "-o", str(program), f'-DLABEL="{label}"', f'-DSAYS="{says}"', "-"],
+                       input=KUBO, text=True, check=True)
     program.chmod(0o755)
     let_macos_check(program)
 
@@ -116,14 +152,39 @@ def sha(path):
 
 
 def one_line(text, limit=600):
-    text = " ".join(re.sub(r"\x1b\[[0-9;]*m", "", str(text)).split())
+    text = re.sub(r"\x1b\[[0-9;]*m", "", str(text))
+    # Remove the command before folding lines. Its arguments can themselves look like log markers.
+    text = " ".join(re.sub(r"<launching>[ \t]+[^\r\n]*", "", text).split())
     return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def unmarked(text):
+    """Text of a frame as Home's page shows it: People, Sharing and Archive put a name between two marks."""
+    return text.replace("\u2068", "").replace("\u2069", "")
 
 
 def browser_node():
     """The node that run.py found for the browser steps, or None when it found no node or no browser library. A step that
     gets None has no result, never a pass."""
     return os.environ.get("V3_NODE") if os.environ.get("ELASTOS_PLAYWRIGHT_MODULE") else None
+
+
+def with_git(env):
+    """These settings for a program that asks git about the tested source. The runner passes none of git's own on, and the
+    lab's copy of the source has its record of the commit beside it."""
+    place = os.environ.get("V3_GIT_DIR")
+    return dict(env, GIT_DIR=place, GIT_WORK_TREE=str(ROOT)) if place else dict(env)
+
+
+def did_not_answer(error):
+    """Whether this error says that the other side, or the way to it, gave no answer. What fails on this computer itself,
+    such as its memory or its open files, is no silence of theirs."""
+    why = error.reason if isinstance(error, urllib.error.URLError) and not isinstance(error, urllib.error.HTTPError) else error
+    if isinstance(why, socket.gaierror):
+        return why.errno in {getattr(socket, name) for name in ("EAI_NONAME", "EAI_NODATA", "EAI_AGAIN", "EAI_FAIL")
+                             if hasattr(socket, name)}
+    return isinstance(why, (TimeoutError, socket.timeout, ConnectionError)) or getattr(why, "errno", None) in (
+        errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ENETDOWN)
 
 
 def script(name):
@@ -191,7 +252,9 @@ class Case:
         except Outside as why:
             self.say(check, "NO RESULT", why)  # its first word names the kind, which the runner reads
         except Exception as error:  # noqa: BLE001 - a broken test or a wait that ran out still gets its row
-            self.say(check, "NO RESULT", f"{type(error).__name__}: {error}")
+            traceback.print_exc()  # into the test's own log, which stays private
+            gone = [home.last_log() for home in self.homes if home.process and home.process.poll() is not None]
+            self.say(check, "NO RESULT", f"{type(error).__name__}: {error}" + "".join(f". Home had ended: {log}" for log in gone))
         finally:
             self.current, CURRENT[0] = None, "-"
 
@@ -202,16 +265,21 @@ class Case:
         for home in self.homes:
             home.stop()
         # An error outside the checks, such as a last look at the end, takes every PASS of this file back. So does a Home
-        # that did not stop in order or crashed, and then no reason outside Home counts either.
+        # that did not stop in order or crashed, and then no reason outside Home counts either. A journey that is not
+        # offered yet is taken back the same way: the gate treats that word as green, so a crash at the stop may not hide
+        # behind it.
         state = "FAIL" if kind and issubclass(kind, AssertionError) else "NO RESULT"
         why = f"the test stopped outside a check: {kind.__name__}: {error}" if kind else "the test said nothing"
         for check in list(self.open):
             self.say(check, state, why)
         faults = [fault for home in HOMES for fault in home.faults]
+        if HOMES and (faults or kind or any(found != "PASS" for found, _ in self.rows.values())):
+            with (Path(os.environ["V3_WORK"]) / "warnings").open("a") as told:  # stays private, as the test's own log
+                told.writelines(home.warnings() for home in HOMES)
         for check, (found, reason) in self.rows.items():
             if found == "PASS" and kind:
                 found, reason = state, one_line(why)
-            if faults and (found == "PASS" or found == "NO RESULT" and re.match(r"\[\w+\] ", reason)):
+            if faults and (found in ("PASS", "NOT CONNECTED") or found == "NO RESULT" and re.match(r"\[\w+\] ", reason)):
                 found, reason = min(faults)  # a crash, which is a FAIL, before the rest
                 reason = one_line(reason)
             print(f"RESULT\t{check}\t{found}\t{reason}", flush=True)
@@ -221,6 +289,13 @@ class Case:
         home = Home(Path(os.environ["V3_WORK"]) / name, self.used)
         self.homes.append(home)
         return home
+
+    def stop_earlier(self):
+        """A person's start has one port, so only one Home at a time can have it. The end of a Home that another check used
+        says nothing about how this check started its own."""
+        for earlier in self.homes:
+            earlier.told.add(CURRENT[0])
+            earlier.stop()
 
 
 def said(text):
@@ -240,7 +315,7 @@ def no_root():
 def table_of_processes():
     """{pid: (parent, command)}."""
     rows = {}
-    for line in subprocess.check_output(["ps", "-axwwo", "pid=,ppid=,command="], text=True).splitlines():
+    for line in subprocess.check_output(["ps", "-axwwo", "pid=,ppid=,command="], text=True, errors="replace").strip().split("\n"):
         pid, parent, command = line.split(None, 2)
         rows[int(pid)] = (int(parent), command)
     return rows
@@ -301,10 +376,30 @@ class Reply:
 
     @property
     def json(self):
-        return json.loads(self.body)
+        try:
+            return json.loads(self.body)
+        except ValueError:
+            raise ValueError(f"Home answered no JSON but {self}") from None
 
     def __str__(self):
         return f"{self.status} {one_line(self.text, 160)}"
+
+
+def token_of(opened):
+    """The right that Home gave an app with the answer to its launch, or "". What has a page of its own, and every app
+    of an earlier version, has it in its address."""
+    kept = re.search(r"home_token=([^&]+)", opened.get("route") or "")
+    return opened.get("app_token") or (urllib.parse.unquote(kept[1]) if kept else "")
+
+
+def drawn(opened):
+    """The app that Home's page draws after this launch, its run and its right. Nothing when Home opens a web page. An
+    earlier version gave the three in an address."""
+    if opened.get("attach_kind") == "screen":
+        return opened["app"], opened["run"], opened["app_token"]
+    route = urllib.parse.urlsplit(opened.get("route") or "")
+    asked = urllib.parse.parse_qs(route.query)
+    return (asked["app"][0], asked["run"][0], token_of(opened)) if route.path.endswith("/screen.html") else None
 
 
 class Home:
@@ -319,6 +414,7 @@ class Home:
         self.missing, self.approved, self.trusted, self.opened = [], [], set(), set()
         self.log, self.way, self.opener, self.told = folder / "home.log", None, None, set()
         self.kubo = ""  # what the stand-in for kubo says and ends with when it should serve; see complete()
+        self.within = []  # a command that starts Home inside limits, and becomes Home itself
         self.faults = []  # what went wrong when this Home stopped: (state, words)
         HOMES.append(self)
 
@@ -357,10 +453,32 @@ class Home:
         (self.data / "components.json").write_text(json.dumps(manifest, sort_keys=True) + "\n")
         if edit:
             edit(self)
+        # Some paths supply these components themselves. The others need the release archives.
+        missing = [name for name in PAGES if self.lacks(name)]
+        if missing:
+            import release_apps
+            import terminal_view
+            for name in missing:
+                shutil.rmtree(self.data / "capsules" / name, ignore_errors=True)
+            release_apps.install(self, missing)
         if PERSON:
             self.complete()
         self.sign_release()
+        for name in missing:
+            terminal_view.record(self, name)
         return self
+
+    def lacks(self, name):
+        """Whether this Home still needs the app as a release brings it: it is not here, or only its source is."""
+        place = self.data / "capsules" / name
+        if not place.exists():
+            return name in SEALED_APPS
+        card = json.loads((place / "capsule.json").read_text()) if (place / "capsule.json").is_file() else {}
+        return card.get("execution") == "component" and not (place / card["entrypoint"]).is_file()
+
+    def runs_models(self):
+        """Whether the release of this Home has AI models that run on it. Without its catalogue Home says that online ones work."""
+        return "model_catalog" in json.loads((self.data / "components.json").read_text())
 
     def complete(self):
         """A person's start refuses a release in which a part is missing. These tests build no kubo, so
@@ -371,12 +489,13 @@ class Home:
         manifest.pop("model_catalog", None)
         if "ipfs-provider" in manifest["external"] and "kubo" not in manifest["external"]:
             program, folder = self.data / "bin/kubo", self.data / "capsules/kubo"
-            stand_in_kubo(program, says=self.kubo)
-            folder.mkdir(parents=True)
-            shutil.copy(program, folder / "ipfs")
-            (folder / "capsule.json").write_text(json.dumps({
-                "schema": "elastos.capsule/v1", "name": "kubo", "version": "0.1.0", "role": "content", "type": "data",
-                "projections": ["content"], "entrypoint": "ipfs", "requires": []}))
+            if not program.exists():  # a publisher's Home brings the real one, see real_browser.py
+                stand_in_kubo(program, says=self.kubo)
+                folder.mkdir(parents=True)
+                shutil.copy(program, folder / "ipfs")
+                (folder / "capsule.json").write_text(json.dumps({
+                    "schema": "elastos.capsule/v1", "name": "kubo", "version": "0.1.0", "role": "content", "type": "data",
+                    "projections": ["content"], "entrypoint": "ipfs", "requires": []}))
             key = self.platform_key()
             # With a cid and a size the signer packs the folder and gives both rows the record of that archive.
             row = {"release_path": "kubo.tar.gz", "extract_path": "kubo/ipfs", "install_path": "bin/kubo",
@@ -398,7 +517,7 @@ class Home:
     def lay_out(self, source):
         """The files components.json says a Home gets, from built binaries. What it leaves out of
         the manifest is not installed here either."""
-        shipped = json.loads((ROOT / "components.json").read_text())
+        shipped = components_for(PAGES)
         key, kept = self.platform_key(), {}
         shutil.copy2(source / "elastos", self.elastos)
         let_macos_check(self.elastos)
@@ -420,8 +539,14 @@ class Home:
                     (self.data / "capsules" / name).mkdir(parents=True)
                     shutil.copy2(card, self.data / "capsules" / name / "capsule.json")
         for name in PAGES:
-            shutil.copytree(ROOT / "capsules" / name, self.data / "capsules" / name,
-                            ignore=shutil.ignore_patterns("*.test.mjs", "node_modules", "target"))
+            if name in SEALED_APPS:
+                kept[name] = shipped["external"][name]
+                continue
+            if name == SECOND:
+                second_game(self.data / "capsules")
+            else:  # a program beside the source was left there by an earlier build, and nobody knows from which source
+                shutil.copytree(ROOT / "capsules" / name, self.data / "capsules" / name, ignore=shutil.ignore_patterns(
+                    "*.test.mjs", "node_modules", "target", ".DS_Store", "*.component.wasm"))
             kept[name] = shipped["external"][name]
         if self.missing and os.environ.get("V3_BUILD") == "shipped":  # a quick build may lack some and closes no check
             raise NoResult(f"the build made no {', '.join(self.missing)}, so this is not the Home that a release gives")
@@ -472,12 +597,16 @@ class Home:
     def origin(self):
         return f"http://localhost:{self.port}"
 
-    def start(self, env=None):
+    def start(self, env=None, port=None):
         """Start Home the way this run says, and wait until it answers. A test that needs a setting which a person's
         Home never gets has `elastos gateway` instead, and the result says so. The person's start has one port, so
-        while such a Home runs, a second one of the same test uses the gateway too."""
+        while such a Home runs, a second one of the same test uses the gateway too. `port`: the one that this Home had
+        before, for a Home that others find by its address. It keeps its way with it, whichever Home comes back first:
+        at another address no sign-in of its person would count. A second Home with a setting that a person's never gets,
+        other than those in SECOND_MAY, is no person's Home either, and its row closes nothing."""
         way, lost = "gateway", not_passed_on(env or {}) if PERSON else []
-        if PERSON and any(home.process and home.way == "home" for home in HOMES if home is not self):
+        if PERSON and set(lost) <= SECOND_MAY and (
+                port not in (None, PERSON_PORT) or any(home.process and home.way == "home" for home in HOMES if home is not self)):
             way = "second"
         elif PERSON and not lost:
             way = "home"
@@ -494,13 +623,13 @@ class Home:
                     raise NoResult(why)
                 raise Outside("port", why)
         else:
-            self.port = own_port()
+            self.port = port or own_port()
             arguments = "gateway", "--addr", f"127.0.0.1:{self.port}"
         self.started_as(way, f"settings {', '.join(lost)}" if lost else "")
         self.running = self.installed()  # an update may replace the file while this program goes on running
         with (self.folder / "home.log").open("ab") as log:
-            self.process = subprocess.Popen([str(self.elastos), *arguments], stdout=log, stderr=log,
-                                            env=dict(self.env, **(env or {})), cwd=self.folder,
+            self.process = subprocess.Popen([*self.within, *self.watched(), str(self.elastos), *arguments], stdout=log, stderr=log,
+                                            env=dict(self.env, **ONLY, **(env or {})), cwd=self.folder,
                                             start_new_session=True)
         with (Path(os.environ["V3_WORK"]) / "sessions").open("a") as sessions:  # what the runner must stop
             sessions.write(f"{self.process.pid}\n")
@@ -524,6 +653,17 @@ class Home:
                         return self
             time.sleep(0.2)
         raise NoResult(f"Home did not answer in {LIMIT} s: {why or self.last_log()}")
+
+    @staticmethod
+    def watched():
+        """With V3_WATCH=DIR (Linux): note what this Home asks Linux for in a new file in DIR. The program keeps its
+        process number. V3_WATCH_EVERY=1: also what is on the written list. See scripts/fixed-host-watch.py."""
+        folder = os.environ.get("V3_WATCH")
+        if not folder:
+            return []
+        out = Path(folder) / f"{Path(sys.argv[0]).stem}-{os.getpid()}-{time.monotonic_ns()}.json"
+        return [sys.executable, "-I", str(ROOT / "scripts/fixed-host-watch.py"), "watch",
+                *(["--every"] if os.environ.get("V3_WATCH_EVERY") else []), str(out), "--"]
 
     def healthy(self):
         """Whether something answers at this Home's address. Only a question: start() judges when Home has ended, and
@@ -580,6 +720,16 @@ class Home:
                 lines += [line for line in log.read_text(errors="replace").splitlines() if line.strip()][-3:]
         return one_line(" / ".join(lines))
 
+    def warnings(self, most=30):
+        """The last of what this Home itself warned of. Without it a red row can need a day in a lab to be understood."""
+        told = []
+        for log in (self.folder / "home.log", self.data / "update-controller/runtime.log", self.data / "logs/runtime.log"):
+            with contextlib.suppress(OSError):  # there is none, or it goes away meanwhile
+                lines = [re.sub(r"\x1b\[[0-9;]*m", "", line) for line in log.read_text(errors="replace").splitlines()]
+                lines = [line for line in lines if re.search(r"\b(WARN|ERROR)\b|panicked at|^Error", line)][-most:]
+                told += [f"{self.folder.name}, {log.parent.name}/{log.name}: {one_line(line)}\n" for line in lines]
+        return "".join(told)
+
     def children(self):
         """Every process this Home started: [(pid, command)]. Not Home itself, nor its update controller."""
         self.tell()
@@ -599,12 +749,31 @@ class Home:
                 return bool(self.process) and os.getsid(pid) == self.process.pid
             except OSError:
                 return False  # it has ended, or it is another user's
-        return [(pid, rows[pid][1]) for pid in rows if pid not in itself and pid != os.getpid() and
-                (pid in found or mine in rows[pid][1] or of_its_session(pid))]
+        # Whoever started another one stands before it.
+        return [(pid, rows[pid][1]) for pid in dict.fromkeys([*found, *rows]) if pid in rows and pid not in itself and
+                pid != os.getpid() and (pid in found or mine in rows[pid][1] or of_its_session(pid))]
+
+    def kill_everything(self):
+        """Every program of this Home ends at once, and none of them tidies up or starts anything again. First all of them
+        stand still. Then whoever started another one goes after it: the system wakes a program that stands still when its
+        parent ends, and tells it to end in order, which is no crash."""
+        everyone, host = [], self.host
+        try:
+            for _ in range(2):  # the second look finds what one of them had just started
+                for pid in dict.fromkeys([self.process.pid, host, *(pid for pid, _ in self.children())]):
+                    if pid not in everyone:
+                        everyone.append(pid)
+                        with contextlib.suppress(ProcessLookupError):
+                            os.kill(pid, signal.SIGSTOP)
+        finally:  # also when a look fails or the walk is ended: nothing is left standing still
+            for pid in reversed(everyone):
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(pid, signal.SIGKILL)
+        self.process.wait(30)
 
     def stop(self):
         """Stop Home with one signal, as a person does, and then end whatever is still there. Home ends its programs itself
-        and does not crash: anything else goes to `faults`, and Case takes the PASS back for it."""
+        and does not crash: anything else goes to `faults`, and Case takes the PASS or the NOT CONNECTED back for it."""
         if not self.process:
             return
         mine, rows = dict(self.children()), table_of_processes()
@@ -633,7 +802,9 @@ class Home:
         for pid in still():
             with contextlib.suppress(ProcessLookupError):
                 os.kill(pid, signal.SIGKILL)
-        for log in sorted({self.folder / "home.log", *self.data.rglob("*.log")}):
+        # os.walk goes on where a person's folders lie too deep for one address; a Mac takes 1,024 bytes.
+        logs = {Path(place, name) for place, _, names in os.walk(self.data) for name in names if name.endswith(".log")}
+        for log in sorted({self.folder / "home.log", *logs}):
             with contextlib.suppress(OSError):
                 crash = re.search(r".*panicked at.*(?:\n.*)?", log.read_text(errors="replace"))
                 if crash:
@@ -644,6 +815,8 @@ class Home:
     def send(self, path, body=None, token=None, page="/home/", headers=None):
         self.tell()
         sent = {"Origin": self.origin, "Referer": self.origin + page, "Sec-Fetch-Site": "same-origin"}
+        if page == "/home/":  # today's page says which desktop it knows; one from before an update hears the former name
+            sent["x-elastos-home-desktop"] = "home-desk"
         if token is None:
             token = self.token
         if token:
@@ -653,14 +826,14 @@ class Home:
         sent.update(headers or {})
         sent = {name: value for name, value in sent.items() if value is not None}
         request = urllib.request.Request(self.origin + path, headers=sent,
-                                         data=None if body is None else json.dumps(body).encode())
+                                         data=body if body is None or isinstance(body, bytes) else json.dumps(body).encode())
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
                                              urllib.request.HTTPCookieProcessor(self.jar))
         try:
             answer = opener.open(request, timeout=LIMIT)
         except urllib.error.HTTPError as error:
             answer = error
-        except OSError:
+        except (OSError, http.client.HTTPException):  # nobody listens there; a Mac can even connect a request to itself
             assert not self.process or self.process.poll() is None, f"Home stopped: {self.last_log()}"
             raise
         with answer:
@@ -690,7 +863,8 @@ class Home:
 
     def ok(self, path, body=None, **options):
         reply = self.send(path, body, **options)
-        assert reply.status == 200, f"{path} answered {reply}"
+        # Home keeps the reason of a failure in its log, and the answer has only words for a person.
+        assert reply.status == 200, f"{path} answered {reply}" + (f"; its log: {self.last_log()}" if reply.status >= 500 else "")
         return reply.json
 
     # -- the owner and the passkey ----------------------------------------------------------------
@@ -847,11 +1021,11 @@ class Home:
         waiting = subprocess.Popen([str(self.elastos), *map(str, args)], stdout=subprocess.PIPE, text=True,
                                    stderr=subprocess.PIPE, env=self.env, cwd=self.folder)
         while waiting.poll() is None and time.monotonic() < deadline:
-            asked = self.ok(base + "waiting", {"schema": "elastos.home.cli-mint.waiting/v1"})["requests"]
+            asked = self.ok(base + "waiting", {"schema": "elastos.home.cli-mint.waiting/v1", "shows_changes": True})["requests"]
             if asked:
                 assert asked[0].get("summary") == sentence, f"the owner reads something else: {asked[0]}"
                 request = {"request_id": asked[0]["request_id"]}
-                begun = self.ok(base + "begin", dict(request, schema="elastos.home.cli-mint.begin/v1"))
+                begun = self.ok(base + "begin", dict(request, schema="elastos.home.cli-mint.begin/v1", shown=sentence))
                 self.ok(base + "approve", dict(request, schema="elastos.home.cli-mint.approve/v1",
                                                response=self.passkey.sign(begun["options"]["publicKey"], self.origin)))
                 break
@@ -889,7 +1063,16 @@ class Home:
         if not shown:
             raise NotConnected("Home's launcher does not show the installed app, so a person cannot open it")
         assert len(shown) == 1, f"Home's launcher shows the app {len(shown)} times"
-        opened = self.ok("/api/apps/home/launch", {"target": shown[0]["target"], "query": {"home_origin": self.origin}})
+        said, body = [], {"target": shown[0]["target"], "query": {"home_origin": self.origin}}
+
+        def pressed():
+            said[:] = [self.post("/api/apps/home/launch", body)]
+            # Home starts the app's service again after its own start, and says: "Home is not ready. Try again."
+            return not (said[0].status == 403 and '"service_not_running"' in said[0].text)
+        if not self.until(pressed):
+            raise NoResult(f"Home never had the service of {name} ready: {said[0]}")
+        assert said[0].status == 200, f"Home does not open {name}: {said[0]}"
+        opened = said[0].json
         # What Home's page asks for before it shows the app (launchHomeTarget in home-shell-host.js).
         app = opened.get("capsule_id")
         assert app and opened.get("attach_kind") == "component" and \
@@ -924,8 +1107,10 @@ class Home:
 
     def open_app(self, name):
         """Open one of Home's own apps the way its icon does: the app's launch token."""
-        opened = self.ok("/api/apps/home/launch", {"target": name})
-        return re.search(r"home_token=([^&]+)", opened["route"]).group(1)
+        opened = self.post("/api/apps/home/launch", {"target": name})
+        assert opened.status == 200, f"{name} does not open: {opened}"
+        assert opened.json.get("launch_status") in (None, "", "launched"), f"{name} did not start: {one_line(opened.json)}"
+        return token_of(opened.json)
 
     def press(self, app, action, revision):
         reply = self.post("/api/apps/home/frame/press", {"app": app, "action": action, "revision": revision})

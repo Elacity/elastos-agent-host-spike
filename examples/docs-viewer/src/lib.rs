@@ -15,10 +15,8 @@
 //! content failure (wrong kind, empty, not text, oversize, too long) skips
 //! that document; the output lists it with its reason.
 //!
-//! The Component ABI has no input argument and no return value
-//! (`elastos/wit/elastos-bus-v1.wit:84-88`), so the shelf and the output are
-//! principal-scoped objects at fixed paths. The guest imports only
-//! `elastos:bus@v1`. It has no files, sockets, clock or environment.
+//! Each run uses the shelf and pages at fixed paths. The guest uses
+//! the `elastos:core@0.1` package and finishes after one run.
 //!
 //! The Bus calls, the refusals, the reads and the WIT glue are the capsule
 //! kit's guest crate (`examples/capsule-kit/guest`), shared with the photo
@@ -47,9 +45,7 @@ pub const PAGES_SCHEMA: &str = "elastos.docs-viewer.pages/v1";
 /// The shelf is read whole, so it keeps a small cap.
 pub const MAX_SHELF_BYTES: u64 = 4 * 1024;
 pub const MAX_SHELF_ITEMS: usize = 8;
-/// A document is read whole, after its head is checked. Bus v1 bytes cost
-/// about 415 fuel each, so this cap and the shelf budget below keep the
-/// worst shelf under 80% of the Runtime's fixed fuel (`host-test`).
+/// The guest checks the header before it reads the whole document.
 pub const MAX_DOCUMENT_BYTES: u64 = 16 * 1024;
 /// All document bytes one shelf reads: every byte any read of a document
 /// returns counts, before anything else happens to it, shown or skipped. A
@@ -377,8 +373,7 @@ fn skip_entry(out: &mut Vec<u8>, order: usize, uri: &str, reason: &Skip) {
 }
 
 /// The pages, with keys in sorted order so the text is deterministic. Written
-/// straight into a string: a `serde_json::Value` per span costs too much fuel
-/// on Bus v1 (`docs_model::write_block`).
+/// straight into a string to save fuel (`docs_model::write_block`).
 pub fn pages_json(documents: &[Document], skipped: &[Skipped]) -> String {
     use docs_model::write_str;
     let mut out = Vec::new();
@@ -408,8 +403,10 @@ pub fn pages_json(documents: &[Document], skipped: &[Skipped]) -> String {
 struct DocsViewer;
 
 #[cfg(target_arch = "wasm32")]
-impl capsule_kit_guest::wit::exports::elastos::bus::lifecycle::Guest for DocsViewer {
-    fn run() -> Result<(), capsule_kit_guest::wit::elastos::bus::types::BusError> {
+impl capsule_kit_guest::wit::exports::elastos::core::lifecycle::Guest for DocsViewer {
+    async fn run(
+        _events: capsule_kit_guest::component::Events,
+    ) -> Result<(), capsule_kit_guest::wit::elastos::core::types::BusError> {
         capsule_kit_guest::component::lifecycle_run(&APP, |bus| run(bus).map(|_| ()))
     }
 }

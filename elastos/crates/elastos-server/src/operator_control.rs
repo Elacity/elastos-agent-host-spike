@@ -22,11 +22,12 @@ pub(crate) use client::{
     probe_remote_custody_node_card_with_relay, request_remote_custody_node_card_within,
 };
 use client::{OperatorCarrierSession, OperatorClient};
+pub use client::{OperatorNodeStatus, OperatorSourceStatus};
 
 #[cfg(test)]
 use crate::carrier::decode_ticket_endpoints;
 use crate::crypto::{
-    domain_separated_sign, verify_release_envelope, verify_release_envelope_against_dids,
+    sign_in_domain, verify_release_envelope, verify_release_envelope_against_dids,
 };
 use crate::local_http::LoopbackHttpBaseUrl;
 use crate::sources::{load_trusted_sources, TrustedSource};
@@ -162,41 +163,6 @@ pub struct OperatorPeerIpfs {
     /// and is all a node behind a Docker bridge can honestly advertise.
     #[serde(default)]
     pub addrs: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct OperatorSourceStatus {
-    pub name: String,
-    pub installed_version: String,
-    pub channel: String,
-    #[serde(default)]
-    pub gateway: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct OperatorNodeStatus {
-    pub did: String,
-    pub runtime_running: bool,
-    #[serde(default)]
-    pub runtime_kind: Option<String>,
-    #[serde(default)]
-    pub runtime_version: Option<String>,
-    #[serde(default)]
-    pub api_url: Option<String>,
-    #[serde(default)]
-    pub pid: Option<u32>,
-    #[serde(default)]
-    pub source: Option<OperatorSourceStatus>,
-    #[serde(default)]
-    pub peer_count: Option<usize>,
-    #[serde(default)]
-    pub node_id: Option<String>,
-    #[serde(default)]
-    pub connect_ticket: Option<String>,
-    #[serde(default)]
-    pub running_capsules: Vec<String>,
-    #[serde(default)]
-    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -651,14 +617,14 @@ pub fn remove_peer(data_dir: &Path, did: &str) -> Result<Option<OperatorPeer>> {
 }
 
 pub async fn gather_local_node_status(data_dir: &Path) -> Result<OperatorNodeStatus> {
-    let (_signing_key, did) = elastos_identity::load_or_create_did(data_dir)?;
+    let did = elastos_identity::runtime_did(data_dir)?;
     let source = load_default_source_status(data_dir);
     let Some(coords) = read_runtime_coords(data_dir).await else {
         return Ok(OperatorNodeStatus {
             did,
             runtime_running: false,
             source,
-            note: Some("No active local runtime".to_string()),
+            note: Some(say!("server.no_active_local_runtime").to_string()),
             ..OperatorNodeStatus::default()
         });
     };
@@ -714,10 +680,11 @@ pub async fn gather_local_update_check(data_dir: &Path) -> Result<OperatorUpdate
     .context(crate::update::UpdateSourceUnavailable)?
     .with_context(|| {
         format!(
-            "Carrier connection to trusted source '{}' failed. Remote operator update check stays Carrier-only.",
-            source.name
+            say!("server.carrier_connection_to_trusted_source_name"),
+            name = source.name
         )
-    }).context(crate::update::UpdateSourceUnavailable)?;
+    })
+    .context(crate::update::UpdateSourceUnavailable)?;
     let session = OperatorCarrierSession::for_update_check(client);
     let result = tokio::time::timeout(
         OPERATOR_UPDATE_CHECK_TIMEOUT,
@@ -736,7 +703,7 @@ async fn gather_update_check_with_client(
 ) -> Result<OperatorUpdateCheck> {
     let primary_publisher =
         source.publisher_dids.first().cloned().ok_or_else(|| {
-            anyhow::anyhow!("Trusted source '{}' has no publisher DID", source.name)
+            anyhow::anyhow!("Trusted source '{}' has no publisher ID", source.name)
         })?;
     let discovered = crate::update::discover_carrier_release_head(client, source)
         .await
@@ -832,8 +799,8 @@ fn verified_update_check(
         );
     }
     let platform = &payload["platforms"][crate::update::detect_release_platform()];
-    for artifact in ["binary", "components"] {
-        let descriptor = &platform[artifact];
+    let programs = crate::release_program::descriptors(platform).map(|program| ("binary", program));
+    for (artifact, descriptor) in programs.chain([("components", &platform["components"])]) {
         let cid = cid::Cid::try_from(bounded_release_text(descriptor, "cid", 128)?)
             .with_context(|| format!("signed release {artifact} CID is invalid"))?;
         anyhow::ensure!(
@@ -924,7 +891,7 @@ pub async fn apply_local_update(data_dir: &Path) -> Result<OperatorUpdateApply> 
     // Replacing the program ends the Home that runs it, and with it this answer.
     anyhow::ensure!(
         crate::host_lock::active_host_process(data_dir)?.is_none(),
-        "This Home is running, so it cannot be updated from another computer: the update would close it, and only somebody at its own computer can start it again. Nothing was changed. At that computer, open System > About and choose Update and restart Home."
+        say!("server.this_home_is_running_so_it_cannot_be_updated")
     );
     let source_name = source.name.clone();
     let channel = normalized_channel(&source);
@@ -938,8 +905,8 @@ pub async fn apply_local_update(data_dir: &Path) -> Result<OperatorUpdateApply> 
         .await
         .with_context(|| {
             format!(
-                "Carrier connection to trusted source '{}' failed. Remote operator apply stays Carrier-only.",
-                source.name
+                say!("server.carrier_connection_to_trusted_source_name_2"),
+                name = source.name
             )
         })?,
     );
@@ -994,9 +961,9 @@ pub async fn apply_local_update(data_dir: &Path) -> Result<OperatorUpdateApply> 
         runtime_running && runtime_version.as_deref() != Some(installed_version.as_str());
     let changed = installed_version != previous_version;
     let note = if restart_required {
-        Some("Update installed. Restart the remote runtime to activate the new binary.".to_string())
+        Some(say!("server.update_installed_restart_the_remote_runtime").to_string())
     } else if !changed {
-        Some("Installed release was already current.".to_string())
+        Some(say!("server.installed_release_was_already_current").to_string())
     } else {
         None
     };
@@ -1369,7 +1336,7 @@ pub(crate) async fn fetch_local_carrier_bootstrap(
                     crate::runtime_control::OPERATOR_RUNTIME_REQUIRED_MESSAGE
                 }
                 crate::runtime_control::AttachableRuntimeKind::Gateway => {
-                    "This command requires a running gateway in the explicit data root."
+                    say!("server.this_command_requires_a_running_gateway_in")
                 }
             };
             anyhow::anyhow!(message)
@@ -1386,9 +1353,10 @@ pub(crate) async fn fetch_local_carrier_bootstrap(
 
 fn load_default_trusted_source(data_dir: &Path) -> Result<TrustedSource> {
     let sources = load_trusted_sources(data_dir)?;
-    sources.default_source().cloned().ok_or_else(|| {
-        anyhow::anyhow!("No trusted source configured. Run `elastos source add ...` first.")
-    })
+    sources
+        .default_source()
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!(say!("server.no_trusted_source_configured_run_elastos")))
 }
 
 fn load_default_source_status(data_dir: &Path) -> Option<OperatorSourceStatus> {
@@ -1439,12 +1407,12 @@ fn random_request_id() -> String {
 }
 
 fn sign_envelope<T: Serialize + Clone>(
-    signing_key: &ed25519_dalek::SigningKey,
+    signing_key: &impl crate::crypto::DomainSigner,
     domain: &str,
     payload: &T,
 ) -> Result<SignedEnvelope<T>> {
     let canonical = serde_json::to_string(&serde_json::to_value(payload)?)?;
-    let (signature, signer_did) = domain_separated_sign(signing_key, domain, canonical.as_bytes());
+    let (signature, signer_did) = sign_in_domain(signing_key, domain, canonical.as_bytes())?;
     Ok(SignedEnvelope {
         payload: payload.clone(),
         signature,
@@ -1552,15 +1520,24 @@ async fn handle_operator_connection(
     places: crate::carrier::SenderPlaces,
 ) -> Result<()> {
     let peer = conn.remote_id();
-    while let Some((mut send, recv)) = crate::carrier::next_request_stream(&conn).await {
+    let own = crate::carrier::sealed_stream::Own::of(&ctx.endpoint);
+    while let Some(streams) = crate::carrier::next_request_stream(&conn).await {
         // A sender with all its places taken gets its stream closed unread.
         let Some(place) = places.take(*peer.as_bytes(), OPERATOR_SENDER_MAX_REQUESTS) else {
             continue;
         };
-        let stream_ctx = ctx.clone();
+        let (stream_ctx, own) = (ctx.clone(), own.clone());
         tokio::spawn(async move {
             let _place = place;
-            if let Err(err) = handle_operator_stream(&mut send, recv, &stream_ctx, peer).await {
+            let answered = async {
+                let home = &stream_ctx.data_dir;
+                let mut call =
+                    crate::carrier::sealed_stream::arrived(home, &own, peer, streams).await?;
+                // The answer would say readably what this Home seals.
+                anyhow::ensure!(!call.readable, "this Home answers only sealed calls");
+                handle_operator_stream(&mut call.send, call.recv, &stream_ctx, peer).await
+            };
+            if let Err(err) = answered.await {
                 tracing::debug!("operator control stream error: {:#}", err);
             }
         });
@@ -1569,8 +1546,8 @@ async fn handle_operator_connection(
 }
 
 async fn handle_operator_stream(
-    send: &mut iroh::endpoint::SendStream,
-    recv: iroh::endpoint::RecvStream,
+    send: &mut crate::carrier::PeerSend,
+    recv: crate::carrier::PeerRecv,
     ctx: &OperatorRuntimeContext,
     peer: iroh::EndpointId,
 ) -> Result<()> {
@@ -1653,7 +1630,7 @@ async fn handle_operator_stream(
         );
     }
 
-    let (signing_key, _did) = elastos_identity::load_or_create_did(&ctx.data_dir)?;
+    let signing_key = elastos_identity::runtime_signer(&ctx.data_dir)?;
     let envelope = sign_envelope(&signing_key, OPERATOR_RESPONSE_DOMAIN, &response)?;
     // A peer that does not take its answer holds up nobody else's request.
     drop(request_guard);
@@ -1767,6 +1744,7 @@ async fn build_operator_response(
                     status.peer_count = Some(ctx.peers.lock().await.len());
                 }
                 if status.connect_ticket.is_none() {
+                    crate::carrier::wait_for_startup_relay(&ctx.endpoint).await;
                     status.connect_ticket = local_endpoint_ticket(&ctx.endpoint);
                 }
                 success_response(
@@ -1870,6 +1848,7 @@ async fn build_operator_response(
             match crate::custody_node_card::local_node_card_answer(&ctx.data_dir, &root) {
                 Ok(Some(mut answer)) => {
                     if include_connect_ticket {
+                        crate::carrier::wait_for_startup_relay(&ctx.endpoint).await;
                         answer.connect_ticket = local_endpoint_ticket(&ctx.endpoint);
                     }
                     success_response(
@@ -1934,8 +1913,7 @@ async fn approve_local_room_request(
         Some(request_id) => approve_request(data_dir, request_id)?,
         None => approve_next_request(data_dir)?,
     };
-    let summary =
-        gather_local_room_summary(data_dir, &elastos_identity::load_or_create_did(data_dir)?.1)?;
+    let summary = gather_local_room_summary(data_dir, &elastos_identity::runtime_did(data_dir)?)?;
     sync_room_notifications(data_dir, &summary)?;
     Ok(outcome)
 }
@@ -1950,19 +1928,18 @@ async fn deny_local_room_request(
         Some(request_id) => deny_request(data_dir, request_id, reason)?,
         None => deny_next_request(data_dir, reason)?,
     };
-    let summary =
-        gather_local_room_summary(data_dir, &elastos_identity::load_or_create_did(data_dir)?.1)?;
+    let summary = gather_local_room_summary(data_dir, &elastos_identity::runtime_did(data_dir)?)?;
     sync_room_notifications(data_dir, &summary)?;
     Ok(outcome)
 }
 
 pub async fn start_local_room_gateway(data_dir: &Path, addr: &str) -> Result<OperatorRoomOpen> {
     if !room_capsule_installed(data_dir) {
-        anyhow::bail!("Room browser capsule is not installed. Run `elastos setup` first.");
+        anyhow::bail!(say!("server.room_browser_capsule_is_not_installed_run"));
     }
 
     let coords = read_runtime_coords(data_dir).await.ok_or_else(|| {
-        anyhow::anyhow!("no active local runtime. Start `elastos serve` on the target and retry.")
+        anyhow::anyhow!(say!("server.no_active_local_runtime_start_elastos_serve"))
     })?;
     let client = build_http_client(10)?;
     let shell_token = attach_shell_token(&client, &coords).await?;
@@ -2206,13 +2183,13 @@ fn local_endpoint_ticket(endpoint: &Endpoint) -> Option<String> {
 }
 
 async fn send_json_line<T: Serialize>(
-    send: &mut iroh::endpoint::SendStream,
+    send: &mut crate::carrier::PeerSend,
     value: &T,
 ) -> Result<()> {
     let mut bytes = serde_json::to_vec(value)?;
     bytes.push(b'\n');
     crate::carrier::write_in_time(send, &bytes).await?;
-    send.finish()?;
+    send.finish().await?;
     Ok(())
 }
 
@@ -2251,6 +2228,15 @@ pub(crate) fn signed_update_check_fixture(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::crypto::domain_separated_sign;
+
+    impl OperatorClient {
+        /// A request of a Home that does not seal.
+        async fn send_request<T: Serialize>(&self, value: &T) -> Result<Vec<u8>> {
+            let home = tempfile::tempdir()?;
+            self.send_request_from(home.path(), value).await
+        }
+    }
 
     struct OperatorCarrier {
         requests: Arc<Mutex<Vec<serde_json::Value>>>,
@@ -2670,7 +2656,7 @@ pub(crate) mod tests {
             crate::host_lock::acquire_host_process_lock(dir.path(), "gateway", "fixture").unwrap();
         let refused = apply_local_update(dir.path()).await.unwrap_err();
         assert!(refused.to_string().contains("Nothing was changed"));
-        assert!(refused.to_string().contains("System > About"));
+        assert!(refused.to_string().contains("This Home > About"));
         // With no Home running there is nothing to close: the source is asked.
         drop(home);
         let asked = apply_local_update(dir.path()).await.unwrap_err();
@@ -2807,6 +2793,26 @@ pub(crate) mod tests {
             assert!(
                 verified_update_check(&source, &head, &release).is_err(),
                 "{field}"
+            );
+        }
+        for field in ["", "cid", "sha256", "size"] {
+            let (source, head, release) = signed_check_fixture(
+                |release| {
+                    let platform =
+                        &mut release["platforms"][crate::update::detect_release_platform()];
+                    let mut program = platform["binary"].clone();
+                    if !field.is_empty() {
+                        program[field] = serde_json::json!("invalid");
+                    }
+                    platform["glibc"] =
+                        serde_json::json!({"min_version": "2.35", "binary": program});
+                },
+                |_| {},
+            );
+            assert_eq!(
+                verified_update_check(&source, &head, &release).is_ok(),
+                field.is_empty(),
+                "second program: {field}"
             );
         }
         let (source, head, release) = signed_check_fixture(
@@ -4307,7 +4313,7 @@ pub(crate) mod tests {
         // decides on the signed envelope (a configured requester, this Home as
         // target, no replay), never on the connection key. Requiring the
         // connection key to be the signer would refuse every real operator
-        // request (CTO decision, P2-9 step 6, 24 Nov).
+        // request.
         let dir = tempfile::tempdir().unwrap();
         let key = [21u8; 32];
         write_test_device_key(dir.path(), &key);

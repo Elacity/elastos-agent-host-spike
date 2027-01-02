@@ -235,8 +235,8 @@ async fn market_purchase_adoption_state(
 /// - Step 5: the owned `.ddrm` is filed, embedding that same shared document.
 ///
 /// Anything about the asset itself failing -- the document unreadable, an
-/// entry that cannot be adopted, content that does not verify, a listing of
-/// the mint on other terms -- is `NotYet(reason)`, and the purchase stays
+/// entry that cannot be adopted, content that does not verify, a held listing
+/// of other content -- is `NotYet(reason)`, and the purchase stays
 /// complete. `Err` for a record that names another principal, and for this
 /// Home failing to read or write its own records once the read-side records
 /// exist (the adopted mint id, the purchase record, the market record's

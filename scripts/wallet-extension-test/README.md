@@ -221,7 +221,7 @@ neither complete object reflection nor private API compatibility.
 
 | Difference | What a lane may conclude |
 | --- | --- |
-| Round-1 MetaMask records presence and announcements, but no isMetaMask flag or legacy/announced identity | Use the announced provider. The round-1 legacy object has no scripted RPC case; a pass proves neither a legacy fallback nor reference identity. |
+| The presence-only MetaMask fixture records presence and announcements, but no isMetaMask flag or legacy/announced identity | Use the announced provider. The legacy object has no scripted RPC case; a pass proves neither a legacy fallback nor reference identity. |
 | Announcements occur once, after a request and only on virtual time; there is no unsolicited load/connect event | A pass covers the captured history, not real startup races or repeated/unprompted discovery. |
 | Early approval or decline still settles at the recorded total time; a later action settles immediately | A pass covers response order and recorded waits, not actual response latency or cancellation of a wallet prompt. |
 | Every new document/frame receives a fresh independent stand-in | A pass proves neither persistent extension state nor the stale-extension reload/reinjection journey. Record and model that journey before accepting it. |

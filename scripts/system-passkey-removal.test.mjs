@@ -27,7 +27,9 @@ async function fixture(run, engine = "chromium") {
     title: "Passkey removal",
     // Home answers an approval request with the person's passkey.
     hostScript: `window.approvals = [];
+      window.checks = [];
       window.addEventListener("message", event => {
+        if (event.data?.type === "home:session-check") window.checks.push(event.data);
         if (event.source !== document.querySelector("iframe").contentWindow || event.data?.type !== "elastos.home.passkey-step-up.request/v1") return;
         window.approvals.push([event.data.operation, event.data.request]);
         event.source.postMessage({type:"elastos.home.passkey-step-up.result/v1", requestId:event.data.requestId, stepUpToken:"fresh-approval"}, "*");
@@ -221,6 +223,10 @@ test("every allowed removal asks first and returns focus after Cancel or Escape"
       assert.equal((await frame.getByText("No accounts yet").count()), 0, "an account that was not looked up is not gone");
       assert.equal(await frame.locator(".account-row").count(), 0);
       assert.equal(writes.length, before + 1);
+      // Home looks at the sign-in at once, so the other windows do not stay open. It knows System by
+      // the token that it gave this window; one that is empty or came later it does not hear.
+      await page.waitForFunction(() => window.checks.length > 0);
+      assert.deepEqual(await page.evaluate(() => window.checks.splice(0)), [{ type: "home:session-check", homeToken: "system-token" }]);
     }
   });
 });
@@ -405,8 +411,8 @@ test("Remove account says what a person cannot open again without a Recovery Kit
     for (const width of [1280, 390]) {
       await page.setViewportSize({ width, height: 900 });
       for (const [keys, options, next] of [
-        [[{ ...guest, current: true }], { role: "guest" }, "Cancel and save one first: System > Security > Recovery Kit."],
-        [[owner, guest], {}, "They can save one first: System > Security > Recovery Kit."],
+        [[{ ...guest, current: true }], { role: "guest" }, "Cancel and save one first: This Home > Security > Recovery Kit."],
+        [[owner, guest], {}, "They can save one first: This Home > Security > Recovery Kit."],
       ]) {
         const frame = await open(keys, options);
         assert.match(await frame.locator("#recovery-title").locator("xpath=..").innerText(), /Recovery Kit/, "that is where it stands");

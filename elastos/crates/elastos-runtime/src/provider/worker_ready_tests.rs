@@ -228,6 +228,7 @@ async fn p213_cancelled_shutdown_refuses_channel_transfer() {
 ))]
 mod native {
     use super::*;
+    use elastos_common::test_process::TestCommand as _;
     struct PipeEndId {
         dev: libc::dev_t,
         ino: libc::ino_t,
@@ -300,10 +301,9 @@ mod native {
         counts
     }
 
-    async fn admitted_channel() -> (Confined, libc::pid_t, [PipeEndId; 2]) {
-        let temp = tempfile::tempdir().unwrap();
-        let source = temp.path().join("channel.c");
-        let binary = temp.path().join("channel");
+    fn build_channel(folder: &std::path::Path) -> CheckedExecutable {
+        let source = folder.join("channel.c");
+        let binary = folder.join("channel");
         std::fs::write(
             &source,
             r#"#include <unistd.h>
@@ -331,13 +331,46 @@ int main(void) {
             .args(["-Wall", "-Werror", "-o"])
             .arg(&binary)
             .arg(&source)
-            .output()
+            .test_output()
             .unwrap();
         assert!(
             compiled.status.success(),
             "{}",
             String::from_utf8_lossy(&compiled.stderr)
         );
+        CheckedExecutable::for_test(&binary)
+    }
+
+    // Only this read-only helper is shared. Each launch still checks its
+    // bytes and gets its own data folder, pipes and child.
+    #[cfg(target_os = "macos")]
+    fn channel_program() -> &'static CheckedExecutable {
+        static CHANNEL: std::sync::OnceLock<(elastos_common::ProgramDir, CheckedExecutable)> =
+            std::sync::OnceLock::new();
+        &CHANNEL
+            .get_or_init(|| {
+                let dir = elastos_common::ProgramDir::new().unwrap();
+                let copy = std::sync::Arc::new(crate::provider::CheckedCopy::default());
+                let checked = build_channel(dir.path()).with_checked_copy(&copy);
+                (dir, checked)
+            })
+            .1
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn channel_starts_share_one_checked_program() {
+        let first = channel_program().verify_at_spawn().unwrap();
+        let next = channel_program().verify_at_spawn().unwrap();
+        assert_eq!(first.exec_path(), next.exec_path());
+    }
+
+    async fn admitted_channel() -> (Confined, libc::pid_t, [PipeEndId; 2]) {
+        let temp = tempfile::tempdir().unwrap();
+        #[cfg(target_os = "macos")]
+        let checked = channel_program();
+        #[cfg(target_os = "linux")]
+        let checked = &build_channel(temp.path());
         let authority = serde_json::from_value(serde_json::json!({
             "reason":"one admitted child one channel", "capabilities":[], "audit_events":[], "rights":[]
         })).unwrap();
@@ -350,10 +383,9 @@ int main(void) {
         assert!(before.iter().all(|count| *count >= 1));
         use crate::provider::os_entry;
         let admission = os_entry::admit_path_allow("elastos-component-worker", &authority).unwrap();
-        let checked = CheckedExecutable::for_test(&binary);
-        let prepared = os_entry::prepare_executable(&checked).await.unwrap();
+        let prepared = os_entry::prepare_executable(checked).await.unwrap();
         let launched =
-            os_entry::start_path_allow(admission, &checked, prepared, temp.path(), stdio).unwrap();
+            os_entry::start_path_allow(admission, checked, prepared, temp.path(), stdio).unwrap();
         let pid = launched.pid;
         let mut bridge = ProviderBridge::bridge_from_launch(launched).unwrap();
         bridge.tail.worker = true;
@@ -461,7 +493,10 @@ int main(void) {
         if received.is_err() {
             child.kill().await.unwrap();
         }
-        let status = child.wait().await.unwrap();
+        let status = tokio::time::timeout(Duration::from_secs(3), child.wait())
+            .await
+            .unwrap_or_else(|_| panic!("worker stayed alive after closing its output"))
+            .unwrap();
         received
             .expect("worker must observe stdin EOF while reader stays alive")
             .unwrap();
@@ -615,7 +650,7 @@ int main(void) {
             .args(["-Wall", "-Werror", "-o"])
             .arg(&binary)
             .arg(&source)
-            .output()
+            .test_output()
             .unwrap();
         assert!(
             result.status.success(),
@@ -702,7 +737,7 @@ int main(void) { char b[25]; unsigned n = 0;
         let built = std::process::Command::new("cc")
             .args(["-Wall", "-Werror", "-o"])
             .args([&binary, &source])
-            .status();
+            .test_status();
         assert!(built.unwrap().success());
         let authority = serde_json::from_value(serde_json::json!({
             "reason":"a changed copy", "capabilities":[], "audit_events":[], "rights":[]
@@ -715,7 +750,7 @@ int main(void) { char b[25]; unsigned n = 0;
         drop(first);
         let running = || {
             let mut look = std::process::Command::new("pgrep");
-            let found = look.arg("-f").arg(&program).output().unwrap();
+            let found = look.arg("-f").arg(&program).test_output().unwrap();
             !found.stdout.is_empty()
         };
         let start = async || {
@@ -825,7 +860,7 @@ int main(void) {
             .args(["-Wall", "-Werror", "-o"])
             .arg(&binary)
             .arg(&source)
-            .output()
+            .test_output()
             .unwrap();
         assert!(
             compiled.status.success(),
@@ -929,7 +964,7 @@ int main(void) {
             .args(["-Wall", "-Werror", "-o"])
             .arg(&binary)
             .arg(&source)
-            .output()
+            .test_output()
             .unwrap();
         assert!(
             compiled.status.success(),

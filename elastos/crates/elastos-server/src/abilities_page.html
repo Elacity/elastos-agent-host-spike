@@ -1,0 +1,345 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Parts of this Home</title>
+<style>
+  :root { color-scheme: light dark; --edge: #8886; --soft: #8882; --strong: #0a5fb8; --careful: #a33a00; }
+  @media (prefers-color-scheme: dark) { :root { --strong: #7ab8ff; --careful: #ffab7a; } }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { font: 16px/1.5 system-ui, sans-serif; margin: 0 auto; max-width: 60rem; padding: 1.5rem 1rem 4rem; }
+  h1 { font-size: 1.6rem; margin: 0; }
+  h2 { font-size: 1.15rem; margin: 2.2rem 0 .6rem; }
+  h3 { font-size: 1.1rem; margin: 0; }
+  p { margin: .3rem 0; }
+  ul { list-style: none; margin: 0; padding: 0; }
+  #parts { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fill, minmax(min(100%, 24rem), 1fr)); align-items: start; }
+  .card, #wishes li { border: 1px solid var(--edge); border-radius: .8rem; padding: 1rem; overflow-wrap: anywhere; }
+  #wishes li, .users li { display: flex; flex-wrap: wrap; gap: .4rem 1rem; align-items: center; justify-content: space-between; }
+  #wishes li { margin-bottom: .5rem; background: var(--soft); }
+  .users li { padding: .3rem 0; border-top: 1px solid var(--edge); }
+  .from { display: inline-block; border-radius: 1rem; background: var(--soft); padding: .05rem .7rem; font-size: .9rem; }
+  .quiet { opacity: .8; font-size: .9rem; }
+  .careful { color: var(--careful); font-weight: 600; }
+  .use { border-top: 1px solid var(--edge); margin-top: .8rem; padding-top: .8rem; }
+  .use img { display: block; width: 100%; margin-top: .6rem; border-radius: .4rem; image-rendering: pixelated; }
+  label { display: block; margin: .4rem 0; font-size: .9rem; }
+  label.tick { display: flex; gap: .5rem; align-items: baseline; }
+  input:not([type=checkbox]), select, button { font: inherit; border: 1px solid var(--edge); border-radius: .5rem; padding: .4rem .8rem; min-height: 2.75rem; }
+  input:not([type=checkbox]), select { display: block; width: 100%; background: transparent; color: inherit; }
+  select option { color: CanvasText; background: Canvas; }
+  button { cursor: pointer; background: var(--soft); color: inherit; }
+  button:disabled { opacity: .5; cursor: default; }
+  :focus-visible { outline: 3px solid var(--strong); outline-offset: 2px; }
+  summary { cursor: pointer; margin-top: .8rem; padding: .4rem 0; }
+  #record li { padding: .25rem 0; border-top: 1px solid var(--edge); font-size: .92rem; overflow-wrap: anywhere; }
+</style>
+<h1>Parts of this Home</h1>
+<p>Each part says itself what it can do. Nothing here is used by an app, an AI or another Home until you allow it.</p>
+<p class="quiet">A first version for review.</p>
+<p id="says" role="status"></p>
+<main id="all" hidden>
+  <section id="wishing" hidden aria-labelledby="wishing-title">
+    <h2 id="wishing-title">Waiting for you</h2>
+    <ul id="wishes"></ul>
+  </section>
+  <h2>What is here</h2>
+  <p id="none" hidden>There is no part yet. Add one with: elastos abilities add &lt;folder&gt;</p>
+  <ul id="parts"></ul>
+  <h2>What was used</h2>
+  <p id="whole"></p>
+  <ul id="record"></ul>
+</main>
+<script>
+"use strict";
+// Words that come from a part are only ever set as text.
+const at = (id) => document.getElementById(id);
+const make = (tag, text, looks) => {
+  const node = document.createElement(tag);
+  if (text !== undefined) node.textContent = text;
+  if (looks) node.className = looks;
+  return node;
+};
+/// `take-picture` as a person reads it.
+const plain = (name) => (name[0].toUpperCase() + name.slice(1)).replaceAll("-", " ");
+const secret = location.hash.slice(1);
+const cards = new Map();
+let ended = false;
+let names = 0;
+
+function say(text, careful) {
+  at("says").textContent = text;
+  at("says").className = careful ? "careful" : "";
+}
+
+async function ask(question, body) {
+  let answer;
+  try {
+    answer = await fetch(`/api/${question}`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-elastos-parts": secret },
+      body: JSON.stringify(body || {}),
+    });
+  } catch {
+    ended = true;
+    for (const control of document.querySelectorAll("button, input, select")) control.disabled = true;
+    throw new Error("This page has ended. Start it again with: elastos abilities show");
+  }
+  if (!answer.ok) throw new Error(await answer.text());
+  return answer.json();
+}
+
+/// A button that does one thing at a time and says how it went.
+function button(text, does) {
+  const node = make("button", text);
+  node.type = "button";
+  node.onclick = async () => {
+    if (node.disabled) return;
+    node.disabled = true;
+    try {
+      const done = await does();
+      if (done) say(done);
+      await look();
+    } catch (error) {
+      say(error.message, true);
+    }
+    node.disabled = ended;
+    if (node.isConnected && document.activeElement === document.body) node.focus();
+  };
+  return node;
+}
+
+function labelled(text, input) {
+  const label = make("label");
+  input.id = `field-${++names}`;
+  label.htmlFor = input.id;
+  label.append(make("span", text), input);
+  return label;
+}
+
+/// One field that an action takes, as the part describes it.
+function field(about) {
+  let input;
+  if (about.choices) {
+    input = make("select");
+    if (about.optional) input.append(new Option("", ""));
+    for (const choice of about.choices) input.append(new Option(choice, choice));
+  } else {
+    input = make("input");
+    if (about.kind === "truth") input.type = "checkbox";
+    if (about.kind === "picture" || about.kind === "data") input.type = "file";
+    if (about.kind === "whole" || about.kind === "decimal") {
+      input.type = "number";
+      input.step = about.kind === "whole" ? "1" : "any";
+      if (about.least !== undefined) input.min = about.least;
+      if (about.most !== undefined) input.max = about.most;
+    }
+  }
+  const label = labelled(`${about.about}${about.optional ? " (may stay empty)" : ""}`, input);
+  const value = async () => {
+    if (about.kind === "truth") return input.checked;
+    if (input.type === "file") {
+      if (!input.files.length) return undefined;
+      const bytes = new Uint8Array(await input.files[0].arrayBuffer());
+      let letters = "";
+      for (const byte of bytes) letters += String.fromCharCode(byte);
+      return btoa(letters);
+    }
+    if (input.type === "number") {
+      if (!input.checkValidity()) throw new Error(`${plain(about.name)}: ${input.validationMessage}`);
+      return input.value === "" ? undefined : Number(input.value);
+    }
+    return input.value === "" && about.optional ? undefined : input.value;
+  };
+  return { name: about.name, label, value };
+}
+
+function given(fields, gives) {
+  return fields.filter((it) => gives[it.name] !== undefined).map((it) => {
+    const value = gives[it.name];
+    if (it.kind === "picture") {
+      const image = make("img");
+      image.src = `data:image/png;base64,${value}`;
+      image.alt = it.about;
+      return image;
+    }
+    const line = make("p", `${plain(it.name)}: ${it.kind === "data" ? `${atob(value).length} bytes` : value}`);
+    line.title = it.about;
+    return line;
+  });
+}
+
+function use(part, ability, action) {
+  const box = make("div", undefined, "use");
+  box.append(make("p", `${ability.title}: ${action.about}`));
+  if (action.effect === "changes") box.append(make("p", "This changes something.", "careful"));
+  const fields = action.takes.map(field);
+  const out = make("div");
+  out.setAttribute("aria-live", "polite");
+  const button_ = button(plain(action.name), async () => {
+    const input = {};
+    try {
+      for (const it of fields) {
+        const value = await it.value();
+        if (value !== undefined) input[it.name] = value;
+      }
+    } catch (error) {
+      return out.replaceChildren(make("p", error.message, "careful"));
+    }
+    out.replaceChildren(make("p", "It is working.", "quiet"));
+    try {
+      const { gives } = await ask("try", { part: part.id, ability: ability.name, action: action.name, input });
+      out.replaceChildren(...given(action.gives, gives));
+    } catch (error) {
+      out.replaceChildren(make("p", `No answer: ${error.message}`, "careful"));
+      if (ended) throw error;
+      await look();
+    }
+  });
+  box.append(...fields.map((it) => it.label), button_, out);
+  return box;
+}
+
+/// Lets somebody use this part. What changes something is never ticked before.
+function allowing(part) {
+  const more = make("details");
+  more.append(make("summary", "Let somebody use it"));
+  const who = make("select");
+  const name = make("input");
+  name.autocomplete = "off";
+  const named = labelled("", name);
+  const ticks = part.abilities.flatMap((ability) => ability.actions.map((action) => {
+    const tick = make("input");
+    tick.type = "checkbox";
+    tick.checked = action.effect === "looks";
+    const changes = action.effect === "changes" ? " It changes something." : "";
+    const label = make("label", undefined, "tick");
+    label.append(tick, make("span", `${ability.title}, ${plain(action.name)}: ${action.about}${changes}`));
+    return { tick, label, ability: ability.name, action: action.name };
+  }));
+  const choose = () => {
+    named.hidden = who.value.startsWith("app:");
+    named.firstChild.textContent = who.value === "agent:" ? "Its name: letters, digits and dashes" : "The identity of that Home";
+  };
+  who.onchange = choose;
+  const allow = button("Allow", async () => {
+    const chosen = who.value.startsWith("app:") ? who.value : who.value + name.value.trim();
+    const wanted = new Map();
+    for (const it of ticks.filter((it) => it.tick.checked)) {
+      wanted.set(it.ability, [...(wanted.get(it.ability) || []), it.action]);
+    }
+    if (!wanted.size) throw new Error("Tick what it may do.");
+    for (const [ability, actions] of wanted) await ask("allow", { who: chosen, part: part.id, ability, actions });
+    return `Allowed: ${part.name}.`;
+  });
+  more.append(labelled("Who", who), named, ...ticks.map((it) => it.label), allow);
+  const apps = (all) => {
+    const before = who.value;
+    const options = all.filter((it) => it.origin.comes === "other-parts" && it.id !== part.id)
+      .map((it) => new Option(`${it.name}, an app here`, `app:${it.id}`));
+    options.push(new Option("An AI's helper", "agent:"), new Option("Another Home", "home:"));
+    const same = options.length === who.options.length && options.every((it, n) => it.value === who.options[n].value);
+    if (same) return;
+    who.replaceChildren(...options);
+    if (options.some((it) => it.value === before)) who.value = before;
+    choose();
+  };
+  return { more, apps };
+}
+
+function card(part) {
+  const node = make("li", undefined, "card");
+  const facts = make("div");
+  const users = make("div");
+  const form = allowing(part);
+  const uses = part.abilities.flatMap((ability) => ability.actions.map((action) => use(part, ability, action)));
+  const remove = make("details");
+  remove.append(
+    make("summary", "Take it out of this Home"),
+    make("p", "Every permission for it ends. The record stays."),
+    button(`Take out ${part.name}`, async () => `Taken out: ${(await ask("remove", { part: part.id })).removed}.`),
+  );
+  node.append(facts, ...uses, users, form.more, remove);
+  let shown = "";
+  return {
+    node,
+    show(part, all) {
+      form.apps(all);
+      const now = JSON.stringify([part.origin, part.users, part.signer]);
+      if (now === shown) return;
+      shown = now;
+      const { origin } = part;
+      facts.replaceChildren(make("h3", part.name), make("span", origin.words, "from"), make("p", origin.home_knows));
+      if (origin.maker_says) facts.append(make("p", origin.maker_says, "quiet"));
+      if (origin.doubt) facts.append(make("p", `Careful: ${origin.doubt}`, "careful"));
+      if (part.signer) facts.append(make("p", `Signed with the key ${part.signer.replace("did:key:", "")}`, "quiet"));
+      const list = make("ul", undefined, "users");
+      for (const it of part.users) {
+        const line = make("li");
+        const actions = it.actions.map(plain).join(", ");
+        const back = button("Take back", async () => {
+          await ask("take-back", { who: it.who, part: part.id });
+          return `${it.name} may not use ${part.name} any more.`;
+        });
+        back.setAttribute("aria-label", `Take back from ${it.name}`);
+        line.append(make("span", `${it.name} sees it as ${it.label} and may: ${actions}`), back);
+        list.append(line);
+      }
+      users.replaceChildren(make("p", part.users.length ? "Who may use it:" : "Nobody but you may use it."), list);
+    },
+  };
+}
+
+let wishes = "";
+let looking = Promise.resolve();
+/// One look after the other, so that an older answer never replaces a newer one.
+const look = () => (looking = looking.catch(() => {}).then(show));
+
+async function show() {
+  const view = await ask("view");
+  at("all").hidden = false;
+  at("none").hidden = view.parts.length > 0;
+  for (const [id, it] of cards) {
+    if (view.parts.some((part) => part.id === id)) continue;
+    it.node.remove();
+    cards.delete(id);
+  }
+  for (const part of view.parts) {
+    if (!cards.has(part.id)) {
+      cards.set(part.id, card(part));
+      at("parts").append(cards.get(part.id).node);
+    }
+    cards.get(part.id).show(part, view.parts);
+  }
+  if (JSON.stringify(view.could_use) !== wishes) {
+    wishes = JSON.stringify(view.could_use);
+    at("wishing").hidden = !view.could_use.length;
+    at("wishes").replaceChildren(...view.could_use.map((it) => {
+      const line = make("li");
+      const allow = button("Allow", async () => {
+        await ask("allow", { who: it.who, part: it.part, ability: it.ability });
+        return `${it.name} may use ${it.part_name} now.`;
+      });
+      allow.setAttribute("aria-label", `Allow ${it.name} to use ${it.part_name}`);
+      line.append(make("span", `${it.name} could use ${it.part_name} as: ${it.title}.`), allow);
+      return line;
+    }));
+  }
+  const { lines, wrong } = view.record;
+  at("whole").textContent = wrong.length
+    ? `The record is not whole: ${wrong.join("; ")}.`
+    : `The record is whole: ${lines} ${lines === 1 ? "line" : "lines"}. The newest come first.`;
+  at("whole").className = wrong.length ? "careful" : "quiet";
+  at("record").replaceChildren(...view.latest.map((line) =>
+    make("li", `${new Date(line.at).toLocaleTimeString()} ${line.says}`)));
+}
+
+/// What an app, an AI's helper or a command does shows up here by itself.
+async function follow() {
+  if (!document.hidden) await look().catch((error) => say(error.message, true));
+  if (!ended) setTimeout(follow, 2000);
+}
+follow();
+</script>
+</html>

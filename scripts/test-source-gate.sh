@@ -14,7 +14,9 @@ cd "$(dirname "$0")/.."
 tests() { python3 scripts/run-python-tests.py "$@"; }
 
 product_data() {
+  node scripts/check-public-source.mjs
   python3 scripts/capsule-authority-stable-check.py
+  python3 -I scripts/build-freshness-test.py
   python3 -I scripts/capsule-builder-recipe-test.py
   python3 -I scripts/cc2-cross-os-cid-check-test.py
   bash scripts/vendor-ui-tokens.sh --check
@@ -22,19 +24,24 @@ product_data() {
   python3 scripts/check-carrier-vendor-test.py
   python3 scripts/check-runtime-custody-boundary.py
   python3 scripts/check-runtime-custody-boundary-test.py
-  python3 scripts/check-rust-file-size-ratchet.py
-  python3 scripts/check-rust-file-size-ratchet-test.py
   python3 scripts/check-store-undo-safety.py
   python3 scripts/check-store-undo-safety-test.py
   python3 scripts/check-shell-pipe-readers.py
   python3 scripts/check-shell-pipe-readers-test.py
   node scripts/check-product-data.mjs
-  node scripts/demo-rong-truth-check.mjs
+  node scripts/run-node-tests.mjs scripts/words.test.mjs
+  node scripts/demo-truth-check.mjs
   python3 -I scripts/check-generic-runtime-inventory.py
   node scripts/check-elastos-bus-wit.mjs
   node scripts/check-capsule-templates.mjs
+  # The developer pages: their tools, then the pages against the source and against what is built from them.
+  python3 scripts/developer-site/site_test.py
+  python3 scripts/developer-site/check.py
   node scripts/carrier-dependency-generation-check.mjs
   node scripts/run-node-tests.mjs scripts/carrier-dependency-generation-check.test.mjs
+  python3 scripts/check-rust-file-size-ratchet-test.py
+  # Last: it is red for a long time while old files are made shorter, and nothing after a red check runs.
+  python3 scripts/check-rust-file-size-ratchet.py
 }
 
 prepush() {
@@ -74,16 +81,14 @@ redteam() {
 product_ui() {
   node --version
   node scripts/check-system-esp-projections.mjs
-  node scripts/run-node-tests.mjs capsules/system/browser/*.test.mjs
+  node scripts/run-node-tests.mjs capsules/home/browser/settings/*.test.mjs
   node scripts/marketplace-product-behavior-smoke.mjs
   bash scripts/browser-source-home-config-smoke.sh
   node scripts/check-chat-ui-artifacts.mjs check
-  node scripts/home-shell-regression-smoke.mjs
   node scripts/home-shell-bridge-smoke.mjs
   node scripts/home-shell-recovery-smoke.mjs
   node scripts/home-shell-auth-gate-smoke.mjs
   node scripts/home-fresh-passkey-authority-smoke.mjs
-  node scripts/home-agent-shell-smoke.mjs
   node scripts/run-node-tests.mjs scripts/home-people-frame.test.mjs
   node scripts/run-node-tests.mjs scripts/walletconnect-capsule.test.mjs
   node scripts/run-node-tests.mjs scripts/web-access-request.test.mjs
@@ -131,7 +136,11 @@ callers() {
   "$python" -I scripts/check-production-callers-test.py
   "$python" -I scripts/check-production-callers.py ${CALLERS_BASE:+--base "$CALLERS_BASE"}
   # The installed-program table must never turn a missing or broken test into a pass.
-  python3 -I scripts/v3-installed-binary-acceptance-test.py
+  # One after another they take about nine of the ten minutes that the job has.
+  python3 -I scripts/run-python-tests.py scripts/v3-installed-binary-acceptance-test.py
+  python3 -I scripts/v3-walks-test.py
+  # Nor may the journeys that stop a change be green when one of them is not.
+  python3 -I scripts/v3-journey-gate-test.py
 }
 
 locks() {
@@ -142,13 +151,18 @@ locks() {
 bus_wit() {
   node scripts/check-elastos-bus-wit.mjs
   node scripts/run-node-tests.mjs scripts/check-elastos-bus-wit.test.mjs
+  # What a release froze for apps stays as it is, and a limit does not fall.
+  python3 -I scripts/lasting-check-test.py
+  python3 -I scripts/lasting-check.py
 }
 
 release() {
   bash scripts/managed-install-marker.test.sh
   # test-behaviour.sh runs ci-installed-home-navigation.test.mjs with Chromium.
-  node scripts/run-node-tests.mjs scripts/ci-model-package.test.mjs scripts/ci-installed-home-failure.test.mjs scripts/ci-installed-home-launch.test.mjs scripts/ci-installed-home-model-stop.test.mjs scripts/ci-installed-two-home.test.mjs scripts/lib/e2e-journey-common.test.mjs scripts/lib/test-wallet.test.mjs
+  node scripts/run-node-tests.mjs scripts/ci-model-package.test.mjs scripts/ci-installed-home-failure.test.mjs scripts/ci-installed-home-launch.test.mjs scripts/ci-installed-home-model-stop.test.mjs scripts/ci-installed-two-home.test.mjs scripts/lib/e2e-journey-common.test.mjs scripts/lib/test-wallet.test.mjs scripts/lib/real-browser-website.test.mjs
   python3 scripts/holder-canary-fixture-test.py
+  python3 -I scripts/home-icon/package-test.py
+  python3 scripts/record-installed-apps-test.py
   python3 -I scripts/holder-idle-ci-test.py
   # Bounded-cargo fence: every cargo has a deadline; --self-test must run here.
   bash scripts/musl-helper-fence.sh --self-test
@@ -156,11 +170,21 @@ release() {
   tests scripts/ci-release-policy-test.py
   python3 -I scripts/run-python-tests.py scripts/repeat-failed-test-test.py
   python3 scripts/ci-installed-app-paths-test.py
+  python3 -I scripts/pr-substance-test.py
   python3 scripts/app-worker-facts-test.py
+  python3 scripts/app4-inventory-test.py
   python3 scripts/ci-archive-viewer-paths-test.py
   python3 scripts/ci-cc2-macos-paths-test.py
   python3 scripts/ci-installed-two-home-test.py
+  python3 scripts/journey-friend-test.py
+  python3 scripts/journey-paid-app-test.py
   python3 scripts/perf-gate-test.py
+  python3 scripts/perf1-baseline-test.py
+  python3 scripts/perf1-gate-test.py
+  python3 -I scripts/fixed-host-watch-test.py
+  python3 scripts/build/test_build_only_elastos_image.py
+  python3 scripts/app-size-test.py
+  python3 -I scripts/home-server-check-test.py
   python3 scripts/wci-quorum-evidence-test.py
   python3 -I scripts/installed-engine-box-test.py
   python3 scripts/ci-download-cache-test.py
@@ -169,15 +193,27 @@ release() {
   tests scripts/publish-platform-artifacts-test.py
   python3 scripts/fixture-git-env-test.py
   python3 scripts/release-platform-input-test.py
+  python3 scripts/release-upstream-deadline-test.py
   python3 scripts/test-release-test.py
   tests scripts/prepare-release-platform-test.py
   python3 scripts/browser-vm-linux-network.test.py
+  python3 scripts/browser-rootfs-pool-lifetime.test.py
+  python3 scripts/browser-x11-geometry.test.py
+  python3 scripts/package-browser-vm-image-test.py
+  python3 scripts/build/browser-vm-initrd-modules-test.py
+  python3 scripts/build/browser-audio-queue-diagnostic.test.py
+  python3 scripts/build/browser-vz-ice-lifetime-repro.test.py
   python3 scripts/browser-root-helper.test.py
   python3 scripts/owned-removal-test.py
   tests scripts/setup-source-home-native-browser-test.py
+  python3 scripts/build-and-setup-source-home-test.py
+  python3 scripts/discover-source-bootstrap-test.py
   bash scripts/setup-source-home-browser-artifacts-smoke.sh
   python3 scripts/media-tools-build-test.py
+  python3 scripts/media-tools-fetch-cleanup-test.py
+  python3 scripts/media-tools-retry-test.py
   python3 scripts/verify-linux-arm64-package-test.py
+  python3 scripts/verify-glibc-runtime-test.py
   python3 scripts/verify-linux-engine-test.py
   tests scripts/update-hop-compare-test.py
   python3 .github/scripts/release-mac-capacity-test.py

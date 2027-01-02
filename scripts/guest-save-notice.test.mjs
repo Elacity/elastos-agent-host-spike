@@ -4,9 +4,10 @@ import assert from "node:assert/strict";
 import { readFileSync, readdirSync, existsSync } from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
+import { spoken } from "./words.mjs";
 
 const root = new URL("../", import.meta.url);
-const read = (path) => readFileSync(new URL(path, root), "utf8");
+const read = (path) => spoken(readFileSync(new URL(path, root), "utf8"));
 const gateway = read("elastos/crates/elastos-server/src/api/gateway_guest_saves.rs");
 const sentence = gateway.match(/const REFUSED: &str = "([^"]+)";/)[1];
 const code = gateway.match(/"code": "([^"]+)"/)[1];
@@ -95,9 +96,18 @@ test("background saves, other refusals and successes show nothing", async () => 
   }
 });
 
+test("what a page saves by itself right after a press shows nothing", async () => {
+  const opened = page({ answer: refusal });
+  await opened.context.fetch("/api/apps/home/state", { method: "POST", byItself: true });
+  await settle();
+  assert.equal(opened.text(), undefined);
+  assert.match(read("capsules/home/browser/gui/desk/mount.js"), /fetch\(new URL\("\/api\/apps\/home\/state", homeOrigin\), \{\n(?:[^\n]*\n){1,4}? *byItself: true,/);
+});
+
 test("every shipped web app that can save loads the shared script", () => {
   const apps = readdirSync(new URL("capsules/", root)).filter((name) => existsSync(new URL(`capsules/${name}/browser/index.html`, root)));
   const without = apps.filter((name) => !read(`capsules/${name}/browser/index.html`).includes("elastos-theme.js"));
+  assert.match(read("capsules/home/browser/settings/index.html"), /elastos-theme\.js/, "Home's own page of System");
   // Two players that save nothing.
   assert.deepEqual(without, ["elacity-player", "elacity-reader"]);
 });

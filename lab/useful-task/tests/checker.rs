@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use serde_json::{json, Value};
 use useful_task::{judge, load_spec, sha256_hex, Schema, Verdict};
 
-const M1: &str = "A4: Each agent completes one useful task through real Runtime resources (model via a Runtime grant, DeepSeek on the Sparks); the permitted effect succeeds (granted_effect_succeeds).";
+const M1: &str = "A4: Each agent completes one useful task through real Runtime resources (model via a Runtime grant, a model of the owner); the permitted effect succeeds (granted_effect_succeeds).";
 const REASONS: [&str; 5] = ["empty", "echo", "fixed-string", "shape", "mismatch"];
 const FIXED_STRINGS: [&str; 4] = ["ok", "done", "TODO", "pass"];
 

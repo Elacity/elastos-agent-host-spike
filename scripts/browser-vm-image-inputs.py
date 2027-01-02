@@ -25,6 +25,7 @@ INPUTS = (
     "scripts/build/browser-vm-debian-lock.json",
     "scripts/build/browser-vm-debian.py",
     "scripts/build/browser-vm-python-lock.json",
+    "scripts/build/browser-vm-initrd-modules.py",
 )
 REQUIRED_FILES = INPUTS[:8] + INPUTS[12:] + tuple(
     tool + "/" + name for tool in INPUTS[9:12] for name in ("Cargo.toml", "Cargo.lock", "src/main.rs")
@@ -47,7 +48,12 @@ def identity(root=ROOT, source_ref=None, options=None):
         raise ValueError("The shared Browser guest requires linux-arm64")
     command = (["git", "ls-tree", "-r", "--name-only", source_ref, "--"] if source_ref
                else ["git", "ls-files", "--"])
-    paths = subprocess.check_output(command + list(INPUTS), cwd=root, text=True).splitlines()
+    try:
+        paths = subprocess.run(command + list(INPUTS), cwd=root, text=True, check=True, capture_output=True).stdout.splitlines()
+    except (OSError, subprocess.CalledProcessError) as error:
+        said = (getattr(error, "stderr", None) or str(error)).strip()
+        raise ValueError("Only git knows which files Browser's image is made of, and it has no record of this source here. "
+                         "Use a copy with its .git folder, or name that folder with GIT_DIR. git said: " + said) from error
     records = {}
     for name in sorted(paths):
         if "/tests/" in name or name.endswith(("-test.py", ".test.mjs")):

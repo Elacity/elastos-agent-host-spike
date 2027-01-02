@@ -12,6 +12,8 @@ use elastos_common::collaboration_protocol::{
     COLLABORATION_MESSAGE_SIGNATURE_DOMAIN_V1, MAX_COLLABORATION_MESSAGE_LIFETIME_SECS,
     MAX_COLLABORATION_PAYLOAD_BYTES,
 };
+use elastos_identity::DidSigner;
+#[cfg(test)]
 use elastos_runtime::signature::SigningKey;
 
 use crate::collaboration_default_conversation::{
@@ -27,7 +29,7 @@ use crate::collaboration_protocol::{
 };
 
 pub(crate) struct DefaultConversationDeviceAuthority {
-    signing_key: SigningKey,
+    signing_key: DidSigner,
     profile: VerifiedCollaborationNetworkProfile,
     grant: VerifiedDefaultConversationGrant,
 }
@@ -53,7 +55,7 @@ impl PreparedDefaultConversationMessage {
 
 impl DefaultConversationDeviceAuthority {
     pub(crate) fn new(
-        signing_key: SigningKey,
+        signing_key: impl Into<DidSigner>,
         profile: VerifiedCollaborationNetworkProfile,
         grant: VerifiedDefaultConversationGrant,
     ) -> anyhow::Result<Self> {
@@ -69,7 +71,7 @@ impl DefaultConversationDeviceAuthority {
             anyhow::bail!("default-conversation device authority grant CID mismatch");
         }
         Ok(Self {
-            signing_key,
+            signing_key: signing_key.into(),
             profile,
             grant,
         })
@@ -99,7 +101,7 @@ impl DefaultConversationDeviceAuthority {
             .checked_add(ttl_secs)
             .context("collaboration message TTL overflows its timestamp")?;
 
-        let signer_did = crate::crypto::encode_signing_key_did(&self.signing_key);
+        let signer_did = self.signing_key.did().to_string();
         if !sender_profile.authorizes_endpoint(&signer_did)
             || !sender_profile.authorizes_signer(&signer_did, runtime_service, payload_type)
         {
@@ -124,11 +126,11 @@ impl DefaultConversationDeviceAuthority {
             payload,
         };
         let payload_bytes = canonical_collaboration_message_bytes(&message)?;
-        let (signature, signer_did) = crate::crypto::domain_separated_sign(
-            &self.signing_key,
+        let (signature, signer_did) = crate::crypto::sign_in_domain(
+            &self.signing_key.for_person(&message.sender_profile_did),
             COLLABORATION_MESSAGE_SIGNATURE_DOMAIN_V1,
             &payload_bytes,
-        );
+        )?;
         let envelope_bytes =
             canonical_signed_collaboration_message_bytes(&SignedCollaborationMessage {
                 payload: message,
@@ -174,7 +176,8 @@ impl DefaultConversationDeviceAuthority {
         &self,
     ) -> anyhow::Result<crate::collaboration_profile_authority::VerifiedCollaborationProfileDocument>
     {
-        let mut profile_seed = self.signing_key.to_bytes();
+        let device_key = self.signing_key.key_here().context("not the key itself")?;
+        let mut profile_seed = device_key.to_bytes();
         profile_seed[0] ^= 0xa5;
         profile_seed[31] ^= 0x5a;
         let profile_key = SigningKey::from_bytes(&profile_seed);
@@ -207,11 +210,11 @@ impl DefaultConversationDeviceAuthority {
             accepted_at,
         };
         let payload_bytes = canonical_collaboration_acceptance_receipt_bytes(&payload)?;
-        let (signature, signer_did) = crate::crypto::domain_separated_sign(
+        let (signature, signer_did) = crate::crypto::sign_in_domain(
             &self.signing_key,
             COLLABORATION_ACCEPTANCE_RECEIPT_SIGNATURE_DOMAIN_V1,
             &payload_bytes,
-        );
+        )?;
         let receipt_bytes = canonical_signed_collaboration_acceptance_receipt_bytes(
             &SignedCollaborationAcceptanceReceipt {
                 payload,
@@ -259,7 +262,7 @@ impl DefaultConversationDeviceAuthority {
     }
 
     pub(crate) fn local_device_did(&self) -> String {
-        crate::crypto::encode_signing_key_did(&self.signing_key)
+        self.signing_key.did().to_string()
     }
 
     pub(crate) fn profile(&self) -> &VerifiedCollaborationNetworkProfile {

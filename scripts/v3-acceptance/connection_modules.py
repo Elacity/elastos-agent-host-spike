@@ -16,6 +16,8 @@ from pathlib import Path
 
 import people_app
 import two_homes
+import two_places
+import v3home
 from v3home import ROOT, NoResult, NotConnected, edit_manifest
 
 CONNECTION = "/api/apps/system/connection"
@@ -223,7 +225,28 @@ def ends_home(home):
     uses_the_built_in(home)
 
 
+def direct_line(alice, bob):
+    """The module that comes with Home: an address goes from one owner to the other, and their Homes keep the line."""
+    part(alice, bob)
+    places = [two_places.Place(home) for home in (alice, bob)]
+    for place in places:
+        place.choose()
+        uses(place.home, two_places.OWN)
+    address = two_places.journey(*places, "127.0.0.1")
+    alice_, bob_ = places
+    two_places.ended(alice_, bob_)
+    status, shown = bob_.addresses()
+    bob_.addresses({"remove": {"id": shown["lines"][0]["id"]}})
+    status, shown = bob_.addresses({"add": {"name": "Alice", "text": address}})
+    assert status == 200, f"an address that was used up cannot be typed in again: {shown}"
+    assert bob_.becomes("Alice", "ended", 60) is not None, "an address opens a line that its maker has ended"
+    for place in places:
+        place.choose(None)
+        uses_the_built_in(place.home)
+
+
 def prove(case):
+    v3home.PAGES = tuple(dict.fromkeys((*v3home.PAGES, "chat-room")))
     alice, bob = (two_homes.fixed_home(case, name, people_app.lay_out) for name in ("connection-alice", "connection-bob"))
     for home in (alice, bob):
         people_app.record(home)
@@ -232,13 +255,18 @@ def prove(case):
     bob.enrol("Bob")
     for home in (alice, bob):
         now = seen(home)
-        assert now["chosen"] is None and now["modules"] == [], f"a new Home does not have the built-in connection: {now}"
+        # A program that can load a module brings one of its own.
+        brought = [entry["bundle_cid"] for entry in now["modules"]]
+        assert now["chosen"] is None and brought == ([two_places.OWN] if now["supported"] else []), \
+            f"a new Home does not have the built-in connection: {now}"
         uses_the_built_in(home)
     if not now["supported"]:
         reply = save(alice, "any")
         assert reply.status == 409 and is_open(built_in(alice)), f"Home takes a module that it cannot load: {reply}"
+        assert now["unsupported"] and not NOT_FOR_A_PERSON.search(now["unsupported"]), f"System does not say why: {now}"
         raise NotConnected(f"the program of this build for {sys.platform} is one static file and cannot load a library; "
-                           "System says so, and Home keeps the built-in connection")
+                           "System says so, and Home keeps the built-in connection. V3_RUNTIME=glibc tries the other "
+                           "program of a Linux release")
 
     bundle = make_module(alice)
     chosen = {home: install_and_approve(home, bundle) for home in (alice, bob)}
@@ -267,8 +295,12 @@ def prove(case):
     part(alice, bob)
     meet(alice, bob, "over the built-in connection again")
     ends_home(alice)
+    direct_line(alice, bob)
     return ("the owner installs a signed module, reads in Inbox that it runs as part of Home, approves it and chooses it "
             "with the passkey; after a restart Home uses only that module, and two people become contacts over it; a "
             "damaged module is not loaded, Home runs and says why, and the owner is back on the built-in connection "
             "without a passkey, where the two people find each other again; a module that ends Home is left out after two "
-            "starts, and its owner is back in Home")
+            "starts, and its owner is back in Home; with "
+            "the module that comes with Home one owner makes an address, the other adds it, they become contacts and "
+            "write to each other, the line comes back after a restart of each Home, a Home that is off is shown so, and "
+            "a line that one owner ended opens for nobody")

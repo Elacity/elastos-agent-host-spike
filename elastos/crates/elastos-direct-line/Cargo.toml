@@ -1,0 +1,21 @@
+[package]
+name = "elastos-direct-line"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Connection module: a straight line between Homes whose owners swapped an address"
+
+[lib]
+# Home loads the cdylib. The rlib is for the tests.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+aes-gcm = "0.10"
+base64 = "0.22"
+getrandom = "0.2"
+hmac = "0.12"
+libc = "0.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"

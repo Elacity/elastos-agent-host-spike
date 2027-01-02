@@ -222,7 +222,7 @@ pub(super) fn validate_session_with_policy<'a>(
         || !is_configured_collaboration_principal_session(&state.sessions[index])
         || member_explicitly_removed
     {
-        validate_session_membership(state, &state.sessions[index])?;
+        validate_session_membership(data_dir, state, &state.sessions[index])?;
     }
     let session = &mut state.sessions[index];
     if !session
@@ -257,7 +257,7 @@ pub(super) fn validate_session_for_read_with_policy<'a>(
         || !is_configured_collaboration_principal_session(session)
         || member_explicitly_removed
     {
-        validate_session_membership(state, session)?;
+        validate_session_membership(data_dir, state, session)?;
     }
     if !session
         .capabilities
@@ -292,15 +292,13 @@ pub(super) fn hydrate_session_hosts(state: &mut RoomState) {
 }
 
 pub(super) fn validate_session_membership(
+    data_dir: &Path,
     state: &RoomState,
     session: &SessionRecord,
 ) -> anyhow::Result<()> {
     let requires_membership = room_requires_active_membership(state);
     if let Some(host_member_did) = session_host_did(state, session) {
-        let host_status = member_status_in_state(state, host_member_did);
-        if matches!(host_status, Some(MemberStatus::Removed))
-            || (requires_membership && !matches!(host_status, Some(MemberStatus::Active)))
-        {
+        if !super::people_here::guest_may_be_here(data_dir, state, host_member_did)? {
             anyhow::bail!("hosted guest host is no longer active in this room");
         }
     }
@@ -393,11 +391,8 @@ fn cascade_revoke_member_with_cutoff(
     }
 }
 
-pub(super) fn expire_state_in_place_impl(state: &mut RoomState, now: u64) -> Vec<String> {
-    expire_state_in_place_with_dirty(state, now).0
-}
-
 pub(super) fn expire_state_in_place_with_dirty(
+    data_dir: &Path,
     state: &mut RoomState,
     now: u64,
 ) -> (Vec<String>, bool) {
@@ -430,16 +425,31 @@ pub(super) fn expire_state_in_place_with_dirty(
         }
     }
 
+    // Whose guests may not be here any more. Where nobody can tell that now,
+    // they stay on the list, and their calls are refused.
+    let ended = |request: &BrowserAccessRequestRecord| {
+        matches!(
+            request.status,
+            BrowserAccessStatus::Denied | BrowserAccessStatus::Expired
+        )
+    };
+    let asked = (state.pending_requests.iter()).filter(|request| !ended(request));
+    let mut gone_hosts: std::collections::BTreeSet<String> = (state.sessions.iter())
+        .filter_map(|session| session_host_did(state, session))
+        .chain(asked.filter_map(|request| request.host_member_did.as_deref()))
+        .map(str::to_string)
+        .collect();
+    gone_hosts.retain(|host| {
+        let here = super::people_here::guest_may_be_here(data_dir, state, host);
+        matches!(here, Ok(false))
+    });
+
     let dropped_tokens = state
         .sessions
         .iter()
         .filter(|session| {
-            let host_removed = session_host_did(state, session).is_some_and(|host_did| {
-                matches!(
-                    member_status_in_state(state, host_did),
-                    Some(MemberStatus::Removed)
-                )
-            });
+            let host_removed =
+                session_host_did(state, session).is_some_and(|host| gone_hosts.contains(host));
             let member_removed = match classify_session(state, session) {
                 SessionKind::Member { member_did } => matches!(
                     member_status_in_state(state, member_did),
@@ -469,7 +479,7 @@ pub(super) fn expire_state_in_place_with_dirty(
         let host_removed = request
             .host_member_did
             .as_deref()
-            .is_some_and(|host_did| removed_dids.contains_key(host_did));
+            .is_some_and(|host| gone_hosts.contains(host));
         match browser_request_lifecycle(request) {
             BrowserRequestLifecycle::Pending { .. } if host_removed => {
                 request.status = BrowserAccessStatus::Denied;
@@ -524,6 +534,19 @@ pub(super) fn expire_state_in_place_with_dirty(
             _ => {}
         }
     }
+
+    // Anybody with the link of an open door can ask, so what has ended does not
+    // pile up. The list keeps the order in which they asked.
+    let mut over = (state.pending_requests.iter())
+        .filter(|request| ended(request))
+        .count()
+        .saturating_sub(super::MAX_ENDED_REQUESTS);
+    dirty |= over > 0;
+    state.pending_requests.retain(|request| {
+        let goes = over > 0 && ended(request);
+        over -= usize::from(goes);
+        !goes
+    });
 
     let mut removed_uploads = Vec::new();
     state.uploads.retain(|upload| {
@@ -1056,7 +1079,8 @@ pub(super) fn with_locked_state_impl<T>(
         .iter()
         .map(|session| session.token.clone())
         .collect();
-    let pruned = super::prune_state(&mut state);
+    let attachments_before = attachment_ids(&state);
+    let pruned = super::prune_state(data_dir, &mut state);
     let uploads_before = state.uploads.clone();
     let recovery_state = pruned.then(|| state.clone());
     let result = match f(&paths, &mut state) {
@@ -1115,8 +1139,48 @@ pub(super) fn with_locked_state_impl<T>(
         save_state_ordered(&paths, &state, revocation_priority)?;
     }
     cleanup_removed_upload_staging_best_effort(&paths, &state, &upload_ids_before);
+    if let Err(err) = remove_unnamed_attachments(&paths, &state, &attachments_before) {
+        tracing::warn!(error = %err, "files of messages that are gone could not be removed");
+    }
     super::unlock_state_file(lock)?;
     Ok(result)
+}
+
+fn attachment_ids(state: &RoomState) -> std::collections::HashSet<String> {
+    (state.objects.iter())
+        .filter_map(|object| object.attachment.as_ref())
+        .map(|attachment| attachment.attachment_id.clone())
+        .collect()
+}
+
+/// When a message has left the history, its file goes too. This runs after the
+/// messages are saved, and takes every file that no message names any more,
+/// also what an earlier Home left there.
+fn remove_unnamed_attachments(
+    paths: &RoomPaths,
+    state: &RoomState,
+    before: &std::collections::HashSet<String>,
+) -> anyhow::Result<()> {
+    let named = attachment_ids(state);
+    if before.is_subset(&named) {
+        return Ok(());
+    }
+    let entries = match fs::read_dir(&paths.attachments_dir) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        entries => entries?,
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let of_a_message = |name: &str| super::normalize_attachment_id(name).is_ok();
+        let gone = name
+            .to_str()
+            .is_some_and(|name| of_a_message(name) && !named.contains(name));
+        if gone && entry.file_type()?.is_file() {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn cleanup_removed_upload_staging_best_effort(

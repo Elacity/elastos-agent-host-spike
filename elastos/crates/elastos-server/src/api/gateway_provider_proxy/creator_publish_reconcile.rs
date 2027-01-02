@@ -355,6 +355,40 @@ pub(super) fn map_escrow_error_with_pending_terms(
     }
 }
 
+/// Why a publication stops whose request closed with these words. There is
+/// nothing left to wait for, here or in the watcher. What another wallet got
+/// may have been sent, and once its time ran out or its owner says that it was
+/// not sent, this attempt never goes on: Creator offers Start over. One that
+/// Wallet does not list yet can wait in another sign-in, so Resume looks again.
+pub(super) fn publication_ended_by(message: String) -> anyhow::Error {
+    use super::gateway_transaction_effects as effects;
+    use crate::protected_content_runtime::{
+        RuntimeCustodyApprovalClosed, RuntimeCustodyApprovalClosedReason as Reason,
+        RuntimeCustodyApprovalConflict, RuntimeCustodyAttemptConflict,
+    };
+    let reason = match message.as_str() {
+        effects::TRANSACTION_APPROVAL_REJECTED => Reason::Rejected,
+        effects::TRANSACTION_APPROVAL_EXPIRED => Reason::Expired,
+        // The person dismissed it after their wallet got it. The hash can
+        // still come, and then this publication goes on.
+        effects::TRANSACTION_PURCHASE_OUTCOME_UNKNOWN => Reason::MaybeSent,
+        elastos_wallet_contract::OWNER_SAYS_NOT_SENT_REASON => Reason::SaidNotSent,
+        effects::TRANSACTION_APPROVAL_HANDOFF_EXPIRED => {
+            return anyhow::Error::new(RuntimeCustodyAttemptConflict::handoff_expired());
+        }
+        effects::TRANSACTION_APPROVAL_NOT_LISTED => {
+            let open = RuntimeCustodyApprovalConflict::NotOnRecord;
+            return RuntimeCustodyAttemptConflict::approval(open);
+        }
+        _ => return anyhow::anyhow!(message),
+    };
+    let mut ended = anyhow::Error::new(RuntimeCustodyApprovalClosed::new(reason));
+    if reason == Reason::SaidNotSent {
+        ended = ended.context(RuntimeCustodyAttemptConflict::handoff_expired());
+    }
+    ended.context(creator_publish::RUNTIME_CUSTODY_CREATOR_UNAVAILABLE_MESSAGE)
+}
+
 fn is_recoverable_escrow_quorum_failure(
     data_dir: &std::path::Path,
     principal_id: &str,

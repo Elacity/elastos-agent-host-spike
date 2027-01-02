@@ -1,6 +1,5 @@
 //! How a test puts a program on disk that it starts soon after.
 
-use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -16,12 +15,8 @@ pub(crate) fn write_from_child(path: &Path, contents: impl AsRef<[u8]>, mode: u3
         .stdin(Stdio::piped())
         .spawn()
         .unwrap();
-    writer
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(contents.as_ref())
-        .unwrap();
-    assert!(writer.wait().unwrap().success());
+    let input = contents.as_ref().to_vec();
+    let output = elastos_common::test_process::finish(&mut writer, Some(input)).unwrap();
+    assert!(output.status.success());
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
 }

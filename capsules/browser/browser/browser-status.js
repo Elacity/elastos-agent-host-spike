@@ -1,13 +1,16 @@
+import "./words.js";
 import { formatBytes } from "./byte-format.js?v=download-progress-20261112";
 export const BROWSER_ONE_WINDOW_MESSAGE =
-  "Only one Browser window can be open at a time. Close the other one first.";
+  say("browser.only_one_browser_window_can_be_open_at_a_time");
+// What is still being closed stays visible, and does not turn another reason into a fault of Browser.
+const stillClosing = () => say("browser.browser_is_still_closing_what_it_had_started");
 
 export function requestedDisplayMode(paramsArg = params, debugMetricsArg = debugMetrics) {
   const value = paramsArg.get("display_mode") || paramsArg.get("display") || "webrtc_remote_display";
   if (["webrtc_remote_display", "native_surface"].includes(value)) {
     return value;
   }
-  throw new Error("Unsupported Browser display mode.");
+  throw new Error(say.english("browser.unsupported_browser_display_mode"));
 }
 
 export function isMissingRuntimePageError(error) {
@@ -24,7 +27,7 @@ export function isAuthoritySessionError(error) {
 }
 
 function sanitizedErrorText(error) {
-  const text = String(error?.message || "Browser request failed");
+  const text = String(error?.message || say("browser.browser_request_failed"));
   return text
     .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "")
     .replace(/[\r\n\t]+/g, " ")
@@ -60,37 +63,47 @@ export function runtimeOpenOutcome(error) {
   return outcome;
 }
 
+/** Whether Browser itself works, and only the website did not open, also because it
+ * never answered. For the first website of a window Runtime says so with a code of its own. */
+export function websiteDidNotOpen(error) {
+  return error?.payload?.code === "website_did_not_open" ||
+    /\bnet::ERR_(?!PROXY_CONNECTION|INTERNET_DISCONNECTED|NETWORK_)|timed out waiting for browser CDP response Page\.navigate\b/.test(error?.message || "");
+}
+
 export function friendlyOpenError(error) {
+  const outcome = runtimeOpenOutcome(error);
+  if (websiteDidNotOpen(error) && outcome?.state !== "terminal_pre_effect_failure") {
+    return outcome?.state === "cleanup_pending"
+      ? `${say("browser.this_website_did_not_open_check_the_address")} ${stillClosing()}`
+      : say("browser.this_website_did_not_open_check_the_address_or");
+  }
   if (error?.payload?.code === "browser_exit_off") {
-    return "Browser Exit is off. Open Inbox and turn it back on, or finish turning it off.";
+    return say("browser.browser_exit_is_off_open_inbox_and_turn_it");
   }
   if (error?.payload?.code === "browser_internet_grant_required") {
-    return "Browser is not allowed to open websites. Open Inbox to change it.";
+    return say("browser.browser_is_not_allowed_to_open_websites_open");
   }
   // Inbox shows a guest no request, so a guest reads whom to ask.
   if (error?.payload?.code === "browser_internet_owner_required") {
-    return "Ask the owner of this Home to allow Browser.";
+    return say("browser.ask_the_owner_of_this_home_to_allow_browser");
   }
   if (error?.payload?.code === "browser_update_finishing") {
-    return "Browser opens websites again when the update finishes.";
+    return say("browser.browser_opens_websites_again_when_the_update");
   }
   if (error?.payload?.code === "real_address_unavailable") {
-    const why = "A VPN app on this computer hides the real address. Turn off its fake-IP mode.";
-    if (runtimeOpenOutcome(error)?.state !== "cleanup_pending") return why;
-    // What is still being closed stays visible.
-    const { code: _, ...payload } = error.payload;
-    return `${why} ${friendlyOpenError({ status: error.status, message: error.message, payload })}`;
+    const why = say("browser.a_vpn_app_on_this_computer_hides_the_real");
+    return outcome?.state === "cleanup_pending" ? `${why} ${stillClosing()}` : why;
   }
   const text = sanitizedErrorText(error);
   if (isAuthoritySessionError(error)) {
-    return "Browser session expired. Reopening from Home...";
+    return say("browser.browser_session_expired_reopening_from_home");
   }
-  const outcome = runtimeOpenOutcome(error);
   const refusal = error?.payload?.refusal;
   if (
     ["terminal_pre_effect_failure", "terminal_post_effect_cleanup"].includes(outcome?.state) &&
     outcome.effects.page_acquired === false && outcome.effects.vm_acquired === false &&
-    outcome.effects.stream_acquired === false &&
+    // The way out for websites is made before the machine. After a cleanup it is closed again.
+    (outcome.effects.stream_acquired === false || outcome.state === "terminal_post_effect_cleanup") &&
     refusal && Object.keys(refusal).length === 3 &&
     refusal.code === "insufficient_free_space" &&
     Number.isSafeInteger(refusal.required_bytes) && Number.isSafeInteger(refusal.available_bytes) &&
@@ -98,41 +111,44 @@ export function friendlyOpenError(error) {
   ) {
     const required = formatBytes(refusal.required_bytes, Math.ceil);
     const available = formatBytes(refusal.available_bytes, Math.floor);
-    return `Browser needs ${required} free on the computer that opens its websites. That computer has ${available} free. Free some space there, then open Browser again.`;
+    return say("browser.browser_needs_required_free_on_the_computer", { required, available });
   }
   if (outcome?.state === "terminal_pre_effect_failure" && error?.payload?.stage === "viewer_compatibility") {
     return error.payload.code === "unsupported_viewer_display_mode"
-      ? "This Browser view needs a streamed display. Open Browser from Home with its default display."
-      : "This browser cannot show the Browser session. Use a supported browser or enable WebRTC.";
+      ? say("browser.this_browser_view_needs_a_streamed_display")
+      : say("browser.this_browser_cannot_show_the_browser_session");
+  }
+  if (outcome && error?.payload?.stage === "engine_readiness" && error.payload.code === "browser_host_setup_required") {
+    const why = sanitizedErrorText({ message: error.payload.message || text });
+    if (outcome.state !== "cleanup_pending") return why;
+    // This command prepares the Browser of this computer, which is still closing. Waiting comes first.
+    if (!/elastos setup --browser/.test(why)) return `${why} ${stillClosing()}`;
   }
   if (outcome?.state === "terminal_pre_effect_failure" && error?.payload?.stage === "engine_readiness") {
-    if (error?.payload?.code === "browser_host_setup_required") {
-      return sanitizedErrorText({ message: error.payload.message || text });
-    }
     switch (error?.payload?.reason) {
       case "artifact_invalid":
-        return "Browser Engine files need repair. Prepare them again on the computer that runs this Engine: close Home, run: elastos setup, then start Home. Or choose another approved Engine.";
+        return say("browser.browser_engine_files_need_repair_prepare_them");
       case "host_unsupported":
-        return "Browser virtualization is unavailable on the selected host. Use a host with Apple Virtualization or KVM, or choose another approved Engine.";
+        return say("browser.browser_virtualization_is_unavailable_on_the");
       case "readiness_unsupported":
-        return "Browser Engine needs an update to report readiness. Update it or choose another approved Engine.";
+        return say("browser.browser_engine_needs_an_update_to_report");
       case "control_unavailable":
-        return "Browser Engine is unavailable. Restore its connection or choose another approved Engine.";
+        return say("browser.browser_engine_is_unavailable_restore_its");
       default:
-        return "Browser Engine needs preparation. Part of what this version needs is missing on the computer that runs this Engine. Check its internet connection, then open Browser again. If this message stays, close Home there, run: elastos setup, then start Home. Or choose another approved Engine.";
+        return say("browser.browser_engine_needs_preparation_part_of_what");
     }
   }
   if (outcome?.state === "terminal_pre_effect_failure" && error?.payload?.stage === "engine_compatibility") {
     switch (error?.payload?.code) {
       case "incompatible_engine_protocol":
-        return "Browser Engine and Runtime versions are incompatible. Update them to a compatible release.";
+        return say("browser.browser_engine_and_runtime_versions_are");
       case "incompatible_engine_capabilities":
-        return "The selected Browser Engine does not support this display and isolation requirement.";
+        return say("browser.the_selected_browser_engine_does_not_support");
       case "no_compatible_engine":
-        return "An approved Browser Engine with the required display and isolation capabilities is needed.";
+        return say("browser.an_approved_browser_engine_with_the_required");
       case "engine_not_found":
       case "engine_unavailable":
-        return "Browser Engine is unavailable. Choose an available approved Engine.";
+        return say("browser.browser_engine_is_unavailable_choose_an");
     }
   }
   if (
@@ -149,11 +165,11 @@ export function friendlyOpenError(error) {
     outcome.effects.page_acquired === false &&
     outcome.effects.vm_acquired === false
   ) {
-    return "Browser profile setup was interrupted. In Settings, select Reset profile to start again. Reset clears this account's Browser data.";
+    return say("browser.browser_profile_setup_was_interrupted_in");
   }
   if (outcome?.state === "terminal_pre_effect_failure") {
     if (error.status === 403) {
-      return "This page was blocked by your connection settings.";
+      return say("browser.this_page_was_blocked_by_your_connection");
     }
     if (/This Browser profile requires an approved transfer/i.test(text)) {
       return text;
@@ -161,34 +177,34 @@ export function friendlyOpenError(error) {
     if (/Runtime viewer ingress capacity unavailable/i.test(text)) {
       return text;
     }
-    return "Browser Engine failed to start cleanly. No Browser page or VM was acquired.";
+    return say("browser.browser_engine_failed_to_start_cleanly_no");
   }
   if (outcome?.state === "terminal_post_effect_cleanup") {
-    return "Browser could not open the page, and closed everything it had started. Try again.";
+    return say("browser.browser_could_not_open_the_page_and_closed");
   }
   if (outcome?.state === "cleanup_pending") {
     if (outcome.ownership === "launch_reconciliation_pending") {
-      return "Browser Engine returned no safe launch result. Runtime retained ownership and is reconciling before another Browser session can start.";
+      return say("browser.browser_engine_returned_no_safe_launch_result");
     }
     if (
       outcome.effects.page_acquired === true ||
       outcome.effects.vm_acquired === true
     ) {
-      return "Browser Engine failed to start cleanly. Runtime cleanup is pending for the acquired Browser session.";
+      return say("browser.browser_engine_failed_to_start_cleanly_2");
     }
-    return "Browser Engine failed to start cleanly. Runtime is finishing cleanup; no Browser page or VM remains acquired.";
+    return say("browser.browser_engine_failed_to_start_cleanly_3");
   }
   if (error.status === 403) {
-    return "This page was blocked by your connection settings.";
+    return say("browser.this_page_was_blocked_by_your_connection");
   }
   if (error.status === 503) {
-    return "Browser is temporarily unavailable. Refresh Browser or choose another Browser Engine.";
+    return say("browser.browser_is_temporarily_unavailable_refresh");
   }
   if (Number(error?.status) >= 400) {
-    return "Browser could not complete the request. Refresh Browser and try again.";
+    return say("browser.browser_could_not_complete_the_request");
   }
   if (/\b(schema|projection|provider|adapter|capability|affordance|runtime-owned|launch token|hostcall|request failed|failed to fetch|unauthorized|forbidden|[45]\d\d)\b|engine_[a-z_]+/i.test(text)) {
-    return "Browser could not complete the request. Refresh Browser and try again.";
+    return say("browser.browser_could_not_complete_the_request");
   }
   return text;
 }
@@ -287,36 +303,36 @@ export function browserMetricsText(status, {
   const decodedFrames = Number(remoteVideo.webkitDecodedFrameCount || 0);
   const droppedFrames = Number(remoteVideo.webkitDroppedFrameCount || 0);
   return [
-    `backend ${status.display_backend || "n/a"}`,
-    `frames ${Number(status.frame_count || 0)}`,
-    `drop ${Number(status.dropped_frames || 0)}`,
-    `age ${frameAge}`,
-    `decode ${decode}`,
-    `size ${size}`,
-    `ice ${status.ice_connection_state || "n/a"}`,
-    `rtc ${status.webrtc_connection_state || "n/a"}`,
-    `fps ${videoFps}`,
-    `rx ${videoBytes}`,
-    `audio ${audioState}`,
-    `arx ${audioBytes}`,
-    `rtt ${rtt}`,
-    `decoded ${decodedFrames}`,
-    `vdrop ${droppedFrames}`,
+    say("browser.backend_display_backend", { display_backend: status.display_backend || "n/a" }),
+    say("browser.frames_frame_count", { frame_count: Number(status.frame_count || 0) }),
+    say("browser.drop_dropped_frames", { dropped_frames: Number(status.dropped_frames || 0) }),
+    say("browser.age_frame_age", { frameAge }),
+    say("browser.decode_decode", { decode }),
+    say("browser.size_size", { size }),
+    say("browser.ice_ice_connection_state", { ice_connection_state: status.ice_connection_state || "n/a" }),
+    say("browser.rtc_webrtc_connection_state", { webrtc_connection_state: status.webrtc_connection_state || "n/a" }),
+    say("browser.fps_video_fps", { videoFps }),
+    say("browser.rx_video_bytes", { videoBytes }),
+    say("browser.audio_audio_state", { audioState }),
+    say("browser.arx_audio_bytes", { audioBytes }),
+    say("browser.rtt_rtt", { rtt }),
+    say("browser.decoded_decoded_frames", { decodedFrames }),
+    say("browser.vdrop_dropped_frames", { droppedFrames }),
   ].join(" | ");
 }
 
-const CHAIN_NAMES = { "eip155:1": "Ethereum", "eip155:10": "Optimism", "eip155:56": "BNB Smart Chain", "eip155:137": "Polygon", "eip155:42161": "Arbitrum", "eip155:43114": "Avalanche" };
+const CHAIN_NAMES = { "eip155:1": "Ethereum", "eip155:10": "Optimism", "eip155:56": say("browser.bnb_smart_chain"), "eip155:137": "Polygon", "eip155:42161": "Arbitrum", "eip155:43114": "Avalanche" };
 
 /** What Browser says when a site asks Wallet for something that is not there, or
  * "" when there is nothing to say. The site's name is what Chromium recorded. */
 export function walletNoticeText(notice) {
   if (notice?.schema !== "elastos.browser.wallet-notice/v1" || typeof notice.site !== "string" || !notice.site) return "";
   if (notice.about === "address") {
-    return `${notice.site} asks for a wallet address. Sites can use only an address made in Home. Open Wallet to make one or to unlock it.`;
+    return say("browser.site_asks_for_a_wallet_address_sites_can_use", { site: notice.site });
   }
   if (notice.about !== "chain" || !/^eip155:\d+$/.test(notice.chain)) return "";
-  const chain = CHAIN_NAMES[notice.chain] || `chain ${notice.chain.slice(7)}`;
-  return `${notice.site} wants to use ${chain}. Wallet does not have it: sites can use Elastos Smart Chain and Base here.`;
+  const chain = CHAIN_NAMES[notice.chain] || say("browser.chain_chain", { chain: notice.chain.slice(7) });
+  return say("browser.site_wants_to_use_chain_wallet_does_not_have", { site: notice.site, chain });
 }
 
 /** Says each notice once. A site that leaves takes its notice along. */

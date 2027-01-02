@@ -474,7 +474,7 @@ impl MediaProvider {
         self.tools_available = false;
         match load_provider_state(config) {
             Ok(state) => {
-                self.tools_available = media_tools_run(&state, &mut |_| {});
+                self.tools_available = media_tools_run(&state, &mut |_| {}).is_ok();
                 self.state = Some(state);
                 self.status()
             }
@@ -591,9 +591,7 @@ fn run_prepare_observed(
 ) -> Result<PreparedMediaOutput, PrepareError> {
     // A tool that stopped starting since init (an upgrade removed a library
     // it loads) is named before any work, not read as a fault in the source.
-    if !media_tools_run(state, observe_lifecycle) {
-        return Err(PrepareError::ToolsUnavailable);
-    }
+    media_tools_run(state, observe_lifecycle)?;
     let operation_root = state.staging_root.join(operation_id);
     validate_operation_root(&state.staging_root, &operation_root)?;
     let input_path = operation_root.join("input.bin");
@@ -704,28 +702,29 @@ fn tool_failure(
     match failure {
         CommandFailure::CannotStart => PrepareError::ToolsUnavailable,
         CommandFailure::Stalled => PrepareError::Stalled,
-        CommandFailure::Failed if !media_tool_runs(state, tool, observe_lifecycle) => {
-            PrepareError::ToolsUnavailable
-        }
-        CommandFailure::Failed => source_fault,
+        CommandFailure::Failed => match media_tool_runs(state, tool, observe_lifecycle) {
+            Ok(()) => source_fault,
+            Err(broken_or_slow) => broken_or_slow,
+        },
     }
 }
 
 fn media_tools_run(
     state: &ConfiguredMediaProvider,
     observe_lifecycle: &mut dyn FnMut(CommandLifecycleEvent),
-) -> bool {
-    media_tool_runs(state, &state.ffprobe_path, observe_lifecycle)
-        && media_tool_runs(state, &state.ffmpeg_path, observe_lifecycle)
+) -> Result<(), PrepareError> {
+    media_tool_runs(state, &state.ffprobe_path, observe_lifecycle)?;
+    media_tool_runs(state, &state.ffmpeg_path, observe_lifecycle)
 }
 
-/// Whether `tool -version` starts and exits successfully, within the
-/// configured start-check bound.
+/// Whether `tool -version` starts and exits successfully. One without an answer
+/// within the configured start-check bound is slow, as on a busy computer, and
+/// not a broken tool.
 fn media_tool_runs(
     state: &ConfiguredMediaProvider,
     tool: &Path,
     observe_lifecycle: &mut dyn FnMut(CommandLifecycleEvent),
-) -> bool {
+) -> Result<(), PrepareError> {
     let mut cmd = Command::new(tool);
     cmd.arg("-version").stdin(Stdio::null());
     run_bounded_command_observed(
@@ -735,7 +734,11 @@ fn media_tool_runs(
         None,
         observe_lifecycle,
     )
-    .is_ok()
+    .map(drop)
+    .map_err(|failure| match failure {
+        CommandFailure::Stalled => PrepareError::Stalled,
+        _ => PrepareError::ToolsUnavailable,
+    })
 }
 
 fn run_ffmpeg_observed(

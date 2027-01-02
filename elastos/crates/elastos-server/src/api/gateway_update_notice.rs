@@ -9,22 +9,21 @@ const MAX_STATE_BYTES: usize = 64 * 1024;
 const FIRST_WAIT: u64 = 3 * 60;
 const CHECK_INTERVAL: u64 = 6 * 60 * 60;
 const MAX_SPREAD: u64 = 60 * 60;
-const SWITCH_LABEL: &str = "Check for updates automatically";
-const ON_TEXT: &str = "Home tries to check for updates about every 6 to 7 hours while it runs. The update server can see the address your Home connects from and when it checks. The check does not say your name or installed version.";
-const OFF_TEXT: &str =
-    "Automatic update checks are off. System checks for updates while it is open.";
-const SAVE_ERROR: &str =
-    "Home could not save this setting. Check that the computer that runs Home has free disk space, then try again. Home's log has more steps.";
-const SAVE_REPAIR: &str = "Home could not save update checks. On the device that runs Home, check free disk space, write access and private ownership of Local/Shared/System/Updates and its .notice.lock file inside this Home's data folder. Move notice.json aside if it is a folder, then try again.";
-const NOTICE_TITLE: &str = "Update available";
-const NOTICE_BODY: &str = "ElastOS {version} is available.";
-const FOLDER_TEXT: &str = "Automatic update checks are off because Home cannot use its update settings. Check that the computer that runs Home has free disk space, then turn this on. Home's log has more steps.";
-const FOLDER_REPAIR: &str = "Update checks are off because Home cannot use Local/Shared/System/Updates inside this Home's data folder. On the device that runs Home, check free disk space and write access. Use a real folder and a regular .notice.lock file, both owned by and private to the account that runs Home, then turn this on.";
-pub(super) const INVALID_VERSION_TEXT: &str = "Home cannot check for updates because it cannot read its installed version. Home's log has the repair steps.";
-pub(super) const INVALID_VERSION_REPAIR: &str = "Home cannot check for updates until you repair the installed version. On the device that runs Home, run elastos update --force.";
-const UNREADABLE_TEXT: &str =
-    "Automatic update checks are off because Home could not read its settings. Turn the switch on to reset this setting. If that does not work, Home's log has the repair steps.";
-const UNREADABLE_REPAIR: &str = "Update checks are off because Home could not read its settings. On the device that runs Home, repair or move aside Local/Shared/System/Updates/notice.json inside this Home's data folder, then turn this on.";
+const SWITCH_LABEL: &str = say!("server.check_for_updates_automatically");
+const ON_TEXT: &str = say!("server.home_tries_to_check_for_updates_about_every_6_2");
+const OFF_TEXT: &str = say!("server.automatic_update_checks_are_off_system_checks");
+const SAVE_ERROR: &str = say!("server.home_could_not_save_this_setting_check_that");
+const SAVE_REPAIR: &str = say!("server.home_could_not_save_update_checks_on_the");
+const NOTICE_TITLE: &str = say!("server.update_available");
+const NOTICE_BODY: &str = say!("server.elastos_version_is_available");
+const FOLDER_TEXT: &str = say!("server.automatic_update_checks_are_off_because_home");
+const FOLDER_REPAIR: &str = say!("server.update_checks_are_off_because_home_cannot_use");
+pub(super) const INVALID_VERSION_TEXT: &str =
+    say!("server.home_cannot_check_for_updates_because_it");
+pub(super) const INVALID_VERSION_REPAIR: &str =
+    say!("server.home_cannot_check_for_updates_until_you");
+const UNREADABLE_TEXT: &str = say!("server.automatic_update_checks_are_off_because_home_2");
+const UNREADABLE_REPAIR: &str = say!("server.update_checks_are_off_because_home_could_not");
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -88,7 +87,7 @@ fn read_state(path: &Path) -> anyhow::Result<NoticeState> {
     anyhow::ensure!(state.schema == SCHEMA, "unknown update settings schema");
     anyhow::ensure!(
         state.accounts.len() <= 256,
-        "Home could not save your choice for this update notice."
+        say!("server.home_could_not_save_your_choice_for_this")
     );
     Ok(state)
 }
@@ -136,10 +135,10 @@ fn log_repair_change(
         }
     } else if let Some((kind, _)) = faults.remove(&key) {
         let message = match kind {
-            "save" => "Update settings can be saved again.",
-            "folder" => "Update settings folder is usable again.",
-            "version" => "Installed version is readable again.",
-            _ => "Update settings are readable again.",
+            "save" => say!("server.update_settings_can_be_saved_again"),
+            "folder" => say!("server.update_settings_folder_is_usable_again"),
+            "version" => say!("server.installed_version_is_readable_again"),
+            _ => say!("server.update_settings_are_readable_again"),
         };
         tracing::info!(operation, "{message}");
     }
@@ -206,7 +205,7 @@ pub(super) async fn set_background(
             Err(_) => {
                 return (
                     StatusCode::UNAUTHORIZED,
-                    Json(serde_json::json!({"error":"Sign in as an admin of this Home, then open System again from Home."})),
+                    Json(serde_json::json!({"error":say!("server.sign_in_as_an_admin_of_this_home_then_open")})),
                 )
                     .into_response()
             }
@@ -215,7 +214,7 @@ pub(super) async fn set_background(
         let error = if refusal.to_string() == SIGN_IN_WITH_PASSKEY {
             SIGN_IN_WITH_PASSKEY
         } else {
-            "Ask an admin of this Home to change this."
+            say!("server.ask_an_admin_of_this_home_to_change_this")
         };
         let body = Json(serde_json::json!({ "error": error }));
         return (StatusCode::FORBIDDEN, body).into_response();
@@ -306,6 +305,7 @@ pub(super) async fn notification_with_cache(
         passkey_approval: false,
         asked_in: None,
         step_up_request: None,
+        answers: Vec::new(),
     })
 }
 
@@ -325,20 +325,18 @@ pub(super) async fn acknowledge(
         } else if let Some(release) = action.strip_prefix("notification-dismiss:home-update:") {
             (release, true)
         } else {
-            anyhow::bail!(
-            "Home could not save your choice for this update notice. Refresh Inbox and try again."
-        );
+            anyhow::bail!(say!("server.home_could_not_save_your_choice_for_this_2"));
         };
     anyhow::ensure!(
         cid::Cid::try_from(release).is_ok(),
-        "Home could not save your choice for this update notice. Refresh Inbox and try again."
+        say!("server.home_could_not_save_your_choice_for_this_2")
     );
     let (path, _lock) = locked_path(data_dir)?;
     let mut state = read_state(&path)?;
     if state.release_cid.as_deref() == Some(release) {
         anyhow::ensure!(
             state.accounts.contains_key(context.principal_id()) || state.accounts.len() < 256,
-            "Home could not save your choice for this update notice."
+            say!("server.home_could_not_save_your_choice_for_this")
         );
         let account = state
             .accounts

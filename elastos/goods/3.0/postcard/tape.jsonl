@@ -1,0 +1,101 @@
+{"home":{"start":{"app":"postcard","device":"device:shelf","person":"person:shelf","session":"session:shelf"}}}
+{"app":{"present":{"call":1,"document":[{"heading":[1,[{"plain":"Postcard"}]]},{"composer":{"action":"to","grant":null,"label":[{"plain":"Who gets it? Write the person's address"}]}},{"button":{"action":"look","grant":null,"label":[{"plain":"Look for post"}]}}]}}}
+{"home":{"answer":{"call":1,"with":"presented"}}}
+{"home":{"event":"opened"}}
+{"home":{"event":{"text-submitted":["to","did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"]}}}
+{"app":{"present":{"call":2,"document":[{"heading":[1,[{"plain":"Postcard"}]]},{"composer":{"action":"to","grant":null,"label":[{"plain":"Who gets it? Write the person's address"}]}},{"paragraph":[{"plain":"To "},{"code":"did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"}]},{"composer":{"action":"write","grant":null,"label":[{"plain":"Write your postcard"}]}},{"button":{"action":"look","grant":null,"label":[{"plain":"Look for post"}]}}]}}}
+{"home":{"answer":{"call":2,"with":"presented"}}}
+{"home":{"event":{"text-submitted":["write","Not yet"]}}}
+{"app":{"request":{"actions":["message"],"call":3,"reason":"send your postcard","resource":"elastos://messaging/inbox/send"}}}
+{"home":{"answer":{"call":3,"with":{"refused":{"text":"the person said no","why":"denied"}}}}}
+{"app":{"present":{"call":4,"document":[{"heading":[1,[{"plain":"Postcard"}]]},{"composer":{"action":"to","grant":null,"label":[{"plain":"Who gets it? Write the person's address"}]}},{"paragraph":[{"plain":"To "},{"code":"did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"}]},{"composer":{"action":"write","grant":null,"label":[{"plain":"Write your postcard"}]}},{"button":{"action":"look","grant":null,"label":[{"plain":"Look for post"}]}},{"paragraph":[{"plain":"You did not allow it: BusError::Denied(\"the person said no\")"}]}]}}}
+{"home":{"answer":{"call":4,"with":"presented"}}}
+{"home":{"event":{"text-submitted":["write","Greetings from 2026."]}}}
+{"app":{"request":{"actions":["message"],"call":5,"reason":"send your postcard","resource":"elastos://messaging/inbox/send"}}}
+{"home":{"answer":{"call":5,"with":{"granted":{"id":"right:send","person_did":null}}}}}
+{"app":{"send":{"attachments":[],"body":{"text":"Greetings from 2026."},"call":6,"to":"did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"}}}
+{"home":{"answer":{"call":6,"with":{"sent":{"message_id":"card-1"}}}}}
+{"app":{"present":{"call":7,"document":[{"heading":[1,[{"plain":"Postcard"}]]},{"composer":{"action":"to","grant":null,"label":[{"plain":"Who gets it? Write the person's address"}]}},{"paragraph":[{"plain":"To "},{"code":"did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"}]},{"composer":{"action":"write","grant":null,"label":[{"plain":"Write your postcard"}]}},{"button":{"action":"look","grant":null,"label":[{"plain":"Look for post"}]}},{"paragraph":[{"plain":"The postcard is on its way."}]},{"list":[false,[{"spans":[{"code":"card-1"},{"plain":" was sent"}]}]]}]}}}
+{"home":{"answer":{"call":7,"with":"presented"}}}
+{"home":{"event":{"pressed":"look"}}}
+{"app":{"request":{"actions":["message"],"call":8,"reason":"see who wrote to you","resource":"elastos://messaging/inbox/next_event"}}}
+{"home":{"answer":{"call":8,"with":{"granted":{"id":"right:next","person_did":null}}}}}
+{"app":{"next-event":{"call":9,"finished":null}}}
+{"home":{"answer":{"call":9,"with":{"inbox":{"event":{"delivered":"card-1"},"number":1}}}}}
+{"app":{"present":{"call":10,"document":[{"heading":[1,[{"plain":"Postcard"}]]},{"composer":{"action":"to","grant":null,"label":[{"plain":"Who gets it? Write the person's address"}]}},{"paragraph":[{"plain":"To "},{"code":"did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"}]},{"composer":{"action":"write","grant":null,"label":[{"plain":"Write your postcard"}]}},{"button":{"action":"look","grant":null,"label":[{"plain":"Look for post"}]}},{"paragraph":[{"plain":"This is all for now."}]},{"list":[false,[{"spans":[{"code":"card-1"},{"plain":" is in the other Home"}]}]]}]}}}
+{"home":{"answer":{"call":10,"with":"presented"}}}
+{"home":{"event":{"pressed":"look"}}}
+{"app":{"request":{"actions":["message"],"call":11,"reason":"see who wrote to you","resource":"elastos://messaging/inbox/next_event"}}}
+{"home":{"answer":{"call":11,"with":{"granted":{"id":"right:next","person_did":null}}}}}
+{"app":{"next-event":{"call":12,"finished":1}}}
+{"home":{"answer":{"call":12,"with":{"inbox":{"event":{"read":"card-1"},"number":2}}}}}
+{"app":{"present":{"call":13,"document":[{"heading":[1,[{"plain":"Postcard"}]]},{"composer":{"action":"to","grant":null,"label":[{"plain":"Who gets it? Write the person's address"}]}},{"paragraph":[{"plain":"To "},{"code":"did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"}]},{"composer":{"action":"write","grant":null,"label":[{"plain":"Write your postcard"}]}},{"button":{"action":"look","grant":null,"label":[{"plain":"Look for post"}]}},{"paragraph":[{"plain":"This is all for now."}]},{"list":[false,[{"spans":[{"code":"card-1"},{"plain":" was taken by an app there"}]}]]}]}}}
+{"home":{"answer":{"call":13,"with":"presented"}}}
+{"home":{"event":{"pressed":"look"}}}
+{"app":{"request":{"actions":["message"],"call":14,"reason":"see who wrote to you","resource":"elastos://messaging/inbox/next_event"}}}
+{"home":{"answer":{"call":14,"with":{"granted":{"id":"right:next","person_did":null}}}}}
+{"app":{"next-event":{"call":15,"finished":2}}}
+{"home":{"answer":{"call":15,"with":{"inbox":{"event":{"received":{"attachments":["localhost://Users/self/Documents/stamp.png"],"body":"It still arrives.","from":"did:key:z6MkfriendOfTheShelf","message_id":"card-2"}},"number":3}}}}}
+{"app":{"present":{"call":16,"document":[{"heading":[1,[{"plain":"Postcard"}]]},{"composer":{"action":"to","grant":null,"label":[{"plain":"Who gets it? Write the person's address"}]}},{"paragraph":[{"plain":"To "},{"code":"did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"}]},{"composer":{"action":"write","grant":null,"label":[{"plain":"Write your postcard"}]}},{"button":{"action":"look","grant":null,"label":[{"plain":"Look for post"}]}},{"paragraph":[{"plain":"This is all for now."}]},{"list":[false,[{"spans":[{"code":"card-1"},{"plain":" was taken by an app there"}]}]]},{"card":{"body":"It still arrives.","title":"From did:key:z6MkfriendOfTheShelf"}}]}}}
+{"home":{"answer":{"call":16,"with":"presented"}}}
+{"home":{"event":{"text-submitted":["write","Again"]}}}
+{"app":{"request":{"actions":["message"],"call":17,"reason":"send your postcard","resource":"elastos://messaging/inbox/send"}}}
+{"home":{"answer":{"call":17,"with":{"granted":{"id":"right:send","person_did":null}}}}}
+{"app":{"send":{"attachments":[],"body":{"text":"Again"},"call":18,"to":"did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"}}}
+{"home":{"answer":{"call":18,"with":{"not-sent":{"text":"for this story","why":"unreachable"}}}}}
+{"app":{"present":{"call":19,"document":[{"heading":[1,[{"plain":"Postcard"}]]},{"composer":{"action":"to","grant":null,"label":[{"plain":"Who gets it? Write the person's address"}]}},{"paragraph":[{"plain":"To "},{"code":"did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"}]},{"composer":{"action":"write","grant":null,"label":[{"plain":"Write your postcard"}]}},{"button":{"action":"look","grant":null,"label":[{"plain":"Look for post"}]}},{"paragraph":[{"plain":"The person cannot be reached: for this story"}]},{"list":[false,[{"spans":[{"code":"card-1"},{"plain":" was taken by an app there"}]}]]},{"card":{"body":"It still arrives.","title":"From did:key:z6MkfriendOfTheShelf"}}]}}}
+{"home":{"answer":{"call":19,"with":"presented"}}}
+{"home":{"event":{"text-submitted":["write","Again"]}}}
+{"app":{"request":{"actions":["message"],"call":20,"reason":"send your postcard","resource":"elastos://messaging/inbox/send"}}}
+{"home":{"answer":{"call":20,"with":{"granted":{"id":"right:send","person_did":null}}}}}
+{"app":{"send":{"attachments":[],"body":{"text":"Again"},"call":21,"to":"did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"}}}
+{"home":{"answer":{"call":21,"with":{"not-sent":{"text":"for this story","why":"busy"}}}}}
+{"app":{"present":{"call":22,"document":[{"heading":[1,[{"plain":"Postcard"}]]},{"composer":{"action":"to","grant":null,"label":[{"plain":"Who gets it? Write the person's address"}]}},{"paragraph":[{"plain":"To "},{"code":"did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"}]},{"composer":{"action":"write","grant":null,"label":[{"plain":"Write your postcard"}]}},{"button":{"action":"look","grant":null,"label":[{"plain":"Look for post"}]}},{"paragraph":[{"plain":"Home is busy: for this story"}]},{"list":[false,[{"spans":[{"code":"card-1"},{"plain":" was taken by an app there"}]}]]},{"card":{"body":"It still arrives.","title":"From did:key:z6MkfriendOfTheShelf"}}]}}}
+{"home":{"answer":{"call":22,"with":"presented"}}}
+{"home":{"event":{"text-submitted":["write","Again"]}}}
+{"app":{"request":{"actions":["message"],"call":23,"reason":"send your postcard","resource":"elastos://messaging/inbox/send"}}}
+{"home":{"answer":{"call":23,"with":{"granted":{"id":"right:send","person_did":null}}}}}
+{"app":{"send":{"attachments":[],"body":{"text":"Again"},"call":24,"to":"did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"}}}
+{"home":{"answer":{"call":24,"with":{"not-sent":{"text":"for this story","why":"rejected"}}}}}
+{"app":{"present":{"call":25,"document":[{"heading":[1,[{"plain":"Postcard"}]]},{"composer":{"action":"to","grant":null,"label":[{"plain":"Who gets it? Write the person's address"}]}},{"paragraph":[{"plain":"To "},{"code":"did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"}]},{"composer":{"action":"write","grant":null,"label":[{"plain":"Write your postcard"}]}},{"button":{"action":"look","grant":null,"label":[{"plain":"Look for post"}]}},{"paragraph":[{"plain":"The card was not taken: for this story"}]},{"list":[false,[{"spans":[{"code":"card-1"},{"plain":" was taken by an app there"}]}]]},{"card":{"body":"It still arrives.","title":"From did:key:z6MkfriendOfTheShelf"}}]}}}
+{"home":{"answer":{"call":25,"with":"presented"}}}
+{"home":{"event":{"text-submitted":["write","Again"]}}}
+{"app":{"request":{"actions":["message"],"call":26,"reason":"send your postcard","resource":"elastos://messaging/inbox/send"}}}
+{"home":{"answer":{"call":26,"with":{"granted":{"id":"right:send","person_did":null}}}}}
+{"app":{"send":{"attachments":[],"body":{"text":"Again"},"call":27,"to":"did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"}}}
+{"home":{"answer":{"call":27,"with":{"not-sent":{"text":"for this story","why":"no-capability"}}}}}
+{"app":{"present":{"call":28,"document":[{"heading":[1,[{"plain":"Postcard"}]]},{"composer":{"action":"to","grant":null,"label":[{"plain":"Who gets it? Write the person's address"}]}},{"paragraph":[{"plain":"To "},{"code":"did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"}]},{"composer":{"action":"write","grant":null,"label":[{"plain":"Write your postcard"}]}},{"button":{"action":"look","grant":null,"label":[{"plain":"Look for post"}]}},{"paragraph":[{"plain":"Home does not allow it: for this story"}]},{"list":[false,[{"spans":[{"code":"card-1"},{"plain":" was taken by an app there"}]}]]},{"card":{"body":"It still arrives.","title":"From did:key:z6MkfriendOfTheShelf"}}]}}}
+{"home":{"answer":{"call":28,"with":"presented"}}}
+{"home":{"event":{"text-submitted":["write","Again"]}}}
+{"app":{"request":{"actions":["message"],"call":29,"reason":"send your postcard","resource":"elastos://messaging/inbox/send"}}}
+{"home":{"answer":{"call":29,"with":{"granted":{"id":"right:send","person_did":null}}}}}
+{"app":{"send":{"attachments":[],"body":{"text":"Again"},"call":30,"to":"did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"}}}
+{"home":{"answer":{"call":30,"with":{"not-sent":{"text":"for this story","why":"offline"}}}}}
+{"app":{"present":{"call":31,"document":[{"heading":[1,[{"plain":"Postcard"}]]},{"composer":{"action":"to","grant":null,"label":[{"plain":"Who gets it? Write the person's address"}]}},{"paragraph":[{"plain":"To "},{"code":"did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"}]},{"composer":{"action":"write","grant":null,"label":[{"plain":"Write your postcard"}]}},{"button":{"action":"look","grant":null,"label":[{"plain":"Look for post"}]}},{"paragraph":[{"plain":"This Home is on its own: for this story"}]},{"list":[false,[{"spans":[{"code":"card-1"},{"plain":" was taken by an app there"}]}]]},{"card":{"body":"It still arrives.","title":"From did:key:z6MkfriendOfTheShelf"}}]}}}
+{"home":{"answer":{"call":31,"with":"presented"}}}
+{"home":{"event":{"text-submitted":["write","Again"]}}}
+{"app":{"request":{"actions":["message"],"call":32,"reason":"send your postcard","resource":"elastos://messaging/inbox/send"}}}
+{"home":{"answer":{"call":32,"with":{"granted":{"id":"right:send","person_did":null}}}}}
+{"app":{"send":{"attachments":[],"body":{"text":"Again"},"call":33,"to":"did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"}}}
+{"home":{"answer":{"call":33,"with":{"not-sent":{"text":"for this story","why":"timeout"}}}}}
+{"app":{"present":{"call":34,"document":[{"heading":[1,[{"plain":"Postcard"}]]},{"composer":{"action":"to","grant":null,"label":[{"plain":"Who gets it? Write the person's address"}]}},{"paragraph":[{"plain":"To "},{"code":"did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"}]},{"composer":{"action":"write","grant":null,"label":[{"plain":"Write your postcard"}]}},{"button":{"action":"look","grant":null,"label":[{"plain":"Look for post"}]}},{"paragraph":[{"plain":"Nobody knows whether it arrived: for this story"}]},{"list":[false,[{"spans":[{"code":"card-1"},{"plain":" was taken by an app there"}]}]]},{"card":{"body":"It still arrives.","title":"From did:key:z6MkfriendOfTheShelf"}}]}}}
+{"home":{"answer":{"call":34,"with":"presented"}}}
+{"home":{"event":{"text-submitted":["write","Again"]}}}
+{"app":{"request":{"actions":["message"],"call":35,"reason":"send your postcard","resource":"elastos://messaging/inbox/send"}}}
+{"home":{"answer":{"call":35,"with":{"granted":{"id":"right:send","person_did":null}}}}}
+{"app":{"send":{"attachments":[],"body":{"text":"Again"},"call":36,"to":"did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"}}}
+{"home":{"answer":{"call":36,"with":{"not-sent":{"text":"for this story","why":"payload-too-large"}}}}}
+{"app":{"present":{"call":37,"document":[{"heading":[1,[{"plain":"Postcard"}]]},{"composer":{"action":"to","grant":null,"label":[{"plain":"Who gets it? Write the person's address"}]}},{"paragraph":[{"plain":"To "},{"code":"did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"}]},{"composer":{"action":"write","grant":null,"label":[{"plain":"Write your postcard"}]}},{"button":{"action":"look","grant":null,"label":[{"plain":"Look for post"}]}},{"paragraph":[{"plain":"The card is too long: for this story"}]},{"list":[false,[{"spans":[{"code":"card-1"},{"plain":" was taken by an app there"}]}]]},{"card":{"body":"It still arrives.","title":"From did:key:z6MkfriendOfTheShelf"}}]}}}
+{"home":{"answer":{"call":37,"with":"presented"}}}
+{"home":{"event":{"pressed":"look"}}}
+{"app":{"request":{"actions":["message"],"call":38,"reason":"see who wrote to you","resource":"elastos://messaging/inbox/next_event"}}}
+{"home":{"answer":{"call":38,"with":{"granted":{"id":"right:next","person_did":null}}}}}
+{"app":{"next-event":{"call":39,"finished":3}}}
+{"home":{"answer":{"call":39,"with":{"not-sent":{"text":"nothing came","why":"timeout"}}}}}
+{"app":{"present":{"call":40,"document":[{"heading":[1,[{"plain":"Postcard"}]]},{"composer":{"action":"to","grant":null,"label":[{"plain":"Who gets it? Write the person's address"}]}},{"paragraph":[{"plain":"To "},{"code":"did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"}]},{"composer":{"action":"write","grant":null,"label":[{"plain":"Write your postcard"}]}},{"button":{"action":"look","grant":null,"label":[{"plain":"Look for post"}]}},{"paragraph":[{"plain":"Nobody knows whether it arrived: nothing came"}]},{"list":[false,[{"spans":[{"code":"card-1"},{"plain":" was taken by an app there"}]}]]},{"card":{"body":"It still arrives.","title":"From did:key:z6MkfriendOfTheShelf"}}]}}}
+{"home":{"answer":{"call":40,"with":"presented"}}}
+{"home":{"event":{"pressed":"look"}}}
+{"app":{"request":{"actions":["message"],"call":41,"reason":"see who wrote to you","resource":"elastos://messaging/inbox/next_event"}}}
+{"home":{"answer":{"call":41,"with":{"refused":{"text":"Home is locked","why":"unavailable"}}}}}
+{"app":{"present":{"call":42,"document":[{"heading":[1,[{"plain":"Postcard"}]]},{"composer":{"action":"to","grant":null,"label":[{"plain":"Who gets it? Write the person's address"}]}},{"paragraph":[{"plain":"To "},{"code":"did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"}]},{"composer":{"action":"write","grant":null,"label":[{"plain":"Write your postcard"}]}},{"button":{"action":"look","grant":null,"label":[{"plain":"Look for post"}]}},{"paragraph":[{"plain":"You did not allow it: BusError::Unavailable(\"Home is locked\")"}]},{"list":[false,[{"spans":[{"code":"card-1"},{"plain":" was taken by an app there"}]}]]},{"card":{"body":"It still arrives.","title":"From did:key:z6MkfriendOfTheShelf"}}]}}}
+{"home":{"answer":{"call":42,"with":"presented"}}}

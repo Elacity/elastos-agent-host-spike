@@ -9,7 +9,7 @@
 // CORS preflight as the gateway front door does, refuses a
 // request without the launch token or from outside the opaque frame, and
 // serves the page's routes. Home frames the page in its opaque sandbox
-// (capsules/home-gui/browser/shell-windows.js).
+// (capsules/home/browser/gui/shell-windows.js).
 import { once } from "node:events";
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";

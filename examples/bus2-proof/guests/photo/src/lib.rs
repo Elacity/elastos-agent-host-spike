@@ -9,14 +9,25 @@
 //! Before it draws anything, it needs a credential from its pinned publisher
 //! for exactly the bytes it read. It can only refuse; it never grants.
 
-wit_bindgen::generate!({ path: "../../wit", world: "product-capsule-v2" });
+wit_bindgen::generate!({
+    path: [
+        "../../../../elastos/wit/packages-earlier/core-0.1",
+        "../../../../elastos/wit/packages-earlier/ui-0.2",
+        "../../../../elastos/wit/packages-earlier/modules-0.1",
+        "../../wit",
+    ],
+    world: "elastos:bus2-proof/proof",
+    generate_all,
+});
 
 include!(concat!(env!("OUT_DIR"), "/manifest.rs"));
 
 use capsule_kit_guest::v2::{self, read_bounded, resident};
-use elastos::bus::types::{BusError, Event, InvokeRequest};
-use elastos::bus::ui::{Block, Image, Span};
-use elastos::bus::{capabilities, credentials, providers, ui};
+use elastos::bus2_proof::credentials;
+use elastos::core::types::{BusError, Event, InvokeRequest};
+use elastos::core::{capabilities, providers};
+use elastos::ui::ui;
+use elastos::ui::ui::{Block, Image, Span};
 use sha2::{Digest, Sha256};
 use wit_bindgen::{StreamReader, StreamResult};
 
@@ -145,7 +156,7 @@ impl resident::Resident for Photo {
     fn cleanup(&mut self) {}
 }
 
-impl exports::elastos::bus::lifecycle::Guest for Photo {
+impl exports::elastos::core::lifecycle::Guest for Photo {
     async fn run(events: StreamReader<Event>) -> Result<(), BusError> {
         resident::run(Events(events), &mut Photo).await?;
         Ok(())

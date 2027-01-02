@@ -23,11 +23,23 @@ const TRANSPORT_ID: u64 = 0x0045_4c41_5354_4f53;
 pub(crate) type PeerKey = [u8; 32];
 pub(crate) type Packet = (PeerKey, Vec<u8>);
 
+/// Takes Home's sealed packets to the Homes they are for.
+pub(crate) trait Outgoing: std::fmt::Debug + Send + Sync {
+    /// A busy line loses the packet, and Home sends it again.
+    fn send(&self, peer: PeerKey, packet: Vec<u8>);
+}
+
+impl Outgoing for SyncSender<Packet> {
+    fn send(&self, peer: PeerKey, packet: Vec<u8>) {
+        let _ = self.try_send((peer, packet));
+    }
+}
+
 /// The two ends a loaded module hangs on. With nobody at the other end the
 /// link carries nothing: Home runs, and reaches nobody.
 #[derive(Debug)]
 pub struct ModuleLink {
-    outgoing: SyncSender<Packet>,
+    outgoing: Box<dyn Outgoing>,
     incoming: Mutex<Option<mpsc::Receiver<Packet>>>,
     // Keeps `incoming` open when no module holds the other end.
     _held: mpsc::Sender<Packet>,
@@ -35,11 +47,11 @@ pub struct ModuleLink {
 
 impl ModuleLink {
     pub(crate) fn new(
-        outgoing: SyncSender<Packet>,
+        outgoing: impl Outgoing + 'static,
         incoming: (mpsc::Sender<Packet>, mpsc::Receiver<Packet>),
     ) -> Arc<Self> {
         Arc::new(Self {
-            outgoing,
+            outgoing: Box::new(outgoing),
             incoming: Mutex::new(Some(incoming.1)),
             _held: incoming.0,
         })
@@ -69,6 +81,26 @@ pub(super) fn is_direct(transport: &TransportAddr) -> bool {
         TransportAddr::Ip(_) => true,
         TransportAddr::Custom(address) => peer_of(address).is_some(),
         _ => false,
+    }
+}
+
+/// A peer that may be at any of these addresses of a link.
+#[cfg(unix)]
+pub(super) fn endpoint_address(
+    peer: EndpointId,
+    addresses: impl IntoIterator<Item = PeerKey>,
+) -> iroh::EndpointAddr {
+    let addresses = addresses.into_iter();
+    let addresses = addresses.map(|address| TransportAddr::Custom(address_of(&address)));
+    iroh::EndpointAddr::from_parts(peer, addresses)
+}
+
+/// The address on a link that a connection uses.
+#[cfg(unix)]
+pub(super) fn link_address(transport: &TransportAddr) -> Option<PeerKey> {
+    match transport {
+        TransportAddr::Custom(address) => peer_of(address),
+        _ => None,
     }
 }
 
@@ -179,8 +211,7 @@ impl CustomSender for ModuleSender {
         let peer = peer_of(to).ok_or_else(|| io::Error::other("not a module address"))?;
         let size = transmit.segment_size.unwrap_or(transmit.contents.len());
         for packet in transmit.contents.chunks(size.max(1)) {
-            // A full queue loses the packet, as a busy line does; it is sent again.
-            let _ = self.0.outgoing.try_send((peer, packet.to_vec()));
+            self.0.outgoing.send(peer, packet.to_vec());
         }
         Poll::Ready(Ok(()))
     }

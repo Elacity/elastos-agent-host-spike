@@ -314,7 +314,7 @@ class BuildExecInitrd(unittest.TestCase):
         self.assertEqual(init.count("elastos-exec-exit"), 1)
         self.assertIn('echo "elastos-exec-exit 0"', cases["fake-exit"])
 
-    # Codex's probes (review of #27 at 4b79c71ab): each built before the
+    # Each of these inputs built before the
     # builder parsed ELF headers and sections.
 
     def test_a_bare_relocatable_header_is_not_a_program(self):
@@ -360,7 +360,7 @@ class BuildExecInitrd(unittest.TestCase):
         pie = self.inputs.write("pie", elf(e_type=ET_DYN, dynamic=STATIC_PIE_DYNAMIC))
         self.assertEqual(self.build(supervisor=pie), 0)
 
-    # Codex's probe (review of #27 at a679e5d3): a PIE with no PT_INTERP that
+    # A PIE with no PT_INTERP that
     # still needs a shared library.
 
     def test_a_pie_that_needs_a_library_is_refused(self):

@@ -20,22 +20,17 @@ pub(crate) const DOCUMENT_URI_MAX_BYTES: usize = 4096;
 
 const DOCUMENTS_SCHEMA: &str = "elastos.document/v2";
 const DOCUMENTS_DEFAULT_TITLE: &str = "Untitled";
+const DOCUMENT_CHANGED: &str = say!("server.document_changed_since_it_was_read_read_the");
 /// The most plain files the Documents list shows from the Documents folder.
 const DOCUMENTS_FOLDER_FILES_LIMIT: usize = 500;
 /// The most folder entries of any kind one summary reads while finding them.
 const DOCUMENTS_FOLDER_ENTRIES_LIMIT: usize = 5_000;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DocumentsListItem {
-    pub doc_did: String,
-    pub document_uri: String,
-    pub title: String,
-    pub file_name: String,
-    pub working_copy_uri: String,
-    pub updated_at: u64,
-    #[serde(default)]
-    pub latest_published_cid: Option<String>,
-}
+pub use crate::document_types::{
+    DocumentsDocumentView, DocumentsImportChatAttachmentRequest, DocumentsListItem,
+    DocumentsPublishExport, DocumentsPublishRecord, DocumentsPublishResponse, DocumentsSaveRequest,
+    DocumentsUnpublishResponse,
+};
 
 /// A plain `.md` or `.txt` file in the user's Documents folder (or a folder in
 /// it) that has no Documents object, such as a file made in Library. Documents
@@ -52,76 +47,6 @@ struct DocumentsFolderFile {
 struct DocumentsSummary {
     documents: Vec<DocumentsListItem>,
     files: Vec<DocumentsFolderFile>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DocumentsDocumentView {
-    pub revision: String,
-    pub doc_did: String,
-    pub document_uri: String,
-    pub title: String,
-    pub file_name: String,
-    pub working_copy_uri: String,
-    pub body: String,
-    pub created_at: u64,
-    pub updated_at: u64,
-    #[serde(default)]
-    pub latest_published_cid: Option<String>,
-    #[serde(default)]
-    pub publish_history: Vec<DocumentsPublishRecord>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct DocumentsSaveRequest {
-    pub title: String,
-    pub body: String,
-    pub if_revision: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct DocumentsImportChatAttachmentRequest {
-    pub attachment_id: String,
-    pub file_name: String,
-    #[serde(default)]
-    pub mime: Option<String>,
-    pub body: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DocumentsPublishRecord {
-    pub cid: String,
-    pub published_at: u64,
-    pub content_digest: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DocumentsPublishExport {
-    pub doc_did: String,
-    pub title: String,
-    pub file_name: String,
-    pub owner_did: String,
-    pub body: String,
-    pub next_version: u64,
-    #[serde(default)]
-    pub latest_published_cid: Option<String>,
-    #[serde(default)]
-    pub latest_published_content_digest: Option<String>,
-    #[serde(default)]
-    pub latest_published_at: Option<u64>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DocumentsPublishResponse {
-    pub uri: String,
-    pub route: String,
-    pub cid: String,
-    pub published_at: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DocumentsUnpublishResponse {
-    pub uri: String,
-    pub cid: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -674,7 +599,7 @@ fn documents_operation_error_message(err: anyhow::Error) -> String {
         || text.contains("no provider for scheme: ipfs")
         || text.contains("ipfs-provider")
     {
-        return "Publishing is unavailable on this device.".to_string();
+        return say!("server.publishing_is_unavailable_on_this_device").to_string();
     }
     text
 }
@@ -756,8 +681,9 @@ fn documents_static_html(content: &str) -> String {
 /// Why a page of several files is refused. `name` is the first file without room.
 fn documents_share_full(name: &str) -> anyhow::Error {
     anyhow!(
-        "These files are too long to share as one page. One page holds at most {} headings, paragraphs, lists and other blocks, and each file name counts as one. There is no room left for all of {name}. Share the files one by one, or in smaller folders.",
-        model::MAX_BLOCKS
+        say!("server.these_files_are_too_long_to_share_as_one_page"),
+        max_blocks = model::MAX_BLOCKS,
+        name = name
     )
 }
 
@@ -772,10 +698,11 @@ fn documents_static_blocks(
     use model::Block;
     let blocks = model::blocks(model::Kind::Markdown, body).map_err(|_| {
         anyhow!(
-            "{name} is too long to publish. One document holds at most {} headings, paragraphs, lists and other blocks, {} entries in one list, and {} pieces of differently styled text in one heading, paragraph, quote or list entry.",
-            model::MAX_BLOCKS,
-            model::MAX_LIST_ITEMS,
-            model::MAX_SPANS
+            say!("server.name_is_too_long_to_publish_one_document"),
+            name = name,
+            max_blocks = model::MAX_BLOCKS,
+            max_list_items = model::MAX_LIST_ITEMS,
+            max_spans = model::MAX_SPANS
         )
     })?;
     if blocks.len() > *remaining {
@@ -896,6 +823,42 @@ fn documents_root(data_dir: &Path, principal_id: &str) -> anyhow::Result<PathBuf
 fn documents_metadata_root(data_dir: &Path) -> anyhow::Result<PathBuf> {
     rooted_localhost_fs_path(data_dir, "ElastOS/Documents")
         .ok_or_else(|| anyhow!("invalid document metadata root"))
+}
+
+/// Where the records of all documents of this Home lie.
+#[cfg(unix)]
+pub(crate) fn records_folder(data_dir: &Path) -> anyhow::Result<PathBuf> {
+    documents_metadata_root(data_dir)
+}
+
+/// The record folder of each document of this person, also of one whose text is
+/// gone. A record that cannot be read belongs to nobody that Home could name.
+#[cfg(unix)]
+pub(crate) fn records_of(
+    data_dir: &Path,
+    principal_id: &str,
+) -> anyhow::Result<Vec<(String, PathBuf)>> {
+    let entries = match std::fs::read_dir(documents_metadata_root(data_dir)?) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut found = Vec::new();
+    for entry in entries {
+        let folder = entry?.path();
+        let Ok(bytes) = std::fs::read(folder.join("document.json")) else {
+            continue;
+        };
+        let Ok(metadata) = serde_json::from_slice::<DocumentsMetadata>(&bytes) else {
+            continue;
+        };
+        let name = folder.file_name().and_then(|name| name.to_str());
+        if metadata.principal_id == principal_id && name == Some(metadata.doc_did.as_str()) {
+            found.push((metadata.doc_did, folder));
+        }
+    }
+    found.sort();
+    Ok(found)
 }
 
 fn documents_metadata_path(data_dir: &Path, doc_did: &str) -> anyhow::Result<PathBuf> {
@@ -1081,8 +1044,12 @@ fn documents_save_metadata(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    objects.atomic_file(&path, &serde_json::to_vec_pretty(metadata)?)?;
-    Ok(())
+    // The two atomic writes save their immediate folders. Make the paths
+    // to the text and to its record durable before the record is written.
+    let folder = documents_root(data_dir, &metadata.principal_id)?;
+    elastos_common::durable_file::confirm(data_dir, &folder)?;
+    elastos_common::durable_file::confirm(data_dir, &path)?;
+    objects.atomic_file(&path, &serde_json::to_vec_pretty(metadata)?)
 }
 
 fn documents_load_body(
@@ -1110,20 +1077,30 @@ fn documents_body_path(
     Ok(documents_root(data_dir, principal_id)?.join(file_name))
 }
 
+/// The text in place of the `previous` one. Library can save the same file since
+/// that was read, and then that stays.
 fn documents_write_body(
     objects: &crate::auth::PrincipalRootObjectMutation<'_>,
     principal_id: &str,
     file_name: &str,
+    previous: &str,
     body: &str,
 ) -> anyhow::Result<()> {
     let data_dir = objects.data_dir();
     let working_copy_uri = documents_working_copy_uri(data_dir, principal_id, file_name)?;
-    objects.write(
+    let written = objects.write_over(
         principal_id,
         &documents_principal_root_uri(data_dir, principal_id)?,
         &working_copy_uri,
         &documents_body_path(data_dir, principal_id, file_name)?,
+        previous.as_bytes(),
         body.as_bytes(),
+    );
+    written.map_err(
+        |error| match error.is::<crate::auth::PrincipalRootObjectWriteConflict>() {
+            true => anyhow!(DOCUMENT_CHANGED),
+            false => error,
+        },
     )
 }
 
@@ -1145,7 +1122,10 @@ fn documents_create_body(
     );
     let taken = |io: &std::io::Error| io.kind() == ErrorKind::AlreadyExists;
     if matches!(&created, Err(error) if error.downcast_ref().is_some_and(taken)) {
-        bail!("Another file got the name {name} meanwhile. Nothing was saved. Try again.");
+        bail!(
+            say!("server.another_file_got_the_name_name_meanwhile"),
+            name = name
+        );
     }
     created
 }
@@ -1474,7 +1454,7 @@ fn documents_create_local(
     documents_validate_principal_id(principal_id)?;
     let docs_root = documents_root(data_dir, principal_id)?;
     std::fs::create_dir_all(&docs_root)?;
-    let owner_did = elastos_identity::load_or_create_did(data_dir)?.1;
+    let owner_did = elastos_identity::runtime_did(data_dir)?;
     let title = documents_normalize_title(requested_title, DOCUMENTS_DEFAULT_TITLE);
     let file_name = documents_reserve_file_name(&docs_root, &documents_slugify_file_name(&title))?;
     let body = String::new();
@@ -1535,16 +1515,16 @@ fn documents_save_locked(
     let mut metadata = documents_load_metadata_for_principal(objects, principal_id, doc_did)?;
     let previous_body = documents_load_body(objects, principal_id, &metadata)?;
     if documents_revision(&metadata, &previous_body) != request.if_revision {
-        bail!("Document changed since it was read. Read the current document before saving.");
+        bail!(DOCUMENT_CHANGED);
     }
     let title = documents_normalize_title(Some(&request.title), DOCUMENTS_DEFAULT_TITLE);
-    documents_write_body(objects, principal_id, &metadata.file_name, &request.body)?;
+    let name = &metadata.file_name;
+    documents_write_body(objects, principal_id, name, &previous_body, &request.body)?;
     metadata.title = title;
     metadata.updated_at = now_ts();
     // Existing format has two files: a metadata failure can follow a completed body write.
-    save_metadata(objects, &metadata).map_err(|_| {
-        anyhow!("Save outcome is incomplete. Read the current document before retrying.")
-    })?;
+    save_metadata(objects, &metadata)
+        .map_err(|_| anyhow!(say!("server.save_outcome_is_incomplete_read_the_current")))?;
     Ok(documents_view(&metadata, request.body))
 }
 
@@ -1559,7 +1539,7 @@ pub fn documents_save_as_local(
     let objects = crate::auth::PrincipalRootObjectMutation::acquire(data_dir)?;
     let source = documents_load_metadata_for_principal(&objects, principal_id, doc_did)?;
     let docs_root = documents_root(data_dir, principal_id)?;
-    let owner_did = elastos_identity::load_or_create_did(data_dir)?.1;
+    let owner_did = elastos_identity::runtime_did(data_dir)?;
     let title = documents_normalize_title(requested_title, &source.title);
     let desired_name = match requested_file_name {
         Some(name) if !name.trim().is_empty() => name.trim().to_string(),
@@ -1612,8 +1592,8 @@ pub fn documents_import_chat_attachment_local(
 
     let docs_root = documents_root(data_dir, principal_id)?;
     std::fs::create_dir_all(&docs_root)?;
-    let owner_did = elastos_identity::load_or_create_did(data_dir)?.1;
-    let title = documents_normalize_title(Some(&request.file_name), "Chat attachment");
+    let owner_did = elastos_identity::runtime_did(data_dir)?;
+    let title = documents_normalize_title(Some(&request.file_name), say!("server.chat_attachment"));
     let desired_name = documents_validate_import_file_name(&request.file_name)
         .unwrap_or_else(|_| documents_slugify_file_name(&title));
     let file_name = documents_reserve_import_file_name(&docs_root, &desired_name)?;
@@ -2062,6 +2042,33 @@ mod tests {
         assert!(crate::auth::principal_root_object_opens(dir.path()).is_empty());
     }
 
+    /// Library saves the same file just before the text of Documents gets its
+    /// name. That save stays, and the person reads that the document changed.
+    #[cfg(unix)]
+    #[test]
+    fn a_document_replaces_only_the_text_that_it_was_written_from() {
+        let dir = test_home();
+        let made = documents_create_local(dir.path(), TEST_PRINCIPAL, Some("Note")).unwrap();
+        let save = |document: &DocumentsDocumentView, body: &str| {
+            let request = save_request(document, "Note", body);
+            documents_save_local(dir.path(), TEST_PRINCIPAL, &document.doc_did, request)
+        };
+        let first = save(&made, "text one").unwrap();
+        let root = documents_principal_root_uri(dir.path(), TEST_PRINCIPAL).unwrap();
+        let folder = rooted_localhost_fs_path(dir.path(), &format!("{root}/Documents")).unwrap();
+        let file = folder.join(&made.file_name);
+        crate::auth::before_the_next_object_commit(|path| {
+            std::fs::write(path, b"text two").unwrap()
+        });
+        let refused = save(&first, "text 1.1").unwrap_err();
+        assert_eq!(refused.to_string(), DOCUMENT_CHANGED);
+        assert_eq!(std::fs::read(&file).unwrap(), b"text two");
+        let now = documents_load_document(dir.path(), TEST_PRINCIPAL, &made.doc_did).unwrap();
+        assert_eq!(now.body, "text two");
+        save(&now, "text 2.1").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"text 2.1");
+    }
+
     /// Library saves a file under the free name just before the new document gets
     /// it. That file stays, and the person is told.
     #[cfg(unix)]
@@ -2469,6 +2476,48 @@ mod tests {
         assert_eq!(loaded.title, document.title);
         assert_eq!(loaded.body, "Changed through the object path");
         assert_ne!(loaded.revision, document.revision);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_document_waits_for_both_folders_before_the_save_succeeds() {
+        use elastos_common::durable_file::stop_after;
+        let dir = test_home();
+        let doc = documents_create_local(dir.path(), TEST_PRINCIPAL, Some("First")).unwrap();
+        let objects = crate::auth::PrincipalRootObjectMutation::acquire(dir.path()).unwrap();
+        let mut metadata = documents_load_metadata(&objects, &doc.doc_did).unwrap();
+        metadata.title = "Second".into();
+        let save = || documents_save_metadata(&objects, &metadata);
+        // Folder of the body, the folders that lead to the record, then
+        // four steps of the atomic write.
+        for step in 0..6 {
+            assert!(stop_after(step, save).is_none(), "step {step}");
+            let current = documents_load_metadata(&objects, &doc.doc_did).unwrap();
+            assert_eq!(current.title, if step < 5 { "First" } else { "Second" });
+        }
+        save().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_document_record_waits_for_its_own_folder_to_last() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = test_home();
+        let doc = documents_create_local(dir.path(), TEST_PRINCIPAL, Some("First")).unwrap();
+        let objects = crate::auth::PrincipalRootObjectMutation::acquire(dir.path()).unwrap();
+        let mut metadata = documents_load_metadata(&objects, &doc.doc_did).unwrap();
+        metadata.doc_did = documents_generate_did();
+        let path = documents_metadata_path(dir.path(), &metadata.doc_did).unwrap();
+        let records = documents_metadata_root(dir.path()).unwrap();
+        let mode = |mode| std::fs::set_permissions(&records, PermissionsExt::from_mode(mode));
+        // The folder above the new record folder cannot be brought to the disk.
+        mode(0o300).unwrap();
+        let saved = documents_save_metadata(&objects, &metadata);
+        mode(0o700).unwrap();
+        assert!(saved.is_err());
+        assert!(!path.exists(), "the record came before its folder lasted");
+        documents_save_metadata(&objects, &metadata).unwrap();
+        assert!(path.is_file());
     }
 
     #[cfg(unix)]

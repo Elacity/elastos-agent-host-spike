@@ -94,7 +94,8 @@ pub(super) fn check_path_dependencies(workspace: &Path) -> Result<()> {
         for (name, dep) in deps {
             ensure!(
                 dep.get("git").is_none(),
-                "git dependency {name} requires --vendor <dir>"
+                say!("cli.git_dependency_name_requires_vendor"),
+                name = name
             );
             if let Some(path) = dep.get("path").and_then(toml::Value::as_str) {
                 let path = Path::new(path);
@@ -108,7 +109,8 @@ pub(super) fn check_path_dependencies(workspace: &Path) -> Result<()> {
                         Component::CurDir => {}
                         Component::ParentDir if level > 0 => level -= 1,
                         _ => anyhow::bail!(
-                            "dependency {name} is outside /workspace. Pass --vendor <dir>"
+                            say!("cli.dependency_name_is_outside_workspace_pass"),
+                            name = name
                         ),
                     }
                 }
@@ -279,7 +281,8 @@ pub(super) fn materialize_vendor_from_cargo_cache(
                 "registry+https://github.com/rust-lang/crates.io-index"
                     | "sparse+https://index.crates.io/"
             ),
-            "unsupported source for {id}. Pass --vendor <dir>"
+            say!("cli.unsupported_source_for_id_pass_vendor"),
+            id = id
         );
         ensure!(
             !pkg.name.is_empty()
@@ -444,6 +447,7 @@ mod tests {
 
     #[test]
     fn hermetic_build_materializes_verified_vendor_from_cargo_cache_and_refuses_tampered_crate() {
+        use elastos_common::test_process::TestCommand as _;
         const CHILD: &str = "ELASTOS_TEST_CACHE_VENDOR";
         if std::env::var_os(CHILD).is_none() {
             let temp = tempfile::tempdir().unwrap();
@@ -457,7 +461,7 @@ mod tests {
                 .env(CHILD, "1")
                 .env("PATH", temp.path())
                 .env("CARGO_HOME", temp.path().join("cargo"))
-                .output()
+                .test_output()
                 .unwrap();
             assert!(result.status.success(), "{result:?}");
             let stdout = String::from_utf8_lossy(&result.stdout);
@@ -470,7 +474,6 @@ mod tests {
         }
 
         elastos_server::init::init_bus2_capsule("hello").unwrap();
-        crate::build_cmd::pin_whole(Path::new("hello"));
         fs::write(
             "hello/Cargo.toml",
             r#"[package]
@@ -485,7 +488,7 @@ demo = "1"
         .unwrap();
         fs::write(
             "core.wasm",
-            include_bytes!("../../../../tests/fixtures/components/bus-v2/bus-v2-core.wasm"),
+            include_bytes!("../../../../tests/fixtures/components/starter/starter-core.wasm"),
         )
         .unwrap();
         fs::write(

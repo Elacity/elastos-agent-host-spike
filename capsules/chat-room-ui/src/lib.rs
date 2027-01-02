@@ -20,6 +20,7 @@ use web_sys::{
 mod direct;
 mod drafts;
 mod read_marks;
+mod scroll;
 mod taken;
 
 use drafts::*;
@@ -27,13 +28,14 @@ use drafts::*;
 use direct::{
     apply_direct_messages, encode_path_segment, pending_delivery_note, pending_direct_request_id,
     pending_note_wait_ms, remove_unavailable_conversation, requested_conversation_decision,
-    selected_conversation, should_clear_polled_transient_error, terminal_retry_detail,
-    track_pending_since, valid_direct_send_response, DirectConversationList, DirectDeliveryState,
-    DirectMessageDirection, DirectMessageList, DirectSendFailure, DirectSendInput,
-    DirectSendResponse, DirectUiState, PendingDirectSend, RequestedConversationDecision,
-    DIRECT_API_BASE,
+    retry_offered, selected_conversation, should_clear_polled_transient_error,
+    shown_delivery_state, terminal_retry_detail, track_pending_since, valid_direct_send_response,
+    DirectConversationList, DirectDeliveryState, DirectMessageDirection, DirectMessageList,
+    DirectSendFailure, DirectSendInput, DirectSendResponse, DirectUiState, PendingDirectSend,
+    RequestedConversationDecision, DIRECT_API_BASE,
 };
 use read_marks::*;
+use scroll::*;
 
 const BROWSER_SESSION_API_BASE: &str = "/api/browser/session";
 const BROWSER_SESSION_REQUEST_STORAGE_KEY: &str = "elastos.browser_session.request_id";
@@ -46,6 +48,11 @@ const REQUEST_DEADLINE_MS: u32 = 10_000;
 /// Attachments are up to 8 MiB, so their reads get longer.
 const ATTACHMENT_DEADLINE_MS: u32 = 60_000;
 const REQUEST_DEADLINE_ERROR: &str = "Home is not answering. Chat keeps trying.";
+/// What the reads of conversations answer, beside a status of HTTP and 0 for no
+/// answer: Home answered, and it has no connection to other Homes.
+const HOME_NOT_CONNECTED: u16 = 1;
+/// That is how this Home stands and no fault, so Chat says it calmly.
+const HOME_NOT_CONNECTED_DETAIL: &str = "This Home is not connected to other Homes now. Your conversations with people come back when it is. In System, About shows the connection.";
 const AUTO_SCROLL_THRESHOLD_PX: i32 = 48;
 const HOME_TOKEN_HEADER: &str = "x-elastos-home-token";
 const DISPLAY_NAME_REQUIRED_ERROR: &str = "Enter your name.";
@@ -1370,11 +1377,9 @@ impl App {
                     self.return_to_conversation_selector(stale_id.as_deref());
                     let _ = self.render();
                 }
-                Err(_) => {
+                Err(status) => {
                     self.recovery_failed();
-                    self.set_transient_error(Some(
-                        "Direct messages are temporarily unavailable.".to_string(),
-                    ));
+                    self.set_transient_error(Some(messages_missing(status)));
                     let _ = self.render();
                 }
             }
@@ -1412,10 +1417,8 @@ impl App {
                     match self.refresh_direct_conversations().await {
                         Ok(changed) => direct_conversations_changed = changed,
                         Err(401) => return,
-                        Err(_) => {
-                            self.set_transient_error(Some(
-                                "Direct conversations are temporarily unavailable.".to_string(),
-                            ));
+                        Err(status) => {
+                            self.set_transient_error(Some(conversations_missing(status)));
                             direct_conversations_changed = true;
                             refresh_failed = true;
                         }
@@ -2875,9 +2878,7 @@ impl App {
                 match self.refresh_direct_conversations().await {
                     Ok(_) => {}
                     Err(401) => return Ok(()),
-                    Err(_) => {
-                        return Err("Direct conversations are temporarily unavailable.".to_string())
-                    }
+                    Err(status) => return Err(conversations_missing(status)),
                 }
                 if self.selection_guard_is_current(&guard)
                     && self.state.borrow().pending_direct_launch.as_deref()
@@ -2907,8 +2908,8 @@ impl App {
                             guard.selected_conversation_id.as_deref(),
                         );
                     }
-                    Err(_) if self.selection_guard_is_current(&guard) => {
-                        return Err("Direct messages are temporarily unavailable.".to_string());
+                    Err(status) if self.selection_guard_is_current(&guard) => {
+                        return Err(messages_missing(status));
                     }
                     Err(_) => {}
                 }
@@ -2968,10 +2969,10 @@ impl App {
             {
                 return;
             }
-            if matches!(direct_result, Err(status) if status != 401) {
-                app.set_transient_error(Some(
-                    "Direct conversations are temporarily unavailable.".to_string(),
-                ));
+            if let Err(status) = direct_result {
+                if status != 401 {
+                    app.set_transient_error(Some(conversations_missing(status)));
+                }
             }
             if let Some(conversation_id) = requested_direct {
                 let decision = requested_conversation_decision(
@@ -3004,10 +3005,8 @@ impl App {
                                 Err(403) if app.selection_guard_is_current(&selection_guard) => {
                                     app.return_to_conversation_selector(Some(&conversation_id));
                                 }
-                                Err(_) if app.selection_guard_is_current(&selection_guard) => {
-                                    app.set_error(Some(
-                                        "Direct messages are temporarily unavailable.".to_string(),
-                                    ));
+                                Err(status) if app.selection_guard_is_current(&selection_guard) => {
+                                    app.set_transient_error(Some(messages_missing(status)));
                                 }
                                 Err(_) => {}
                             }
@@ -3017,9 +3016,17 @@ impl App {
                         app.return_to_conversation_selector(Some(&conversation_id));
                     }
                     RequestedConversationDecision::TemporarilyUnavailable => {
-                        app.set_transient_error(Some(
-                            "Direct conversations are temporarily unavailable.".to_string(),
-                        ));
+                        let status = direct_result.err().unwrap_or_default();
+                        app.set_transient_error(Some(conversations_missing(status)));
+                        if app.is_shell_mode() {
+                            app.first_start_failed(if status == 401 {
+                                ShellSessionBootstrapFailure::Unauthorized
+                            } else {
+                                ShellSessionBootstrapFailure::Unavailable
+                            });
+                        }
+                        let _ = app.render();
+                        return;
                     }
                 }
             }
@@ -4099,9 +4106,7 @@ impl App {
                     if status == 403 {
                         app.return_to_conversation_selector(Some(&choice));
                     } else {
-                        app.set_error(Some(
-                            "Direct messages are temporarily unavailable.".to_string(),
-                        ));
+                        app.set_transient_error(Some(messages_missing(status)));
                     }
                 }
             }
@@ -4860,6 +4865,11 @@ impl App {
             .then_some(SHELL_SESSION_LOST_DETAIL)
         });
         if let Some(error) = visible_error {
+            let calm = error == HOME_NOT_CONNECTED_DETAIL;
+            self.error_text
+                .set_attribute("role", if calm { "status" } else { "alert" })?;
+            self.error_text
+                .set_class_name(if calm { "error calm" } else { "error" });
             self.error_text.remove_attribute("hidden")?;
             self.error_text.set_text_content(Some(error));
         } else {
@@ -5151,11 +5161,7 @@ impl App {
                 (
                     conversation_initial(&conversation.display_name),
                     conversation.display_name.clone(),
-                    if conversation.removed {
-                        "Removed contact"
-                    } else {
-                        ""
-                    },
+                    conversation.closed(),
                 )
             },
         );
@@ -5247,6 +5253,7 @@ impl App {
                 &conversation.display_name
             }));
             let detail = self.document.create_element("span")?;
+            let delivery = shown_delivery_state(conversation.removed, message.delivery_state);
             let in_flight = message
                 .request_id
                 .as_ref()
@@ -5255,13 +5262,12 @@ impl App {
                 .get(&message.message_id)
                 .is_some_and(|at| pending_note_wait_ms(*at, now_ms) == 0.0);
             detail.set_text_content(Some(
-                &if message.delivery_state == DirectDeliveryState::Pending && note_due {
+                &if delivery == DirectDeliveryState::Pending && note_due {
                     "Unconfirmed".to_string()
-                } else if in_flight {
+                } else if in_flight && delivery == DirectDeliveryState::Pending {
                     "Sending".to_string()
                 } else {
-                    message
-                        .delivery_state
+                    delivery
                         .label()
                         .map_or_else(|| format_time(message.created_at), str::to_string)
                 },
@@ -5282,12 +5288,7 @@ impl App {
             self.append_message_text(&body, &message.text, message_ref.as_deref())?;
             item.append_child(&meta)?;
             item.append_child(&body)?;
-            if outgoing
-                && matches!(
-                    message.delivery_state,
-                    DirectDeliveryState::Pending | DirectDeliveryState::Expired
-                )
-            {
+            if outgoing && retry_offered(conversation.removed, message.delivery_state) {
                 if let Some(request_id) = message
                     .request_id
                     .as_deref()
@@ -7118,6 +7119,21 @@ fn hex_value(byte: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_home_without_a_connection_is_no_fault() {
+        use super::{conversations_missing, messages_missing, says_not_connected};
+        use super::{HOME_NOT_CONNECTED, HOME_NOT_CONNECTED_DETAIL};
+        let told = r#"{"error":"direct messaging is unavailable on this Home","code":"direct_service_unavailable"}"#;
+        assert!(says_not_connected(503, told));
+        for (status, body) in [(500, told), (503, "Home is about to stop"), (503, "{}")] {
+            assert!(!says_not_connected(status, body), "{status} {body}");
+        }
+        for missing in [conversations_missing, messages_missing] {
+            assert_eq!(missing(HOME_NOT_CONNECTED), HOME_NOT_CONNECTED_DETAIL);
+            assert!(missing(503).ends_with("temporarily unavailable."));
+        }
+    }
+
+    #[test]
     fn decimal_file_sizes_match_the_shared_capsule_rule() {
         for (bytes, expected) in [
             (999, "999 B"),
@@ -7178,6 +7194,7 @@ mod tests {
                 conversation_id: format!("direct:sha256:{name}"),
                 display_name: name.to_uppercase(),
                 removed: false,
+                on_hold: false,
                 unread: false,
                 last: None,
             })
@@ -7223,6 +7240,7 @@ mod tests {
             conversation_id: "direct:a".into(),
             display_name: "A".into(),
             removed: false,
+            on_hold: false,
             unread: false,
             last: None,
         }];
@@ -7509,6 +7527,78 @@ mod tests {
             ..config
         };
         assert_eq!(line(&super::load_state(None, &plain)), None);
+    }
+
+    #[test]
+    fn a_temporary_list_failure_keeps_the_requested_chat_and_does_not_open_community() {
+        let source = include_str!("lib.rs");
+        let start = source
+            .find("fn hydrate_defaults")
+            .expect("hydrate_defaults");
+        let rest = &source[start..];
+        let end = rest
+            .find("\n    async fn refresh_shell_summary_for_guard")
+            .unwrap();
+        let hydrate = &rest[..end];
+        let arm = hydrate
+            .split("RequestedConversationDecision::TemporarilyUnavailable")
+            .nth(1)
+            .expect("temporary list failure");
+        let arm = arm
+            .split("if app.state.borrow().reconnect_needed")
+            .next()
+            .unwrap();
+        assert!(
+            arm.contains("first_start_failed"),
+            "a temporary list failure must return through first_start_failed"
+        );
+        assert!(
+            arm.contains("return;"),
+            "a temporary list failure must keep the requested chat and not open Community"
+        );
+        assert!(
+            !arm.contains("pending_direct_launch = None"),
+            "the requested chat stays until it opens"
+        );
+    }
+
+    #[test]
+    fn a_temporary_message_load_failure_is_a_warning_the_next_poll_can_clear() {
+        let source = include_str!("lib.rs");
+        let launch = source
+            .find("fn hydrate_defaults")
+            .expect("hydrate_defaults");
+        let launch = &source[launch..];
+        let launch = &launch[..launch
+            .find("\n    async fn refresh_shell_summary_for_guard")
+            .unwrap()];
+        let launch_fail = launch
+            .split("Err(status) if app.selection_guard_is_current(&selection_guard)")
+            .nth(1)
+            .expect("launch message failure");
+        let launch_fail = launch_fail.split("Err(_)").next().unwrap();
+        assert!(
+            launch_fail.contains("set_transient_error"),
+            "a temporary launch load uses a warning the next poll can clear"
+        );
+        assert!(
+            !launch_fail.contains("set_error("),
+            "a temporary launch load is not a lasting warning"
+        );
+
+        let switch = source
+            .find("fn select_conversation")
+            .expect("select_conversation");
+        let switch = &source[switch..];
+        let switch = &switch[..switch.find("\n    fn open_direct_conversation").unwrap()];
+        assert!(
+            switch.contains("set_transient_error(Some(messages_missing(status)))"),
+            "a temporary conversation-switch load uses a warning the next poll can clear"
+        );
+        assert!(
+            !switch.contains("set_error(Some(messages_missing(status)))"),
+            "a temporary conversation-switch load is not a lasting warning"
+        );
     }
 
     #[test]
@@ -9555,6 +9645,7 @@ mod tests {
             conversation_id: "direct:sha256:conversation-b".into(),
             display_name: "B".into(),
             removed: false,
+            on_hold: false,
             unread: false,
             last: None,
         }];
@@ -10166,6 +10257,7 @@ mod tests {
             conversation_id: id.to_string(),
             display_name: id.to_string(),
             removed: false,
+            on_hold: false,
             unread,
             last: None,
         };
@@ -10191,6 +10283,7 @@ mod tests {
             conversation_id: "direct:sha256:fixture-conversation".to_string(),
             display_name: "Fixture Friend".to_string(),
             removed: false,
+            on_hold: false,
             unread: false,
             last: None,
         }];
@@ -10219,6 +10312,7 @@ mod tests {
             conversation_id: "direct:sha256:fixture-conversation".to_string(),
             display_name: "Fixture Friend".to_string(),
             removed: false,
+            on_hold: false,
             unread: false,
             last: None,
         }];
@@ -10244,6 +10338,7 @@ mod tests {
                 conversation_id: "direct:sha256:fixture-conversation".to_string(),
                 display_name: "Fixture Friend".to_string(),
                 removed: false,
+                on_hold: false,
                 unread: false,
                 last: None,
             }],
@@ -10279,6 +10374,7 @@ mod tests {
             conversation_id: "direct:sha256:fixture-conversation".to_string(),
             display_name: "Fixture Friend".to_string(),
             removed: false,
+            on_hold: false,
             unread: false,
             last: None,
         }];
@@ -10373,54 +10469,6 @@ fn shared_objects_in_display_order(
         ordered.sort_by_key(|object| (object.created_at, object.seq));
     }
     ordered
-}
-
-fn should_follow_scroll(element: &HtmlElement) -> bool {
-    let gap = element.scroll_height() - element.client_height() - element.scroll_top();
-    gap <= AUTO_SCROLL_THRESHOLD_PX
-}
-
-fn restore_scroll_position(element: &HtmlElement, scroll_top: i32) {
-    element.set_scroll_top(scroll_top);
-}
-
-fn scroll_to_bottom(element: &HtmlElement) {
-    element.set_scroll_top(element.scroll_height());
-}
-
-fn schedule_scroll_to_bottom(element: HtmlElement) {
-    let raf_element = element.clone();
-    let timeout_element = element.clone();
-    let late_element = element.clone();
-    let callback = Closure::<dyn FnMut()>::wrap(Box::new(move || {
-        raf_element.set_scroll_top(raf_element.scroll_height());
-    }));
-    if let Some(window) = window() {
-        let _ = window.request_animation_frame(callback.as_ref().unchecked_ref());
-    }
-    callback.forget();
-
-    let timeout = Closure::<dyn FnMut()>::wrap(Box::new(move || {
-        timeout_element.set_scroll_top(timeout_element.scroll_height());
-    }));
-    if let Some(window) = window() {
-        let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(
-            timeout.as_ref().unchecked_ref(),
-            80,
-        );
-    }
-    timeout.forget();
-
-    let late_timeout = Closure::<dyn FnMut()>::wrap(Box::new(move || {
-        late_element.set_scroll_top(late_element.scroll_height());
-    }));
-    if let Some(window) = window() {
-        let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(
-            late_timeout.as_ref().unchecked_ref(),
-            220,
-        );
-    }
-    late_timeout.forget();
 }
 
 fn new_chat_message_request_id() -> Result<String, String> {
@@ -11016,6 +11064,30 @@ async fn api_post_json<TReq: Serialize, TResp: DeserializeOwned>(
     api_post_json_with_headers(path, body, &[], None).await
 }
 
+/// Home names the reason in its answer (`direct_api_error_response`). The status
+/// alone also comes from a Home that is about to stop.
+fn says_not_connected(status: u16, body: &str) -> bool {
+    status == 503
+        && serde_json::from_str::<serde_json::Value>(body)
+            .is_ok_and(|told| told["code"] == "direct_service_unavailable")
+}
+
+fn conversations_missing(status: u16) -> String {
+    match status {
+        HOME_NOT_CONNECTED => HOME_NOT_CONNECTED_DETAIL,
+        _ => "Direct conversations are temporarily unavailable.",
+    }
+    .to_string()
+}
+
+fn messages_missing(status: u16) -> String {
+    match status {
+        HOME_NOT_CONNECTED => HOME_NOT_CONNECTED_DETAIL,
+        _ => "Direct messages are temporarily unavailable.",
+    }
+    .to_string()
+}
+
 async fn direct_get_json<T: DeserializeOwned>(
     path: &str,
     extra_headers: &[(&str, String)],
@@ -11034,6 +11106,8 @@ async fn direct_get_json<T: DeserializeOwned>(
         return Err(
             if is_session_error(&format!("request failed: {status} {body}")) {
                 401
+            } else if says_not_connected(status, &body) {
+                HOME_NOT_CONNECTED
             } else {
                 status
             },

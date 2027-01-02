@@ -1,4 +1,5 @@
 use super::*;
+use elastos_common::test_process::TestCommand as _;
 use sha2::{Digest, Sha256};
 use std::os::unix::fs::PermissionsExt;
 // Seatbelt publishes the checked image at exec, before dyld enters main.
@@ -45,7 +46,10 @@ pub(in crate::provider) fn authority() -> ProviderAuthority {
     manifest.authority.unwrap()
 }
 fn digest(path: &std::path::Path) -> String {
-    format!("sha256:{:x}", Sha256::digest(fs::read(path).unwrap()))
+    format!(
+        "sha256:{}",
+        hex::encode(Sha256::digest(fs::read(path).unwrap()))
+    )
 }
 fn weight() -> Vec<u8> {
     fn string(out: &mut Vec<u8>, value: &str) {
@@ -191,7 +195,7 @@ impl Fixture {
                 .arg(&library_source)
                 .arg("-o")
                 .arg(bundle.join(library_name))
-                .output()
+                .test_output()
                 .unwrap();
             assert!(
                 output.status.success(),
@@ -261,7 +265,7 @@ impl Fixture {
             .arg(&source)
             .arg("-o")
             .arg(&engine)
-            .output()
+            .test_output()
             .unwrap();
         assert!(
             output.status.success(),
@@ -495,6 +499,78 @@ async fn broker_request_with_timeout(path: &str, request: &[u8], timeout: Durati
         .unwrap();
     String::from_utf8(response).unwrap()
 }
+fn start_broker(slot: &str, owner: &EngineOwner) -> tokio::task::JoinHandle<()> {
+    let pid = std::process::id();
+    local_model_broker::start(
+        slot,
+        owner.clone(),
+        Arc::new(std::sync::atomic::AtomicU32::new(pid)),
+        Arc::new(std::sync::atomic::AtomicU64::new(
+            local_model_broker::process_birth(pid).unwrap(),
+        )),
+        local_model_broker::BrokerBudget::new(),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn broker_keeps_a_resting_engine_only_while_home_is_open_and_has_room() {
+    use elastos_common::local_engine::{set_home_open_check, HostMemory, MemoryPressure};
+
+    const REST: &[u8] = b"POST /release HTTP/1.1\r\nHost: localhost\r\nContent-Length: 17\r\nContent-Type: application/json\r\n\r\n{\"reason\":\"rest\"}";
+    const ROOM: HostMemory = HostMemory {
+        total: 8 << 30,
+        available: 6 << 30,
+        pressure: MemoryPressure::Normal,
+    };
+    static MEMORY: std::sync::Mutex<HostMemory> = std::sync::Mutex::new(ROOM);
+    let host = plain(|| Ok(*MEMORY.lock().unwrap()));
+    let mut fixture = Fixture::new();
+    let broker_path = fixture._root.path().join("rest.sock");
+    let slot = broker_path.to_str().unwrap();
+    fixture.config.extra["runtime_local_sockets"]["a"] = serde_json::json!(slot);
+    let open = Path::new(&fixture.config.base_path).join("home-open");
+    set_home_open_check(|home| home.join("home-open").is_file());
+    let owner = fixture
+        .owner_on(host, authority(), Default::default())
+        .await;
+    let broker = start_broker(slot, &owner);
+
+    let low = HostMemory {
+        available: (2 << 30) - 1,
+        ..ROOM
+    };
+    let warning = HostMemory {
+        pressure: MemoryPressure::Warning,
+        ..ROOM
+    };
+    for (locked, memory) in [(true, ROOM), (false, low), (false, warning)] {
+        fs::write(&open, b"").unwrap();
+        *MEMORY.lock().unwrap() = ROOM;
+        let (socket, generation) = owner.ensure(slot).await.unwrap();
+        let reply = broker_request(slot, REST).await;
+        assert!(reply.starts_with("HTTP/1.1 202 Accepted"), "{reply}");
+        assert_eq!(
+            local_model_broker::process_birth(generation.0),
+            Some(generation.1)
+        );
+        assert!(socket.exists());
+
+        if locked {
+            fs::remove_file(&open).unwrap();
+        }
+        *MEMORY.lock().unwrap() = memory;
+        let reply = broker_request(slot, REST).await;
+        assert!(
+            reply.starts_with("HTTP/1.1 204 No Content"),
+            "{locked} {memory:?}: {reply}"
+        );
+        assert_eq!(local_model_broker::process_birth(generation.0), None);
+        assert!(!socket.exists());
+    }
+    broker.abort();
+}
+
 #[tokio::test]
 async fn s3_j_owned_generation_stop_and_restart() {
     let mut fixture = Fixture::new();
@@ -504,17 +580,7 @@ async fn s3_j_owned_generation_stop_and_restart() {
     let slot = broker_path.to_str().unwrap();
     fixture.config.extra["runtime_local_sockets"]["a"] = serde_json::json!(slot);
     let owner = fixture.owner(authority()).await;
-    let pid = std::process::id();
-    let broker = local_model_broker::start(
-        slot,
-        owner.clone(),
-        Arc::new(std::sync::atomic::AtomicU32::new(pid)),
-        Arc::new(std::sync::atomic::AtomicU64::new(
-            local_model_broker::process_birth(pid).unwrap(),
-        )),
-        local_model_broker::BrokerBudget::new(),
-    )
-    .unwrap();
+    let broker = start_broker(slot, &owner);
     let (first, joined) = tokio::join!(owner.ensure(slot), owner.ensure(slot));
     let first = first.unwrap();
     assert_eq!(first, joined.unwrap());
@@ -693,7 +759,7 @@ async fn confined_engine_runs_with_root_cwd_and_zero_core_limit() {
             .args(["--exact", test, "--nocapture", "--test-threads=1"])
             .env(ISOLATED, "1")
             .env("RUST_BACKTRACE", "1")
-            .output()
+            .test_output()
             .unwrap();
         assert!(
             result.status.success(),
@@ -729,14 +795,14 @@ async fn confined_engine_runs_with_root_cwd_and_zero_core_limit() {
     let fixture = Fixture::new();
     let owner = fixture.owner(authority()).await;
     let (socket, generation) = owner.ensure("slot-a").await.unwrap();
+    // On Linux the engine looks for its processor library in its working folder,
+    // so that is its own private library folder and no other.
+    #[cfg(target_os = "linux")]
+    let cwd = fs::read_link(format!("/proc/{}/cwd", generation.0)).unwrap();
     #[cfg(target_os = "linux")]
     {
-        let cwd = fs::read_link(format!("/proc/{}/cwd", generation.0)).unwrap();
-        assert_eq!(
-            cwd,
-            PathBuf::from("/"),
-            "confined engine cwd must be / (got {cwd:?})"
-        );
+        let own = std::slice::from_ref(&cwd);
+        assert_eq!(engine_dirs(&fixture), own, "confined engine cwd");
         let limits = fs::read_to_string(format!("/proc/{}/limits", generation.0)).unwrap();
         let core = limits
             .lines()
@@ -774,7 +840,8 @@ async fn confined_engine_runs_with_root_cwd_and_zero_core_limit() {
     }
     #[cfg(target_os = "linux")]
     {
-        // prlimit64(RLIMIT_CORE) is admitted; getcwd is not (empty cwd string).
+        // Both calls are admitted.
+        assert_eq!(body["cwd"], cwd.to_str().unwrap(), "{body}");
         let none = previous_core.rlim_max.min(1);
         assert_eq!(body["core_soft"], none, "{body}");
         assert_eq!(body["core_hard"], none, "{body}");
@@ -862,7 +929,7 @@ fn start_witness_child(
     let (stdin, to_child) = pipe().unwrap();
     let (from_child, stdout) = pipe().unwrap();
     let observer = from_child.try_clone().unwrap();
-    // #2076 (merged into main) passes the verified weight file's open descriptor to the engine start.
+    // Runtime passes the verified weight file's open descriptor to the engine start.
     let weight = fs::File::open(&offer.weight.path).unwrap();
     let result = child::start(child::ChildSpec {
         model: None,
@@ -957,7 +1024,7 @@ async fn a_virtual_mac_engine_is_started_without_the_graphics_device() {
         let (_, (pid, _)) = owner.ensure("slot-a").await.unwrap();
         let shown = std::process::Command::new("/bin/ps")
             .args(["-ww", "-o", "command=", "-p", &pid.to_string()])
-            .output()
+            .test_output()
             .unwrap();
         let line = String::from_utf8(shown.stdout).unwrap();
         let after = |flag| {
@@ -1902,6 +1969,7 @@ fn assert_ipc_recovery(home: &std::path::Path) {
     };
     let (bind, bind_lock) = make_dir("engine-bind-", "/tmp".into());
     let (broker, broker_lock) = make_dir("em-", std::env::temp_dir());
+    let (short, short_lock) = make_dir("em-", "/tmp".into());
     let (sibling, held) = make_dir("engine-bind-", "/tmp".into());
     // A concurrent fork in another test may hold a copy until exec.
     let unlock = |lock: fs::File| {
@@ -1909,9 +1977,11 @@ fn assert_ipc_recovery(home: &std::path::Path) {
     };
     unlock(bind_lock);
     unlock(broker_lock);
+    unlock(short_lock);
     super::super::recover_verified_copies(home).unwrap();
     assert!(!bind.path().exists(), "orphan engine directory survived");
     assert!(!broker.path().exists(), "orphan broker directory survived");
+    assert!(!short.path().exists(), "orphan broker directory in /tmp");
     assert_eq!(fs::read(sibling.path().join("0.sock")).unwrap(), b"keep");
     assert_ipc_live(sibling.path());
     unlock(held);
@@ -2031,6 +2101,18 @@ async fn stop_waits_for_payload_after_reap_and_cleanup_retry_keeps_owner() {
         let early = tokio::time::timeout(Duration::from_millis(25), &mut stop).await;
         let waited = early.is_err();
         drop(hold);
+        // Keep the PID reserved after the live birth record disappears. On
+        // macOS the same gap can cover the release of the model's memory.
+        let reserved = tokio::time::timeout(Duration::from_secs(1), async {
+            while !elastos_common::process_identity::has_ended(pid) {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(local_model_broker::process_birth(pid), None);
+            assert!(!elastos_common::process_identity::process_is_absent(pid));
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            !stop.is_finished()
+        })
+        .await;
         tokio::task::spawn_blocking(move || payload.wait().unwrap())
             .await
             .unwrap();
@@ -2042,6 +2124,10 @@ async fn stop_waits_for_payload_after_reap_and_cleanup_retry_keeps_owner() {
                 .unwrap(),
         };
         assert!(waited, "stop must await payload death after watcher reap");
+        assert!(
+            reserved.unwrap(),
+            "Stop completed while the payload PID was still reserved"
+        );
         assert!(
             running.reaped,
             "the consumed receiver stays recorded through cleanup failure"
@@ -2370,6 +2456,9 @@ pub(in crate::provider) async fn broker_sink_owner_naming(
                 Request::Reconcile(_, reply) => {
                     let _ = reply.send(Ok(()));
                 }
+                Request::MayRest(_, reply) => {
+                    let _ = reply.send(false);
+                }
                 Request::ProviderExited => break,
                 Request::Isolation(reply) => {
                     let _ = reply.send(None);
@@ -2468,10 +2557,10 @@ async fn r18_reused_warm_engine_idle_exit_does_not_launch_or_delay_release() {
 
 // Hold launch preparation without starting a confined child. Each test owns a
 // separate gate; Drop releases blocking work even if an assertion fails.
-static R18_ENTERED: [std::sync::atomic::AtomicUsize; 4] =
-    [const { std::sync::atomic::AtomicUsize::new(0) }; 4];
-static R18_RELEASED: [std::sync::atomic::AtomicBool; 4] =
-    [const { std::sync::atomic::AtomicBool::new(false) }; 4];
+static R18_ENTERED: [std::sync::atomic::AtomicUsize; 5] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; 5];
+static R18_RELEASED: [std::sync::atomic::AtomicBool; 5] =
+    [const { std::sync::atomic::AtomicBool::new(false) }; 5];
 struct HeldLaunch<const N: usize>;
 impl<const N: usize> Drop for HeldLaunch<N> {
     fn drop(&mut self) {
@@ -2481,13 +2570,16 @@ impl<const N: usize> Drop for HeldLaunch<N> {
 fn held_memory<const N: usize>(
 ) -> Result<elastos_common::local_engine::HostMemory, elastos_common::local_engine::LocalLlamaFault>
 {
+    hold_memory_read::<N>();
+    Err(elastos_common::local_engine::LocalLlamaFault::MemoryObservationUnavailable)
+}
+fn hold_memory_read<const N: usize>() {
     // Panics on the actor's executor thread, which launch work must never hold.
     tokio::runtime::Handle::current().block_on(async {});
     R18_ENTERED[N].fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     while !R18_RELEASED[N].load(std::sync::atomic::Ordering::SeqCst) {
         std::thread::sleep(Duration::from_millis(1));
     }
-    Err(elastos_common::local_engine::LocalLlamaFault::MemoryObservationUnavailable)
 }
 async fn actor_barrier(owner: &EngineOwner) {
     let (reply, done) = oneshot::channel();
@@ -2773,6 +2865,98 @@ async fn r22_bundled_library_and_verified_alias_serve_under_engine_fence() {
     assert!(engine_dirs(&fixture).is_empty());
 }
 
+/// The pinned engine asks for its working folder, lists that folder and its own
+/// program's, opens each processor library it finds there and takes the best. This
+/// probe makes the calls that its C++ library makes for that (`fdopendir`, not
+/// `opendir`). It finds the checked copy and nothing else.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_engine_finds_its_processor_library_only_among_its_private_copies() {
+    let search = r#"
+#include <dirent.h>
+#include <dlfcn.h>
+static DIR *listed(const char *folder) {
+    int opened = open(folder, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    return opened < 0 ? NULL : fdopendir(opened);
+}
+static int probe_value(void) {
+    char *folder = getcwd(NULL, 0), program[1024];
+    ssize_t size = readlink("/proc/self/exe", program, sizeof program - 1);
+    if (!folder || size <= 0) return 1;
+    program[size] = 0; *strrchr(program, '/') = 0;
+    if (listed(program) || errno != EACCES) return 2;
+    if (listed("/") || errno != EACCES) return 3;
+    DIR *own = listed(folder);
+    if (!own) return 4;
+    for (struct dirent *entry; (entry = readdir(own));) {
+        char path[2048];
+        if (strncmp(entry->d_name, "libprobe", 8)) continue;
+        snprintf(path, sizeof path, "%s/%s", folder, entry->d_name);
+        void *library = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+        if (!library) return 5;
+        int (*value)(void) = (int (*)(void))dlsym(library, "probe_value");
+        return value ? value() : 6;
+    }
+    return 7;
+}
+int main(int argc, char **argv) {"#;
+    let probe =
+        include_str!("engine_owner_probe.c").replace("int main(int argc, char **argv) {", search);
+    // The fixture's engine ends at once when its `probe_value` is not the library's.
+    let fixture = Fixture::build_with_probe(true, true, 0, false, false, &probe);
+    let owner = fixture.owner(authority()).await;
+    let (socket, generation) = owner.ensure("slot-a").await.unwrap();
+    owner.release(None).await.unwrap();
+    absent(generation, &socket, Duration::from_secs(5)).await;
+}
+
+/// The engine takes the best library for the processor and does not ask what the system
+/// allows. So it gets only what runs here, and Runtime checks the others all the same.
+#[tokio::test]
+async fn an_engine_never_gets_a_library_that_this_system_does_not_let_run() {
+    use elastos_common::local_engine::{processor::PRETENDED, Artifact};
+    let fixture = Fixture::with_bundle(true, true);
+    let owner = fixture.owner(authority()).await;
+    let assigned = owner.assigned("slot-a").await.unwrap();
+    let again = |one: &Artifact| Artifact {
+        path: one.path.clone(),
+        digest: one.digest.clone(),
+    };
+    let mut offer = Offer {
+        id: assigned.id.clone(),
+        engine: again(&assigned.engine),
+        weight: again(&assigned.weight),
+        receipt: again(&assigned.receipt),
+        libraries: Vec::new(),
+        settings: assigned.settings.clone(),
+        alias: assigned.alias.clone(),
+        base: assigned.base.clone(),
+    };
+    for kind in ["x64", "haswell", "zen4"] {
+        let name = format!("libggml-cpu-{kind}.so");
+        let path = offer.base.join(&name);
+        fs::write(&path, &name).unwrap();
+        let digest = format!("sha256:{}", hex::encode(Sha256::digest(&name)));
+        offer.libraries.push((name, Artifact { path, digest }));
+    }
+    let given = |allowed| {
+        PRETENDED.set(Some(allowed));
+        let staged = staged_libraries(&offer, &std::sync::atomic::AtomicBool::new(false));
+        PRETENDED.set(None);
+        let names = staged.map(|staged| staged.entries.into_iter().map(|(name, _)| name));
+        names.map(|names| names.collect::<Vec<_>>().join(" "))
+    };
+    let (plain, wide) = ("libggml-cpu-x64.so", "libggml-cpu-haswell.so");
+    let all = format!("{plain} {wide} libggml-cpu-zen4.so");
+    assert_eq!(given((true, true)).unwrap(), all);
+    assert_eq!(given((true, false)).unwrap(), format!("{plain} {wide}"));
+    assert_eq!(given((false, false)).unwrap(), plain);
+    fs::write(offer.base.join("libggml-cpu-zen4.so"), b"changed").unwrap();
+    let error = given((false, false)).unwrap_err();
+    assert!(error.refusal.contains("digest"), "{}", error.refusal);
+    owner.release(None).await.unwrap();
+}
+
 #[tokio::test]
 async fn r22_changed_bundle_library_refuses_before_child_start() {
     let fixture = Fixture::with_bundle(true, true);
@@ -2915,6 +3099,134 @@ async fn r24_failed_launches_have_a_bounded_rate() {
         .to_string()
         .contains("rate"));
     owner.release(None).await.unwrap();
+}
+
+async fn ask_while_busy(
+    owner: &EngineOwner,
+    offer: &Arc<Offer>,
+) -> oneshot::Receiver<Result<(PathBuf, Generation), StartRefusal>> {
+    let (reply, waiting) = oneshot::channel();
+    owner
+        .requests
+        .send(Request::Ensure(offer.clone(), reply))
+        .await
+        .unwrap();
+    waiting
+}
+
+async fn check_answer_and_release(owner: &EngineOwner, socket: &Path) {
+    let answer = broker_request(socket.to_str().unwrap(), b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nContent-Type: application/json\r\n\r\n{}").await;
+    owner.release(None).await.unwrap();
+    assert!(answer.contains("\"answer\":\"answer\""), "{answer}");
+}
+
+#[tokio::test]
+async fn eight_stops_during_recovery_do_not_inherit_an_earlier_failure() {
+    use std::sync::atomic::Ordering::SeqCst;
+    static READS: AtomicUsize = AtomicUsize::new(0);
+    let fixture = Fixture::new();
+    let host = plain(|| match READS.fetch_add(1, SeqCst) {
+        0 | 1 => Err(LocalLlamaFault::MemoryObservationUnavailable),
+        2 => {
+            hold_memory_read::<4>();
+            ample_memory()
+        }
+        _ => ample_memory(),
+    });
+    let owner = fixture
+        .owner_on(host, authority(), Default::default())
+        .await;
+    let offer = owner.assigned("slot-a").await.unwrap();
+    let began = Instant::now();
+    for _ in 0..2 {
+        let failure = owner.ensure("slot-a").await.unwrap_err();
+        assert_eq!(
+            failure.fault,
+            Some(LocalLlamaFault::MemoryObservationUnavailable)
+        );
+    }
+
+    // The third start is still in admission when Stop reaches the owner.
+    let gate = HeldLaunch::<4>;
+    let first = ask_while_busy(&owner, &offer).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while R18_ENTERED[4].load(SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let (reply, mut stopped) = oneshot::channel();
+    owner
+        .requests
+        .send(Request::Release(Some(offer.id.clone()), reply))
+        .await
+        .unwrap();
+    actor_barrier(&owner).await;
+    assert!(matches!(
+        stopped.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    drop(gate);
+    stopped.await.unwrap().unwrap();
+    assert_eq!(
+        first.await.unwrap().unwrap_err().refusal,
+        "engine ensure refused: launch cancelled"
+    );
+
+    // Seven more questions are stopped while waiting for the same launch slot.
+    for _ in 0..7 {
+        let waiting = ask_while_busy(&owner, &offer).await;
+        owner.release(Some("slot-a")).await.unwrap();
+        assert_eq!(
+            waiting.await.unwrap().unwrap_err().refusal,
+            "engine ensure refused: released"
+        );
+    }
+    assert!(began.elapsed() < LAUNCHES.1);
+    assert_eq!(READS.load(SeqCst), 3);
+    tokio::time::pause();
+    let mut next = ask_while_busy(&owner, &offer).await;
+    actor_barrier(&owner).await;
+    assert!(matches!(
+        next.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    tokio::time::advance(LAUNCHES.1 - began.elapsed()).await;
+    tokio::time::resume();
+    let (socket, _) = tokio::time::timeout(START_WAIT, next)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(began.elapsed() >= LAUNCHES.1);
+    check_answer_and_release(&owner, &socket).await;
+}
+
+/// Each Stop of a person ends the engine. Whoever stops three answers in a row and asks again waits for the turn of
+/// the next start and gets an answer, and a Stop while it waits is heard at once.
+#[tokio::test]
+async fn after_quick_stops_the_next_start_waits_for_its_turn() {
+    let fixture = Fixture::new();
+    let owner = fixture.owner(authority()).await;
+    let began = Instant::now();
+    for _ in 0..3 {
+        owner.ensure("slot-a").await.unwrap();
+        owner.release(Some("slot-a")).await.unwrap();
+    }
+    let offer = owner.assigned("slot-a").await.unwrap();
+    for _ in 0..5 {
+        let waiting = ask_while_busy(&owner, &offer).await;
+        owner.release(Some("slot-a")).await.unwrap();
+        let ended = waiting.await.unwrap().unwrap_err().to_string();
+        assert_eq!(ended, "engine ensure refused: released");
+        assert!(began.elapsed() < LAUNCHES.1, "the stop waited for the turn");
+        assert!(engine_dirs(&fixture).is_empty(), "a fourth engine started");
+    }
+
+    let (socket, _) = owner.ensure("slot-a").await.unwrap();
+    assert!(began.elapsed() >= LAUNCHES.1, "four starts in ten seconds");
+    check_answer_and_release(&owner, &socket).await;
 }
 
 #[tokio::test]
@@ -3133,7 +3445,7 @@ fn stamp_admission_hash_marker(config: &mut ProviderConfig) {
     fs::write(&license, &license_bytes).expect("stamp license");
     let mut receipt: serde_json::Value =
         serde_json::from_slice(&receipt_bytes).expect("receipt json");
-    let license_digest = format!("sha256:{:x}", Sha256::digest(&license_bytes));
+    let license_digest = format!("sha256:{}", hex::encode(Sha256::digest(&license_bytes)));
     let mut stamped = false;
     for entry in receipt["entries"].as_array_mut().expect("receipt entries") {
         if entry["path"] == "licenses/vendor/LICENSE" {
@@ -3510,7 +3822,7 @@ fn reaper_pid(engine: u32) -> libc::pid_t {
     {
         let listed = std::process::Command::new("/bin/ps")
             .args(["-o", "ppid=", "-p", &engine.to_string()])
-            .output()
+            .test_output()
             .unwrap();
         String::from_utf8(listed.stdout)
             .unwrap()
@@ -3625,6 +3937,68 @@ impl Drop for WaitpidHold {
     fn drop(&mut self) {
         let _ = self.done.take().unwrap().send(());
         self.worker.take().unwrap().join().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn next_question_waits_for_the_old_reap_and_socket_cleanup() {
+    let _serial = child::tests::REAP_HOLD_LOCK.lock().await;
+    for block_cleanup in [false, true] {
+        let fixture = Fixture::new();
+        let owner = fixture.owner(authority()).await;
+        let (old, generation) = owner.ensure("slot-a").await.unwrap();
+        let offer = owner.assigned("slot-a").await.unwrap();
+        let gate = WaitpidHold::new(reaper_pid(generation.0));
+        let (reply, mut stopped) = oneshot::channel();
+        owner
+            .requests
+            .send(Request::Release(Some(offer.id.clone()), reply))
+            .await
+            .unwrap();
+        let mut next = ask_while_busy(&owner, &offer).await;
+        actor_barrier(&owner).await;
+        assert!(matches!(
+            stopped.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(matches!(
+            next.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        assert_ipc_live(engine_ipc_root(&old));
+        assert_eq!(engine_dirs(&fixture).len(), ENGINE_COPIES);
+
+        let parent = old.parent().unwrap();
+        let held = parent.with_extension("held");
+        if block_cleanup {
+            fs::rename(parent, &held).unwrap();
+            fs::write(parent, b"cleanup failure").unwrap();
+        }
+        drop(gate);
+        let release = stopped.await.unwrap();
+        let result = tokio::time::timeout(START_WAIT, next)
+            .await
+            .unwrap()
+            .unwrap();
+        let restarted = if block_cleanup {
+            assert!(release.unwrap_err().contains("socket cleanup"));
+            let refusal = result.unwrap_err();
+            assert!(refusal.refusal.contains("socket cleanup"));
+            assert_eq!(
+                serde_json::to_value(refusal).unwrap()["fault"]["code"],
+                "stop_unconfirmed"
+            );
+            assert_ipc_live(engine_ipc_root(&old));
+            fs::remove_file(parent).unwrap();
+            fs::rename(held, parent).unwrap();
+            owner.ensure("slot-a").await.unwrap()
+        } else {
+            release.unwrap();
+            result.unwrap()
+        };
+        assert_ne!(restarted.1, generation);
+        assert!(!engine_ipc_root(&old).exists());
+        check_answer_and_release(&owner, &restarted.0).await;
     }
 }
 
@@ -3833,6 +4207,9 @@ async fn r42_cold_health_timeout_reaches_broker_before_run_timeout() {
         "{refusal:?}"
     );
 }
+
+#[cfg(target_os = "macos")]
+pub(super) use graphics::{observe_start, observe_window};
 
 #[cfg(target_os = "macos")]
 #[path = "engine_graphics.rs"]

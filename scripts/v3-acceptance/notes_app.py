@@ -15,21 +15,22 @@ NOTES_APP = '''wit_bindgen::generate!({
     world: "test:notes/app",
     generate_all,
 });
-use elastos::core::types::{BusError, Event, InvokeRequest};
+use elastos::core::providers::{self, InvokeRequest};
+use elastos::core::types::BusError;
 use elastos::ui::ui::{Block, Span};
+use exports::elastos::core::lifecycle::{Event, Guest};
 struct Capsule;
 async fn show(text: String) -> Result<(), BusError> {
-    elastos::ui::ui::present(vec![Block::Paragraph(vec![Span::Plain(text)])]).await
+    elastos::ui::ui::present(vec![Block::Paragraph(vec![Span::Plain(text)])]).await.map(|_| ())
 }
-impl exports::elastos::core::lifecycle::Guest for Capsule {
+impl Guest for Capsule {
     async fn run(mut events: wit_bindgen::StreamReader<Event>) -> Result<(), BusError> {
-        let asked = elastos::core::capabilities::request(
+        let asked = elastos::core::handles::request(
             "NOTE".to_string(), vec!["ACTION".to_string()], "my note".to_string()).await;
         let text = match asked {
             Err(error) => format!("VERSION request refused: {error:?}"),
-            Ok(grant) => match elastos::core::providers::invoke(InvokeRequest {
-                resource: "NOTE".to_string(), operation: "ACTION".to_string(),
-                grant: Some(grant.id), params: br#"PARAMS"#.to_vec() }, None).await {
+            Ok(grant) => match providers::invoke(InvokeRequest {
+                on: &grant, resource: "NOTE".to_string(), operation: "ACTION".to_string(), params: br#"PARAMS"#.to_vec() }, None).await {
                 Err(error) => format!("VERSION call refused: {error:?}"),
                 Ok((status, body, trailer)) => {
                     let mut body = body.collect().await;

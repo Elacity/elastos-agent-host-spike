@@ -320,8 +320,9 @@ directory = "/vendor"
     /// copy, so the container sees exactly the bytes that were checked.
     pub(super) fn stage_wasm_std(rustup: &Path, pin: &WasmStd, dest: &Path) -> Result<()> {
         let fix = format!(
-            "Run rustup toolchain install {} --target {TARGET}",
-            pin.channel
+            say!("cli.run_rustup_toolchain_install_channel_target"),
+            channel = pin.channel,
+            TARGET = TARGET
         );
         let prefix = format!("{}-", pin.channel);
         let mut installed = Vec::new();
@@ -335,15 +336,21 @@ directory = "/vendor"
             }
         }
         installed.sort();
-        let library = installed
-            .first()
-            .with_context(|| format!("Rust {} has no {TARGET} library. {fix}", pin.channel))?;
+        let library = installed.first().with_context(|| {
+            format!(
+                say!("cli.rust_channel_has_no_target_library_fix"),
+                channel = pin.channel,
+                TARGET = TARGET,
+                fix = fix
+            )
+        })?;
         stage(library, dest, None, WASM_STD_MAX_BYTES)
             .with_context(|| format!("cannot copy the {TARGET} library"))?;
         ensure!(
             tree_sha256(dest)? == pin.tree_sha256,
-            "the {TARGET} library of Rust {} does not match builder-pin.json. Reinstall that toolchain",
-            pin.channel
+            say!("cli.the_target_library_of_rust_channel_does_not"),
+            TARGET = TARGET,
+            channel = pin.channel
         );
         Ok(())
     }
@@ -376,9 +383,9 @@ directory = "/vendor"
         let engine = runtime.file_name().unwrap_or_default().to_string_lossy();
         ensure!(
             output.status.success(),
-            "cannot inspect the local builder image digest for {image}. \
-             Start {engine} if it is not running. If the image is missing, fetch it: \
-             {engine} pull --platform=linux/amd64 {image}"
+            say!("cli.cannot_inspect_the_local_builder_image_digest"),
+            image = image,
+            engine = engine
         );
         let data: Vec<serde_json::Value> =
             serde_json::from_slice(&output.stdout).context("cannot verify builder image digest")?;
@@ -492,14 +499,14 @@ directory = "/vendor"
                 let dest = work.join("vendor");
                 let path = source
                     .canonicalize()
-                    .context("cannot find --vendor directory")?;
+                    .context(say!("cli.cannot_find_vendor_directory"))?;
                 ensure!(
                     !root.starts_with(&path),
                     "vendor directory contains the build directory"
                 );
                 forbidden.push(build::modules::path_text(&path)?);
                 stage(source, &dest, None, BUNDLE_WALK_BUDGET.max_total_bytes)
-                    .context("cannot stage --vendor directory")?;
+                    .context(say!("cli.cannot_stage_vendor_directory"))?;
                 dest
             }
             None if workspace.join("vendor").try_exists()? => workspace.join("vendor"),
@@ -520,7 +527,7 @@ directory = "/vendor"
         };
         ensure!(
             vendor.is_dir(),
-            "hermetic builds require --vendor <DIR> or a vendor directory in the capsule"
+            say!("cli.hermetic_builds_require_vendor_or_a_vendor")
         );
         let runtime = resolve_container_runtime()?;
         inspect(&runtime, &image.reference)?;

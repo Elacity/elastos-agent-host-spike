@@ -25,8 +25,8 @@ use wasmtime::{
 };
 
 use elastos_common::{
-    CapsuleId, CapsuleManifest, CapsuleRuntimeAbi, CapsuleStatus, CapsuleType, ElastosError,
-    Result, ELASTOS_BUS_V2_CONTRACT,
+    CapsuleId, CapsuleManifest, CapsuleRuntimeAbi, CapsuleStatus, CapsuleType, ElastosError, Form,
+    Result,
 };
 use elastos_guest::{
     bus as guest_bus,
@@ -46,28 +46,253 @@ bindgen!({
     world: "product-capsule-v1",
 });
 
+// The UI packages have the same blocks and share frame and grant checks.
+macro_rules! ui_blocks {
+    ($ui:ident, $names:ty, $revision:ty, $answer:expr) => {
+        impl $ui::Host for ComponentState {}
+        impl $ui::HostWithStore<ComponentState> for HasSelf<ComponentState> {
+            async fn present(
+                accessor: &wasmtime::component::Accessor<ComponentState, Self>,
+                document: Vec<$ui::Block>,
+            ) -> V2Result<$revision> {
+                let blocks = accessor.with(|mut access| {
+                    let names: &$names = access.get().names();
+                    let each = document.into_iter();
+                    each.map(|block| host_block(block, names)).collect()
+                });
+                let revision = ComponentState::present_blocks(accessor, blocks).await;
+                revision.map($answer)
+            }
+        }
+
+        fn host_block(block: $ui::Block, names: &$names) -> crate::providers::bus2_ui::Block {
+            use crate::providers::bus2_ui::{Block, FrameControl, Tab};
+            use $ui::Block as Guest;
+            match block {
+                Guest::Heading((level, spans)) => Block::Heading {
+                    level,
+                    spans: spans.into_iter().map(host_span).collect(),
+                },
+                Guest::Paragraph(spans) => Block::Paragraph {
+                    spans: spans.into_iter().map(host_span).collect(),
+                },
+                Guest::CodeBlock(text) => Block::Code { text },
+                Guest::Quote(paragraphs) => Block::Quote {
+                    paragraphs: paragraphs
+                        .into_iter()
+                        .map(|spans| spans.into_iter().map(host_span).collect())
+                        .collect(),
+                },
+                Guest::List((ordered, items)) => Block::List {
+                    ordered,
+                    items: items
+                        .into_iter()
+                        .map(|item| host_item(item, names))
+                        .collect(),
+                },
+                Guest::Choice(choice) => host_choice(choice, names),
+                Guest::Table(table) => Block::Table(table.headers, table.rows),
+                Guest::Card(card) => Block::Card(card.title, card.body),
+                Guest::StatusBadge(badge) => Block::StatusBadge(badge.label, badge.state),
+                Guest::Tabs(tabs) => Block::Tabs {
+                    tabs: tabs
+                        .into_iter()
+                        .map(|tab| Tab {
+                            spans: tab.label.into_iter().map(host_span).collect(),
+                            content: tab.content.into_iter().map(host_span).collect(),
+                            selection: tab.selection.map(|control| FrameControl {
+                                action: control.action,
+                                grant: names.maybe(control.grant),
+                                disabled: false,
+                            }),
+                        })
+                        .collect(),
+                },
+                Guest::FilePickerIntent(button) => Block::FilePickerIntent {
+                    action: button.action,
+                    spans: button.label.into_iter().map(host_span).collect(),
+                    grant: names.maybe(button.grant),
+                    disabled: false,
+                },
+                Guest::ModalConfirm(confirm) => Block::ModalConfirm {
+                    spans: confirm.opener.label.into_iter().map(host_span).collect(),
+                    prompt: confirm.prompt.into_iter().map(host_span).collect(),
+                    control: FrameControl {
+                        action: confirm.opener.action,
+                        grant: names.maybe(confirm.opener.grant),
+                        disabled: false,
+                    },
+                },
+                Guest::Composer(composer) => Block::Composer {
+                    action: composer.action,
+                    spans: composer.label.into_iter().map(host_span).collect(),
+                    grant: names.maybe(composer.grant),
+                    disabled: false,
+                },
+                Guest::Button(button) => Block::Button {
+                    action: button.action,
+                    spans: button.label.into_iter().map(host_span).collect(),
+                    grant: names.maybe(button.grant),
+                    disabled: false,
+                },
+                Guest::Rule => Block::Rule,
+                Guest::MediaSurface(surface) => Block::MediaSurface {
+                    grant: names.name(surface.grant),
+                    alt: surface.alt,
+                    resource: String::new(),
+                    media: None,
+                },
+                Guest::Image(image) => Block::Image {
+                    grant: names.name(image.grant),
+                    alt: image.alt,
+                    resource: String::new(),
+                    empty: false,
+                },
+            }
+        }
+
+        fn host_choice(choice: $ui::Choice, names: &$names) -> Block {
+            use $ui::ChoiceState;
+            Block::Choice {
+                action: choice.control.action,
+                spans: choice.control.label.into_iter().map(host_span).collect(),
+                grant: names.maybe(choice.control.grant),
+                disabled: false,
+                state: match choice.state {
+                    ChoiceState::Toggle(checked) => Choice::Toggle(checked),
+                    ChoiceState::Select(select) => Choice::Select {
+                        options: select.options,
+                        selected: select.selected,
+                    },
+                },
+            }
+        }
+
+        fn host_span(span: $ui::Span) -> crate::providers::bus2_ui::Span {
+            use crate::providers::bus2_ui::Span as Host;
+            use $ui::Span as Guest;
+            match span {
+                Guest::Plain(text) => Host::Plain(text),
+                Guest::Strong(text) => Host::Strong(text),
+                Guest::Emphasis(text) => Host::Emphasis(text),
+                Guest::Code(text) => Host::Code(text),
+            }
+        }
+
+        fn host_item(item: $ui::Item, names: &$names) -> crate::providers::bus2_ui::Item {
+            use crate::providers::bus2_ui::Item as Host;
+            use $ui::Item as Guest;
+            match item {
+                Guest::Spans(spans) => Host::Spans(spans.into_iter().map(host_span).collect()),
+                Guest::Blocks(blocks) => Host::Blocks(
+                    blocks
+                        .into_iter()
+                        .map(|block| host_nested(block, names))
+                        .collect(),
+                ),
+            }
+        }
+
+        fn host_nested(block: $ui::Nested, names: &$names) -> crate::providers::bus2_ui::Block {
+            use crate::providers::bus2_ui::{Block, Item};
+            use $ui::Nested as Guest;
+            match block {
+                Guest::Heading((level, spans)) => Block::Heading {
+                    level,
+                    spans: spans.into_iter().map(host_span).collect(),
+                },
+                Guest::Paragraph(spans) => Block::Paragraph {
+                    spans: spans.into_iter().map(host_span).collect(),
+                },
+                Guest::CodeBlock(text) => Block::Code { text },
+                Guest::Quote(paragraphs) => Block::Quote {
+                    paragraphs: paragraphs
+                        .into_iter()
+                        .map(|spans| spans.into_iter().map(host_span).collect())
+                        .collect(),
+                },
+                Guest::List((ordered, items)) => Block::List {
+                    ordered,
+                    items: items
+                        .into_iter()
+                        .map(|spans| Item::Spans(spans.into_iter().map(host_span).collect()))
+                        .collect(),
+                },
+                Guest::Choice(choice) => host_choice(choice, names),
+                Guest::Composer(composer) => Block::Composer {
+                    action: composer.action,
+                    spans: composer.label.into_iter().map(host_span).collect(),
+                    grant: names.maybe(composer.grant),
+                    disabled: false,
+                },
+                Guest::Button(button) => Block::Button {
+                    action: button.action,
+                    spans: button.label.into_iter().map(host_span).collect(),
+                    grant: names.maybe(button.grant),
+                    disabled: false,
+                },
+                Guest::Rule => Block::Rule,
+                Guest::Image(image) => Block::Image {
+                    grant: names.name(image.grant),
+                    alt: image.alt,
+                    resource: String::new(),
+                    empty: false,
+                },
+            }
+        }
+    };
+}
+
 mod access;
+use access::{add_to_linker as link_access, ACCESS_PIN};
 pub(super) mod app_bus;
+mod call;
+mod commands;
+pub(super) mod desk;
+mod files;
 pub(super) mod guest_clock;
+mod handles;
+mod larger;
+mod people;
+mod places;
+mod resident_start;
+mod resting;
 pub(super) mod worker;
 
-mod v2 {
+/// The interface packages in their earlier form, each bound once. Those of the
+/// agreed form are in [`handles`]. `modular::prepare` gives an app the ones that
+/// its manifest names.
+mod packages {
     wasmtime::component::bindgen!({
-        path: "../../wit-bus-v2",
-        world: "product-capsule-v2",
+        path: [
+            "../../wit/packages-earlier/core-0.1",
+            "../../wit/packages-earlier/ui-0.2",
+            "../../wit/packages-earlier/modules-0.1",
+            "../../wit/packages-earlier/messaging-0.1",
+        ],
+        inline: "package elastos:host; world pinned { include elastos:core/core@0.1.0; import elastos:ui/ui@0.2.0; import elastos:modules/modules@0.1.0; import elastos:messaging/inbox@0.1.0; }",
+        world: "elastos:host/pinned",
         imports: {
-            "elastos:bus/random.fill": store | trappable,
-            "elastos:bus/modules.inputs": store | trappable,
+            "elastos:core/random.fill": store | trappable,
+            "elastos:modules/modules.inputs": store | trappable,
         },
     });
 }
 
-mod v2_messaging {
-    wasmtime::component::bindgen!({
-        path: "../../wit-bus-v2",
-        world: "messaging-host",
-    });
+/// The interfaces of core, ui and modules under the one name this file has for
+/// them.
+mod v2 {
+    pub(in crate::providers) mod elastos {
+        pub(in crate::providers) mod bus {
+            use super::super::super::packages::elastos as made;
+            pub(in crate::providers) use made::core::{
+                capabilities, clock, identity, providers, random, runtime, types,
+            };
+            pub(in crate::providers) use made::{modules::modules, ui::ui};
+        }
+    }
 }
+use packages as v2_messaging;
 
 type V2MessagingError = v2_messaging::elastos::messaging::types::MessagingError;
 type V2InboxEvent = v2_messaging::elastos::messaging::types::InboxEvent;
@@ -82,43 +307,63 @@ const V2_MESSAGING_ATTACHMENTS_MAX: usize = 16;
 const V2_MESSAGING_ATTACHMENT_BYTES_MAX: usize = 512;
 /// Refuses the generic call for a backend with an interface of its own.
 const OWN_INTERFACE: &str = "this service has its own interface; the app must pin it";
+/// Refuses it for everything that is not on the closed list.
+const NOT_IN_THE_GENERAL_CALL: &str =
+    "the general call does not reach this; docs/BUS_V2.md lists what it does reach";
+/// What an app reaches with `elastos:carrier/call`, and with no other call.
+const CONNECTIONS: &str = "elastos://connections/";
 const MESSAGING_SEND_URI: &str = "elastos://messaging/inbox/send";
 const MESSAGING_NEXT_EVENT_URI: &str = "elastos://messaging/inbox/next_event";
+const MESSAGING_SHOWN_URI: &str = "elastos://messaging/inbox/shown";
 const MESSAGING_PIN: &str = "elastos:messaging@0.1";
 
+/// Apps of the earlier form, see [`elastos_common::Form`].
 mod modular {
-    use super::v2_messaging::elastos::messaging;
-    use super::{v2::elastos::bus, Component, ComponentState, HasSelf, Linker};
-    wasmtime::component::bindgen!({
-        path: ["../../wit/packages/core-0.1", "../../wit/packages/ui-0.2"],
-        inline: "package elastos:host; world pinned { import elastos:ui/ui@0.2.0; export elastos:core/lifecycle@0.1.0; }",
-        world: "elastos:host/pinned",
-        with: { "elastos:core/types": super::v2::elastos::bus::types },
-    });
+    use super::packages::elastos::{core, messaging, modules, ui};
+    use super::packages::{Pinned, PinnedPre};
+    use super::{Component, ComponentState, Form, HasSelf, Linker};
 
-    pub(super) enum Bindings {
-        Pinned(Pinned),
-        Legacy(super::v2::ProductCapsuleV2),
+    /// The program of an app, linked to the packages that it names and ready to
+    /// start.
+    #[derive(Clone)]
+    pub(super) enum Prepared {
+        Handles(super::handles::AppPre<ComponentState>),
+        Earlier(PinnedPre<ComponentState>),
     }
 
-    impl Bindings {
+    pub(super) enum Bindings {
+        Handles(super::handles::App),
+        Earlier(Pinned),
+    }
+
+    impl Prepared {
         pub(super) async fn instantiate_async(
+            &self,
             store: &mut wasmtime::Store<ComponentState>,
-            component: &Component,
-            linker: &Linker<ComponentState>,
-        ) -> wasmtime::Result<Self> {
-            match store.data().modular.clone() {
-                Some(pre) => pre.instantiate_async(store).await.map(Self::Pinned),
-                None => super::v2::ProductCapsuleV2::instantiate_async(store, component, linker)
-                    .await
-                    .map(Self::Legacy),
+        ) -> wasmtime::Result<Bindings> {
+            match self {
+                Self::Handles(app) => app.instantiate_async(store).await.map(Bindings::Handles),
+                Self::Earlier(app) => app.instantiate_async(store).await.map(Bindings::Earlier),
             }
         }
     }
 
-    // Bind the same host functions (including trappable random.fill) under
-    // exact package names. Wasmtime alone accepts absent empty instances.
+    /// `pinned` says which packages the app names, and `form` which text of them.
     pub(super) fn prepare(
+        component: &Component,
+        form: Form,
+        pinned: impl Fn(&str) -> bool,
+    ) -> wasmtime::Result<Prepared> {
+        match form {
+            Form::Handles => super::handles::linked(component, pinned).map(Prepared::Handles),
+            Form::Earlier => earlier(component, pinned).map(Prepared::Earlier),
+        }
+    }
+
+    /// Links an app to each interface that it imports, if `pinned` names the
+    /// package. A package that is not named is refused by the import's name,
+    /// also when the app hides the import inside itself.
+    fn earlier(
         component: &Component,
         pinned: impl Fn(&str) -> bool,
     ) -> wasmtime::Result<PinnedPre<ComponentState>> {
@@ -130,53 +375,74 @@ mod modular {
         }
         for (name, _) in ty.imports(component.engine()) {
             macro_rules! bind {
-                ($module:ident) => {
-                    bus::$module::add_to_linker_instance::<_, HasSelf<_>>(
-                        &mut linker.instance(name)?,
-                        |s| s,
-                    )?
+                ($package:ident::$interface:ident) => {
+                    $package::$interface::add_to_linker::<_, HasSelf<_>>(&mut linker, |s| s)?
                 };
             }
+            let core_is_pinned = pinned("elastos:core@0.1");
             match name {
-                "elastos:core/types@0.1.0" => bind!(types),
-                "elastos:core/runtime@0.1.0" => bind!(runtime),
-                "elastos:core/identity@0.1.0" => bind!(identity),
-                "elastos:core/capabilities@0.1.0" => bind!(capabilities),
-                "elastos:core/providers@0.1.0" => bind!(providers),
-                "elastos:core/clock@0.1.0" => bind!(clock),
-                "elastos:core/random@0.1.0" => bind!(random),
-                "elastos:ui/ui@0.2.0" if pinned("elastos:ui@0.2") => {
-                    elastos::ui::ui::add_to_linker::<_, HasSelf<_>>(&mut linker, |s| s)?
+                // Types alone reach nothing.
+                "elastos:core/types@0.1.0" => bind!(core::types),
+                "elastos:core/runtime@0.1.0" if core_is_pinned => bind!(core::runtime),
+                "elastos:core/identity@0.1.0" if core_is_pinned => bind!(core::identity),
+                "elastos:core/capabilities@0.1.0" if core_is_pinned => bind!(core::capabilities),
+                "elastos:core/providers@0.1.0" if core_is_pinned => bind!(core::providers),
+                "elastos:core/clock@0.1.0" if core_is_pinned => bind!(core::clock),
+                "elastos:core/random@0.1.0" if core_is_pinned => bind!(core::random),
+                "elastos:ui/ui@0.2.0" if pinned("elastos:ui@0.2") => bind!(ui::ui),
+                "elastos:modules/modules@0.1.0" if pinned("elastos:modules@0.1") => {
+                    bind!(modules::modules)
                 }
-                "elastos:modules/modules@0.1.0" if pinned("elastos:modules@0.1") => bind!(modules),
                 "elastos:messaging/types@0.1.0" if pinned("elastos:messaging@0.1") => {
-                    messaging::types::add_to_linker::<_, HasSelf<_>>(&mut linker, |s| s)?
+                    bind!(messaging::types)
                 }
                 "elastos:messaging/inbox@0.1.0" if pinned("elastos:messaging@0.1") => {
-                    messaging::inbox::add_to_linker::<_, HasSelf<_>>(&mut linker, |s| s)?
+                    bind!(messaging::inbox)
                 }
-                _ => wasmtime::bail!("component import {name} is not pinned"),
+                // The manifest names it only beside a paid item.
+                "elastos:access/proof@0.1.0" if pinned(super::ACCESS_PIN) => {
+                    super::link_access(&mut linker)?
+                }
+                "elastos:home-view/desk@0.1.0" if pinned(elastos_common::HOME_VIEW_PIN) => {
+                    super::desk::link(&mut linker)?
+                }
+                _ if pinned(super::larger::PIN) && super::larger::link(&mut linker, name)? => {}
+                _ => {
+                    let commands = pinned(elastos_common::command_set::PIN);
+                    let linked = commands.then(|| super::commands::link(name, &mut linker));
+                    match linked.flatten() {
+                        Some(linked) => linked?,
+                        None => wasmtime::bail!("component import {name} is not pinned"),
+                    }
+                }
             }
         }
         PinnedPre::new(linker.instantiate_pre(component)?)
     }
 }
 
-/// The one place each bus is linked, for this process and for a worker.
+/// The one place Bus v1 is linked, for this process and for a worker.
 fn link_v1(linker: &mut Linker<ComponentState>) -> wasmtime::Result<()> {
     ProductCapsuleV1::add_to_linker::<_, HasSelf<_>>(linker, |state| state)
 }
 
-fn link_v2(linker: &mut Linker<ComponentState>) -> wasmtime::Result<()> {
-    v2::ProductCapsuleV2::add_to_linker::<_, HasSelf<_>>(linker, |state| state)
-}
-
-/// Only an app whose signed manifest names a paid item gets this one.
-fn link_access(linker: &mut Linker<ComponentState>) -> wasmtime::Result<()> {
-    access::add_to_linker(linker)
-}
-
 pub(super) type V2BusError = v2::elastos::bus::types::BusError;
+type BusEvent = v2::elastos::bus::types::Event;
+
+/// An event on its way to an app. What a person did names the screen on which
+/// they did it. For what Home itself tells, that is 0.
+#[derive(Clone, Debug)]
+pub struct Told {
+    revision: u64,
+    event: BusEvent,
+}
+
+impl From<BusEvent> for Told {
+    fn from(event: BusEvent) -> Self {
+        let revision = 0;
+        Self { revision, event }
+    }
+}
 type V2Result<T> = std::result::Result<T, V2BusError>;
 
 const COMPONENT_FUEL: u64 = 100_000_000;
@@ -187,6 +453,36 @@ const COMPONENT_MEMORY_SIZE: usize = 128 * 1024 * 1024;
 /// The largest component file the Runtime reads or compiles. The largest
 /// component in this repository is under 1 MiB.
 pub const COMPONENT_MAX_BYTES: usize = 8 * 1024 * 1024;
+/// What an app may count on, by the name of the constant. After ElastOS 3.0
+/// each of them may rise and none may fall (docs/LASTING_GOODS.md).
+pub const APP_LIMITS: [(&str, u64); 11] = [
+    ("COMPONENT_MAX_BYTES", COMPONENT_MAX_BYTES as u64),
+    ("V2_BUCKET_CAPACITY", super::fuel_bucket::V2_BUCKET_CAPACITY),
+    (
+        "V2_GUEST_MEMORY",
+        super::fuel_bucket::V2_GUEST_MEMORY as u64,
+    ),
+    ("V2_INVOKE_BODY_MAX", V2_INVOKE_BODY_MAX as u64),
+    ("V2_RANDOM_MAX_BYTES", V2_RANDOM_MAX_BYTES as u64),
+    ("V2_MESSAGING_BODY_MAX", V2_MESSAGING_BODY_MAX as u64),
+    (
+        "V2_MESSAGING_ATTACHMENTS_MAX",
+        V2_MESSAGING_ATTACHMENTS_MAX as u64,
+    ),
+    (
+        "V2_MESSAGING_ATTACHMENT_BYTES_MAX",
+        V2_MESSAGING_ATTACHMENT_BYTES_MAX as u64,
+    ),
+    (
+        "MAX_CHILD_INPUT_BYTES",
+        super::module_instantiate::MAX_CHILD_INPUT_BYTES as u64,
+    ),
+    (
+        "MAX_CHILD_OUTPUT_BYTES",
+        super::module_instantiate::MAX_CHILD_OUTPUT_BYTES as u64,
+    ),
+    ("MAX_HELD_GRANTS", super::bus2_ui::MAX_HELD_GRANTS as u64),
+];
 /// How long a load waits for the one compile slot before it gives up.
 pub(super) const COMPONENT_COMPILE_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 /// One deadline tick. Wasmtime calls this the engine "epoch"; this code says
@@ -222,8 +518,12 @@ pub const V2_FRAME_ROUTE_DEADLINE: Duration = Duration::from_secs(2);
 static MEDIA_FRAME_CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 /// Some app has painted its first frame.
 static FIRST_FRAME: tokio::sync::Notify = tokio::sync::Notify::const_new();
-/// A person's approval. The bridge polls the shell for 30 s; this is that
-/// same limit, so an answer inside it still reaches the guest.
+/// Home ends a wait for a person itself, after 30 s, and then their question
+/// stands. A limit here would end it first, and that takes the question back.
+/// So this wait ends with Home's answer or with the app.
+const HOME_ENDS_IT: Duration = Duration::MAX;
+/// As long as Home waits for a person, for the calls in which Home waits for
+/// something else.
 const V2_APPROVAL_DEADLINE: Duration = Duration::from_secs(30);
 /// One plan park is 30 s and starts after the audit, so this wait is longer.
 const V2_PLAN_PARK_SECS: u64 = 30;
@@ -475,7 +775,7 @@ impl Drop for CancelStart {
 type ObservedContext = (Option<String>, String, Option<String>, Option<String>);
 
 struct ComponentActivation {
-    modular: Option<modular::PinnedPre<ComponentState>>,
+    modular: Option<modular::Prepared>,
     root_hash: [u8; 32],
     bundle: Option<Arc<ModuleBundle>>,
     launch: LaunchContext,
@@ -487,6 +787,9 @@ struct ComponentActivation {
     /// Loaded with no bridge: see [`ComponentProvider::load_admitted_sealed`].
     sealed: bool,
     exit_order: Option<Arc<ActivationOrder>>,
+    /// This app's own reading room. An app that does not read what it asked
+    /// for keeps only itself waiting.
+    reads: Arc<super::bus2_stream::ReadBudget>,
     /// Set by [`ComputeProvider::stop`] for a running v1 activation and read
     /// by the guest's epoch callback, which traps the guest as `stopped`.
     stop_requested: Arc<AtomicBool>,
@@ -498,7 +801,7 @@ struct ComponentActivation {
     run_deadline: Duration,
     #[cfg(any(test, feature = "test-hooks"))]
     v1_cleanup_hold: Option<tokio::sync::oneshot::Receiver<()>>,
-    events: Option<mpsc::UnboundedSender<v2::elastos::bus::types::Event>>,
+    events: Option<mpsc::UnboundedSender<Told>>,
     pending_selectors: Vec<Vec<u8>>,
     /// The person the first selector on this activation named.
     selector_principal: Option<String>,
@@ -843,7 +1146,10 @@ struct ComponentState {
     /// The next wait names it, and Home then knows the app is finished.
     event_wait: Arc<AtomicBool>,
     received_loan: Option<u64>,
-    modular: Option<modular::PinnedPre<ComponentState>>,
+    modular: Option<modular::Prepared>,
+    /// How this app names a right, and what it was given in the newer form.
+    form: Form,
+    handles: handles::Handles,
     modules: Option<(Arc<ModuleBundle>, Arc<Semaphore>)>,
     #[cfg(test)]
     wake_probe: Option<Arc<WakeProbe>>,
@@ -852,6 +1158,8 @@ struct ComponentState {
     sealed: bool,
     /// The signed manifest names a paid item, so the app may ask for a proof.
     paid: bool,
+    /// The app names `elastos:carrier`, so its calls to another person go through.
+    connections: bool,
     hostcall: Option<BridgeHostcall>,
     capsule_id: String,
     principal_id: Option<String>,
@@ -885,6 +1193,10 @@ struct ComponentState {
     /// The one presented frame, keyed by capsule id, with the principal who
     /// presented it. A second present replaces it.
     frames: Arc<Mutex<HashMap<String, StoredFrame>>>,
+    /// The scenes of Home's desktop view, likewise.
+    desks: Arc<desk::Desks>,
+    /// This guest is that view.
+    view: bool,
     /// This guest's provider budget. Guests of one provider share it.
     reads: Arc<super::bus2_stream::ReadBudget>,
     /// v2 bridge. Awaited on the guest runtime. v1 leaves this empty.
@@ -897,9 +1209,11 @@ struct ComponentState {
     #[cfg(test)]
     host_deadline_tail_ms: Arc<std::sync::atomic::AtomicU64>,
     queued_selectors: Arc<AtomicUsize>,
+    /// Home's side of the larger screen, for an app that names it.
+    screen: Option<Arc<crate::providers::screen::AppScreen>>,
     /// The guest's event stream, weakly: the first stored frame says
     /// `opened`. It does not keep the stream open after stop drops it.
-    ui_events: Option<mpsc::WeakUnboundedSender<v2::elastos::bus::types::Event>>,
+    ui_events: Option<mpsc::WeakUnboundedSender<Told>>,
 }
 
 // Process-wide revisions keep a replacement activation distinct from its old frame.
@@ -938,12 +1252,20 @@ struct StoredFrame {
 /// Lock order: copy a book under `books`, release it, then book → frames.
 #[derive(Default)]
 pub struct HostState {
+    /// A read has subscribed and found its live media revision unchanged.
+    #[cfg(feature = "test-hooks")]
+    pub media_waiting: tokio::sync::Notify,
     books: Mutex<HashMap<CapsuleId, Arc<Mutex<crate::providers::bus2_ui::GrantBook>>>>,
     frames: Arc<Mutex<HashMap<String, StoredFrame>>>,
+    desks: Arc<desk::Desks>,
     /// Moves on every revoke-all, so each worker ends its open streams too.
     revoked_all: watch::Sender<u64>,
+    /// Which of the workers' apps run and which rest.
+    places: Arc<places::Places>,
     /// What the workers of each person's apps may hold here, all together.
     shares: Mutex<HashMap<Option<String>, std::sync::Weak<app_bus::Share>>>,
+    /// The larger screens, by the run of the app.
+    screens: Mutex<HashMap<CapsuleId, Arc<crate::providers::screen::AppScreen>>>,
 }
 
 impl HostState {
@@ -975,10 +1297,14 @@ impl HostState {
     }
 
     fn close_guest(&self, id: &CapsuleId) {
+        if let Some(screen) = self.screens.lock().expect("screens").remove(id) {
+            screen.close();
+        }
         let book = self.books.lock().expect("books").remove(id);
         if let Some(book) = book {
             book.lock().expect("grant book").clear();
         }
+        self.desks.end(&id.0);
         if self
             .frames
             .lock()
@@ -988,6 +1314,17 @@ impl HostState {
         {
             MEDIA_FRAME_CHANGED.notify_waiters();
         }
+    }
+
+    /// The larger screen of this run, for the person whose app it is.
+    pub fn screen(
+        &self,
+        caller: Option<&str>,
+        id: &CapsuleId,
+    ) -> Option<Arc<crate::providers::screen::AppScreen>> {
+        let screens = self.screens.lock().expect("screens");
+        let screen = screens.get(id)?;
+        (screen.who().person.as_deref() == caller).then(|| screen.clone())
     }
 
     pub fn guest_holds_grant(&self, id: &CapsuleId, grant: &str) -> bool {
@@ -1018,6 +1355,9 @@ impl HostState {
             let name = held.name_of(grant).to_owned();
             held.revoke(&name);
             blank_named(&self.frames, &id.0, &name);
+            if let Some(screen) = self.screens.lock().expect("screens").get(id) {
+                screen.grant_ended(&name, held.reads_library());
+            }
             held
         });
         blank_named(&self.frames, &id.0, grant);
@@ -1034,6 +1374,10 @@ impl HostState {
         for (id, book) in books {
             let mut book = book.lock().expect("grant book");
             book.revoke_all_held();
+            self.desks.end(&id.0);
+            if let Some(screen) = self.screens.lock().expect("screens").get(&id) {
+                screen.grants_ended();
+            }
             if self
                 .frames
                 .lock()
@@ -1061,6 +1405,8 @@ impl HostState {
                 {
                     return;
                 }
+                #[cfg(feature = "test-hooks")]
+                self.media_waiting.notify_waiters();
                 notified.await;
             }
         };
@@ -1117,6 +1463,8 @@ impl HostState {
             }
             stored.frame.clone()
         };
+        // What a person looks at rests last.
+        self.places.looked(&CapsuleId::new(id));
         // Authorised at present. Spending the last use on that present
         // leaves the picture. Revoke, eviction, and expiry leave its named
         // empty place. The other blocks stay.
@@ -1154,7 +1502,7 @@ impl HostState {
         let grant =
             crate::providers::bus2_ui::presented_image_grant(&stored.frame.nodes, resource)?;
         book.backs_picture(grant, resource)
-            .then(|| grant.to_string())
+            .then(|| book.token_of(grant).to_string())
     }
 }
 
@@ -1187,6 +1535,7 @@ pub struct ComponentProvider {
     bus_hostcall: std::sync::RwLock<Option<BridgeHostcall>>,
     bus_hostcall_async: std::sync::RwLock<Option<BridgeHostcallAsync>>,
     end_let_go: std::sync::RwLock<Option<EndLetGo>>,
+    screen_home: std::sync::RwLock<Option<Arc<dyn crate::providers::screen::ScreenHome>>>,
     /// Revoke-all pauses here before it sweeps live guests.
     #[cfg(test)]
     revoke_gate: Mutex<Option<Arc<TestGate>>>,
@@ -1197,7 +1546,6 @@ pub struct ComponentProvider {
     /// Test only: a frame read waits this long instead of the route deadline.
     #[cfg(test)]
     frame_read_bound: Mutex<Option<Duration>>,
-    read_budget: Arc<super::bus2_stream::ReadBudget>,
     compile_slot: Arc<Semaphore>,
     /// Every load goes to a process from here once it is set.
     worker_launcher: OnceLock<WorkerLauncher>,
@@ -1341,6 +1689,7 @@ impl ComponentProvider {
             bus_hostcall: std::sync::RwLock::new(None),
             bus_hostcall_async: std::sync::RwLock::new(None),
             end_let_go: std::sync::RwLock::new(None),
+            screen_home: std::sync::RwLock::new(None),
             #[cfg(test)]
             revoke_gate: Mutex::new(None),
             bridge_principals: Arc::new(RwLock::new(HashMap::new())),
@@ -1348,7 +1697,6 @@ impl ComponentProvider {
             v2_resident_cap: V2_RESIDENT_CAP_PRODUCTION,
             #[cfg(test)]
             frame_read_bound: Mutex::new(None),
-            read_budget: super::bus2_stream::ReadBudget::new(),
             // One compile at a time: a burst of loads queues instead of
             // starting competing compiler jobs.
             compile_slot: Arc::new(Semaphore::new(1)),
@@ -1370,6 +1718,7 @@ impl ComponentProvider {
     #[cfg(test)]
     fn with_resident_cap(mut self, cap: usize) -> Self {
         self.v2_resident_cap = cap;
+        self.host_state.places.set_most(cap);
         self
     }
 
@@ -1432,6 +1781,12 @@ impl ComponentProvider {
         }
     }
 
+    /// The grants of a guest that runs.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub fn testing_book(&self, id: &CapsuleId) -> Arc<Mutex<crate::providers::bus2_ui::GrantBook>> {
+        self.host_state.book(id).expect("guest")
+    }
+
     /// Observe typed inputs at the guest stream, not at the route or queue.
     #[cfg(feature = "test-fixtures")]
     pub async fn testing_observe_inputs(
@@ -1475,6 +1830,54 @@ impl ComponentProvider {
 
     pub fn host_state(&self) -> Arc<HostState> {
         self.host_state.clone()
+    }
+
+    /// Who does what only Home can do for an app's larger screen.
+    pub fn set_screen_home(&self, home: Arc<dyn crate::providers::screen::ScreenHome>) {
+        *self.screen_home.write().expect("screen home") = Some(home);
+    }
+
+    /// Hands one file of a person to the app that runs as `id`: the grant
+    /// `token` for `resource`. The answer is the app's own name for it. A file
+    /// that it opened `by_library` ends with its right to read Library.
+    pub fn hand_over_file(
+        &self,
+        id: &CapsuleId,
+        token: &str,
+        resource: &str,
+        by_library: bool,
+    ) -> Option<String> {
+        let book = self.host_state.book(id)?;
+        let mut book = book.lock().expect("grant book");
+        if book.closed {
+            return None;
+        }
+        let name = crate::providers::bus2_ui::shared_name();
+        match by_library {
+            true => book.hold_of_library(&name, token, resource),
+            false => book.hold_picked(&name, token, resource),
+        }
+        Some(name)
+    }
+
+    fn open_screen(
+        &self,
+        id: &CapsuleId,
+        person: Option<String>,
+    ) -> Arc<crate::providers::screen::AppScreen> {
+        use crate::providers::screen::{AppScreen, BareHome, Who};
+        let home = self.screen_home.read().expect("screen home").clone();
+        let who = Who {
+            person,
+            run: id.0.clone(),
+            sign_in: None,
+        };
+        let screen = AppScreen::new(who, home.unwrap_or_else(|| Arc::new(BareHome)));
+        let mut screens = self.host_state.screens.lock().expect("screens");
+        if let Some(old) = screens.insert(id.clone(), screen.clone()) {
+            old.close();
+        }
+        screen
     }
 
     pub async fn guest_holds_grant(&self, id: &CapsuleId, grant: &str) -> bool {
@@ -1700,7 +2103,7 @@ impl ComponentProvider {
         #[cfg(feature = "test-fixtures")]
         drop(receiver);
         sender
-            .send(event)
+            .send(Told { revision, event })
             .map_err(|_| "the guest event pipe is closed")?;
         // A guest read takes this same book lock, so it sees the issued grant.
         if let Some((name, grant, resource)) = picked {
@@ -1752,6 +2155,13 @@ impl ComponentProvider {
         }
     }
 
+    /// Keeps a scene as the view itself would with `show`.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub fn testing_show_scene(&self, id: &str, person: &str, scene: Vec<u8>) {
+        let kept = self.host_state.desks.keep(id, Some(person.into()), scene);
+        kept.expect("a scene within the rules");
+    }
+
     /// Exercise the guest read path against a running activation's book and Runtime bridge.
     #[cfg(feature = "test-fixtures")]
     pub async fn testing_picker_read(
@@ -1769,8 +2179,8 @@ impl ComponentProvider {
             state.grants = instance.grants.clone();
             state.stop_requested = instance.stop_requested.clone();
             state.cancel_requested = instance.cancel_requested.clone();
+            state.reads = instance.reads.clone();
         }
-        state.reads = self.read_budget.clone();
         state.async_hostcall = self.bus_hostcall_async.read().unwrap().clone();
         let request = v2::elastos::bus::types::InvokeRequest {
             operation: "read".into(),
@@ -1832,9 +2242,9 @@ impl ComponentProvider {
         let stop = instance.stop_requested.clone();
         let cancel = instance.cancel_requested.clone();
         let grants = instance.grants.clone();
-        drop(instances);
         use crate::providers::bus2_stream::{ReadHold, WindowRead};
-        let hold = ReadHold::try_reserve(&self.read_budget, bytes.len())?;
+        let hold = ReadHold::try_reserve(&instance.reads, bytes.len())?;
+        drop(instances);
         let (tx, trailer) = tokio::sync::oneshot::channel();
         let grant = grant.to_string();
         let end = Arc::new(move || v2_read_stopped(&stop, &cancel, &grants, &grant));
@@ -1865,7 +2275,7 @@ impl ComponentProvider {
             return Ok(());
         };
         let name = self.host_state.guest_grant_name(id, grant);
-        if let Err(error) = sender.send(v2::elastos::bus::types::Event::GrantRevoked(name)) {
+        if let Err(error) = sender.send(BusEvent::GrantRevoked(name).into()) {
             tracing::warn!(%error, capsule_id = %id, "grant revoke delivery");
             return Err(ElastosError::Compute(
                 "the guest is not reading events".into(),
@@ -2173,9 +2583,10 @@ impl ComponentProvider {
         entry.run_deadline = Duration::from_secs(30);
         if v2 {
             entry.status = CapsuleStatus::Running;
-            if !entry.manifest.is_modular_bus() {
-                entry.manifest.bus_contract = Some(ELASTOS_BUS_V2_CONTRACT.into());
-            }
+            entry.manifest.bus_contract = None;
+            entry.manifest.wit_world_sha256 = None;
+            entry.manifest.wit_interfaces =
+                elastos_common::named_interfaces(&["elastos:core@0.1", "elastos:ui@0.2"]);
         }
         true
     }
@@ -2431,8 +2842,12 @@ impl ComponentProvider {
                 ElastosError::Compute(format!("Component load task join error: {err}"))
             })??;
         let modular = manifest
-            .is_modular_bus()
-            .then(|| modular::prepare(&component, |id| manifest.wit_interfaces.contains_key(id)))
+            .uses_bounded_bus()
+            .then(|| {
+                modular::prepare(&component, manifest.form(), |id| {
+                    manifest.wit_interfaces.contains_key(id)
+                })
+            })
             .transpose()
             .map_err(|err| ElastosError::InvalidManifest(err.to_string()))?;
         let local = Execution::Local(engine, component);
@@ -2443,6 +2858,20 @@ impl ComponentProvider {
             entry.modular = modular;
         }
         Ok(handle)
+    }
+
+    /// A place for an app that is being opened. Another app may have to rest for
+    /// it. The refusal says whose apps fill this Home.
+    async fn place_for(&self, id: &CapsuleId, person: Option<String>) -> Result<places::Place> {
+        let place = self.host_state.places.open(id.clone(), person).await;
+        place.map_err(|why| {
+            let cap = self.v2_resident_cap;
+            ElastosError::Unavailable(match why {
+                places::NoPlace::Full => format!("v2 resident cap {cap}"),
+                places::NoPlace::Share => "v2 person share is used up".into(),
+                places::NoPlace::Busy => "v2 places are busy".into(),
+            })
+        })
     }
 
     fn activation_id() -> CapsuleId {
@@ -2508,6 +2937,8 @@ impl ComponentProvider {
                 return;
             };
             let said = bus.said();
+            // It goes back once the process is gone, below.
+            let place = bus.place();
             let run = async {
                 let waits = Launching::new(launching, root_hash);
                 let permit = tokio::select! {
@@ -2520,6 +2951,9 @@ impl ComponentProvider {
                 let started = started.await;
                 drop(waits);
                 if started.is_ok() {
+                    if let Some(place) = &place {
+                        place.ready();
+                    }
                     let mut entries = instances.write().await;
                     let live = stop.send.lock().unwrap_or_else(|err| err.into_inner());
                     if let Some(entry) = entries
@@ -2587,6 +3021,8 @@ impl ComponentProvider {
                 stop.host.close_guest(&id);
                 entries.remove(&id);
             }
+            drop(entries);
+            drop(place);
             done.send_replace(Some(end));
         });
         Ok(handle)
@@ -2633,6 +3069,7 @@ impl ComponentProvider {
                 selector_principal: None,
                 queued_selectors: Arc::default(),
                 cancel_requested: Arc::new(AtomicBool::new(false)),
+                reads: super::bus2_stream::ReadBudget::new(),
                 task: None,
                 worker: None,
                 join: None,
@@ -2685,19 +3122,33 @@ impl ComponentProvider {
         instance: &ComponentActivation,
         id: &CapsuleId,
         principal_id: Option<String>,
-        sender: &mpsc::UnboundedSender<v2::elastos::bus::types::Event>,
+        sender: &mpsc::UnboundedSender<Told>,
     ) -> ComponentState {
         let hostcall = self.bus_hostcall.read().unwrap().clone();
         let slot = self.compile_slot.clone();
+        // It is there before the app's first word, so nobody who looks finds
+        // an app without one.
+        let larger = instance.manifest.wit_interfaces.contains_key(larger::PIN);
+        let screen = larger.then(|| {
+            let most = crate::providers::screen::MAX_GRANTS;
+            // The book is let go before the screens are taken.
+            let grants = || instance.grants.lock().expect("grant book");
+            grants().hold_at_most(most);
+            self.open_screen(id, principal_id.clone())
+        });
         ComponentState {
             modular: instance.modular.clone(),
+            form: instance.manifest.form(),
             modules: instance.bundle.clone().map(|bundle| (bundle, slot)),
             launch: instance.launch.clone(),
             sealed: instance.sealed,
             paid: instance.manifest.access.is_some(),
+            connections: (instance.manifest.wit_interfaces).contains_key(call::CARRIER_PIN),
             grants: instance.grants.clone(),
             frames: self.host_state.frames.clone(),
-            reads: self.read_budget.clone(),
+            desks: self.host_state.desks.clone(),
+            view: desk::names_the_desk(&instance.manifest),
+            reads: instance.reads.clone(),
             stop_requested: instance.stop_requested.clone(),
             cancel_requested: instance.cancel_requested.clone(),
             wake: instance.wake.clone(),
@@ -2714,17 +3165,14 @@ impl ComponentProvider {
             #[cfg(test)]
             host_deadline_tail_ms: instance.host_deadline_tail_ms.clone(),
             queued_selectors: instance.queued_selectors.clone(),
+            screen,
             ui_events: Some(sender.downgrade()),
             ..ComponentState::new(hostcall, id.0.clone(), principal_id)
         }
     }
 
     /// Tell the guest that each picture it shows is over.
-    fn revoke_shown(
-        &self,
-        id: &CapsuleId,
-        sender: &mpsc::UnboundedSender<v2::elastos::bus::types::Event>,
-    ) {
+    fn revoke_shown(&self, id: &CapsuleId, sender: &mpsc::UnboundedSender<Told>) {
         let shown = self
             .host_state
             .frames
@@ -2734,20 +3182,15 @@ impl ComponentProvider {
             .map(|stored| crate::providers::bus2_ui::image_grant_ids(&stored.frame))
             .unwrap_or_default();
         for grant in shown {
-            let _ = sender.send(v2::elastos::bus::types::Event::GrantRevoked(grant));
+            let _ = sender.send(BusEvent::GrantRevoked(grant).into());
         }
     }
 
     /// Queue the launch before the app or any app event producer exists.
-    fn queue_launch(
-        instance: &mut ComponentActivation,
-        sender: &mpsc::UnboundedSender<v2::elastos::bus::types::Event>,
-    ) {
+    fn queue_launch(instance: &mut ComponentActivation, sender: &mpsc::UnboundedSender<Told>) {
         if let Some(uri) = &instance.launch.document_uri {
             sender
-                .send(v2::elastos::bus::types::Event::Message(
-                    uri.as_bytes().to_vec(),
-                ))
+                .send(BusEvent::Message(uri.as_bytes().to_vec()).into())
                 .expect("resident event receiver");
         }
         for message in instance.pending_selectors.drain(..) {
@@ -2755,6 +3198,22 @@ impl ComponentProvider {
                 .send(selector_event(message))
                 .expect("resident event receiver");
         }
+    }
+
+    /// Whether one more app of this person is refused although others rest.
+    pub async fn is_full(&self, person: &str) -> bool {
+        self.reap_joined_residents().await;
+        self.host_state.places.refuses(&Some(person.into()))
+    }
+
+    #[cfg(feature = "test-hooks")]
+    pub fn rest_for_test(&self, person: &str, count: usize) {
+        self.host_state.places.rest_for_test(person, count);
+    }
+
+    /// Somebody looks at this app now, so it goes on if it rested.
+    pub fn looked_at(&self, id: &str) {
+        self.host_state.places.looked(&CapsuleId::new(id));
     }
 
     /// A v2 guest on its own thread. The call returns when the guest is ready.
@@ -2808,7 +3267,7 @@ impl ComponentProvider {
                 Some((info.capsule_cid, identity.session, identity.device, who));
             state
         };
-        let (engine, component) = instance.execution.local();
+        let (engine, _) = instance.execution.local();
         let control = V2RunControl {
             exit_order: instance.exit_order.clone(),
             runtime_limit: Arc::new(AtomicBool::new(false)),
@@ -2880,7 +3339,7 @@ impl ComponentProvider {
                     }
                     #[cfg(not(any(test, feature = "test-fixtures")))]
                     let _ = panic_now;
-                    Self::run_v2(engine, component, state, receiver, control, ready_tx).await
+                    Self::run_v2(engine, state, receiver, control, ready_tx).await
                 });
                 let _ = abort_tx.send(task.abort_handle());
                 let ending = match rt.block_on(task) {
@@ -3120,8 +3579,14 @@ impl ComponentProvider {
                 id.as_str(),
                 "elastos:core@0.1"
                     | "elastos:ui@0.2"
+                    | "elastos:ui@0.3"
                     | "elastos:modules@0.1"
                     | "elastos:messaging@0.1"
+                    | elastos_common::HOME_VIEW_PIN
+                    | elastos_common::command_set::PIN
+                    | "elastos:webspace@0.1"
+                    | call::CARRIER_PIN
+                    | ACCESS_PIN
             ) {
                 let reason = format!("This Runtime cannot link {id}");
                 return Err(ElastosError::InvalidManifest(reason));
@@ -3166,7 +3631,7 @@ impl ComponentProvider {
         parts: Option<ModuleBundle>,
     ) -> Result<()> {
         if LOCAL_ENGINE && !self.compiles_at_start() {
-            return Self::check_v2_startable(bytes).await;
+            return Self::check_v2_startable(bytes, manifest).await;
         }
         // A task of its own: a caller that goes away leaves no app behind.
         let check = tokio::spawn(async move {
@@ -3194,7 +3659,7 @@ impl ComponentProvider {
     /// The same check inside this process, which only a test build has: the
     /// bytes compile, link, export the lifecycle call and finish opening within
     /// a run's memory, table and fuel limits. The app's `run` is never called.
-    async fn check_v2_startable(bytes: Vec<u8>) -> Result<()> {
+    async fn check_v2_startable(bytes: Vec<u8>, manifest: CapsuleManifest) -> Result<()> {
         if bytes.len() > COMPONENT_MAX_BYTES {
             return Err(ElastosError::Compute(format!(
                 "component is larger than the {COMPONENT_MAX_BYTES} byte limit"
@@ -3207,10 +3672,10 @@ impl ComponentProvider {
                     ElastosError::Compute(format!("Component check task join error: {err}"))
                 })??;
         let refused = |err| run_error("Component does not match the v2 contract", err);
-        let ready = Self::v2_linker(&engine)?
-            .instantiate_pre(&component)
-            .and_then(v2::ProductCapsuleV2Pre::new)
-            .map_err(refused)?;
+        let ready = modular::prepare(&component, manifest.form(), |id| {
+            manifest.wit_interfaces.contains_key(id)
+        })
+        .map_err(refused)?;
         let mut state = ComponentState::new(None, String::new(), None);
         state.sealed = true;
         let mut store = Store::new(&engine, state);
@@ -3289,41 +3754,17 @@ impl ComponentProvider {
         Ok(())
     }
 
-    /// What a Bus v2 app can reach.
-    fn v2_linker(engine: &Engine) -> Result<Linker<ComponentState>> {
-        let mut linker = Linker::new(engine);
-        link_v2(&mut linker).map_err(|err| run_error("Failed to link v2 bus imports", err))?;
-        Ok(linker)
-    }
-
     async fn run_v2(
         engine: Engine,
-        component: Component,
         state: ComponentState,
-        receiver: mpsc::UnboundedReceiver<v2::elastos::bus::types::Event>,
+        receiver: mpsc::UnboundedReceiver<Told>,
         control: V2RunControl,
         ready: tokio::sync::oneshot::Sender<Result<()>>,
     ) -> Result<&'static str> {
-        let mut linker = Linker::new(&engine);
-        if state.modular.is_none() {
-            link_v2(&mut linker).map_err(|err| run_error("Failed to link v2 bus imports", err))?;
-        }
-        if state.paid {
-            link_access(&mut linker)
-                .map_err(|err| run_error("Failed to link the access proof", err))?;
-        }
-        let end = Self::run_v2_linked(
-            engine,
-            component,
-            state,
-            receiver,
-            control,
-            linker,
-            async move |result| {
-                let _ = ready.send(result);
-                Ok(())
-            },
-        )
+        let end = Self::run_v2_linked(engine, state, receiver, control, async move |result| {
+            let _ = ready.send(result);
+            Ok(())
+        })
         .await?;
         Ok(match end {
             V2End::Returned => "returned",
@@ -3334,15 +3775,13 @@ impl ComponentProvider {
 
     async fn run_v2_linked(
         engine: Engine,
-        component: Component,
         state: ComponentState,
-        receiver: mpsc::UnboundedReceiver<v2::elastos::bus::types::Event>,
+        receiver: mpsc::UnboundedReceiver<Told>,
         control: V2RunControl,
-        linker: Linker<ComponentState>,
         ready: impl AsyncFnOnce(Result<()>) -> Result<()>,
     ) -> Result<V2End> {
         guest_clock::counted(Self::drive_v2_linked(
-            engine, component, state, receiver, control, linker, ready,
+            engine, state, receiver, control, ready,
         ))
         .await
     }
@@ -3350,14 +3789,19 @@ impl ComponentProvider {
     /// Call it through `run_v2_linked`, which keeps the deadline ticks going.
     async fn drive_v2_linked(
         engine: Engine,
-        component: Component,
         mut state: ComponentState,
-        receiver: mpsc::UnboundedReceiver<v2::elastos::bus::types::Event>,
+        receiver: mpsc::UnboundedReceiver<Told>,
         control: V2RunControl,
-        linker: Linker<ComponentState>,
         ready: impl AsyncFnOnce(Result<()>) -> Result<()>,
     ) -> Result<V2End> {
-        let fuel = crate::providers::fuel_bucket::FuelBucket::full(control.fuel, Instant::now());
+        let pinned = state.modular.take().ok_or_else(|| {
+            ElastosError::Compute("the app was not linked to its interfaces".into())
+        })?;
+        let mut fuel =
+            crate::providers::fuel_bucket::FuelBucket::full(control.fuel, Instant::now());
+        if state.view {
+            fuel.refill_at(desk::VIEW_REFILL_PER_SEC);
+        }
         #[cfg(test)]
         let fuel = arm_test_wall(fuel, control.wall_clock);
         let bucket = Arc::new(Mutex::new(fuel));
@@ -3418,46 +3862,65 @@ impl ComponentProvider {
                 Ok(UpdateDeadline::Continue(1))
             }
         });
-        let bindings =
-            match modular::Bindings::instantiate_async(&mut store, &component, &linker).await {
-                Ok(bindings) => bindings,
-                Err(err) => {
-                    if let Some(order) = &control.exit_order {
-                        order.observe_end(engine_limit(&err));
-                    }
-                    control
-                        .runtime_limit
-                        .store(engine_limit(&err), Ordering::Release);
-                    let error = run_error("Failed to instantiate v2 component", err);
-                    ready(Err(ElastosError::Compute(error.to_string()))).await?;
-                    return Err(error);
+        let bindings = match pinned.instantiate_async(&mut store).await {
+            Ok(bindings) => bindings,
+            Err(err) => {
+                if let Some(order) = &control.exit_order {
+                    order.observe_end(engine_limit(&err));
                 }
+                control
+                    .runtime_limit
+                    .store(engine_limit(&err), Ordering::Release);
+                let error = run_error("Failed to instantiate v2 component", err);
+                ready(Err(ElastosError::Compute(error.to_string()))).await?;
+                return Err(error);
+            }
+        };
+        /// Opens the events in the words of one form. Each has its own type.
+        macro_rules! events {
+            ($say:expr) => {
+                StreamReader::new(
+                    &mut store,
+                    V2EventFeed {
+                        events: receiver,
+                        grants,
+                        frames,
+                        capsule_id,
+                        bucket,
+                        say: $say,
+                        #[cfg(test)]
+                        pending_read: control.pending_read.clone(),
+                        #[cfg(test)]
+                        delivered_ticks: control.delivered_ticks.clone(),
+                        #[cfg(feature = "test-fixtures")]
+                        observed_inputs: control.observed_inputs,
+                    },
+                )
+                .map_err(|err| run_error("Failed to open v2 events", err))?
             };
-        let events = StreamReader::new(
-            &mut store,
-            V2EventFeed(
-                receiver,
-                grants,
-                frames,
-                capsule_id,
-                bucket,
-                #[cfg(test)]
-                control.pending_read.clone(),
-                #[cfg(test)]
-                control.delivered_ticks.clone(),
-                #[cfg(feature = "test-fixtures")]
-                control.observed_inputs,
-            ),
-        )
-        .map_err(|err| run_error("Failed to open v2 events", err))?;
-        ready(Ok(())).await?;
-        use modular::Bindings::*;
-        let ran = store
-            .run_concurrent(async move |accessor| match bindings {
-                Pinned(g) => g.elastos_core_lifecycle().call_run(accessor, events).await,
-                Legacy(g) => g.elastos_bus_lifecycle().call_run(accessor, events).await,
-            })
-            .await;
+        }
+        let ran = match bindings {
+            modular::Bindings::Handles(app) => {
+                let events = events!(handles::said);
+                ready(Ok(())).await?;
+                store
+                    .run_concurrent(async move |accessor| {
+                        let lifecycle = app.elastos_core_lifecycle();
+                        lifecycle.call_run(accessor, events).await
+                    })
+                    .await
+            }
+            modular::Bindings::Earlier(app) => {
+                let events = events!(|told, _| Some(told.event));
+                ready(Ok(())).await?;
+                store
+                    .run_concurrent(async move |accessor| {
+                        let lifecycle = app.elastos_core_lifecycle();
+                        lifecycle.call_run(accessor, events).await
+                    })
+                    .await
+            }
+        };
         if store.data().ended_by_stop {
             return Ok(V2End::StopDeadline);
         }
@@ -3518,20 +3981,29 @@ impl ComponentProvider {
 #[cfg(feature = "test-fixtures")]
 type ObservedInput = (String, Option<serde_json::Value>);
 
-struct V2EventFeed(
-    mpsc::UnboundedReceiver<v2::elastos::bus::types::Event>,
-    Arc<Mutex<crate::providers::bus2_ui::GrantBook>>,
-    Arc<Mutex<HashMap<String, StoredFrame>>>,
-    String,
-    Arc<Mutex<crate::providers::fuel_bucket::FuelBucket>>,
-    #[cfg(test)] Arc<AtomicBool>,
-    #[cfg(test)] Option<Arc<Mutex<Vec<u64>>>>,
-    #[cfg(feature = "test-fixtures")] Option<mpsc::UnboundedSender<ObservedInput>>,
-);
+/// The events of one app, in the words of the form that it speaks.
+struct V2EventFeed<Item> {
+    events: mpsc::UnboundedReceiver<Told>,
+    grants: Arc<Mutex<crate::providers::bus2_ui::GrantBook>>,
+    frames: Arc<Mutex<HashMap<String, StoredFrame>>>,
+    capsule_id: String,
+    bucket: Arc<Mutex<crate::providers::fuel_bucket::FuelBucket>>,
+    /// `None` is an event that this form does not have.
+    say: fn(Told, &mut ComponentState) -> Option<Item>,
+    #[cfg(test)]
+    pending_read: Arc<AtomicBool>,
+    #[cfg(test)]
+    delivered_ticks: Option<Arc<Mutex<Vec<u64>>>>,
+    #[cfg(feature = "test-fixtures")]
+    observed_inputs: Option<mpsc::UnboundedSender<ObservedInput>>,
+}
 
-impl StreamProducer<ComponentState> for V2EventFeed {
-    type Item = v2::elastos::bus::types::Event;
-    type Buffer = Option<Self::Item>;
+impl<Item> StreamProducer<ComponentState> for V2EventFeed<Item>
+where
+    Item: wasmtime::component::Lower + Send + Sync + 'static,
+{
+    type Item = Item;
+    type Buffer = Option<Item>;
 
     fn poll_produce<'a>(
         mut self: Pin<&mut Self>,
@@ -3543,13 +4015,13 @@ impl StreamProducer<ComponentState> for V2EventFeed {
         // One read per suspension. A spurious wake leaves the loan alone.
         // The wait itself ends when stop drops the sender, or when stop
         // aborts the task after [`V2_STOP_GRACE`].
-        if let Err(name) = charge_bucket(&self.4, &mut store) {
+        if let Err(name) = charge_bucket(&self.bucket, &mut store) {
             return Poll::Ready(Err(wasmtime::format_err!("{name}")));
         }
-        match self.0.poll_recv(cx) {
-            Poll::Ready(Some(event)) => {
-                end_event_wait(&self.4, store.data());
-                close_wait_loan(&self.4, &mut store);
+        match self.events.poll_recv(cx) {
+            Poll::Ready(Some(Told { revision, event })) => {
+                end_event_wait(&self.bucket, store.data());
+                close_wait_loan(&self.bucket, &mut store);
                 // Epochs that passed while the guest was parked are not ticks.
                 store.set_epoch_deadline(1);
                 let (event, selector) = guest_selector(event);
@@ -3562,26 +4034,20 @@ impl StreamProducer<ComponentState> for V2EventFeed {
                         port.selector_read();
                     }
                 }
-                note_delivered_event(&self.1, &self.2, &self.3, &event);
+                note_delivered_event(&self.grants, &self.frames, &self.capsule_id, &event);
                 #[cfg(feature = "test-fixtures")]
-                if let Some(observed) = {
-                    #[cfg(test)]
-                    let observed = &self.7;
-                    #[cfg(not(test))]
-                    let observed = &self.5;
-                    observed
-                } {
+                if let Some(observed) = &self.observed_inputs {
                     let input = match &event {
-                        Self::Item::Pressed(action)
-                        | Self::Item::TabSelected(action)
-                        | Self::Item::Confirmed(action) => Some((action.clone(), None)),
-                        Self::Item::TextSubmitted((action, text)) => {
+                        BusEvent::Pressed(action)
+                        | BusEvent::TabSelected(action)
+                        | BusEvent::Confirmed(action) => Some((action.clone(), None)),
+                        BusEvent::TextSubmitted((action, text)) => {
                             Some((action.clone(), Some(serde_json::json!(text))))
                         }
-                        Self::Item::ToggleChanged((action, checked)) => {
+                        BusEvent::ToggleChanged((action, checked)) => {
                             Some((action.clone(), Some(serde_json::json!(checked))))
                         }
-                        Self::Item::SelectChanged((action, option)) => {
+                        BusEvent::SelectChanged((action, option)) => {
                             Some((action.clone(), Some(serde_json::json!(option))))
                         }
                         _ => None,
@@ -3590,7 +4056,13 @@ impl StreamProducer<ComponentState> for V2EventFeed {
                         let _ = observed.send(input);
                     }
                 }
-                destination.set_buffer(Some(event));
+                let told = Told { revision, event };
+                let Some(said) = (self.say)(told, store.data_mut()) else {
+                    // The app goes on waiting, and is asked again at once.
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                };
+                destination.set_buffer(Some(said));
                 #[cfg(test)]
                 if let Some(probe) = &store.data().wake_probe {
                     probe.delivered.fetch_add(1, Ordering::Relaxed);
@@ -3601,23 +4073,23 @@ impl StreamProducer<ComponentState> for V2EventFeed {
                     }
                 }
                 #[cfg(test)]
-                if let Some(delivered_ticks) = &self.6 {
+                if let Some(delivered_ticks) = &self.delivered_ticks {
                     delivered_ticks
                         .lock()
                         .expect("delivered ticks")
-                        .push(self.4.lock().expect("fuel").window_ticks);
+                        .push(self.bucket.lock().expect("fuel").window_ticks);
                 }
                 Poll::Ready(Ok(StreamResult::Completed))
             }
             Poll::Ready(None) => {
-                end_event_wait(&self.4, store.data());
-                close_wait_loan(&self.4, &mut store);
+                end_event_wait(&self.bucket, store.data());
+                close_wait_loan(&self.bucket, &mut store);
                 store.set_epoch_deadline(1);
                 Poll::Ready(Ok(StreamResult::Dropped))
             }
             Poll::Pending if finish => {
-                end_event_wait(&self.4, store.data());
-                close_wait_loan(&self.4, &mut store);
+                end_event_wait(&self.bucket, store.data());
+                close_wait_loan(&self.bucket, &mut store);
                 store.set_epoch_deadline(1);
                 Poll::Ready(Ok(StreamResult::Cancelled))
             }
@@ -3625,27 +4097,27 @@ impl StreamProducer<ComponentState> for V2EventFeed {
                 // Not parked yet. The guest may still be burning, and the
                 // event that arrives then must not refill `window_ticks`.
                 // A gap where the guest never runs is marked parked when it ends.
-                self.4
+                self.bucket
                     .lock()
                     .expect("fuel")
                     .begin_event_wait(store.data().event_time());
                 #[cfg(test)]
                 if let Some(probe) = &store.data().wake_probe {
                     let count = probe.delivered.load(Ordering::Relaxed);
-                    let ticks = self.4.lock().expect("fuel").window_ticks;
+                    let ticks = self.bucket.lock().expect("fuel").window_ticks;
                     let _ = probe.read.send_replace(Some((count, ticks)));
                 }
                 #[cfg(test)]
-                self.5.store(true, Ordering::Release);
+                self.pending_read.store(true, Ordering::Release);
                 Poll::Pending
             }
         }
     }
 }
 
-impl Drop for V2EventFeed {
+impl<Item> Drop for V2EventFeed<Item> {
     fn drop(&mut self) {
-        self.4.lock().expect("fuel").resume();
+        self.bucket.lock().expect("fuel").resume();
     }
 }
 
@@ -4035,6 +4507,24 @@ impl Drop for SleepFlagGuard {
     }
 }
 
+/// Sets the guest's clock right when its wait is over, however it ended.
+struct WokeOnDrop {
+    bucket: Option<Arc<Mutex<crate::providers::fuel_bucket::FuelBucket>>>,
+    from_ms: u64,
+    deadline_ms: u64,
+    began: Instant,
+}
+
+impl Drop for WokeOnDrop {
+    fn drop(&mut self) {
+        if let Some(bucket) = &self.bucket {
+            let waited = self.began.elapsed();
+            let mut slot = bucket.lock().expect("fuel");
+            slot.woke(self.from_ms, self.deadline_ms, waited);
+        }
+    }
+}
+
 fn resume_guard(
     bucket: &Option<Arc<Mutex<crate::providers::fuel_bucket::FuelBucket>>>,
 ) -> ResumeOnDrop {
@@ -4319,189 +4809,6 @@ impl Default for ComponentProvider {
 }
 
 #[async_trait]
-impl ResidentLifecycle for ComponentProvider {
-    /// Starts a loaded activation and returns once the guest is ready. A v1
-    /// guest runs on a blocking thread. A v2 guest runs on its own thread, so
-    /// a request worker is not the one inside the guest. Dropping the handle
-    /// does not end the guest. The worker publishes the outcome and removes
-    /// the activation entry when the run ends.
-    async fn start_resident(&self, handle: &CapsuleHandle) -> Result<ResidentActivation> {
-        self.reap_joined_residents().await;
-        let principal_id = self
-            .bridge_principals
-            .read()
-            .await
-            .get(&handle.id)
-            .cloned()
-            .flatten();
-        let mut entries = self.instances.write().await;
-        let entry = entries
-            .get(&handle.id)
-            .ok_or_else(|| ElastosError::CapsuleNotFound(handle.id.0.clone()))?;
-        let is_v2 = entry.manifest.uses_bounded_bus();
-        if is_v2
-            && matches!(entry.execution, Execution::Worker(_))
-            && v2_resident_start_refused(
-                entries.values().filter(|item| v2_slot(item)).count(),
-                self.v2_resident_cap,
-            )
-        {
-            return Err(ElastosError::Unavailable(format!(
-                "v2 resident cap {}",
-                self.v2_resident_cap
-            )));
-        }
-        let entry = entries.get_mut(&handle.id).unwrap();
-        if let Execution::Worker(worker) = &mut entry.execution {
-            let order = entry.exit_order.clone().ok_or_else(|| {
-                ElastosError::Compute("worker activation order is missing".into())
-            })?;
-            let send = worker
-                .start
-                .take()
-                .ok_or_else(|| ElastosError::Compute("worker already claimed".into()))?;
-            let (reply, started) = oneshot::channel();
-            let mut cancel = CancelStart(Some(worker.stop.clone()));
-            let mut activation = ResidentActivation::worker(handle.clone(), worker.outcome.clone());
-            entry.starting = true;
-            let (sender, receiver) = mpsc::unbounded_channel();
-            Self::queue_launch(entry, &sender);
-            let share = self.host_state.share(principal_id.clone());
-            let state = self.activation_state(entry, &handle.id, principal_id, &sender);
-            entry.events = Some(sender);
-            let revoked_all = self.host_state.revoked_all.subscribe();
-            let bus = app_bus::WorkerBus::new(state, &entry.manifest, share, receiver, revoked_all);
-            drop(entries);
-            let _ = send.send((order, reply, bus));
-            let ready = started.await.is_ok();
-            cancel.0 = None;
-            if ready {
-                return Ok(activation);
-            }
-            let ended = activation.ended().await;
-            // The app's own program can be too large. Any other end of its
-            // process, such as one that had no more time, is not the app's.
-            let refused = match &ended {
-                ActivationOutcome::Driver(DriverCause::Failed(why))
-                    if why.starts_with("app_too_large") =>
-                {
-                    ElastosError::Compute
-                }
-                ActivationOutcome::Driver(_) => ElastosError::Unavailable,
-                _ => ElastosError::Compute,
-            };
-            return Err(refused(match ended {
-                ActivationOutcome::Trapped(_) => {
-                    "its program could not be compiled, or failed while it started".into()
-                }
-                ActivationOutcome::Limited(message) => message,
-                ActivationOutcome::Driver(cause) => cause.to_string(),
-                _ if is_v2 => STOPPED_DURING_START.into(),
-                _ => STOPPED_BEFORE_RUN.into(),
-            }));
-        }
-        drop(entries);
-        if is_v2 {
-            return self.start_v2_resident(handle).await;
-        }
-        let hostcall = self.bus_hostcall.read().unwrap().clone();
-        #[cfg(any(test, feature = "test-hooks"))]
-        let v1_cleanup_hold;
-        let ((engine, component), sealed, stop_requested, fuel, run_deadline, exit_order) = {
-            let mut instances = self.instances.write().await;
-            let instance = instances
-                .get_mut(&handle.id)
-                .ok_or_else(|| ElastosError::CapsuleNotFound(handle.id.0.clone()))?;
-            if instance.status != CapsuleStatus::Loading {
-                return Err(ElastosError::Compute(format!(
-                    "component {} is already running",
-                    handle.id.0
-                )));
-            }
-            instance.status = CapsuleStatus::Running;
-            #[cfg(any(test, feature = "test-hooks"))]
-            {
-                v1_cleanup_hold = instance.v1_cleanup_hold.take();
-            }
-            (
-                instance.execution.local(),
-                instance.sealed,
-                instance.stop_requested.clone(),
-                instance.fuel,
-                instance.run_deadline,
-                instance.exit_order.clone(),
-            )
-        };
-
-        let reads = self.read_budget.clone();
-        let state = ComponentState {
-            sealed,
-            fuel,
-            run_deadline,
-            stop_requested,
-            reads,
-            ..ComponentState::new(hostcall, handle.id.0.clone(), principal_id)
-        };
-
-        let (started, started_rx) = tokio::sync::oneshot::channel();
-        let (outcome_tx, outcome_rx) = tokio::sync::watch::channel(None);
-        let id = handle.id.clone();
-        let instances = self.instances.clone();
-        let task = tokio::task::spawn_blocking(move || {
-            // Keep the entry until the run ends, then take it away before the
-            // outcome is visible, so an observer of the outcome never sees a
-            // running entry.
-            let entry = ActivationEntryGuard { instances, id };
-            let outcome =
-                match Self::instantiate_component(&engine, &component, state, Some(started)) {
-                    Ok(()) => ActivationOutcome::Returned,
-                    Err(outcome) => outcome,
-                };
-            if let Some(order) = exit_order {
-                order.observe_outcome(Some(&outcome));
-            }
-            #[cfg(any(test, feature = "test-hooks"))]
-            if let Some(hold) = v1_cleanup_hold {
-                let _ = hold.blocking_recv();
-            }
-            drop(entry);
-            let _ = outcome_tx.send(Some(outcome));
-        });
-
-        match started_rx.await {
-            Ok(()) => Ok(ResidentActivation::new(handle.clone(), outcome_rx)),
-            Err(_) => {
-                // The worker ended before entering `run`: an instantiation
-                // error, an early trap, or a panic.
-                let joined = task.await;
-                let outcome = outcome_rx.borrow().clone();
-                match joined {
-                    Err(err) => Err(ElastosError::Compute(format!(
-                        "Component task join error: {err}"
-                    ))),
-                    Ok(()) => match outcome {
-                        Some(
-                            ActivationOutcome::Trapped(message)
-                            | ActivationOutcome::Limited(message),
-                        ) => Err(ElastosError::Compute(message)),
-                        Some(ActivationOutcome::Stopped) => {
-                            Err(ElastosError::Compute(STOPPED_BEFORE_RUN.into()))
-                        }
-                        _ => Err(ElastosError::Compute(
-                            "component run ended before the guest started".into(),
-                        )),
-                    },
-                }
-            }
-        }
-    }
-
-    async fn stop_resident(&self, handle: &CapsuleHandle) -> Result<()> {
-        <Self as ComputeProvider>::stop(self, handle).await
-    }
-}
-
-#[async_trait]
 impl ComputeProvider for ComponentProvider {
     async fn load(&self, path: &Path, manifest: CapsuleManifest) -> Result<CapsuleHandle> {
         Self::require_component_manifest(&manifest)?;
@@ -4593,7 +4900,7 @@ impl ComputeProvider for ComponentProvider {
         // The surface closes: each picture it showed is revoked, then closed.
         if let Some(sender) = instance.events.as_ref() {
             self.revoke_shown(&id, sender);
-            let _ = sender.send(v2::elastos::bus::types::Event::Closed);
+            let _ = sender.send(last_event(instance.manifest.form()).into());
         }
         self.host_state.close_guest(&id);
         drop(instance.events.take());
@@ -4844,6 +5151,7 @@ struct OpenBridge {
 
 struct PendingRead {
     ranged: bool,
+    from_the_start: bool,
     bridge: OpenBridge,
     cap: usize,
     grant: String,
@@ -4891,11 +5199,14 @@ impl ComponentState {
             event_wait: Arc::default(),
             received_loan: None,
             modular: None,
+            form: Form::Earlier,
+            handles: handles::Handles::default(),
             modules: None,
             sealed: false,
             #[cfg(test)]
             wake_probe: None,
             paid: false,
+            connections: false,
             hostcall,
             launch: LaunchContext {
                 session: capsule_id.clone(),
@@ -4920,6 +5231,8 @@ impl ComponentState {
             guest_memory: super::fuel_bucket::GuestMemory::default(),
             grants: Arc::new(Mutex::new(crate::providers::bus2_ui::GrantBook::default())),
             frames: Arc::new(Mutex::new(HashMap::new())),
+            desks: Arc::default(),
+            view: false,
             reads: super::bus2_stream::ReadBudget::new(),
             async_hostcall: None,
             end_let_go: None,
@@ -4928,6 +5241,7 @@ impl ComponentState {
             #[cfg(test)]
             host_deadline_tail_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             queued_selectors: Arc::default(),
+            screen: None,
             ui_events: None,
         }
     }
@@ -5009,6 +5323,7 @@ impl ComponentState {
                 "Carrier-by-DID is not yet available".into(),
             ));
         }
+        self.in_the_general_call(&request.resource)?;
         if request.operation != "read" {
             return Err(V2BusError::Unavailable(
                 "providers are not available in this slice".into(),
@@ -5071,6 +5386,7 @@ impl ComponentState {
         .map_err(|err| V2BusError::Internal(err.to_string()))?;
         Ok(PendingRead {
             ranged,
+            from_the_start: offset == 0,
             bridge: self.open_bridge(line),
             cap,
             grant,
@@ -5144,7 +5460,8 @@ impl ComponentState {
             {
                 let mut book = book.lock().expect("grant book");
                 book.spend(&pending.grant);
-                if !pending.ranged {
+                // The whole file, when it ended before the window did.
+                if !pending.ranged || pending.from_the_start && bytes.len() < pending.cap {
                     book.note_bytes(&pending.grant, &bytes);
                 }
             }
@@ -5209,7 +5526,8 @@ impl ComponentState {
         Ok((frame, bridges))
     }
 
-    fn store_present(&mut self, frame: Frame, raws: &[HostAnswer], checks: usize) -> V2Result<()> {
+    /// The answer is the revision of the frame. Every input names it.
+    fn store_present(&mut self, frame: Frame, raws: &[HostAnswer], checks: usize) -> V2Result<u64> {
         for raw in &raws[..checks] {
             if let Err(err) = grant_counted(raw, false) {
                 return Err(self.closed_book_or(err));
@@ -5282,14 +5600,14 @@ impl ComponentState {
         // The first stored frame tells the guest the surface opened.
         if let Some(events) = self.ui_events.as_ref().and_then(|weak| weak.upgrade()) {
             if previous.is_none() {
-                let _ = events.send(v2::elastos::bus::types::Event::Opened);
+                let _ = events.send(BusEvent::Opened.into());
             }
         }
-        Ok(())
+        Ok(revision)
     }
 
     #[cfg(test)]
-    fn present_document(&mut self, blocks: Vec<Block>) -> V2Result<()> {
+    fn present_document(&mut self, blocks: Vec<Block>) -> V2Result<u64> {
         let (frame, bridges) = self.present_parts(blocks)?;
         let half = bridges.len() / 2;
         let mut raws: Vec<_> = bridges[..half].iter().map(sync_bridge).collect();
@@ -5331,13 +5649,18 @@ impl ComponentState {
         if elastos_common::localhost::is_system_only_backend_resource(&request.resource) {
             return Err(V2BusError::Denied("Runtime owns this backend".into()));
         }
-        if elastos_common::localhost::has_own_interface(&request.resource) {
+        // `elastos:carrier/call` comes this way too, from an app that names it.
+        let named = self.connections && request.resource.starts_with(CONNECTIONS);
+        if elastos_common::localhost::has_own_interface(&request.resource) && !named {
             return Err(V2BusError::Denied(OWN_INTERFACE.into()));
         }
         if elastos_common::localhost::service_name(&request.resource) == Some("peer") {
             return Err(V2BusError::Unavailable(
                 "peer calls are not available".into(),
             ));
+        }
+        if !named {
+            self.in_the_general_call(&request.resource)?;
         }
         let Some(grant) = request.grant.clone().filter(|grant| !grant.is_empty()) else {
             return Err(V2BusError::Denied(
@@ -5356,13 +5679,28 @@ impl ComponentState {
         Ok(grant)
     }
 
+    /// The general call of an app that holds handles reaches the names of one
+    /// closed list. An app of the earlier form keeps what it could call.
+    fn in_the_general_call(&self, resource: &str) -> V2Result<()> {
+        if self.form == Form::Earlier || elastos_common::localhost::is_in_the_general_call(resource)
+        {
+            return Ok(());
+        }
+        Err(V2BusError::Denied(NOT_IN_THE_GENERAL_CALL.into()))
+    }
+
     fn begin_provider_invoke(
         &self,
         request: &v2::elastos::bus::types::InvokeRequest,
-        body: serde_json::Value,
+        mut body: serde_json::Value,
         input: super::bus2_stream::ReadHold,
     ) -> V2Result<PendingInvoke> {
         let grant = self.provider_invoke_grant(request)?;
+        let token = {
+            let book = self.grants.lock().expect("grant book");
+            name_the_chosen_file(&request.resource, &mut body, &book)?;
+            book.token_of(&grant).to_owned()
+        };
         let encode = |body| {
             guest_bus::bridge_envelope_json(
                 1,
@@ -5370,7 +5708,7 @@ impl ComponentState {
                     resource: request.resource.clone(),
                     operation: request.operation.clone(),
                     body,
-                    grant: Some(grant.clone()),
+                    grant: Some(token.clone()),
                 }),
             )
             .map_err(|_| V2BusError::Internal("provider invoke was not encoded".into()))
@@ -5694,30 +6032,36 @@ impl ComponentState {
             ));
         }
         let response = decode_bridge(raw)?;
-        let (token, max_uses, expires_at_ms) = match response {
+        let (token, max_uses, expires_at_ms, given) = match response {
             RuntimeResponse::CapabilityToken {
                 token,
                 max_uses,
                 expires_at_ms,
-            } => (token, max_uses, expires_at_ms),
+                resource,
+            } => (token, max_uses, expires_at_ms, resource),
             response => return Err(response_error(&response)),
         };
+        // Asked by a number, the right is for the person whom Home found. The
+        // app gets its own text back, as with every name.
+        let held = elastos_common::command_set::held_after(&pending.resource, given.as_deref())
+            .ok_or_else(|| bus_error("internal", "Home did not say whom this number reaches"))?;
         let mut book = self.grants.lock().expect("grant book");
-        if book.epoch() != pending.epoch
-            || !book.hold_limited(
-                &token,
-                &pending.resource,
-                &pending.action,
-                max_uses,
-                expires_at_ms,
-            )
-        {
+        let action = pending.action.as_str();
+        let id = match self.form {
+            _ if book.epoch() != pending.epoch => None,
+            Form::Handles => book.hold_named(&token, &held, action, max_uses, expires_at_ms),
+            // An app of the earlier form holds Home's token itself.
+            Form::Earlier => book
+                .hold_limited(&token, &held, action, max_uses, expires_at_ms)
+                .then_some(token),
+        };
+        let Some(id) = id else {
             return Err(elastos::bus::types::BusError::Denied(
                 "the grant was revoked".into(),
             ));
-        }
+        };
         Ok(elastos::bus::types::CapabilityGrant {
-            id: token,
+            id,
             resource: pending.resource,
             actions: vec![pending.action],
             expires_at_ms,
@@ -5779,11 +6123,8 @@ impl v2::elastos::bus::types::Host for ComponentState {}
 
 impl v2::elastos::bus::runtime::Host for ComponentState {
     fn info(&mut self) -> v2::elastos::bus::runtime::RuntimeInfo {
-        let legacy = ELASTOS_BUS_V2_CONTRACT;
-        let core = "elastos:core@0.1.0";
-        let abi = if self.modular.is_some() { core } else { legacy };
         v2::elastos::bus::runtime::RuntimeInfo {
-            abi: abi.into(),
+            abi: "elastos:core@0.1.0".into(),
             runtime_version: env!("CARGO_PKG_VERSION").into(),
             capsule_cid: self.launch.cid.clone(),
         }
@@ -5848,12 +6189,12 @@ impl v2::elastos::bus::clock::HostWithStore<ComponentState> for HasSelf<Componen
         accessor: &wasmtime::component::Accessor<ComponentState, Self>,
         deadline_ms: u64,
     ) {
-        let (wait, cancel, stop, bucket, wake) = accessor.with(|mut access| {
+        let (from_ms, wait, cancel, stop, bucket, wake) = accessor.with(|mut access| {
             let bucket = access.get().fuel_bucket.clone();
-            let wait = bucket
-                .as_ref()
-                .map(|bucket| bucket.lock().expect("fuel").sleep_for(deadline_ms))
-                .unwrap_or(Duration::ZERO);
+            let (from_ms, wait) = bucket.as_ref().map_or((0, Duration::ZERO), |bucket| {
+                let mut slot = bucket.lock().expect("fuel");
+                (slot.clock_ms(), slot.sleep_for(deadline_ms))
+            });
             // Nothing to wait for. The call still costs fuel. It does not
             // park, and it does not reset the tick window or the deadline.
             if wait.is_zero() {
@@ -5865,6 +6206,7 @@ impl v2::elastos::bus::clock::HostWithStore<ComponentState> for HasSelf<Componen
             }
             let state = access.get();
             (
+                from_ms,
                 wait,
                 state.cancel_requested.clone(),
                 state.stop_requested.clone(),
@@ -5884,6 +6226,13 @@ impl v2::elastos::bus::clock::HostWithStore<ComponentState> for HasSelf<Componen
             bucket.lock().expect("fuel").begin_sleep_wait(now());
         }
         let _guard = resume_guard(&bucket);
+        // Also when the guest gives the wait up for something that came first.
+        let _woke = WokeOnDrop {
+            bucket: bucket.clone(),
+            from_ms,
+            deadline_ms,
+            began: Instant::now(),
+        };
         // Cancel, drop, or a wait inside one tick does not park.
         // A positive wait is at least [`V2_SLEEP_FLOOR`], so a 1 ms loop yields.
         let host_wait = wait.max(V2_SLEEP_FLOOR);
@@ -6011,7 +6360,7 @@ impl v2::elastos::bus::capabilities::HostWithStore<ComponentState> for HasSelf<C
         });
         let _guard = arm_host_wait(opened, &bucket);
         let pending = pending.map_err(v2_error)?;
-        let raw = await_v2_bridge(&pending.bridge, V2_APPROVAL_DEADLINE).await;
+        let raw = await_v2_bridge(&pending.bridge, HOME_ENDS_IT).await;
         let (decided, end) = accessor.with(|mut access| {
             let state = access.get();
             let decided = state.finish_grant(pending, raw);
@@ -6067,17 +6416,64 @@ fn provider_host_deadline(resource: &str, operation: &str) -> Duration {
             }
         }
     }
+    // An app of another person has 20 s to answer, and Home says so in 25 s.
+    if resource.starts_with("elastos://connections/") {
+        return V2_APPROVAL_DEADLINE;
+    }
     // Home waits for news about people, and a contact request or a question about
     // sharing goes to another Home. For Archive it reads the whole file each
     // time. It answers in 28 s. Only Home's own apps have these names.
+    // A service of another maker has 25 s, and Home's door 28 s.
     if resource.starts_with("localhost://people/app/")
         || resource == "localhost://services/offers" && matches!(operation, "list" | "change")
         || operation.starts_with("archive_")
             && resource.strip_prefix("localhost://object/") == Some(operation)
+        || elastos_common::outside_service::of_resource(&resource).is_some()
     {
         return V2_APPROVAL_DEADLINE;
     }
+    // Home may start or stop something before it can answer.
+    if resource == "localhost://system/home" && matches!(operation, "look" | "change") {
+        return V2_APPROVAL_DEADLINE;
+    }
+    // Home waits for news in Chat too. A file can come from another Home.
+    if let Some(call) = resource.strip_prefix(CHAT_APP) {
+        return match call {
+            "file_post" | "shared_get" | "friend_file" | "file_keep" => CHAT_FILE_DEADLINE,
+            _ => V2_APPROVAL_DEADLINE,
+        };
+    }
     V2_HOST_DEADLINE
+}
+
+/// The calls of Home's own Chat app.
+const CHAT_APP: &str = "localhost://chat/app/";
+/// Over the 305 s that the app's process waits for Home, which itself waits up
+/// to 300 s for the Home of whoever shared the file.
+const CHAT_FILE_DEADLINE: Duration = Duration::from_secs(310);
+
+/// Chat says which file its person chose by the name that its grant has. Home
+/// needs the object, so that takes its place here, and the app never learns it.
+/// Any other text there is refused.
+fn name_the_chosen_file(
+    resource: &str,
+    body: &mut serde_json::Value,
+    book: &crate::providers::bus2_ui::GrantBook,
+) -> V2Result<()> {
+    if !one_name(resource).starts_with(CHAT_APP) {
+        return Ok(());
+    }
+    let Some(chosen) = body.pointer_mut("/file/object") else {
+        return Ok(());
+    };
+    let name = chosen
+        .as_str()
+        .and_then(|name| name.strip_prefix(elastos_frame_rules::v3::GIVEN));
+    let object = name.and_then(|name| book.chosen(name));
+    let not_chosen = || V2BusError::Denied("the person did not choose this file".into());
+    let object = object.ok_or_else(not_chosen)?.to_string();
+    *chosen = serde_json::Value::String(object);
+    Ok(())
 }
 
 fn invoke_body_object(bytes: &[u8], limit: usize) -> V2Result<serde_json::Value> {
@@ -6329,7 +6725,7 @@ async fn invoke_provider(
     accessor: &wasmtime::component::Accessor<ComponentState, HasSelf<ComponentState>>,
     mut request: v2::elastos::bus::types::InvokeRequest,
     body: Option<StreamReader<u8>>,
-) -> V2Result<ProviderInvokeOut> {
+) -> V2Result<WholeAnswer> {
     let (opened, bucket, grant) = accessor.with(|mut access| {
         let opened = charge_access(&mut access);
         let bucket = access.get().fuel_bucket.clone();
@@ -6370,7 +6766,7 @@ async fn invoke_provider(
     };
     let pending =
         accessor.with(|mut access| access.get().begin_provider_invoke(&request, value, input))?;
-    let grant_id = pending.grant.clone();
+    let grant = pending.grant.clone();
     let deadline = provider_host_deadline(&request.resource, &request.operation);
     let raw = await_v2_bridge(&pending.bridge, deadline).await;
     let prepared = accessor.with(|mut access| {
@@ -6381,7 +6777,20 @@ async fn invoke_provider(
         status: prepared.status,
         audit: prepared.audit,
     };
-    app_bus::open_result(accessor, status, prepared.bytes, prepared.hold, grant_id)
+    Ok(WholeAnswer {
+        status,
+        bytes: prepared.bytes,
+        hold: prepared.hold,
+        grant,
+    })
+}
+
+/// What Home answered to one call. The bytes stay counted while they are held.
+struct WholeAnswer {
+    status: v2::elastos::bus::types::InvokeStatus,
+    bytes: Vec<u8>,
+    hold: super::bus2_stream::ReadHold,
+    grant: String,
 }
 
 /// A ranged read names its revision, so a later read can ask for the same one.
@@ -6396,479 +6805,66 @@ impl v2::elastos::bus::providers::HostWithStore<ComponentState> for HasSelf<Comp
         request: v2::elastos::bus::types::InvokeRequest,
         body: Option<StreamReader<u8>>,
     ) -> std::result::Result<ProviderInvokeOut, V2BusError> {
-        if let Err(why) = refuse_odd_name(&request.resource) {
-            if let Some(mut body) = body {
-                let _ = accessor.with(|mut access| body.close(&mut access));
-            }
-            return Err(V2BusError::Invalid(why.into()));
-        }
-        if let Some(port) = accessor.with(|mut access| access.get().port.clone()) {
-            return port.invoke(accessor, request, body).await;
-        }
-        if uses_provider_invoke(&request) {
-            return invoke_provider(accessor, request, body).await;
-        }
-        let had_body = body.is_some();
+        let answer = invoke_whole(accessor, request, body).await?;
+        app_bus::open_result(accessor, answer)
+    }
+}
+
+/// One call of a service, with every check on it.
+async fn invoke_whole(
+    accessor: &wasmtime::component::Accessor<ComponentState, HasSelf<ComponentState>>,
+    request: v2::elastos::bus::types::InvokeRequest,
+    body: Option<StreamReader<u8>>,
+) -> V2Result<WholeAnswer> {
+    if let Err(why) = refuse_odd_name(&request.resource) {
         if let Some(mut body) = body {
             let _ = accessor.with(|mut access| body.close(&mut access));
         }
-        let (opened, bucket, pending, grants, stop_requested, cancel_requested) =
-            accessor.with(|mut access| {
-                let opened = charge_access(&mut access);
-                let bucket = access.get().fuel_bucket.clone();
-                let grants = access.get().grants.clone();
-                let stop_requested = access.get().stop_requested.clone();
-                let cancel_requested = access.get().cancel_requested.clone();
-                let pending = access.get().begin_read(&request, had_body);
-                (
-                    opened,
-                    bucket,
-                    pending,
-                    grants,
-                    stop_requested,
-                    cancel_requested,
-                )
-            });
-        let _guard = arm_host_wait(opened, &bucket);
-        let pending = pending?;
-        let grant_id = pending.grant.clone();
-        let raw = await_v2_bridge(&pending.bridge, V2_HOST_DEADLINE).await;
-        let read = accessor.with(|mut access| {
-            release_access(&mut access);
-            access.get().finish_read(pending, raw)
-        })?;
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        accessor
-            .with(|mut access| {
-                let stop = Arc::new(move || {
-                    v2_read_stopped(&stop_requested, &cancel_requested, &grants, &grant_id)
-                });
-                let stream = StreamReader::new(
-                    &mut access,
-                    super::bus2_stream::WindowRead::new(read.bytes, tx, read.hold).stop_when(stop),
-                )?;
-                let trailer = wasmtime::component::FutureReader::new(&mut access, async move {
-                    Ok::<_, wasmtime::Error>(
-                        await_read_trailer(rx).await.map_err(V2BusError::Invalid),
-                    )
-                })?;
-                Ok::<_, wasmtime::Error>((
-                    v2::elastos::bus::types::InvokeStatus {
-                        status: read_status(read.revision),
-                        audit: read.audit,
-                    },
-                    stream,
-                    trailer,
-                ))
-            })
-            .map_err(|err| V2BusError::Internal(format!("could not open the read: {err}")))
+        return Err(V2BusError::Invalid(why.into()));
     }
-}
-
-fn messaging_error_from_code(code: &str, message: String) -> V2MessagingError {
-    match code {
-        "no_capability"
-        | "missing_token"
-        | "invalid_token"
-        | "capability_denied"
-        | "manifest_capability_denied"
-        | "denied" => V2MessagingError::NoCapability(message),
-        "payload_too_large" => V2MessagingError::PayloadTooLarge(message),
-        "busy" => V2MessagingError::Busy(message),
-        "offline" | "stopped" => V2MessagingError::Offline(message),
-        "timeout" => V2MessagingError::Timeout(message),
-        "unreachable" | "unavailable" | "provider_error" => V2MessagingError::Unreachable(message),
-        _ => V2MessagingError::Rejected(message),
+    if let Some(port) = accessor.with(|mut access| access.get().port.clone()) {
+        return port.invoke(accessor, request, body).await;
     }
+    if uses_provider_invoke(&request) {
+        return invoke_provider(accessor, request, body).await;
+    }
+    let had_body = body.is_some();
+    if let Some(mut body) = body {
+        let _ = accessor.with(|mut access| body.close(&mut access));
+    }
+    let (opened, bucket, pending) = accessor.with(|mut access| {
+        let opened = charge_access(&mut access);
+        let bucket = access.get().fuel_bucket.clone();
+        let pending = access.get().begin_read(&request, had_body);
+        (opened, bucket, pending)
+    });
+    let _guard = arm_host_wait(opened, &bucket);
+    let pending = pending?;
+    let grant = pending.grant.clone();
+    let raw = await_v2_bridge(&pending.bridge, V2_HOST_DEADLINE).await;
+    let read = accessor.with(|mut access| {
+        release_access(&mut access);
+        access.get().finish_read(pending, raw)
+    })?;
+    Ok(WholeAnswer {
+        status: v2::elastos::bus::types::InvokeStatus {
+            status: read_status(read.revision),
+            audit: read.audit,
+        },
+        bytes: read.bytes,
+        hold: read.hold,
+        grant,
+    })
 }
 
-/// Whether the bridge had taken the call and then gave no answer. A message
-/// may then have arrived.
-fn broke_off_on_its_way(raw: &HostAnswer) -> bool {
-    matches!(raw, Err(why) if why == "timeout" || why == "panicked")
-}
-
-struct PendingMessaging {
-    bridge: OpenBridge,
-    grant: String,
-    _hold: super::bus2_stream::ReadHold,
-}
+mod messages;
+use messages::*;
 
 impl ComponentState {
-    fn begin_messaging(
-        &self,
-        resource: &str,
-        operation: &str,
-        body: serde_json::Value,
-    ) -> std::result::Result<PendingMessaging, V2MessagingError> {
-        if self.sealed {
-            return Err(V2MessagingError::NoCapability(SEALED_BRIDGE.into()));
-        }
-        if self.book_closed() {
-            return Err(V2MessagingError::Offline("this app is stopping".into()));
-        }
-        let grant = self
-            .grants
-            .lock()
-            .expect("grant book")
-            .live_grant_for(resource, "message")
-            .ok_or_else(|| {
-                V2MessagingError::NoCapability(format!(
-                    "missing message capability for {operation}"
-                ))
-            })?;
-        let line = guest_bus::bridge_envelope_json(
-            1,
-            guest_bus::invoke_request(guest_bus::InvokeRequest {
-                resource: resource.to_string(),
-                operation: operation.to_string(),
-                body,
-                grant: Some(grant.clone()),
-            }),
-        )
-        .map_err(|_| V2MessagingError::Rejected("could not encode message request".into()))?;
-        if line.len() > V2_BRIDGE_FRAME_MAX {
-            return Err(V2MessagingError::PayloadTooLarge(
-                "message exceeds the frame size limit".into(),
-            ));
-        }
-        let hold = super::bus2_stream::ReadHold::try_reserve(&self.reads, line.len()).ok_or_else(
-            || V2MessagingError::Busy("the host transfer cap is already in use".into()),
-        )?;
-        Ok(PendingMessaging {
-            bridge: self.open_bridge(line),
-            grant,
-            _hold: hold,
-        })
-    }
-
-    fn finish_messaging(
-        &self,
-        pending: PendingMessaging,
-        raw: HostAnswer,
-    ) -> std::result::Result<serde_json::Value, V2MessagingError> {
-        let spent = matches!(raw.as_ref(), Ok(text) if runtime_spent_use(text));
-        let PendingMessaging { grant, .. } = pending;
-        let outcome = (|| {
-            if self.book_closed() {
-                return Err(V2MessagingError::Offline("this app is stopping".into()));
-            }
-            let raw = match raw {
-                Ok(text) => text,
-                Err(err) if err == "stopped" => {
-                    return Err(V2MessagingError::Offline("this app is stopping".into()));
-                }
-                Err(err) if err == "timeout" => {
-                    return Err(V2MessagingError::Timeout(
-                        "messaging operation timed out".into(),
-                    ));
-                }
-                Err(_) => {
-                    return Err(V2MessagingError::Unreachable(
-                        "messaging service is unavailable".into(),
-                    ));
-                }
-            };
-            let envelope: ResponseEnvelope = serde_json::from_str(&raw).map_err(|_| {
-                V2MessagingError::Rejected("messaging service returned an invalid reply".into())
-            })?;
-            match envelope.response {
-                RuntimeResponse::ResourceResult { result, .. } => {
-                    if result.get("status").and_then(|v| v.as_str()) == Some("ok") {
-                        Ok(result
-                            .get("data")
-                            .cloned()
-                            .unwrap_or(serde_json::Value::Null))
-                    } else {
-                        let code = result
-                            .get("code")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("rejected");
-                        let message = result
-                            .get("message")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("message request was refused")
-                            .to_string();
-                        Err(messaging_error_from_code(code, message))
-                    }
-                }
-                RuntimeResponse::Error { code, message } => {
-                    Err(messaging_error_from_code(&code, message))
-                }
-                _ => Err(V2MessagingError::Rejected(
-                    "unexpected reply from messaging service".into(),
-                )),
-            }
-        })();
-        if spent {
-            self.grants.lock().expect("grant book").spend(&grant);
-        }
-        outcome
-    }
-}
-
-impl ComponentState {
-    /// An app attaches only what it may read itself. A reference that names
-    /// no WebSpace object is left to the service, which refuses it by name.
-    fn may_read_attachments(&self, attachments: &[String]) -> bool {
-        let grants = self.grants.lock().expect("grant book");
-        attachments
-            .iter()
-            .filter(|uri| elastos_common::localhost::is_webspace_object(uri))
-            .all(|uri| grants.live_grant_for(uri, "read").is_some())
-    }
-}
-
-impl v2_messaging::elastos::messaging::types::Host for ComponentState {}
-impl v2_messaging::elastos::messaging::inbox::Host for ComponentState {}
-impl v2_messaging::elastos::messaging::inbox::HostWithStore<ComponentState>
-    for HasSelf<ComponentState>
-{
-    async fn send(
-        accessor: &wasmtime::component::Accessor<ComponentState, Self>,
-        to: String,
-        body: String,
-        attachments: Vec<String>,
-    ) -> std::result::Result<String, V2MessagingError> {
-        if let Some(port) = accessor.with(|mut access| access.get().port.clone()) {
-            return port.send_message(accessor, to, body, attachments).await;
-        }
-        let (opened, bucket, pending) = accessor.with(|mut access| {
-            let opened = charge_access(&mut access);
-            let bucket = access.get().fuel_bucket.clone();
-            let pending = access.get().begin_send(&to, &body, &attachments);
-            (opened, bucket, pending)
-        });
-        let _guard = arm_host_wait(opened, &bucket);
-        let raw = match &pending {
-            Ok((pending, _)) => await_v2_bridge(&pending.bridge, V2_MESSAGING_SEND_DEADLINE).await,
-            Err(_) => Err(String::new()),
-        };
-        accessor.with(|mut access| {
-            release_access(&mut access);
-            access.get().finish_send(pending?, raw)
-        })
-    }
-
-    async fn next_event(
-        accessor: &wasmtime::component::Accessor<ComponentState, Self>,
-    ) -> std::result::Result<V2InboxEvent, V2MessagingError> {
-        let (one_wait, finished, port) = accessor.with(|mut access| {
-            let state = access.get();
-            let one_wait = EventWait::begin(&state.event_wait);
-            (one_wait, state.received_loan, state.port.clone())
-        });
-        let data = match (&one_wait, port) {
-            (Some(_), Some(port)) => port.next_message(accessor, finished).await?,
-            (one_wait, _) => {
-                let (opened, bucket, pending) = accessor.with(|mut access| {
-                    let opened = charge_access(&mut access);
-                    let state = access.get();
-                    let pending = match one_wait {
-                        Some(_) => state.begin_next_event(finished),
-                        None => Err(V2MessagingError::Busy(ONE_WAIT.into())),
-                    };
-                    (opened, state.fuel_bucket.clone(), pending)
-                });
-                let _guard = arm_host_wait(opened, &bucket);
-                let raw = match &pending {
-                    Ok(pending) => {
-                        await_v2_bridge(&pending.bridge, V2_MESSAGING_NEXT_EVENT_DEADLINE).await
-                    }
-                    Err(_) => Err(String::new()),
-                };
-                accessor.with(|mut access| {
-                    release_access(&mut access);
-                    access.get().finish_next_event(pending?, raw)
-                })?
-            }
-        };
-        let event = inbox_event(&data)?;
-        // The app has it from here on. Its next wait says so to Home.
-        let loan = data.get("loan").and_then(|v| v.as_u64());
-        accessor.with(|mut access| access.get().received_loan = loan);
-        Ok(event)
-    }
-}
-
-const ONE_WAIT: &str = "this app already waits for a message";
-
-/// What the interface allows in one message. A worker looks before it sends
-/// the text to Home, and Home looks again.
-fn check_message(body: &str, attachments: &[String]) -> std::result::Result<(), V2MessagingError> {
-    let too_large = if body.len() > V2_MESSAGING_BODY_MAX {
-        "message body exceeds 32 KiB"
-    } else if attachments.len() > V2_MESSAGING_ATTACHMENTS_MAX {
-        "too many attachments (maximum 16)"
-    } else if attachments
-        .iter()
-        .any(|item| item.len() > V2_MESSAGING_ATTACHMENT_BYTES_MAX)
-    {
-        "attachment reference exceeds 512 bytes"
-    } else {
-        return Ok(());
-    };
-    Err(V2MessagingError::PayloadTooLarge(too_large.into()))
-}
-
-impl ComponentState {
-    /// The message has its name before it leaves, so whoever stops waiting for
-    /// it can say which one it was.
-    fn begin_send(
-        &self,
-        to: &str,
-        body: &str,
-        attachments: &[String],
-    ) -> std::result::Result<(PendingMessaging, String), V2MessagingError> {
-        // Home refuses every name that is no verified contact in the same
-        // words, an empty one too.
-        check_message(body, attachments)?;
-        if !self.may_read_attachments(attachments) {
-            return Err(V2MessagingError::NoCapability(
-                "this app may not read an attachment".into(),
-            ));
-        }
-        let message_id = uuid::Uuid::new_v4().simple().to_string();
-        let message = serde_json::json!({
-            "message_id": message_id,
-            "to": to,
-            "body": body,
-            "attachments": attachments,
-        });
-        let pending = self.begin_messaging(MESSAGING_SEND_URI, "send", message)?;
-        Ok((pending, message_id))
-    }
-
-    fn finish_send(
-        &self,
-        (pending, message_id): (PendingMessaging, String),
-        raw: HostAnswer,
-    ) -> std::result::Result<String, V2MessagingError> {
-        let on_its_way = broke_off_on_its_way(&raw);
-        let answer = self.finish_messaging(pending, raw);
-        if on_its_way {
-            return Err(V2MessagingError::Timeout(message_id));
-        }
-        answer?
-            .get("message_id")
-            .and_then(|v| v.as_str())
-            .filter(|id| !id.is_empty())
-            .map(str::to_string)
-            .ok_or_else(|| V2MessagingError::Rejected("messaging reply omitted message id".into()))
-    }
-
-    fn begin_next_event(
-        &self,
-        finished: Option<u64>,
-    ) -> std::result::Result<PendingMessaging, V2MessagingError> {
-        let request = match finished {
-            Some(loan) => serde_json::json!({ "finished": loan }),
-            None => serde_json::json!({}),
-        };
-        self.begin_messaging(MESSAGING_NEXT_EVENT_URI, "next_event", request)
-    }
-
-    /// The wait may outlive the right it began with. A message that comes
-    /// after a revoke or the grant's expiry stays in Home.
-    fn finish_next_event(
-        &self,
-        pending: PendingMessaging,
-        raw: HostAnswer,
-    ) -> std::result::Result<serde_json::Value, V2MessagingError> {
-        let grant = pending.grant.clone();
-        let event = self.finish_messaging(pending, raw)?;
-        if !self
-            .grants
-            .lock()
-            .expect("grant book")
-            .holds_unexpired(&grant)
-        {
-            return Err(V2MessagingError::NoCapability("the grant is closed".into()));
-        }
-        Ok(event)
-    }
-}
-
-/// The app's one place to wait. Dropping it frees the place, also when the
-/// app gives up the wait.
-struct EventWait(Arc<AtomicBool>);
-
-impl EventWait {
-    fn begin(place: &Arc<AtomicBool>) -> Option<Self> {
-        (!place.swap(true, Ordering::AcqRel)).then(|| Self(place.clone()))
-    }
-}
-
-impl Drop for EventWait {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
-}
-
-fn inbox_event(data: &serde_json::Value) -> std::result::Result<V2InboxEvent, V2MessagingError> {
-    match data.get("kind").and_then(|v| v.as_str()) {
-        Some("received") => {
-            let message_id = data
-                .get("message_id")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string();
-            let from = data
-                .get("from")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string();
-            let body = data
-                .get("body")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string();
-            let attachments = data
-                .get("attachments")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|item| item.as_str().map(str::to_string))
-                        .collect()
-                })
-                .unwrap_or_default();
-            if message_id.is_empty() || from.is_empty() {
-                return Err(V2MessagingError::Rejected(
-                    "received message is missing required identity fields".into(),
-                ));
-            }
-            Ok(V2InboxEvent::Received((
-                message_id,
-                from,
-                body,
-                attachments,
-            )))
-        }
-        Some("delivered") => data
-            .get("message_id")
-            .and_then(|v| v.as_str())
-            .filter(|id| !id.is_empty())
-            .map(|id| V2InboxEvent::Delivered(id.to_string()))
-            .ok_or_else(|| V2MessagingError::Rejected("delivered event omitted message id".into())),
-        Some("read") => data
-            .get("message_id")
-            .and_then(|v| v.as_str())
-            .filter(|id| !id.is_empty())
-            .map(|id| V2InboxEvent::Read(id.to_string()))
-            .ok_or_else(|| V2MessagingError::Rejected("read event omitted message id".into())),
-        _ => Err(V2MessagingError::Rejected(
-            "messaging reply carried an unknown inbox event".into(),
-        )),
-    }
-}
-
-impl ComponentState {
-    async fn present_blocks<T>(
+    async fn present_blocks(
         accessor: &wasmtime::component::Accessor<ComponentState, HasSelf<ComponentState>>,
-        document: Vec<T>,
-        convert: fn(T) -> Block,
-    ) -> V2Result<()> {
-        let blocks: Vec<_> = document.into_iter().map(convert).collect();
+        blocks: Vec<Block>,
+    ) -> V2Result<u64> {
         if let Some(port) = accessor.with(|mut access| access.get().port.clone()) {
             return port.present(accessor, blocks).await;
         }
@@ -7074,11 +7070,19 @@ pub(crate) fn v2_read_stopped(
 /// them does not free a selector slot.
 const SELECTOR_TAG: &[u8] = b"\x1eela-selector\x1e";
 
-fn selector_event(body: Vec<u8>) -> v2::elastos::bus::types::Event {
+/// What an app hears when Home ends it. Its events are over after that.
+fn last_event(form: Form) -> BusEvent {
+    match form {
+        Form::Handles => BusEvent::StopRequested,
+        Form::Earlier => BusEvent::Closed,
+    }
+}
+
+fn selector_event(body: Vec<u8>) -> Told {
     let mut tagged = Vec::with_capacity(SELECTOR_TAG.len() + body.len());
     tagged.extend_from_slice(SELECTOR_TAG);
     tagged.extend(body);
-    v2::elastos::bus::types::Event::Message(tagged)
+    BusEvent::Message(tagged).into()
 }
 
 fn guest_selector(event: v2::elastos::bus::types::Event) -> (v2::elastos::bus::types::Event, bool) {
@@ -7117,199 +7121,9 @@ fn blank_named(frames: &Mutex<HashMap<String, StoredFrame>>, capsule_id: &str, g
     }
 }
 
-// The UI packages have the same blocks and share frame and grant checks.
-macro_rules! ui_blocks {
-    ($ui:ident) => {
-        impl $ui::Host for ComponentState {}
-        impl $ui::HostWithStore<ComponentState> for HasSelf<ComponentState> {
-            async fn present(
-                accessor: &wasmtime::component::Accessor<ComponentState, Self>,
-                document: Vec<$ui::Block>,
-            ) -> V2Result<()> {
-                ComponentState::present_blocks(accessor, document, host_block).await
-            }
-        }
-
-        fn host_block(block: $ui::Block) -> crate::providers::bus2_ui::Block {
-            use crate::providers::bus2_ui::{Block, FrameControl, Tab};
-            use $ui::Block as Guest;
-            match block {
-                Guest::Heading((level, spans)) => Block::Heading {
-                    level,
-                    spans: spans.into_iter().map(host_span).collect(),
-                },
-                Guest::Paragraph(spans) => Block::Paragraph {
-                    spans: spans.into_iter().map(host_span).collect(),
-                },
-                Guest::CodeBlock(text) => Block::Code { text },
-                Guest::Quote(paragraphs) => Block::Quote {
-                    paragraphs: paragraphs
-                        .into_iter()
-                        .map(|spans| spans.into_iter().map(host_span).collect())
-                        .collect(),
-                },
-                Guest::List((ordered, items)) => Block::List {
-                    ordered,
-                    items: items.into_iter().map(host_item).collect(),
-                },
-                Guest::Choice(choice) => host_choice(choice),
-                Guest::Table(table) => Block::Table(table.headers, table.rows),
-                Guest::Card(card) => Block::Card(card.title, card.body),
-                Guest::StatusBadge(badge) => Block::StatusBadge(badge.label, badge.state),
-                Guest::Tabs(tabs) => Block::Tabs {
-                    tabs: tabs
-                        .into_iter()
-                        .map(|tab| Tab {
-                            spans: tab.label.into_iter().map(host_span).collect(),
-                            content: tab.content.into_iter().map(host_span).collect(),
-                            selection: tab.selection.map(|control| FrameControl {
-                                action: control.action,
-                                grant: control.grant,
-                                disabled: false,
-                            }),
-                        })
-                        .collect(),
-                },
-                Guest::FilePickerIntent(button) => Block::FilePickerIntent {
-                    action: button.action,
-                    spans: button.label.into_iter().map(host_span).collect(),
-                    grant: button.grant,
-                    disabled: false,
-                },
-                Guest::ModalConfirm(confirm) => Block::ModalConfirm {
-                    spans: confirm.opener.label.into_iter().map(host_span).collect(),
-                    prompt: confirm.prompt.into_iter().map(host_span).collect(),
-                    control: FrameControl {
-                        action: confirm.opener.action,
-                        grant: confirm.opener.grant,
-                        disabled: false,
-                    },
-                },
-                Guest::Composer(composer) => Block::Composer {
-                    action: composer.action,
-                    spans: composer.label.into_iter().map(host_span).collect(),
-                    grant: composer.grant,
-                    disabled: false,
-                },
-                Guest::Button(button) => Block::Button {
-                    action: button.action,
-                    spans: button.label.into_iter().map(host_span).collect(),
-                    grant: button.grant,
-                    disabled: false,
-                },
-                Guest::Rule => Block::Rule,
-                Guest::MediaSurface(surface) => Block::MediaSurface {
-                    grant: surface.grant,
-                    alt: surface.alt,
-                    resource: String::new(),
-                    media: None,
-                },
-                Guest::Image(image) => Block::Image {
-                    grant: image.grant,
-                    alt: image.alt,
-                    resource: String::new(),
-                    empty: false,
-                },
-            }
-        }
-
-        fn host_choice(choice: $ui::Choice) -> Block {
-            use $ui::ChoiceState;
-            Block::Choice {
-                action: choice.control.action,
-                spans: choice.control.label.into_iter().map(host_span).collect(),
-                grant: choice.control.grant,
-                disabled: false,
-                state: match choice.state {
-                    ChoiceState::Toggle(checked) => Choice::Toggle(checked),
-                    ChoiceState::Select(select) => Choice::Select {
-                        options: select.options,
-                        selected: select.selected,
-                    },
-                },
-            }
-        }
-
-        fn host_span(span: $ui::Span) -> crate::providers::bus2_ui::Span {
-            use crate::providers::bus2_ui::Span as Host;
-            use $ui::Span as Guest;
-            match span {
-                Guest::Plain(text) => Host::Plain(text),
-                Guest::Strong(text) => Host::Strong(text),
-                Guest::Emphasis(text) => Host::Emphasis(text),
-                Guest::Code(text) => Host::Code(text),
-            }
-        }
-
-        fn host_item(item: $ui::Item) -> crate::providers::bus2_ui::Item {
-            use crate::providers::bus2_ui::Item as Host;
-            use $ui::Item as Guest;
-            match item {
-                Guest::Spans(spans) => Host::Spans(spans.into_iter().map(host_span).collect()),
-                Guest::Blocks(blocks) => {
-                    Host::Blocks(blocks.into_iter().map(host_nested).collect())
-                }
-            }
-        }
-
-        fn host_nested(block: $ui::Nested) -> crate::providers::bus2_ui::Block {
-            use crate::providers::bus2_ui::{Block, Item};
-            use $ui::Nested as Guest;
-            match block {
-                Guest::Heading((level, spans)) => Block::Heading {
-                    level,
-                    spans: spans.into_iter().map(host_span).collect(),
-                },
-                Guest::Paragraph(spans) => Block::Paragraph {
-                    spans: spans.into_iter().map(host_span).collect(),
-                },
-                Guest::CodeBlock(text) => Block::Code { text },
-                Guest::Quote(paragraphs) => Block::Quote {
-                    paragraphs: paragraphs
-                        .into_iter()
-                        .map(|spans| spans.into_iter().map(host_span).collect())
-                        .collect(),
-                },
-                Guest::List((ordered, items)) => Block::List {
-                    ordered,
-                    items: items
-                        .into_iter()
-                        .map(|spans| Item::Spans(spans.into_iter().map(host_span).collect()))
-                        .collect(),
-                },
-                Guest::Choice(choice) => host_choice(choice),
-                Guest::Composer(composer) => Block::Composer {
-                    action: composer.action,
-                    spans: composer.label.into_iter().map(host_span).collect(),
-                    grant: composer.grant,
-                    disabled: false,
-                },
-                Guest::Button(button) => Block::Button {
-                    action: button.action,
-                    spans: button.label.into_iter().map(host_span).collect(),
-                    grant: button.grant,
-                    disabled: false,
-                },
-                Guest::Rule => Block::Rule,
-                Guest::Image(image) => Block::Image {
-                    grant: image.grant,
-                    alt: image.alt,
-                    resource: String::new(),
-                    empty: false,
-                },
-            }
-        }
-    };
-}
-
-use v2::elastos::bus::ui as legacy_ui;
-ui_blocks!(legacy_ui);
-
-mod pinned_ui {
-    use super::modular::elastos::ui::ui;
-    use super::{Block, Choice, ComponentState, HasSelf, V2Result};
-    ui_blocks!(ui);
-}
+use handles::{HasNames as _, Names as _, Texts};
+use v2::elastos::bus::ui as earlier_ui;
+ui_blocks!(earlier_ui, Texts, (), drop);
 
 #[cfg(test)]
 mod tests {
@@ -7535,8 +7349,8 @@ mod tests {
               local.get 0 local.get 0 i32.load8_u i32.const 1 i32.add i32.store8
               i64.const 0x1000000001) (@custom "marker" "x"))"#;
         let helper = wat::parse_str(wat).unwrap();
-        use super::super::module_instantiate::signed;
-        let certified = signed(helper.clone(), None).root;
+        use super::super::module_instantiate::{signed, signed_helper};
+        let certified = signed_helper(helper.clone());
         for (pin, tamper) in [(&certified, false), (&helper, false), (&helper, true)] {
             let mut child = pin.clone();
             if tamper {
@@ -8076,6 +7890,21 @@ mod tests {
 
     /// An activation with the given time limit and fuel that never runs out,
     /// so that only the deadline can end a loop.
+    /// The next event on its way to an app, if there is one.
+    fn heard(
+        events: &mut mpsc::UnboundedReceiver<Told>,
+    ) -> std::result::Result<BusEvent, mpsc::error::TryRecvError> {
+        events.try_recv().map(|told| told.event)
+    }
+
+    /// The digest of a package in the earlier form, which the guests written
+    /// down in these tests speak.
+    pub(super) fn earlier_digest(id: &str) -> String {
+        elastos_common::earlier_wit_interface_sha256(id)
+            .or_else(|| elastos_common::wit_interface_sha256(id))
+            .unwrap()
+    }
+
     /// The committed Bus v1 conformance capsule: its folder and its manifest.
     fn component_fixture() -> (std::path::PathBuf, CapsuleManifest) {
         let path =
@@ -8089,8 +7918,7 @@ mod tests {
     async fn provider_accepts_a_v2_contract_with_the_v2_engine() {
         let provider = ComponentProvider::new();
         let (_, mut manifest) = component_fixture();
-        manifest.bus_contract = Some(ELASTOS_BUS_V2_CONTRACT.into());
-        manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+        elastos_common::name_app_interfaces(&mut manifest);
         manifest.validate().unwrap();
         let bytes = wat::parse_str(include_str!(
             "../../../../tests/fixtures/components/v2-resident.wat"
@@ -8114,30 +7942,31 @@ mod tests {
         manifest.bus_contract = None;
         manifest.wit_world_sha256 = None;
         for id in pins {
-            let digest = elastos_common::wit_interface_sha256(id).unwrap();
+            let digest = earlier_digest(id);
             manifest.wit_interfaces.insert(id.to_string(), digest);
         }
         manifest.validate().unwrap();
         manifest
     }
 
-    /// The same guest under the names of the pinned packages.
-    fn pinned_names(wat: &str) -> Vec<u8> {
-        let wat = wat
-            .replace("elastos:bus/", "elastos:core/")
-            .replace("@2.0.0", "@0.1.0");
-        wat::parse_str(wat).unwrap()
+    /// The state of a guest that names every package. A test that has no load
+    /// of its own starts with it.
+    fn linked_state(component: &Component, id: &str) -> ComponentState {
+        let mut state = ComponentState::new(None, id.into(), None);
+        state.modular =
+            Some(modular::prepare(component, Form::Earlier, |_| true).expect("a linked guest"));
+        state
     }
 
     /// The guest reports what it reads. Linking the runtime interface as an
-    /// empty instance, or answering with the legacy name, fails this test.
+    /// empty instance, or answering with another name, fails this test.
     #[tokio::test]
     async fn a_pinned_guest_reads_its_own_contract_name() {
         let guest = include_str!("../../../../tests/fixtures/components/v2-context.wat");
         let optional_cid = "i32.const 272 call $optional";
         assert!(guest.contains(optional_cid));
         let with_abi = format!("i32.const 256 call $string call $pipe {optional_cid}");
-        let guest = pinned_names(&guest.replacen(optional_cid, &with_abi, 1));
+        let guest = wat::parse_str(guest.replacen(optional_cid, &with_abi, 1)).unwrap();
         let worker = super::app_bus::tests::joined_and(true);
         for provider in [ComponentProvider::new(), worker] {
             let manifest = modular_manifest(&["elastos:core@0.1"]);
@@ -8249,7 +8078,7 @@ mod tests {
             ("elastos:modules@0.1", "elastos:modules/modules@0.1.0"),
         ] {
             let import = format!(r#"(component (import "{interface}" (instance))"#);
-            let bytes = pinned_names(&guest.replacen("(component", &import, 1));
+            let bytes = wat::parse_str(guest.replacen("(component", &import, 1)).unwrap();
             let provider = ComponentProvider::new();
             let core = modular_manifest(&["elastos:core@0.1"]);
             let refused = provider.load_checked(bytes.clone(), core, false).await;
@@ -8264,18 +8093,12 @@ mod tests {
     async fn provider_refuses_modular_manifest_before_v1_load() {
         let provider = ComponentProvider::new();
         let (path, mut manifest) = component_fixture();
-        let core = elastos_common::wit_interface_sha256("elastos:core@0.1").expect("core pin");
         manifest.bus_contract = None;
         manifest.wit_world_sha256 = None;
-        manifest
-            .wit_interfaces
-            .insert("elastos:core@0.1".into(), core);
+        manifest.wit_interfaces = elastos_common::earlier_interfaces(&["elastos:core@0.1"]);
         manifest.validate().unwrap();
-        assert!(manifest.is_modular_bus());
         let bytes = std::fs::read(path.join(&manifest.entrypoint)).unwrap();
-        let guest = include_str!("../../../../tests/fixtures/components/v2-resident.wat")
-            .replace("elastos:bus/", "elastos:core/")
-            .replace("@2.0.0", "@0.1.0");
+        let guest = include_str!("../../../../tests/fixtures/components/v2-resident.wat");
         let runtime = r#"(component (import "elastos:core/runtime@0.1.0" (instance))"#;
         let guest = guest.replace("(component", runtime);
         let ui = r#"(component (import "elastos:ui/ui@0.2.0" (instance))"#;
@@ -8294,8 +8117,7 @@ mod tests {
                 let attempt = provider.load_checked(extra.clone(), m.clone(), false).await;
                 let expected = "component import elastos:ui/ui@0.2.0 is not pinned";
                 assert!(matches!(attempt, Err(ElastosError::InvalidManifest(s)) if s == expected));
-                m.wit_interfaces
-                    .insert(id.into(), elastos_common::wit_interface_sha256(id).unwrap());
+                m.wit_interfaces.insert(id.into(), earlier_digest(id));
             }
         }
         let expected = "component must export elastos:core/lifecycle@0.1.0";
@@ -8760,10 +8582,10 @@ mod tests {
                 .clone()
                 .unwrap();
             sender
-                .send(v2::elastos::bus::types::Event::Message(b"later".to_vec()))
+                .send(BusEvent::Message(b"later".to_vec()).into())
                 .unwrap();
             sender
-                .send(v2::elastos::bus::types::Event::GrantRevoked("end".into()))
+                .send(BusEvent::GrantRevoked("end".into()).into())
                 .unwrap();
             let ending = v2_ending(&provider, &handle).await;
             let expected =
@@ -8818,8 +8640,7 @@ mod tests {
     async fn v2_guest_returns_stopped_when_the_events_stream_closes() {
         let provider = ComponentProvider::new();
         let (_, mut manifest) = component_fixture();
-        manifest.bus_contract = Some(ELASTOS_BUS_V2_CONTRACT.into());
-        manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+        elastos_common::name_app_interfaces(&mut manifest);
         let bytes = wat::parse_str(include_str!(
             "../../../../tests/fixtures/components/v2-resident.wat"
         ))
@@ -8903,8 +8724,7 @@ mod tests {
 
     async fn load_v2_fixture(provider: &ComponentProvider, bytes: Vec<u8>) -> CapsuleHandle {
         let (_, mut manifest) = component_fixture();
-        manifest.bus_contract = Some(ELASTOS_BUS_V2_CONTRACT.into());
-        manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+        elastos_common::name_app_interfaces(&mut manifest);
         provider.load_admitted(bytes, manifest).await.unwrap()
     }
 
@@ -8925,7 +8745,7 @@ mod tests {
         }
     }
 
-    async fn v2_ending(provider: &ComponentProvider, handle: &CapsuleHandle) -> String {
+    pub(super) async fn v2_ending(provider: &ComponentProvider, handle: &CapsuleHandle) -> String {
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
                 if let Some(ending) = provider.endings.read().await.get(&handle.id).cloned() {
@@ -9753,9 +9573,7 @@ mod tests {
         let component = Component::new(&engine, bytes).expect("tick-bound guest");
         let (sender, receiver) = mpsc::unbounded_channel();
         for _ in 0..8 {
-            sender
-                .send(v2::elastos::bus::types::Event::Message(Vec::new()))
-                .unwrap();
+            sender.send(BusEvent::Message(Vec::new()).into()).unwrap();
         }
         // A finite stream also lets a broken tick window finish cheaply.
         drop(sender);
@@ -9778,8 +9596,7 @@ mod tests {
         let (ready_tx, _ready_rx) = tokio::sync::oneshot::channel();
         let run = ComponentProvider::run_v2(
             engine.clone(),
-            component,
-            ComponentState::new(None, "tick-bound".into(), None),
+            linked_state(&component, "tick-bound"),
             receiver,
             control,
             ready_tx,
@@ -10988,7 +10805,7 @@ mod tests {
             }));
     }
 
-    fn quiet_v2_engine() -> Engine {
+    pub(super) fn quiet_v2_engine() -> Engine {
         let mut config = ComponentProvider::v2_config();
         config.macos_use_mach_ports(false);
         Engine::new(&config).expect("v2 engine without a ticker")
@@ -11022,8 +10839,7 @@ mod tests {
         };
         match ComponentProvider::run_v2(
             engine.clone(),
-            component,
-            ComponentState::new(None, "v2".into(), None),
+            linked_state(&component, "v2"),
             receiver,
             control,
             ready_tx,
@@ -11140,11 +10956,11 @@ mod tests {
     async fn press_fixture() -> (
         ComponentProvider,
         ComponentState,
-        mpsc::UnboundedReceiver<v2::elastos::bus::types::Event>,
+        mpsc::UnboundedReceiver<Told>,
     ) {
         let provider = ComponentProvider::new();
         // These dispatch tests use a test receiver, never a guest export.
-        let bytes = wat::parse_str("(component)").unwrap();
+        let bytes = v2_variant(&[]);
         let handle = load_v2_fixture(&provider, bytes).await;
         let (tx, rx) = mpsc::unbounded_channel();
         let mut state = ComponentState::new(None, handle.id.0.clone(), Some("person:a".into()));
@@ -11234,8 +11050,8 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(matches!(rx.try_recv(), Ok(Event::Cancelled(action)) if action == "attach"));
-        assert!(rx.try_recv().is_err());
+        assert!(matches!(heard(&mut rx), Ok(Event::Cancelled(action)) if action == "attach"));
+        assert!(heard(&mut rx).is_err());
         assert_eq!(calls.load(Ordering::Relaxed), 0);
         assert!(state.grants.lock().unwrap().blocks_read("picked-grant"));
 
@@ -11252,13 +11068,13 @@ mod tests {
             Err("the file picker request was already answered")
         );
         assert_eq!(calls.load(Ordering::Relaxed), 1);
-        let Ok(Event::FilePicked((action, name))) = rx.try_recv() else {
+        let Ok(Event::FilePicked((action, name))) = heard(&mut rx) else {
             panic!("the app hears of the choice");
         };
         assert_eq!(action, "attach");
         // The app gets a name for the grant, never the grant.
         assert!(name.starts_with("shared-file:"), "{name}");
-        assert!(rx.try_recv().is_err());
+        assert!(heard(&mut rx).is_err());
         let mut request = v2::elastos::bus::types::InvokeRequest {
             resource: "localhost://Users/a/Documents/other.txt".into(),
             operation: "read".into(),
@@ -11296,7 +11112,7 @@ mod tests {
             .deliver_grant_revoked(&CapsuleId::new(&app), "picked-grant")
             .await
             .unwrap();
-        assert!(matches!(rx.try_recv(), Ok(Event::GrantRevoked(ended)) if ended == name));
+        assert!(matches!(heard(&mut rx), Ok(Event::GrantRevoked(ended)) if ended == name));
         assert!(
             matches!(state.begin_read(&request, false), Err(V2BusError::Denied(why))
             if why == "the grant is closed")
@@ -11322,9 +11138,9 @@ mod tests {
             Err("the button was already pressed")
         );
         assert!(
-            matches!(rx.try_recv(), Ok(v2::elastos::bus::types::Event::Pressed(action)) if action == "save")
+            matches!(heard(&mut rx), Ok(v2::elastos::bus::types::Event::Pressed(action)) if action == "save")
         );
-        assert!(rx.try_recv().is_err());
+        assert!(heard(&mut rx).is_err());
     }
 
     #[tokio::test]
@@ -11342,7 +11158,7 @@ mod tests {
             Guest::Card(Card { title, body }),
             Guest::StatusBadge(StatusBadge { label, state }),
         ];
-        host.present_document(document.map(host_block).into())
+        host.present_document(document.map(|block| host_block(block, &Texts)).into())
             .unwrap();
         let app = host.capsule_id.clone();
         let read = || provider.read_v2_frame(Some("person:a"), &app);
@@ -11422,13 +11238,13 @@ mod tests {
             )
             .await
             .is_err());
-        assert!(rx.try_recv().is_err());
+        assert!(heard(&mut rx).is_err());
         press(frame.revision, "remote").await.unwrap();
         press(frame.revision, "remove").await.unwrap();
         assert!(press(frame.revision, "remove").await.is_err());
-        assert!(matches!(rx.try_recv(), Ok(Event::TabSelected(action)) if action == "remote"));
-        assert!(matches!(rx.try_recv(), Ok(Event::Confirmed(action)) if action == "remove"));
-        assert!(rx.try_recv().is_err());
+        assert!(matches!(heard(&mut rx), Ok(Event::TabSelected(action)) if action == "remote"));
+        assert!(matches!(heard(&mut rx), Ok(Event::Confirmed(action)) if action == "remove"));
+        assert!(heard(&mut rx).is_err());
     }
 
     #[tokio::test]
@@ -11451,7 +11267,7 @@ mod tests {
                 .await,
             Err("the frame revision is stale")
         );
-        assert!(rx.try_recv().is_err());
+        assert!(heard(&mut rx).is_err());
         assert!(provider
             .press_v2_frame(Some("person:a"), &state.capsule_id, current, "save")
             .await
@@ -11478,7 +11294,7 @@ mod tests {
             )
             .await
             .is_err());
-        assert!(rx.try_recv().is_err());
+        assert!(heard(&mut rx).is_err());
         let mut nodes = frame.nodes;
         let Block::Button { grant, .. } = &mut nodes[0] else {
             panic!("button");
@@ -11533,7 +11349,7 @@ mod tests {
                 .nodes[0],
             Block::Button { disabled: true, .. }
         ));
-        assert!(rx.try_recv().is_err());
+        assert!(heard(&mut rx).is_err());
     }
 
     #[tokio::test]
@@ -11562,7 +11378,7 @@ mod tests {
                 Err("the app has stopped"),
                 "{stopped_state}"
             );
-            assert!(rx.try_recv().is_err());
+            assert!(heard(&mut rx).is_err());
         }
     }
 
@@ -11601,10 +11417,10 @@ mod tests {
         );
         assert_eq!(usize::from(a.is_ok()) + usize::from(b.is_ok()), 1);
         assert!(matches!(
-            rx.try_recv(),
+            heard(&mut rx),
             Ok(v2::elastos::bus::types::Event::Pressed(_))
         ));
-        assert!(rx.try_recv().is_err());
+        assert!(heard(&mut rx).is_err());
         state.present_document(frame.nodes).unwrap();
         let revision = provider
             .read_v2_frame(Some("person:a"), &state.capsule_id)
@@ -11759,8 +11575,7 @@ mod tests {
     async fn v2_invoke_refusal_closes_guest_body_and_completes_its_writer() {
         let provider = ComponentProvider::new();
         let (_, mut manifest) = component_fixture();
-        manifest.bus_contract = Some(ELASTOS_BUS_V2_CONTRACT.into());
-        manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+        elastos_common::name_app_interfaces(&mut manifest);
         let bytes = wat::parse_str(include_str!(
             "../../../../tests/fixtures/components/v2-invoke-body.wat"
         ))
@@ -12111,6 +11926,59 @@ mod tests {
         assert!(line.contains("\"n\":1"), "{line}");
     }
 
+    /// Home hears which object the person chose, and only for a grant that this
+    /// very guest got by the person's choice and still has.
+    #[test]
+    fn chat_names_a_chosen_file_by_the_name_of_its_grant_and_nothing_else() {
+        use serde_json::json;
+        let mut book = crate::providers::bus2_ui::GrantBook::default();
+        let object = "localhost://Users/owner/Pictures/cat.png";
+        book.hold_picked("shared-file:1", "token", object);
+        book.hold("own", "localhost://Users/owner/Documents/a.md", "read");
+        let look = "localhost://chat/app/file_look";
+        let asked = |resource: &str, file: serde_json::Value| {
+            let mut body = json!({ "file": file });
+            name_the_chosen_file(resource, &mut body, &book).map(|()| body["file"].clone())
+        };
+        let chosen = json!({ "object": "localhost://picker/given/shared-file:1" });
+        assert_eq!(
+            asked(look, chosen.clone()).unwrap(),
+            json!({ "object": object })
+        );
+        for odd in [
+            json!(object),
+            json!("shared-file:1"),
+            json!("localhost://picker/given/own"),
+            json!("localhost://picker/given/shared-file:2"),
+            json!(7),
+        ] {
+            let refused = asked(look, json!({ "object": odd }));
+            assert!(matches!(refused, Err(V2BusError::Denied(_))), "{refused:?}");
+        }
+        let upload = json!({ "upload": "ab" });
+        assert_eq!(asked(look, upload.clone()).unwrap(), upload);
+        let other = "localhost://people/app/add";
+        assert_eq!(asked(other, chosen.clone()).unwrap(), chosen);
+        book.testing_expire("shared-file:1");
+        let mut late = json!({ "file": chosen });
+        assert!(name_the_chosen_file(look, &mut late, &book).is_err());
+
+        // Each call to Home goes through here, from whichever kind of app.
+        let (state, request) = granted_invoke(look);
+        let mut held = state.grants.lock().unwrap();
+        held.hold_picked("shared-file:1", "token", object);
+        drop(held);
+        let ask = |file: &str| {
+            let body = json!({ "file": { "object": file } });
+            let begun = state.begin_provider_invoke(&request, body, ReadHold::empty());
+            begun.map(|pending| pending.bridge.line.to_string())
+        };
+        assert!(ask("localhost://picker/given/shared-file:1")
+            .unwrap()
+            .contains(object));
+        assert!(matches!(ask(object), Err(V2BusError::Denied(_))));
+    }
+
     #[test]
     fn provider_host_deadline_keeps_a_plan_park_inside_the_wait() {
         let plan = "elastos://inspect/submit_agent_plan";
@@ -12125,6 +11993,10 @@ mod tests {
             ("elastos://services/offers", "change", V2_APPROVAL_DEADLINE),
             ("localhost://services/offers", "other", V2_HOST_DEADLINE),
             ("localhost://services/offers/x", "list", V2_HOST_DEADLINE),
+            ("localhost://system/home", "look", V2_APPROVAL_DEADLINE),
+            ("localhost://system/home", "change", V2_APPROVAL_DEADLINE),
+            ("localhost://system/home", "other", V2_HOST_DEADLINE),
+            ("localhost://system/home/x", "look", V2_HOST_DEADLINE),
         ] {
             assert_eq!(provider_host_deadline(name, operation), deadline, "{name}");
         }
@@ -12153,6 +12025,29 @@ mod tests {
             ("elastos://people/app/add", "add", V2_APPROVAL_DEADLINE),
             ("localhost://people/apps", "add", V2_HOST_DEADLINE),
             ("localhost://people/self/identity", "read", V2_HOST_DEADLINE),
+            // A service of another maker, and a name that only looks like one.
+            (
+                "localhost://x-ab12cd34ef567890abcd-weather/forecast",
+                "forecast",
+                V2_APPROVAL_DEADLINE,
+            ),
+            (
+                "localhost://x-weather/forecast",
+                "forecast",
+                V2_HOST_DEADLINE,
+            ),
+            ("localhost://chat/app/news", "news", V2_APPROVAL_DEADLINE),
+            (
+                "localhost://chat/app/shared_get",
+                "shared_get",
+                CHAT_FILE_DEADLINE,
+            ),
+            (
+                "localhost://chat/app/friend_file",
+                "friend_file",
+                CHAT_FILE_DEADLINE,
+            ),
+            ("localhost://chat/room", "news", V2_HOST_DEADLINE),
         ] {
             assert_eq!(provider_host_deadline(name, operation), deadline);
         }
@@ -12918,7 +12813,7 @@ mod tests {
         let line = stored.last().expect("one bridge line");
         assert!(line.contains(body_mark), "{line}");
         let charged = line.len().saturating_mul(2).saturating_add(params_len);
-        let budget = &provider.read_budget;
+        let budget = &provider.instances.read().await[&handle.id].reads.clone();
         let host = crate::providers::bus2_stream::HOST_MAX_READ_BYTES;
         let over = crate::providers::bus2_stream::ReadHold::try_reserve(budget, host - charged + 1);
         let over_refused = over.is_none();
@@ -13449,11 +13344,11 @@ mod tests {
         state.present_document(vec![Block::text("one")]).unwrap();
         state.present_document(vec![Block::text("two")]).unwrap();
         assert!(matches!(
-            rx.try_recv(),
+            heard(&mut rx),
             Ok(v2::elastos::bus::types::Event::Opened)
         ));
         assert!(
-            rx.try_recv().is_err(),
+            heard(&mut rx).is_err(),
             "a replaced frame does not open again"
         );
 
@@ -13480,11 +13375,11 @@ mod tests {
         );
         provider.stop(&handle).await.unwrap();
         assert!(matches!(
-            rx.try_recv(),
+            heard(&mut rx),
             Ok(v2::elastos::bus::types::Event::GrantRevoked(ref id)) if id == "pic"
         ));
         assert!(matches!(
-            rx.try_recv(),
+            heard(&mut rx),
             Ok(v2::elastos::bus::types::Event::Closed)
         ));
         assert!(provider.host_state.frames.lock().unwrap().is_empty());
@@ -13845,6 +13740,25 @@ mod tests {
             .expect("another provider reads while the first holds its cap");
         assert_eq!(again.bytes, vec![4, 4, 4, 4]);
         drop(held);
+    }
+
+    /// One app asks for the largest file and never reads it. Another app of the
+    /// same Home still gets its largest file.
+    #[tokio::test]
+    async fn an_app_that_reads_nothing_keeps_only_itself_waiting() {
+        let largest = vec![b'c'; crate::providers::bus2_stream::HOST_MAX_READ_BYTES];
+        let provider = ComponentProvider::new();
+        let bytes = || v2_variant(&[]);
+        let greedy = load_v2_fixture(&provider, bytes()).await.id;
+        let other = load_v2_fixture(&provider, bytes()).await.id;
+        let held = provider.testing_open_read(&greedy, "g", &largest).await;
+        assert!(held.is_some());
+        assert!(provider
+            .testing_open_read(&greedy, "g", b"more")
+            .await
+            .is_none());
+        let read = provider.testing_open_read(&other, "g", &largest).await;
+        assert!(read.is_some(), "one app took the reading room of another");
     }
 
     /// Eight slow fetches stay counted. Time does not free a live fetch.
@@ -14954,8 +14868,7 @@ mod tests {
             .load_admitted_sealed(bytes, manifest)
             .await
             .unwrap();
-        v2_handle.manifest.bus_contract = Some(ELASTOS_BUS_V2_CONTRACT.into());
-        v2_handle.manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+        elastos_common::name_app_interfaces(&mut v2_handle.manifest);
         v2_handle.manifest.validate().unwrap();
         {
             let mut instances = provider.instances.write().await;
@@ -15385,7 +15298,10 @@ mod tests {
             .unwrap();
         bind_worker_order(&provider, &third).await;
         let refused = provider.start_resident(&third).await.err().unwrap();
-        assert!(refused.to_string().contains("v2 resident cap"));
+        assert!(
+            refused.to_string().contains("v2 places are busy"),
+            "neither has an app that could rest: {refused}"
+        );
         let error = tokio::time::timeout(Duration::from_secs(31), waiting)
             .await
             .unwrap()
@@ -15518,8 +15434,7 @@ mod tests {
         let provider = ComponentProvider::new();
         let host_state = provider.host_state();
         let (_, mut manifest) = component_fixture();
-        manifest.bus_contract = Some(ELASTOS_BUS_V2_CONTRACT.into());
-        manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+        elastos_common::name_app_interfaces(&mut manifest);
         let launched = Arc::new(AtomicBool::new(false));
         let dropped = Arc::new(AtomicBool::new(false));
         let probe = LaunchProbe(dropped.clone());
@@ -15570,8 +15485,7 @@ mod tests {
         let provider = ComponentProvider::new();
         let host_state = provider.host_state();
         let (_, mut manifest) = component_fixture();
-        manifest.bus_contract = Some(ELASTOS_BUS_V2_CONTRACT.into());
-        manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+        elastos_common::name_app_interfaces(&mut manifest);
         let launched = Arc::new(AtomicBool::new(false));
         let dropped = Arc::new(AtomicBool::new(false));
         let probe = LaunchProbe(dropped.clone());
@@ -15619,8 +15533,7 @@ mod tests {
         let provider = ComponentProvider::new();
         let host_state = provider.host_state();
         let (_, mut manifest) = component_fixture();
-        manifest.bus_contract = Some(ELASTOS_BUS_V2_CONTRACT.into());
-        manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+        elastos_common::name_app_interfaces(&mut manifest);
         let unclaimed_launched = Arc::new(AtomicBool::new(false));
         let unclaimed_dropped = Arc::new(AtomicBool::new(false));
         let unclaimed_probe = LaunchProbe(unclaimed_dropped.clone());
@@ -16528,100 +16441,107 @@ mod tests {
     /// Loads the local agent-host guest in this process. It does not start
     /// `elastos serve` and it does not open the Home data directory.
     #[tokio::test]
-    #[ignore = "loads examples/agent-host/agent-host.component.wasm; run examples/agent-host/run-local.sh"]
-    async fn agent_host_example_keeps_the_head_across_a_compaction() {
+    #[ignore = "loads capsules/agent-host/agent-host.component.wasm; run capsules/agent-host/run-local.sh"]
+    async fn agent_host_imports_only_the_bus_and_does_nothing_without_a_grant() {
         let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../examples/agent-host");
+            .join("../../../capsules/agent-host");
         let manifest: CapsuleManifest = serde_json::from_str(
             &std::fs::read_to_string(root.join("capsule.json")).expect("agent-host capsule.json"),
         )
         .expect("agent-host manifest");
-        let engine = ComponentProvider::engine().expect("component engine");
-        let component = Component::from_file(&engine, root.join("agent-host.component.wasm"))
-            .expect("compile agent-host component");
+        let engine = ComponentProvider::v2_engine().expect("component engine");
+        let bytes =
+            std::fs::read(root.join("agent-host.component.wasm")).expect("agent-host component");
+        let component =
+            Component::from_binary(&engine, &bytes).expect("compile agent-host component");
         let ty = component.component_type();
         let mut imports: Vec<String> = ty
             .imports(&engine)
             .map(|(name, _item)| name.to_string())
             .collect();
         imports.sort();
-        // `capabilities` asks for the two journal grants; `providers` writes
-        // and reads the guest's own task journal with them.
-        let mut expected = vec![
-            "elastos:bus/capabilities@1.0.0".to_string(),
-            "elastos:bus/identity@1.0.0".to_string(),
-            "elastos:bus/providers@1.0.0".to_string(),
-            "elastos:bus/runtime@1.0.0".to_string(),
-            "elastos:bus/types@1.0.0".to_string(),
-        ];
-        expected.sort();
+        // `capabilities` asks for each right; `providers` uses it; `ui` tells
+        // the owner; `clock` only waits.
         assert_eq!(
-            imports, expected,
+            imports,
+            [
+                "elastos:core/capabilities@0.1.0",
+                "elastos:core/clock@0.1.0",
+                "elastos:core/providers@0.1.0",
+                "elastos:core/types@0.1.0",
+                "elastos:ui/ui@0.2.0",
+            ],
             "agent-host may import only the Bus calls it uses"
         );
         let exports: Vec<String> = ty
             .exports(&engine)
             .map(|(name, _item)| name.to_string())
             .collect();
-        assert!(
-            exports
-                .iter()
-                .any(|name| name.starts_with("elastos:bus/") && name.contains("lifecycle")),
-            "agent-host exports were {exports:?}"
-        );
+        assert_eq!(exports, ["elastos:core/lifecycle@0.1.0"]);
 
         let provider = ComponentProvider::new();
         let bridge_lines = Arc::new(Mutex::new(Vec::new()));
         let bridge_seen = bridge_lines.clone();
-        provider.set_bus_hostcall(Arc::new(move |line, _capsule, _principal| {
-            bridge_seen.lock().unwrap().push(line.to_string());
-            Err("this test gives the guest no bridge".to_string())
+        provider.set_bus_hostcall_async(Arc::new(move |line, capsule, _principal| {
+            let asked = (capsule.to_string(), line.to_string());
+            bridge_seen.lock().unwrap().push(asked);
+            Box::pin(async {
+                Ok(serde_json::json!({"id": 1, "response": {
+                    "type": "error", "code": "denied", "message": "not now",
+                }})
+                .to_string())
+            })
         }));
-        let parent = provider
-            .load(&root, manifest.clone())
-            .await
-            .expect("load agent-host component");
-        let child = provider
-            .load(&root, manifest)
-            .await
-            .expect("load a second agent-host component");
+        let load = || provider.load_admitted(bytes.clone(), manifest.clone());
+        let parent = load().await.expect("load agent-host component");
+        let child = load().await.expect("load a second agent-host component");
         assert_ne!(
             parent.id, child.id,
             "two loads must not share one component id"
         );
-        provider
-            .start(&parent)
-            .await
-            .expect("agent-host lifecycle run");
-        provider
-            .start(&child)
-            .await
-            .expect("the second component lifecycle run");
-        // With no Runtime to answer, each guest asks for exactly two grants on
-        // its own journal and, refused, sends no resource call.
-        let lines: Vec<serde_json::Value> = bridge_lines
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|line| json_line(line))
-            .collect();
-        let journal = "localhost://Users/self/.AppData/Agents/agent-host/tasks/demo/journal";
-        let asked: Vec<(String, String)> = lines
-            .iter()
-            .map(|line| {
-                assert_eq!(line["request"]["type"], "request_capability", "{line}");
-                assert_eq!(line["request"]["resource"], journal, "{line}");
-                (
-                    line["request"]["resource"].as_str().unwrap().to_string(),
-                    line["request"]["action"].as_str().unwrap().to_string(),
-                )
-            })
-            .collect();
-        let pair = [
-            (journal.to_string(), "write".to_string()),
-            (journal.to_string(), "read".to_string()),
-        ];
-        assert_eq!(asked, [pair.clone(), pair].concat());
+        for guest in [&parent, &child] {
+            provider.start(guest).await.expect("agent-host starts");
+            let told = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let frame = provider.read_v2_frame(None, guest.id.as_str()).await;
+                    let screen = frame.map(|frame| format!("{:?}", frame.nodes));
+                    if let Some(screen) = screen.filter(|text| text.contains("Without my notes")) {
+                        break screen;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            });
+            told.await.expect("the agent says why it does nothing");
+        }
+        // Each guest asks for exactly two grants on its own journal and,
+        // refused, sends no resource call.
+        let journal = "localhost://UsersAI/self/.AppData/Agents/agent-host/tasks/main/journal";
+        let lines = bridge_lines.lock().unwrap().clone();
+        for guest in [&parent, &child] {
+            let asked: Vec<(String, String)> = lines
+                .iter()
+                .filter(|(capsule, _)| capsule == guest.id.as_str())
+                .map(|(_, line)| {
+                    let line = json_line(line);
+                    assert_eq!(line["request"]["type"], "request_capability", "{line}");
+                    (
+                        line["request"]["resource"].as_str().unwrap().to_string(),
+                        line["request"]["action"].as_str().unwrap().to_string(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                asked,
+                [
+                    (journal.to_string(), "write".to_string()),
+                    (journal.to_string(), "read".to_string()),
+                ]
+            );
+        }
+        assert_eq!(lines.len(), 4);
+        for guest in [&parent, &child] {
+            provider.stop(guest).await.expect("agent-host stops");
+        }
     }
 
     /// A12-R at the compute provider's own tables: the end of an activation
@@ -16961,10 +16881,7 @@ mod tests {
             .expect("events");
         drop(ended);
         let source = tokio::spawn(async move {
-            while sender
-                .send(v2::elastos::bus::types::Event::Message(Vec::new()))
-                .is_ok()
-            {
+            while sender.send(BusEvent::Message(Vec::new()).into()).is_ok() {
                 tokio::time::sleep(Duration::from_millis(15)).await;
             }
         });
@@ -17265,7 +17182,7 @@ mod tests {
         let component = Component::new(&engine, wat::parse_str(source).unwrap()).unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
         let seen = calls.clone();
-        let mut state = ComponentState::new(None, "spinner".into(), None);
+        let mut state = linked_state(&component, "spinner");
         state.async_hostcall = Some(Arc::new(move |_, _, _| {
             seen.fetch_add(1, Ordering::Relaxed);
             // Ticks that pass in Home are not the guest's.
@@ -17298,8 +17215,7 @@ mod tests {
         };
         let (_events, receiver) = mpsc::unbounded_channel();
         let (ready, _started) = tokio::sync::oneshot::channel();
-        let run =
-            ComponentProvider::run_v2(engine.clone(), component, state, receiver, control, ready);
+        let run = ComponentProvider::run_v2(engine.clone(), state, receiver, control, ready);
         let mut run = std::pin::pin!(run);
         let mut ticks = 0;
         let ending = loop {
@@ -17419,7 +17335,7 @@ mod tests {
             .clone()
             .expect("events");
         sender
-            .send(v2::elastos::bus::types::Event::GrantRevoked("g1".into()))
+            .send(BusEvent::GrantRevoked("g1".into()).into())
             .expect("deliver");
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
@@ -17547,9 +17463,7 @@ mod tests {
                 );
             };
             probe.elapsed_ms.fetch_add(12, Ordering::Relaxed);
-            sender
-                .send(v2::elastos::bus::types::Event::Message(Vec::new()))
-                .unwrap();
+            sender.send(BusEvent::Message(Vec::new()).into()).unwrap();
         }
         assert!(!provider.endings.read().await.contains_key(&handle.id));
         cooperative_stop(&provider, &handle, provider.stop(&handle)).await;
@@ -17572,7 +17486,7 @@ mod tests {
         let engine = quiet_v2_engine();
         let component = Component::new(&engine, v2_variant(&[])).expect("resident");
         let probe = WakeProbe::new();
-        let mut state = ComponentState::new(None, "resident".into(), None);
+        let mut state = linked_state(&component, "resident");
         state.wake_probe = Some(probe.clone());
         let stop = state.stop_requested.clone();
         let wake = state.wake.clone();
@@ -17597,7 +17511,6 @@ mod tests {
         let (ready_tx, mut ready_rx) = tokio::sync::oneshot::channel();
         let mut task = std::pin::pin!(ComponentProvider::run_v2(
             engine.clone(),
-            component,
             state,
             receiver,
             control,
@@ -17638,7 +17551,7 @@ mod tests {
                 elapsed -= DEADLINE_TICK;
             }
             sender
-                .send(v2::elastos::bus::types::Event::Message(Vec::new()))
+                .send(BusEvent::Message(Vec::new()).into())
                 .expect("resident accepts the wake");
             expect_read(count, u64::from(charge || !parks));
         }
@@ -17647,7 +17560,7 @@ mod tests {
         // again after Closed and must return when the stream reaches EOF.
         raise_flag(&stop, &wake);
         sender
-            .send(v2::elastos::bus::types::Event::Closed)
+            .send(BusEvent::Closed.into())
             .expect("resident accepts Closed");
         expect_read(wakes + 1, u64::from(!parks));
         drop(sender);
@@ -17689,21 +17602,10 @@ mod tests {
     async fn bridge_calls_add_no_thread_across_timeouts() {
         // The other tests of this process start and end threads all the time.
         // So the calls are made, and the threads counted, in one of its own.
-        const ALONE: &str = "ELASTOS_TEST_BRIDGE_THREADS_ALONE";
-        if std::env::var_os(ALONE).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "providers::component::tests::bridge_calls_add_no_thread_across_timeouts",
-                ])
-                .env(ALONE, "1")
-                .output()
-                .expect("a process of its own");
-            let said = String::from_utf8_lossy(&output.stdout);
-            assert!(
-                output.status.success() && said.contains("1 passed"),
-                "{said}"
-            );
+        if !elastos_common::test_fixtures::alone(
+            module_path!(),
+            "bridge_calls_add_no_thread_across_timeouts",
+        ) {
             return;
         }
         fn threads() -> usize {
@@ -18406,7 +18308,7 @@ mod tests {
         ))
         .unwrap();
         let handle = load_v2_fixture(&provider, bytes).await;
-        let (sender, mut receiver) = mpsc::unbounded_channel::<v2::elastos::bus::types::Event>();
+        let (sender, mut receiver) = mpsc::unbounded_channel::<Told>();
         provider
             .instances
             .write()

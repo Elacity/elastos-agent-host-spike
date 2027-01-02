@@ -112,6 +112,27 @@ impl WalletProvider {
         record
     }
 
+    fn upsert_account(&mut self, account: &LinkedAccount) {
+        // Keep the first slot and discard duplicate rows left by older providers.
+        let mut replaced = false;
+        self.store.accounts.retain_mut(|existing| {
+            if existing.principal_id != account.principal_id
+                || existing.account_id != account.account_id
+            {
+                return true;
+            }
+            if replaced {
+                return false;
+            }
+            *existing = account.clone();
+            replaced = true;
+            true
+        });
+        if !replaced {
+            self.store.accounts.push(account.clone());
+        }
+    }
+
     pub(super) fn create_managed_account(&mut self, input: CreateManagedAccountInput) -> Response {
         if let Err(response) = self.ensure_unlocked() {
             return response;
@@ -218,7 +239,7 @@ impl WalletProvider {
             revoked_at: None,
         };
         self.record_managed_secret(secret);
-        self.store.accounts.push(account.clone());
+        self.upsert_account(&account);
         self.adopt_first_evm_transaction_default(&account, now);
         if let Err(err) = self.save() {
             self.recover_store_after_save_failure(previous);
@@ -350,7 +371,7 @@ impl WalletProvider {
             provider_id: None,
             wallet_display_name: None,
             wallet_mark: None,
-            account_id: expected_account_id.clone(),
+            account_id: expected_account_id,
             principal_id: input.principal_id,
             proof_binding_id: format!(
                 "proof:wallet:managed:{}:{}",
@@ -364,14 +385,7 @@ impl WalletProvider {
             linked_at,
             revoked_at: None,
         };
-        if let Some(existing) = self.store.accounts.iter_mut().find(|existing| {
-            existing.principal_id == account.principal_id
-                && existing.account_id == expected_account_id
-        }) {
-            *existing = account.clone();
-        } else {
-            self.store.accounts.push(account.clone());
-        }
+        self.upsert_account(&account);
         self.adopt_first_evm_transaction_default(&account, now);
         if let Err(err) = self.save() {
             return Response::error("storage_error", err);
@@ -459,43 +473,39 @@ impl WalletProvider {
         let previous = self.store.clone();
         let now = now_ts();
         let account_id = account_id(&input.chain_namespace, &input.address);
+        let existing = self
+            .store
+            .accounts
+            .iter()
+            .filter(|a| a.principal_id == input.principal_id && a.account_id == account_id)
+            .min_by_key(|a| a.revoked_at.is_some());
+        let label = match existing {
+            Some(account) => account.label.clone(),
+            None => input.label.filter(|label| !label.trim().is_empty()),
+        };
         let account = LinkedAccount {
             provider_id: display.provider_id,
             wallet_display_name: display.wallet_display_name,
             wallet_mark: Some(display.wallet_mark.into()),
-            account_id: account_id.clone(),
+            account_id,
             principal_id: input.principal_id,
             proof_binding_id: input.proof_binding_id,
             chain_namespace: input.chain_namespace,
             address: input.address,
             proof_type: input.proof_type,
             connector_id: input.connector_id,
-            label: input.label.filter(|label| !label.trim().is_empty()),
+            label,
             linked_at: now,
             revoked_at: None,
         };
 
-        if let Some(existing) = self.store.accounts.iter_mut().find(|existing| {
-            existing.principal_id == account.principal_id && existing.account_id == account_id
-        }) {
-            let mut relinked = account.clone();
-            relinked.label = existing.label.clone();
-            *existing = relinked;
-        } else {
-            self.store.accounts.push(account.clone());
-        }
+        self.upsert_account(&account);
         self.adopt_first_evm_transaction_default(&account, now);
         if let Err(err) = self.save() {
             self.recover_store_after_save_failure(previous);
             return Response::error("storage_error", err);
         }
-        let stored = self
-            .store
-            .accounts
-            .iter()
-            .find(|a| a.principal_id == account.principal_id && a.account_id == account.account_id)
-            .expect("linked account was stored");
-        Response::ok(json!({ "account": self.account_record_summary(stored) }))
+        Response::ok(json!({ "account": self.account_record_summary(&account) }))
     }
 
     pub(super) fn revoke_account(&mut self, principal_id: &str, account_id: &str) -> Response {
@@ -510,13 +520,21 @@ impl WalletProvider {
         }
         let previous = self.store.clone();
         let now = now_ts();
-        let Some(account) = self.store.accounts.iter_mut().find(|account| {
-            account.principal_id == principal_id && account.account_id == account_id
-        }) else {
+        let mut active = self.store.accounts.iter_mut().filter(|account| {
+            account.principal_id == principal_id
+                && account.account_id == account_id
+                && account.revoked_at.is_none()
+        });
+        let Some(account) = active.next() else {
             return Response::error("not_found", "linked account not found");
         };
         account.revoked_at = Some(now);
         let account = account.clone();
+        let mut managed = is_managed_proof_type(&account.proof_type);
+        for duplicate in active {
+            duplicate.revoked_at = Some(now);
+            managed |= is_managed_proof_type(&duplicate.proof_type);
+        }
         for secret in
             self.store.managed_wallets.iter_mut().filter(|secret| {
                 secret.account_id == account_id && secret.principal_id == principal_id
@@ -525,10 +543,7 @@ impl WalletProvider {
             secret.revoked_at = Some(now);
         }
         // Persist the verified legacy key's check with the revocation.
-        if self.storage_key.is_some()
-            && self.store.recovery_check.is_none()
-            && is_managed_proof_type(&account.proof_type)
-        {
+        if self.storage_key.is_some() && self.store.recovery_check.is_none() && managed {
             self.record_recovery_check();
         }
         self.store.default_accounts.retain(|default| {

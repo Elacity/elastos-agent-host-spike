@@ -8,24 +8,25 @@ use std::time::Duration;
 use elastos_bundle_identity::LabCid;
 
 use crate::bundle_admission::{
-    bundle_signature_path, bundle_slot, verified_bundle_signer, BundleRefusal,
+    bundle_signature_path, bundle_slot, short_key, verified_bundle_signer, BundleRefusal,
 };
 use crate::runtime::Runtime;
 use crate::stage_cmd::{named_bundle, staged_walk, STAGING_BUNDLE_WALK_BUDGET};
 
 /// Home is not running, so the command cannot ask.
-const START_HOME: &str = "Start Home first.";
+const START_HOME: &str = say!("server.start_home_first");
 
 /// A locked Home takes no request.
-const UNLOCK_HOME: &str =
-    "Home is locked. Open Home and type your passphrase, then run this command again.";
+const UNLOCK_HOME: &str = say!("server.home_is_locked_open_home_and_type_your");
 
 const ASK_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The sentence the command ends with after it has asked Home.
+/// The sentence the command ends with after it has asked Home. It names the key
+/// as Home does, by its fingerprint.
 fn sentence(did: &str) -> String {
     format!(
-        "Nobody on this Home has approved this app's publisher (key {did}). Open Home, compare the key and approve it, then try again."
+        say!("server.nobody_on_this_home_has_approved_this_apps"),
+        did = short_key(did)
     )
 }
 
@@ -46,6 +47,15 @@ pub async fn after_stage_refusal(
     };
     ask_home(data_dir, &did, &app_name).await?;
     anyhow::bail!("{}", sentence(&did));
+}
+
+/// Asks Home to show the owner this publisher, whose signature was checked.
+/// What comes back is what the owner has to do now.
+pub(crate) async fn ask_for(data_dir: &Path, did: &str, name: &str) -> anyhow::Error {
+    match ask_home(data_dir, did, name).await {
+        Ok(()) => anyhow::anyhow!(sentence(did)),
+        Err(error) => error,
+    }
 }
 
 /// The same after a start of `folder` refused. A start uses the stored app and
@@ -93,8 +103,9 @@ async fn missing_approval(
 ) -> Option<(String, String)> {
     let (bundle, report) = staged_walk(folder).ok()?;
     let did = verified_bundle_signer(signature, &bundle.cid()).ok()?;
+    // Only an app and a service under its maker's own name wait for a person's trust.
     if bundle.manifest_role() == "provider" {
-        return None;
+        crate::outside_services::own_name(&bundle, &did)?;
     }
     let app_name = bundle.manifest_name().to_string();
     if app_name.is_empty() || app_name.len() > 128 || app_name.chars().any(char::is_control) {
@@ -142,7 +153,7 @@ async fn ask_home(data_dir: &Path, did: &str, app_name: &str) -> anyhow::Result<
     );
     anyhow::ensure!(
         response.status().is_success(),
-        "Home could not take this publisher request."
+        say!("server.home_could_not_take_this_publisher_request")
     );
     Ok(())
 }

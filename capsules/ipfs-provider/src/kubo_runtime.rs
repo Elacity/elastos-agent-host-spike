@@ -32,6 +32,8 @@ pub(crate) enum KuboRuntime {
     },
     Ready {
         child: Option<Child>,
+        /// The private engine whose orderly shutdown we can take over.
+        borrowed: Option<Box<CoordFile>>,
         api_port: u16,
         gateway_port: u16,
         /// Held open for flock lifetime while this provider owns Kubo.
@@ -76,6 +78,7 @@ impl KuboRuntime {
     ) -> Self {
         Self::Ready {
             child,
+            borrowed: None,
             api_port,
             gateway_port,
             _lock,
@@ -131,15 +134,30 @@ impl KuboRuntime {
         }
     }
 
-    pub(crate) fn set_ports_if_ready(&mut self, next_api: u16, next_gateway: u16) {
+    pub(crate) fn borrowed(coord: &CoordFile) -> Self {
+        Self::Ready {
+            child: None,
+            borrowed: Some(Box::new(coord.clone())),
+            api_port: coord.api_port,
+            gateway_port: coord.gateway_port,
+            _lock: None,
+        }
+    }
+
+    pub(crate) fn follow(&mut self, coord: &CoordFile) {
         if let Self::Ready {
+            child,
+            borrowed,
             api_port,
             gateway_port,
             ..
         } = self
         {
-            *api_port = next_api;
-            *gateway_port = next_gateway;
+            if child.is_none() {
+                *borrowed = Some(Box::new(coord.clone()));
+            }
+            *api_port = coord.api_port;
+            *gateway_port = coord.gateway_port;
         }
     }
 
@@ -175,6 +193,7 @@ impl KuboRuntime {
                     } => {
                         *self = Self::Ready {
                             child: None,
+                            borrowed: None,
                             api_port: 0,
                             gateway_port: 0,
                             _lock,
@@ -388,12 +407,7 @@ impl StartingChild {
 
     pub(crate) fn commit_ready(mut self, _lock: Option<StartupLock>) -> KuboRuntime {
         let child = self.child.take();
-        KuboRuntime::Ready {
-            child,
-            api_port: self.api_port,
-            gateway_port: self.gateway_port,
-            _lock,
-        }
+        KuboRuntime::ready(child, self.api_port, self.gateway_port, _lock)
     }
 }
 
@@ -407,28 +421,36 @@ impl Drop for StartingChild {
 }
 
 pub(crate) fn stop_and_reap_child(child: &mut Child, term_wait: Duration, bound: Instant) -> bool {
-    let exited = |child: &mut Child, until: Instant| loop {
-        match child.try_wait() {
-            Ok(Some(_)) => return true,
-            Ok(None) if Instant::now() < until => std::thread::sleep(CHILD_POLL_INTERVAL),
-            _ => return false,
+    // Only Ok(None) still proves that this PID is our live child. In
+    // particular, ECHILD must not fall through to a signal by number.
+    fn exited(child: &mut Child, until: Instant) -> std::io::Result<bool> {
+        while child.try_wait()?.is_none() {
+            let Some(left) = until.checked_duration_since(Instant::now()) else {
+                return Ok(false);
+            };
+            std::thread::sleep(left.min(CHILD_POLL_INTERVAL));
         }
-    };
-    let mut reaped = false;
+        Ok(true)
+    }
+    match child.try_wait() {
+        Ok(Some(_)) => return true,
+        Err(_) => return false,
+        Ok(None) => {}
+    }
     if !term_wait.is_zero() {
-        // A concurrent exit makes this fail; the poll still reaps it.
         crate::ask_kubo_to_stop(child.id());
-        reaped = exited(child, (Instant::now() + term_wait).min(bound));
-    }
-    if !reaped {
-        // A concurrent exit can make kill fail; the poll still reaps it. Where the
-        // confinement plan refuses the signal, the engine is let go instead.
-        if child.kill().is_err() {
-            crate::ask_kubo_to_stop(child.id());
+        match exited(child, (Instant::now() + term_wait).min(bound)) {
+            Ok(true) => return true,
+            Err(_) => return false,
+            Ok(false) => {}
         }
-        reaped = exited(child, bound);
     }
-    reaped
+    // A concurrent exit can make kill fail; the poll still reaps it. Where the
+    // confinement plan refuses the signal, the engine is let go instead.
+    if child.kill().is_err() && matches!(child.try_wait(), Ok(None)) {
+        crate::ask_kubo_to_stop(child.id());
+    }
+    exited(child, bound).unwrap_or(false)
 }
 
 pub(crate) fn remove_owned_coord(coord_path: &Path, is_public: bool, pid: u32) {
@@ -443,7 +465,19 @@ pub(crate) fn remove_owned_coord(coord_path: &Path, is_public: bool, pid: u32) {
     if ours && is_public {
         crate::public_store::drop_public_coord(coord_path);
     } else if ours {
-        let _ = fs::remove_file(coord_path);
+        // Another provider can start a replacement as soon as our child exits.
+        let Some(data) = coord_path.parent().and_then(Path::parent) else {
+            return;
+        };
+        let Ok(lock) = crate::open_startup_lock(data) else {
+            return;
+        };
+        if crate::try_flock_exclusive(&lock)
+            && !crate::is_pid_alive(pid)
+            && fs::read(coord_path).is_ok_and(|current| current == bytes)
+        {
+            let _ = fs::remove_file(coord_path);
+        }
     }
 }
 

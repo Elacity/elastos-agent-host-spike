@@ -1,3 +1,4 @@
+import "./words.js";
 import { readText } from "./wallet-format.js?v=wallet-20261225a";
 import { SAFE_RUNTIME_WALLET_HTTP_ERRORS } from "./wallet-render.js?v=wallet-20261225a";
 
@@ -34,8 +35,8 @@ const NOT_FOR_PEOPLE = /\b(?:[Ii]nternet|[Nn]etworks?|[Cc]arrier|DID|RPC)\b/;
  */
 function homeSentence(answer) {
   const text = answer.trim();
-  if (NOT_FOR_PEOPLE.test(text)) return "request failed";
-  return SAFE_RUNTIME_WALLET_HTTP_ERRORS.has(text) || /^[A-Z][^{}<>]*[.!?]$/.test(text) ? text : "request failed";
+  if (NOT_FOR_PEOPLE.test(text)) return say("wallet.request_failed");
+  return SAFE_RUNTIME_WALLET_HTTP_ERRORS.has(text) || /^[A-Z][^{}<>]*[.!?]$/.test(text) ? text : say("wallet.request_failed");
 }
 
 export function createWalletApi({ getHomeToken }) {
@@ -82,14 +83,14 @@ export function createWalletApi({ getHomeToken }) {
 
 function requestHomePasskeyStepUp(homeToken, parentOrigin, operation, request) {
   if (!homeToken || window.top === window || !parentOrigin) {
-    return Promise.reject(new Error("Open Wallet from Home to verify your passkey."));
+    return Promise.reject(new Error(say.english("wallet.open_wallet_from_home_to_verify_your_passkey")));
   }
   const requestId = window.crypto?.randomUUID?.()
     || `passkey-${Date.now()}-${Math.random().toString(16).slice(2)}`;
   return new Promise((resolve, reject) => {
     const timeout = window.setTimeout(() => {
       window.removeEventListener("message", onResult);
-      reject(new Error("Passkey verification timed out."));
+      reject(new Error(say.english("wallet.passkey_verification_timed_out")));
     }, 120_000);
     const onResult = (event) => {
       if (event.source !== window.top || event.origin !== parentOrigin) {
@@ -109,14 +110,14 @@ function requestHomePasskeyStepUp(homeToken, parentOrigin, operation, request) {
         ? ["type", "requestId", "stepUpToken"]
         : ["type", "requestId", "error"];
       if (!hasExactKeys(result, expectedKeys)) {
-        reject(new Error("Passkey verification returned an invalid result."));
+        reject(new Error(say.english("wallet.passkey_verification_returned_an_invalid")));
         return;
       }
       if (stepUpToken) {
         resolve(stepUpToken);
         return;
       }
-      reject(new Error(readText(result.error) || "Passkey verification failed."));
+      reject(new Error(readText(result.error) || say.english("wallet.passkey_verification_failed")));
     };
     window.addEventListener("message", onResult);
     window.top.postMessage({

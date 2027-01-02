@@ -1,6 +1,7 @@
 //! One slot per admitted guest activation. Only its authenticated shell can detach it.
 use super::manager::MAX_ACTIVE_ENCLAVES;
 use super::{EnclaveError, EnclaveHandle, EnclaveId, EnclaveManager, EnclaveRelPath};
+use crate::resource_bridge::provider_error_result;
 use crate::resource_bridge::{provider_ok_result as ok, resource_error_response as error};
 use crate::resource_bridge::{read_content_value, request_content_bytes, BridgePrincipal};
 use elastos_runtime::session::{Session, SessionId, SessionRegistry};
@@ -67,21 +68,21 @@ impl Guest {
         let auth = crate::api::gateway::home_launch_auth_data_dir(home);
         anyhow::ensure!(
             crate::host_trust::host_trusted(&auth),
-            "Guest storage requires a trusted host."
+            say!("server.guest_storage_requires_a_trusted_host")
         );
         let manager = manager
             .cloned()
-            .ok_or_else(|| anyhow::anyhow!("Guest storage is unavailable."))?;
+            .ok_or_else(|| anyhow::anyhow!(say!("server.guest_storage_is_unavailable")))?;
         anyhow::ensure!(
             principal.guest_session_active(&auth),
-            "Guest session ended."
+            say!("server.guest_session_ended")
         );
         CALLER
             .try_with(|(sessions, session, slot)| {
                 let id = EnclaveId::parse(SessionId::new().as_str())?;
-                let handle = manager
-                    .create_enclave(id.clone())
-                    .map_err(|e| anyhow::Error::new(e).context("Cannot create guest storage."))?;
+                let handle = manager.create_enclave(id.clone()).map_err(|e| {
+                    anyhow::Error::new(e).context(say!("server.cannot_create_guest_storage"))
+                })?;
                 let guest = Self {
                     owner: session.id.clone(),
                     shell_token: session.token.clone(),
@@ -96,9 +97,9 @@ impl Guest {
                     names: Default::default(),
                 };
                 slot.set(Arc::new(guest))
-                    .map_err(|_| anyhow::anyhow!("Guest storage is already open."))
+                    .map_err(|_| anyhow::anyhow!(say!("server.guest_storage_is_already_open")))
             })
-            .map_err(|_| anyhow::anyhow!("Attach before starting a guest."))?
+            .map_err(|_| anyhow::anyhow!(say!("server.attach_before_starting_a_guest")))?
     }
 
     /// Open guest storage for one start. With every place taken, a failed wipe
@@ -239,10 +240,14 @@ impl Guest {
             )
         };
         // Bus v2 names a window on every read, for a whole file too.
-        let window = ["ranged", "offset", "length", "if_revision"];
-        let whole = ["append", "recursive", "create_only"];
+        let window = ["ranged", "offset", "length"];
+        let whole = ["append", "recursive"];
         let asks = |k: &&str| !body[k].is_null() && body[k] != false;
-        if whole.iter().any(asks) || (op != "read" && window.iter().any(asks)) {
+        if whole.iter().any(asks)
+            || (op != "read" && window.iter().any(asks))
+            || (!matches!(op, "read" | "write") && asks(&"if_revision"))
+            || (op != "write" && asks(&"create_only"))
+        {
             return unsupported();
         }
         let store = &self.handle;
@@ -275,10 +280,26 @@ impl Guest {
                 let Ok(bytes) = request_content_bytes(body) else {
                     return error("invalid_content", "Supply text or bytes to write.");
                 };
+                // What is there now, for a save that must not replace it.
+                let there = match names.number(name).map(|n| store.read_file(&on_disk(n)?)) {
+                    Ok(Ok(bytes)) => Some(revision_of(&bytes)),
+                    Ok(Err(_)) => return error("unavailable", "Guest file access failed."),
+                    Err(_) => None,
+                };
+                let expected = body["if_revision"].as_str();
+                if (asks(&"create_only") && there.is_some())
+                    || (asks(&"if_revision")
+                        && (expected.is_none() || there.as_deref() != expected))
+                {
+                    return provider_error_result(
+                        "revision_conflict",
+                        say!("server.the_file_is_another_one_now"),
+                    );
+                }
                 names.number_to_write(name).and_then(|number| {
                     store.write_file(&on_disk(number)?, &bytes)?;
                     names.wrote(name, number);
-                    Ok(json!({"bytes_written":bytes.len()}))
+                    Ok(json!({"bytes_written":bytes.len(),"revision":revision_of(&bytes)}))
                 })
             }
             ("read", Ok(_)) => match names
@@ -312,9 +333,13 @@ fn retry_behind(manager: &Arc<EnclaveManager>) {
     tokio::task::spawn_blocking(move || manager.retry_failed_wipes());
 }
 
+fn revision_of(bytes: &[u8]) -> String {
+    hex::encode(<sha2::Sha256 as sha2::Digest>::digest(bytes))
+}
+
 /// The part of a file a read asks for, as Home's own storage answers it. A whole
 /// Bus v2 read asks for one byte more than its cap, so a larger file is refused.
-fn read_window(bytes: &[u8], body: &Value) -> Result<Value, Value> {
+pub(crate) fn read_window(bytes: &[u8], body: &Value) -> Result<Value, Value> {
     let (offset, length) = (body["offset"].as_u64(), body["length"].as_u64());
     let (ranged, v2) = (body["ranged"] == true, body["check_revision"] == true);
     let cap = length.filter(|_| v2 && !ranged);
@@ -324,11 +349,12 @@ fn read_window(bytes: &[u8], body: &Value) -> Result<Value, Value> {
             "The file is larger than this read allows.",
         ));
     }
-    let revision = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(bytes));
+    let revision = revision_of(bytes);
     if body["if_revision"].as_str().is_some_and(|r| r != revision) {
-        return Err(error(
+        // In the shape that an app hears as a conflict, as from Home's storage.
+        return Err(provider_error_result(
             "stale_revision",
-            "The file changed since the last read.",
+            say!("server.the_file_changed_since_the_last_read"),
         ));
     }
     let part = crate::resource_bridge::apply_read_window(bytes.to_vec(), offset, length);
@@ -448,7 +474,7 @@ fn guest_files_stay_in_the_slot() -> anyhow::Result<()> {
         body["path"] = "localhost://Local/sub/one".into();
         body["check_revision"] = true.into();
         let reply = guest.dispatch_foreign_enclave_io("read", &body);
-        match reply["code"].as_str() {
+        match reply["code"].as_str().or(reply["result"]["code"].as_str()) {
             Some(code) => (code.to_owned(), Value::Null),
             None => ("ok".to_owned(), reply["result"]["data"].clone()),
         }
@@ -473,6 +499,30 @@ fn guest_files_stay_in_the_slot() -> anyhow::Result<()> {
     let window = json!({"path":"localhost://Local/sub/one","content":"x","offset":0,"length":1});
     let reply = guest.dispatch_foreign_enclave_io("write", &window);
     assert_eq!(reply["code"], "operation_not_allowed");
+    // What `elastos:webspace/files` sends: a save that must not replace a newer
+    // text, and one file less.
+    let write = |body: Value| {
+        let mut body = body;
+        body["path"] = "localhost://Local/sub/one".into();
+        body["content"] = json!({"b64": "bmV3"});
+        guest.dispatch_foreign_enclave_io("write", &body)["result"].take()
+    };
+    for stale in [json!({"create_only":true}), json!({"if_revision":"old"})] {
+        assert_eq!(write(stale)["code"], "revision_conflict");
+    }
+    let saved = write(json!({"if_revision":revision}));
+    let (_, now) = read(json!({"offset":0,"length":9,"ranged":true}));
+    assert_eq!(now["content"]["b64"], "bmV3");
+    assert_eq!(saved["data"]["revision"], now["revision"]);
+    assert_eq!(write(json!({"if_revision":7}))["code"], "revision_conflict");
+    let remove = json!({"path":"localhost://Local/sub/one","one_file":true});
+    let reply = guest.dispatch_foreign_enclave_io("delete", &remove);
+    assert_eq!(reply["result"]["status"], "ok");
+    assert_eq!(
+        write(json!({"if_revision":saved["data"]["revision"]}))["code"],
+        "revision_conflict"
+    );
+    assert_eq!(write(json!({"create_only":true}))["status"], "ok");
     guest.close()?;
     assert_eq!(io("read", file)["code"], "denied");
     Ok(())
@@ -610,10 +660,15 @@ pub(crate) mod tests {
                 let path = format!("localhost://Local{name}");
                 let body = json!({"path":path,"content":content});
                 let reply = guest.dispatch_foreign_enclave_io(op, &body);
-                match reply["code"].as_str() {
-                    Some(code) => json!(code),
-                    None => reply["result"]["data"].clone(),
+                if let Some(code) = reply["code"].as_str() {
+                    return json!(code);
                 }
+                let mut data = reply["result"]["data"].clone();
+                if op == "write" {
+                    let revision = data.as_object_mut().unwrap().remove("revision");
+                    assert_eq!(revision, Some(revision_of(content.as_bytes()).into()));
+                }
+                data
             };
             for (name, content) in [("/Taxes/2026.pdf", "a"), ("/Taxes/old/x", "b"), ("/c", "c")] {
                 assert_eq!(io("write", name, content), json!({"bytes_written":1}));

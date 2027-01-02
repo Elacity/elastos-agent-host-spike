@@ -73,7 +73,17 @@ type File<'a> = (&'a str, &'a [u8]);
 
 /// Write an app folder.
 fn app(home: &Home, folder: &str, component: &[u8], files: &[File<'_>]) -> PathBuf {
-    let manifest = v2_manifest("parts-app", serde_json::Value::Null);
+    let mut manifest = v2_manifest("parts-app", serde_json::Value::Null);
+    // The example holds its rights as handles, the small programs of these tests as texts.
+    if component
+        .windows(23)
+        .any(|part| part == b"elastos:core/handles@0.")
+    {
+        let mut named: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+        let pins = ["elastos:core@0.1", "elastos:modules@0.1", "elastos:ui@0.2"];
+        named["wit_interfaces"] = serde_json::json!(elastos_common::named_interfaces(&pins));
+        manifest = named.to_string();
+    }
     let folder = home.bundle(folder, &manifest, component);
     fs::create_dir_all(folder.join("modules")).unwrap();
     for (name, bytes) in files {
@@ -168,6 +178,182 @@ async fn an_app_runs_its_signed_part_from_the_store_and_from_its_folder() {
             .run_local_with_principal(&folder, Vec::new(), person);
         let by_folder = started.await.unwrap().id.0;
         shows_the_answer(&home, &by_folder, PERSON, &format!("{label} by folder")).await;
+    }
+}
+
+/// The app that `elastos capsule init --with-part` writes, built as people build
+/// it, or the same project with an app for the larger screen: its manifest and
+/// its unsigned program.
+#[cfg(unix)]
+fn starter(larger: bool) -> (elastos_common::CapsuleManifest, Vec<u8>) {
+    let folder = tempfile::tempdir().unwrap();
+    crate::init::init_bus2_capsule_with_part_in(folder.path(), "words-app").unwrap();
+    let project = folder.path().join("words-app");
+    let manifest = project.join("capsule.json");
+    if larger {
+        let mut named: serde_json::Value =
+            serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+        let pins = named["wit_interfaces"].as_object_mut().unwrap();
+        pins.remove("elastos:ui@0.2").unwrap();
+        let id = "elastos:ui@0.3";
+        pins.insert(id.into(), elastos_common::wit_interface_sha256(id).into());
+        fs::write(&manifest, named.to_string()).unwrap();
+        fs::write(project.join("src/lib.rs"), LARGER_SCREEN).unwrap();
+        // That screen needs one more feature of a package that is there.
+        let lock = fs::read_to_string(project.join("Cargo.lock")).unwrap();
+        let own = "dependencies = [\n \"wit-bindgen-rust-macro\",\n]";
+        assert_eq!(lock.matches(own).count(), 1);
+        let more = own.replace("[\n", "[\n \"bitflags\",\n");
+        fs::write(project.join("Cargo.lock"), lock.replace(own, &more)).unwrap();
+        let cargo = fs::read_to_string(project.join("Cargo.toml")).unwrap();
+        let cargo = cargo.replace("\"realloc\"", "\"realloc\", \"bitflags\"");
+        fs::write(project.join("Cargo.toml"), cargo).unwrap();
+    }
+    let built = tempfile::tempdir().unwrap();
+    crate::runtime::tests::build_guest_component(&project, built.path());
+    let program = fs::read(built.path().join("words-app.component.wasm")).unwrap();
+    let manifest = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    (manifest, program)
+}
+
+/// It runs its part at the start and ends with the answer.
+#[cfg(unix)]
+const LARGER_SCREEN: &str = r#"
+use elastos_capsule_os::v3::{Answer, App, Event, Home, Refused, Screen};
+
+#[derive(Default)]
+struct Words;
+
+impl App for Words {
+    fn screen(&self, _: u32, page: &mut Screen) {
+        page.text("now", "one moment");
+    }
+
+    fn wakes_in(&self) -> Option<u64> {
+        Some(1)
+    }
+
+    async fn on_event<H: Home>(&mut self, _: Event, _: &mut H) -> Answer {
+        Ok(())
+    }
+
+    async fn beat<H: Home>(&mut self, home: &mut H) -> Answer {
+        let answer = home.run_part("words", b"hello".to_vec()).await?;
+        let answer = String::from_utf8_lossy(&answer).into_owned();
+        Err(Refused::conflict(format!("the part said {answer}")))
+    }
+}
+
+elastos_capsule_os::export_screen_app!(Words);
+"#;
+
+/// The app with the larger screen runs its part through its own loader too, in a
+/// process of its own as in every Home. That process checks the parts too, so
+/// the lies of a Home are tested without one, below.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_with_the_larger_screen_runs_the_part_it_checked() {
+    use elastos_compute::providers::ModuleBundle;
+    use elastos_compute::ResidentLifecycle;
+    let publisher = key(67);
+    let (provider, _worker) = crate::worker_load_installed_tests::provider_with_worker().await;
+    let (manifest, program) = starter(true);
+    let words = part("a");
+    let program = recorded(program, "words-app", &[("words", &words)], &publisher);
+    let makers = vec![did(&publisher.verifying_key())];
+    let bundle = ModuleBundle::new(program.clone(), makers, vec![("words".into(), words)]);
+    let loaded = provider.load_admitted(program, manifest);
+    let handle = loaded.await.unwrap();
+    let id = &handle.id;
+    provider
+        .set_module_bundle(id, bundle.unwrap())
+        .await
+        .unwrap();
+    provider.set_activation_order(id, Arc::default()).await;
+    let mut resident = provider.start_resident(&handle).await.unwrap();
+    let ending = tokio::time::timeout(Duration::from_secs(30), resident.ended()).await;
+    let ending = ending.expect("the app ends").to_string();
+    // `part` answers with the first letter, one higher.
+    assert!(ending.contains("the part said i"), "{ending}");
+}
+
+/// Home checks the parts of an app, and here it lies afterwards: it hands the
+/// app other parts than the maker signed, and would run them. The app refuses by
+/// itself and names the part. Without its own check the changed part would run.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_app_refuses_the_parts_of_a_home_that_lies() {
+    refuses_a_home_that_lies(false).await;
+}
+
+/// The larger screen joins the loader to its app in a place of its own.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_app_with_the_larger_screen_refuses_the_parts_of_a_home_that_lies() {
+    refuses_a_home_that_lies(true).await;
+}
+
+#[cfg(unix)]
+async fn refuses_a_home_that_lies(larger: bool) {
+    use elastos_compute::providers::ModuleBundle;
+    use elastos_compute::{ComputeProvider, ResidentLifecycle};
+    let publisher = key(67);
+    let maker = did(&publisher.verifying_key());
+    let (words, other) = (part("a"), part("b"));
+    let given = |name: &str, bytes: &Vec<u8>| (name.to_owned(), bytes.clone());
+    let (manifest, program) = starter(larger);
+    let program = recorded(program, "words-app", &[("words", &words)], &publisher);
+    // `part` answers with the first letter, one higher.
+    let right = ["\"i \"", "the part said i"][usize::from(larger)];
+    for (parts, said) in [
+        (vec![given("words", &words)], right),
+        (
+            vec![given("words", &other)],
+            "denied: dependency hash mismatch: words",
+        ),
+        (vec![], "denied: missing dependency: words"),
+        (
+            vec![given("words", &words), given("spy", &other)],
+            "denied: extra dependency: spy",
+        ),
+    ] {
+        let signed = vec![given("words", &words)];
+        let bundle = ModuleBundle::new(program.clone(), vec![maker.clone()], signed);
+        let bundle = bundle.unwrap().handing_over_instead(parts);
+        let provider = ComponentProvider::new();
+        let loaded = provider.load_admitted(program.clone(), manifest.clone());
+        let handle = loaded.await.unwrap();
+        provider
+            .set_module_bundle(&handle.id, bundle)
+            .await
+            .unwrap();
+        let resident = provider.start_resident(&handle).await.unwrap();
+        let id = handle.id.as_str();
+        let mut sent = false;
+        let shown = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if let Some(ending) = resident.outcome() {
+                    return ending.to_string();
+                }
+                if let Some(frame) = provider.read_v2_frame(None, id).await {
+                    let shown = crate::component::v2_frame_answer(&frame).unwrap();
+                    let shown = String::from_utf8(shown).unwrap();
+                    if sent && shown.contains("\"i \"") {
+                        provider.stop(&handle).await.unwrap();
+                        return shown;
+                    }
+                    if !sent && shown.contains("Send words to the part") {
+                        let revision = frame.revision;
+                        let text = provider.submit_v2_frame(None, id, revision, "ask", "hello");
+                        text.await.unwrap();
+                        sent = true;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        let shown = shown.await.expect("the app answers or ends");
+        assert!(shown.contains(said), "{said}: {shown}");
     }
 }
 
@@ -305,6 +491,9 @@ async fn a_wrong_part_is_refused_by_name_at_install_and_at_every_start() {
     let component = caller(&helper, &publisher);
     let pins_theirs = caller(&theirs, &publisher);
     let pins_damaged = caller(&damaged, &publisher);
+    // The publisher signed this part, but as another one.
+    let renamed = recorded(helper.clone(), "reader", &[], &publisher);
+    let pins_renamed = caller(&renamed, &publisher);
     let pins_damaged_theirs = caller(&damaged_theirs, &publisher);
     let good = app(&home, "good", &component, &[("helper.wasm", &helper)]);
     let good_cid = bundle_cid(&good).unwrap();
@@ -317,7 +506,7 @@ async fn a_wrong_part_is_refused_by_name_at_install_and_at_every_start() {
         &'a str,
     );
     let bad_record = "bundle_part_bad_record: the app's part \"helper\" has a signature of its own that is damaged or does not fit it";
-    let rows: [Row<'_>; 9] = [
+    let rows: [Row<'_>; 10] = [
         (
             "changed",
             &component,
@@ -362,6 +551,14 @@ async fn a_wrong_part_is_refused_by_name_at_install_and_at_every_start() {
             "damaged",
             &pins_damaged,
             vec![("helper.wasm", &damaged)],
+            "helper",
+            PartRefusal::BadRecord,
+            bad_record,
+        ),
+        (
+            "renamed",
+            &pins_renamed,
+            vec![("helper.wasm", &renamed)],
             "helper",
             PartRefusal::BadRecord,
             bad_record,
@@ -462,4 +659,80 @@ async fn an_app_without_a_record_cannot_bring_parts() {
         let name = name.to_string();
         assert_eq!(result, Err(BundleRefusal::Part { name, why }), "{label}");
     }
+}
+
+/// Each module carries its creator's signature.
+/// So a part of another maker carries that maker's own, and the app's signed
+/// manifest says whose part it is. The app's own loader checks it like any other.
+/// Falsifiers: check a named part against the app's publisher, and the first app
+/// is refused; let a named part pass without a signature, and the second is not.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_part_of_another_maker_carries_that_makers_signature() {
+    let (publisher, maker, stranger) = (key(66), key(67), key(68));
+    let home = Home::trusting(&[&publisher]).await;
+    empty_installed_inventory(&home.data());
+    let bare = part("a");
+    let by = |key: &SigningKey| recorded(bare.clone(), "greeting", &[], key);
+    let named = |label: &str, part: &[u8], shipped: &[File<'_>], makers: serde_json::Value| {
+        let folder = app(&home, label, &loader_app(part, &publisher), shipped);
+        let file = folder.join("capsule.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        manifest["part_makers"] = makers;
+        fs::write(&file, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        folder
+    };
+    let whose = serde_json::json!({"greeting": did(&maker.verifying_key())});
+
+    let theirs = by(&maker);
+    let ship = |bytes| vec![("greeting.wasm", bytes)];
+    let folder = named("theirs", &theirs, &ship(&theirs[..]), whose.clone());
+    let cid = bundle_cid(&folder).unwrap();
+    let signature = home.dir.path().join("theirs.sig.json");
+    fs::write(&signature, signed(&cid, &publisher)).unwrap();
+    let staged = stage_bundle(&home.runtime, &home.data(), &folder, &signature).await;
+    assert_eq!(staged.unwrap().cid, cid);
+    let told = crate::app_install::describe_staged_app(&home.data(), &cid).unwrap();
+    let fingerprint = crate::publisher_key::fingerprint(&maker.verifying_key());
+    let line = format!("Its part \"greeting\" is from another maker (key {fingerprint}).");
+    assert!(told.ends_with(&line), "{told}");
+    let id = start_resident(&home, &cid).await.unwrap();
+    shows_the_answer(&home, &id, PERSON, "theirs").await;
+
+    let mut changed = theirs.clone();
+    let marker = changed.windows(6).position(|w| w == b"marker").unwrap();
+    changed[marker + 6] ^= 1;
+    let (own, others) = (by(&publisher), by(&stranger));
+    for (label, part, shipped, why) in [
+        ("unsigned", &bare, ship(&bare[..]), PartRefusal::NoSignature),
+        ("own", &own, ship(&own[..]), PartRefusal::OtherSigner),
+        (
+            "others",
+            &others,
+            ship(&others[..]),
+            PartRefusal::OtherSigner,
+        ),
+        // The app's own list names the changed bytes, and still nobody signed them.
+        (
+            "resealed",
+            &changed,
+            ship(&changed[..]),
+            PartRefusal::BadRecord,
+        ),
+        ("changed", &theirs, ship(&changed[..]), PartRefusal::Changed),
+        ("absent", &theirs, vec![], PartRefusal::Missing),
+    ] {
+        let folder = named(label, part, &shipped, whose.clone());
+        let result = admit_staged(&home, &folder, &publisher).await.map(|_| ());
+        let name = "greeting".to_string();
+        assert_eq!(result, Err(BundleRefusal::Part { name, why }), "{label}");
+    }
+    // A name for a part that is not there tells the person something untrue.
+    let both = serde_json::json!({"greeting": did(&maker.verifying_key()),
+        "other": did(&maker.verifying_key())});
+    let folder = named("both", &theirs, &ship(&theirs[..]), both);
+    let result = admit_staged(&home, &folder, &publisher).await.map(|_| ());
+    let (name, why) = ("other".to_string(), PartRefusal::Missing);
+    assert_eq!(result, Err(BundleRefusal::Part { name, why }));
 }

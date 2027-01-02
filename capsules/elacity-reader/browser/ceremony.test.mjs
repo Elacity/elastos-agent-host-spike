@@ -587,7 +587,7 @@ test("a device that cannot hold the file says it is too large, with nothing to p
 });
 
 // ---------------------------------------------------------------------------
-// User decision 2026-11-13 13:05: the delivery key stays in the Runtime log;
+// The delivery key stays in the Runtime log;
 // the approval message is the plain sentence
 // ---------------------------------------------------------------------------
 

@@ -6,7 +6,7 @@ import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 
-// Install-time discovery only. Keep aligned with setup/browser_config.rs and docs/MAC.md.
+// Install-time discovery only. Keep aligned with setup/browser_config/preparation.rs and docs/MAC.md.
 const DEBUGFS_OS_PATHS = [
   "/opt/homebrew/opt/e2fsprogs/sbin/debugfs",
   "/usr/local/opt/e2fsprogs/sbin/debugfs",

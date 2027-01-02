@@ -11,6 +11,7 @@
 // Growth and clamp-then-grow keep a reader at the end there. The same cases
 // run in a task and inside rAF, before scroll-event delivery. Find, native
 // zero-gutter scrollbar drag, reversing touch, keyboard and Jump cover input.
+import { pageFolder } from "./lib/app-page-folder.mjs";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { once } from "node:events";
@@ -21,6 +22,7 @@ import { fileURLToPath } from "node:url";
 import { chromium } from "./system-uiux-fixture.mjs";
 import { productSmokeLaunchOptions } from "./product-smoke-browser.mjs";
 import { browserWaitTimeoutMs } from "./lib/browser-wait-timeout.mjs";
+import { savedDocument } from "./lib/assistant-workspace-save.mjs";
 
 // A DOM wait fails on a wrong page, not on a slow runner: same predicate, more time.
 const BROWSER_WAIT_TIMEOUT_MS = browserWaitTimeoutMs();
@@ -108,7 +110,7 @@ const server = createServer(async (req, res) => {
         if (req.method === "GET") { json(fixture.stored); return; }
         assert.equal(req.method, "PUT");
         if (input.if_revision !== fixture.stored.revision) { json({ error: "workspace revision conflict" }, 409); return; }
-        fixture.stored = { schema, revision: fixture.stored.revision + 1, document: input.document };
+        fixture.stored = { schema, revision: fixture.stored.revision + 1, document: savedDocument(input, fixture.stored.document) };
         json(fixture.stored); return;
       }
       if (url.pathname === "/api/provider/model/offers_list") { json({ offers: [textOffer] }); return; }
@@ -134,7 +136,7 @@ const server = createServer(async (req, res) => {
     if (url.pathname === "/favicon.ico") { res.writeHead(204); res.end(); return; }
     const match = url.pathname.match(/^\/apps\/(assistant|home)\/(.*)$/);
     assert.ok(match, `Unexpected asset: ${url.pathname}`);
-    const base = resolve(root, "capsules", match[1], "browser");
+    const base = resolve(root, pageFolder(match[1]));
     const path = resolve(base, match[2] || "index.html");
     assert.ok(path.startsWith(`${base}/`));
     send(200, ({ ".html": "text/html", ".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css",
@@ -423,10 +425,11 @@ try {
       jump: Boolean(jump && !jump.hidden && jump.getBoundingClientRect().height > 0) };
   });
   const settled = () => frame.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
-  const standsStill = async () => {
+  const standsStill = async (ms = 0) => {
     for (let last = null, now = (await scrollState()).top; now !== last;) {
       await settled();
       await settled();
+      if (ms) await page.waitForTimeout(ms);
       [last, now] = [now, (await scrollState()).top];
     }
   };
@@ -510,12 +513,13 @@ try {
       sent += 1;
       await page.waitForTimeout(10);
     };
+    const allIsThere = () => room.locator(".agent-msg-agent.is-streaming").filter({ hasText: chunks[sent - 1].trim().slice(-15) }).waitFor({ timeout: BROWSER_WAIT_TIMEOUT_MS });
     while (sent < 8) await pushChunk();
-    await room.locator(".agent-msg-agent.is-streaming").filter({ hasText: chunks[sent - 1].trim().slice(-15) }).waitFor({ timeout: BROWSER_WAIT_TIMEOUT_MS });
+    await allIsThere();
     // A new message makes the room shrink and grow again as its reply starts
     // (the scroll position clamps down): the room still follows to the end.
     await atEnd().catch(async () => assert.fail(`${label}: the room follows the start of the reply: ${JSON.stringify(await scrollState())}`));
-    await prepare(pushChunk);
+    await prepare(pushChunk, allIsThere);
     const before = await scrollState();
     // From the first move on, every frame: the reader is never pulled back
     // toward the end. A reversing gesture samples after the gesture, so the
@@ -626,8 +630,12 @@ try {
     assert.ok(found.found, `Find locates earlier reply text while the composer has focus: ${JSON.stringify(found)}`);
     assert.ok(found.before - found.after > 30 && found.fromEnd > 300,
       `Find scrolls to earlier text: ${JSON.stringify(found)}`);
-  }, async (pushChunk) => {
+  }, async (pushChunk, allIsThere) => {
     for (let i = 0; i < 80; i += 1) await pushChunk();
+    // The room follows these words until they all stand there; that is no pull at the reader. Assistant asks for more
+    // every 100 ms, so it has to stand still for longer.
+    await allIsThere();
+    await standsStill(150);
     await atEnd().catch(async () => assert.fail(`Find: the room follows before the jump: ${JSON.stringify(await scrollState())}`));
   });
   // Where the drag starts and ends, measured once the gutter is set below.

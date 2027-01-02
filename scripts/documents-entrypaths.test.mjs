@@ -4,19 +4,21 @@ import { runInNewContext } from "node:vm";
 import { test } from "node:test";
 import { refuseDocumentsAttachment } from "../capsules/home/browser/documents-open-refusal.js";
 import { openHomeSharedFile, createHomeExternalLinkPrompt, sharedFileName } from "../capsules/home/browser/home-external-link.js";
-import { sharedFileName as libraryName } from "../capsules/library/browser/src/shared-file.js";
+import { sharedFileName as libraryName } from "../scripts/fixtures/former-pages/library/browser/src/shared-file.js";
+import { spoken } from "./words.mjs";
 
-for (const path of ["../capsules/home/browser/home-shell-host.js", "../capsules/home-gui/browser/home-gui.js"]) {
+for (const path of ["../capsules/home/browser/home-shell-host.js"]) {
   for (const sender of ["Chat Room", "Assistant"]) {
     test(`${sender} attachment receives a visible Documents refusal at ${path}`, async () => {
-      const source = readFileSync(new URL(path, import.meta.url), "utf8");
+      const source = spoken(readFileSync(new URL(path, import.meta.url), "utf8"));
       const start = source.indexOf("function openHomeGuiTargetWithPayload(");
       const end = source.indexOf("\n}", start) + 2;
       const messages = [];
       const node = tag => ({ tag, textContent: "", setAttribute() {}, addEventListener() {}, focus() {},
         append(...children) { this.children = children; }, showModal() { messages.push(this); } });
       const documentRef = { querySelector: () => null, createElement: node, body: { append() {} } };
-      const open = runInNewContext(`(${source.slice(start, end).replace(/^function/, "async function")})`, {
+      const open = runInNewContext(`(${source.slice(start, end).replace(/^function/, "async function")
+        .replace("await documentsRefusalFile()", "{ refuseDocumentsAttachment }")})`, {
         refuseDocumentsAttachment: () => refuseDocumentsAttachment(documentRef),
       });
       assert.equal(await open("documents", { type: "documents:open-chat-attachment", sender, body: "Attachment body" }), false);

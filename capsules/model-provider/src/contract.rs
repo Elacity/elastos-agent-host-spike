@@ -385,6 +385,24 @@ impl ProviderFault {
         }
     }
 
+    /// Home keeps as many answers as it may. A shorter question does not help.
+    pub fn history_full(detail: impl Into<String>) -> Self {
+        Self {
+            code: "history_full",
+            message: say!("model.home_keeps_too_many_answers_at_the_moment"),
+            detail: Some(detail.into()),
+        }
+    }
+
+    /// The answers of an earlier version have to be put away first.
+    pub fn history_needs_recovery(detail: impl Into<String>) -> Self {
+        Self {
+            code: "history_needs_recovery",
+            message: say!("model.home_has_to_put_away_answers_of_an_earlier"),
+            detail: Some(detail.into()),
+        }
+    }
+
     pub fn corrupt_journal(detail: impl Into<String>) -> Self {
         Self {
             code: "journal_corrupt",
@@ -435,6 +453,10 @@ impl ProviderFault {
 
     pub fn log(&self) {
         if let Some(detail) = &self.detail {
+            if crate::journal::keeps_private_words() {
+                eprintln!("[model-provider] {}", self.code);
+                return;
+            }
             eprintln!("[model-provider] {}: {}", self.code, detail);
         }
     }

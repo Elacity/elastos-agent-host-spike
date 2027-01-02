@@ -42,6 +42,8 @@ DIRECT_FILES = frozenset({
     "examples/docs-viewer/model",
     "examples/capsule-kit/v1-host-test",
     "scripts/build-component-capsule.sh",
+    "scripts/app-size.py",
+    "elastos/perf-budgets.json",
     "elastos/tools/componentize",
     "elastos/wit",
     "examples/capsule-kit/surface/docs-render.js",

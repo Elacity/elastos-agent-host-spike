@@ -1,0 +1,123 @@
+{
+  "schema": "elastos.lasting.shelf/v1",
+  "made_with": "3.0.0",
+  "interfaces": {
+    "elastos:core@0.1": "462ea00fa860b685541e9ebf9eef16f3cdf1d3aeda61e15f914d69b0263166f3",
+    "elastos:messaging@0.1": "95b70ca8b4bc26821d362387f04cfa4b7862f15611c51d0638b6d78fdf340f07",
+    "elastos:modules@0.1": "513b9e697283a1ee0cfbf210febb00de0278f545ec51d914059b458cd3f5c421",
+    "elastos:ui@0.2": "0090bfe0f995818c645fab183395999925d3ce4d2438caf5240b4c31bbf61db7"
+  },
+  "promised": {
+    "elastos:carrier@0.1": "e2c8c216e56ff3dce86695f99cd88ad2931f350bd13f99fd6ffc5152a9b80184",
+    "elastos:webspace@0.1": "8bb5d1c9bb83288535ac9b81d45df59d54d3bece6ea0989f3c2875e4f4ddf5d0"
+  },
+  "limits": {
+    "COMPONENT_MAX_BYTES": 8388608,
+    "MAX_ACTION_BYTES": 64,
+    "MAX_ANSWER_BYTES": 49152,
+    "MAX_BLOCKS": 32,
+    "MAX_BUTTONS": 8,
+    "MAX_CALLS": 32,
+    "MAX_CHILD_INPUT_BYTES": 1048576,
+    "MAX_CHILD_OUTPUT_BYTES": 1048576,
+    "MAX_COLUMNS": 8,
+    "MAX_DEPENDENCIES": 32,
+    "MAX_DEPENDENCIES_BYTES": 8388608,
+    "MAX_DEPENDENCY_BYTES": 2097152,
+    "MAX_DEPTH": 2,
+    "MAX_DOCUMENT_BYTES": 16384,
+    "MAX_HELD_GRANTS": 32,
+    "MAX_ITEMS": 32,
+    "MAX_MESSAGE": 25165824,
+    "MAX_OPTIONS": 16,
+    "MAX_PICTURE_BYTES": 12288,
+    "MAX_PICTURE_SIDE": 2048,
+    "MAX_QUOTE_PARAGRAPHS": 32,
+    "MAX_ROWS": 32,
+    "MAX_SPANS": 64,
+    "MAX_TEXT_BYTES": 1000,
+    "V2_BUCKET_CAPACITY": 3800000000,
+    "V2_GUEST_MEMORY": 134217728,
+    "V2_INVOKE_BODY_MAX": 1048576,
+    "V2_MESSAGING_ATTACHMENTS_MAX": 16,
+    "V2_MESSAGING_ATTACHMENT_BYTES_MAX": 512,
+    "V2_MESSAGING_BODY_MAX": 32768,
+    "V2_RANDOM_MAX_BYTES": 65536
+  },
+  "goods": {
+    "documents": {
+      "title": "Documents",
+      "cid": "bafybeiarurhpz7n35ebroiep6tvewcfbvrcr6vsmzq4kwztdvo4xarle2m",
+      "signer_did": "did:key:z6MkmboLSRedJjkoTTjPZKDkmXaQWKDrg6jGbgENzZqSLXAw",
+      "tape_sha256": "21846caa3eca5fa8f5f28c09f6fc58f75a3ef5b33af97852785f063c37a570a0",
+      "calls": [
+        "elastos:core/capabilities@0.1.0#request",
+        "elastos:core/providers@0.1.0#invoke",
+        "elastos:ui/ui@0.2.0#present"
+      ]
+    },
+    "every-door": {
+      "title": "Every door",
+      "cid": "bafybeig5ptjprblkyqo7p7zdcmaq3lbnhfykrr3n4dxcci7gmm4a7mpdnu",
+      "signer_did": "did:key:z6MkmboLSRedJjkoTTjPZKDkmXaQWKDrg6jGbgENzZqSLXAw",
+      "tape_sha256": "9d40508c5428d065c0bb8b05caf7afe07b0a73a3b15474707f32196abed99422",
+      "calls": [
+        "elastos:core/capabilities@0.1.0#request",
+        "elastos:core/clock@0.1.0#now-ms",
+        "elastos:core/clock@0.1.0#sleep-until-ms",
+        "elastos:core/identity@0.1.0#context",
+        "elastos:core/providers@0.1.0#invoke",
+        "elastos:core/random@0.1.0#fill",
+        "elastos:core/runtime@0.1.0#info",
+        "elastos:ui/ui@0.2.0#present"
+      ]
+    },
+    "perpetual-calendar": {
+      "title": "Perpetual calendar",
+      "cid": "bafybeiemq2eon6sats2csnaahxt24scnccb4t5jchvauh323l3pdzojaye",
+      "signer_did": "did:key:z6MkmboLSRedJjkoTTjPZKDkmXaQWKDrg6jGbgENzZqSLXAw",
+      "tape_sha256": "8c822a3ec0335dd08b8ba84ac4d14be3fc2291ea092d683f86248a9404862980",
+      "calls": [
+        "elastos:core/clock@0.1.0#sleep-until-ms",
+        "elastos:core/providers@0.1.0#invoke",
+        "elastos:ui/ui@0.2.0#present"
+      ]
+    },
+    "postcard": {
+      "title": "Postcard",
+      "cid": "bafybeid2vo6shkx35s6pswkmx3y5gbeoibcsmjp6ohg2at3tg4q54bs36a",
+      "signer_did": "did:key:z6MkmboLSRedJjkoTTjPZKDkmXaQWKDrg6jGbgENzZqSLXAw",
+      "tape_sha256": "2b74076ab018ebe87e12cbfce8f9b43bdb5d93c51261850eb5f76617baec7e55",
+      "calls": [
+        "elastos:core/capabilities@0.1.0#request",
+        "elastos:messaging/inbox@0.1.0#next-event",
+        "elastos:messaging/inbox@0.1.0#send",
+        "elastos:ui/ui@0.2.0#present"
+      ]
+    },
+    "shared-file": {
+      "title": "Shared file",
+      "cid": "bafybeiafh4av7ymxezaesszcsm7rowc2lywfvutgnjqlmq2gr5pi7beyuu",
+      "signer_did": "did:key:z6MkmboLSRedJjkoTTjPZKDkmXaQWKDrg6jGbgENzZqSLXAw",
+      "tape_sha256": "803619336529077e9630a03cf35d96ebb51c519f9b51db29912faf759d3f302c",
+      "calls": [
+        "elastos:core/clock@0.1.0#sleep-until-ms",
+        "elastos:core/providers@0.1.0#invoke",
+        "elastos:ui/ui@0.2.0#present"
+      ]
+    },
+    "word-counter": {
+      "title": "Word counter",
+      "cid": "bafybeihspwqa4e2oiyhcptacngzateapwriwzikmvbzhawsbvxiquvzche",
+      "signer_did": "did:key:z6MkmboLSRedJjkoTTjPZKDkmXaQWKDrg6jGbgENzZqSLXAw",
+      "tape_sha256": "f9ebdb073e1f0c9ebd6d4bdb0828c5624f6ca127fb4aa459304ce2739a2a95fd",
+      "calls": [
+        "elastos:core/clock@0.1.0#sleep-until-ms",
+        "elastos:core/providers@0.1.0#invoke",
+        "elastos:modules/modules@0.1.0#inputs",
+        "elastos:modules/modules@0.1.0#instantiate",
+        "elastos:ui/ui@0.2.0#present"
+      ]
+    }
+  }
+}

@@ -99,7 +99,7 @@ pub use checked_executable::recover_verified_copies;
 pub use checked_executable::CheckedCopy;
 pub use checked_executable::{CheckedExecutable, PreparedExecutable};
 #[cfg(unix)]
-pub use elastos_provider_fence::{browser_disks, FencePlan, HelperGrants, ProcessEnd};
+pub use elastos_provider_fence::{browser_disks, key_beside, FencePlan, HelperGrants, ProcessEnd};
 pub use registry::{
     decode_provider_stream_payload, scheme_is_reserved, EntryType, LocalIpfsCapacityObservation,
     ModelRefreshError, Provider, ProviderByteRange, ProviderCarrierInvoker, ProviderCarrierRoute,

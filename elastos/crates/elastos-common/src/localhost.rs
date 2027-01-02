@@ -43,9 +43,25 @@ pub const ELASTOS_NETWORK_NAMES: &[&str] = &[
     "collaboration-custody",
     "collaboration-direct",
     "collaboration-profile",
+    // One person's app asks another's: `elastos:carrier/call`.
+    "connections",
     "content",
     "messaging",
     "peer",
+];
+
+/// What an app asks of Home itself (docs/UI_V03.md): `elastos://home/contacts`
+/// and so on, each by this one name. They have no other spelling.
+pub const HOME_SERVICE_NAMES: &[&str] = &[
+    "contacts",
+    "profile",
+    "inbox",
+    "library",
+    "catalog",
+    "assistant",
+    "settings",
+    "wallet",
+    "browser",
 ];
 
 /// First-party local services whose canonical scheme is `localhost://`.
@@ -54,6 +70,7 @@ pub const LOCAL_SERVICE_NAMES: &[&str] = &[
     "browser",
     "browser-engine",
     "capsules",
+    "chat",
     "did",
     "documents",
     "exit",
@@ -78,7 +95,7 @@ pub const LOCAL_SERVICE_NAMES: &[&str] = &[
 pub const SYSTEM_FOLDERS: &[&str] = &["Documents", "System", "SystemRegistry", "SystemServices"];
 
 /// What an app hears that asks for a part of `ElastOS` closed to apps.
-pub const CLOSED_FOLDER: &str = "This folder is no longer open to apps. Files an older app saved there are still on this computer.";
+pub const CLOSED_FOLDER: &str = say!("common.this_folder_is_no_longer_open_to_apps_files");
 
 /// Whether `path_or_uri` lies in `ElastOS` outside `Documents`. The localhost
 /// helper's box is what keeps it shut; this only lets Home say why.
@@ -120,6 +137,11 @@ fn is_local_service_name_token(name: &str) -> bool {
     };
     first.is_ascii_lowercase()
         && chars.all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
+}
+
+fn is_home_service(service: &str, remainder: &str) -> bool {
+    let name = remainder.strip_prefix('/');
+    service == "home" && name.is_some_and(|name| HOME_SERVICE_NAMES.contains(&name))
 }
 
 fn resource_authority(uri: &str) -> Option<&str> {
@@ -170,6 +192,7 @@ pub fn canonicalize_resource_uri(uri: &str) -> Cow<'_, str> {
         || is_elastos_network_name(service)
         || is_content_address_name(service)
         || !is_local_service_name_token(service)
+        || is_home_service(service, remainder)
     {
         return Cow::Borrowed(uri);
     }
@@ -270,13 +293,50 @@ pub fn is_system_only_backend_resource(uri: &str) -> bool {
 /// what admits it. The generic provider call refuses it. A package that is
 /// pinned later is refused there without another entry.
 pub fn has_own_interface(uri: &str) -> bool {
+    if crate::command_set::is_about_people(uri) {
+        return true;
+    }
     let Some(name) = resource_authority(uri) else {
         return false;
     };
-    crate::PINNED_WIT_PACKAGES
-        .iter()
-        .filter_map(|package| package.pin_id.strip_prefix("elastos:")?.split('@').next())
-        .any(|package| package != "core" && name.eq_ignore_ascii_case(package))
+    name.eq_ignore_ascii_case("connections")
+        || crate::PINNED_WIT_PACKAGES
+            .iter()
+            .filter_map(|package| package.pin_id.strip_prefix("elastos:")?.split('@').next())
+            .any(|package| package != "core" && name.eq_ignore_ascii_case(package))
+}
+
+/// Files, by the first part of their name.
+const FILES_IN_THE_GENERAL_CALL: &[&str] = &["Local", "Public", "Users", "UsersAI", "WebSpaces"];
+/// What Home itself answers, or one of its services that has no interface of
+/// its own yet: what an app was started for, a file the person chose, objects,
+/// AI models, what runs here, and what Home's own apps of these names show.
+const SERVICES_IN_THE_GENERAL_CALL: &[&str] = &[
+    "assistant",
+    "chat",
+    "inspect",
+    "launch",
+    "model",
+    "object",
+    "people",
+    "picker",
+    "services",
+    "system",
+];
+
+/// Whether an app that holds handles reaches this name with the general call.
+/// The list is closed: a new service gets an interface of its own, and not a
+/// line here. No name of a network, a chain, a wallet, a key or an identity is
+/// on it. `docs/BUS_V2.md` has the same list.
+pub fn is_in_the_general_call(uri: &str) -> bool {
+    let name = canonicalize_resource_uri(uri);
+    if let Some((root, _)) = parse_localhost_uri(&name) {
+        return FILES_IN_THE_GENERAL_CALL.contains(&root);
+    }
+    let name = service_name(&name);
+    name.is_some_and(|name| {
+        SERVICES_IN_THE_GENERAL_CALL.contains(&name) || crate::outside_service::claims_to_be(name)
+    })
 }
 
 pub fn is_runtime_system_service_resource(uri: &str) -> bool {
@@ -697,6 +757,12 @@ mod tests {
             ),
             ("elastos://webspaces/demo", "elastos://webspaces/demo"),
             ("elastos://exit/open_stream", "localhost://exit/open_stream"),
+            ("elastos://home/contacts", "elastos://home/contacts"),
+            (
+                "elastos://home/contacts/ann",
+                "localhost://home/contacts/ann",
+            ),
+            ("elastos://home/status", "localhost://home/status"),
         ];
         for (input, expected) in cases {
             assert_eq!(
@@ -810,6 +876,48 @@ mod tests {
                 None,
                 "{name}"
             );
+        }
+    }
+
+    #[test]
+    fn the_general_call_reaches_a_closed_list_of_names() {
+        for uri in [
+            "localhost://Users/self/Documents/a.txt",
+            "localhost://Local/Shared/a",
+            "localhost://Public/a.pdf",
+            "localhost://WebSpaces/Drive/a",
+            "localhost://picker/selection",
+            "elastos://picker/selection",
+            "localhost://launch/opened",
+            "localhost://object/list",
+            "localhost://model/offers",
+        ] {
+            assert!(is_in_the_general_call(uri), "{uri}");
+        }
+        for uri in [
+            "localhost://wallet/status",
+            "localhost://chain/networks",
+            "elastos://chain/esc/status",
+            "localhost://did/get_did",
+            "localhost://ipfs/cat",
+            "localhost://net/http",
+            "localhost://exit/quote",
+            "localhost://browser-engine/launch",
+            "localhost://content/fetch",
+            "localhost://tunnel/start",
+            "localhost://operator-drive-adapter/status",
+            "localhost://messaging/inbox/send",
+            "elastos://messaging/inbox/send",
+            "elastos://home/library",
+            "elastos://peer/list",
+            "localhost://ElastOS/System/Auth",
+            "localhost://MyWebSite/a",
+            "https://example.org/a",
+            "localhost://something-new/a",
+            "localhost://",
+            "",
+        ] {
+            assert!(!is_in_the_general_call(uri), "{uri}");
         }
     }
 

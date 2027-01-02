@@ -284,10 +284,10 @@ impl LoadedCustodyProviderState {
         &mut self,
         expected_pool: PoolDidV1,
         descriptor: &SignedPoolDescriptorAnyV1,
-        handoff: &elastos_protected_content_contracts::SignedPoolMintHandoffV1,
+        handoff: &elastos_protected_content_contracts::SignedPoolMintHandoffAnyV1,
         now: u64,
     ) -> Result<PoolProvisionedNodeShareV1, RemoteShareWriteError> {
-        let statement = handoff
+        handoff
             .verify_at(now)
             .map_err(|_| RemoteShareWriteError::Refused)?;
         let verified = descriptor
@@ -297,22 +297,20 @@ impl LoadedCustodyProviderState {
             .admits_new_release()
             .map_err(|_| RemoteShareWriteError::Refused)?;
         let epoch = verified
-            .epoch_for_provisioning(statement.record().key_envelope_identity(), now)
+            .epoch_for_provisioning(handoff.record().key_envelope_identity(), now)
             .map_err(|_| RemoteShareWriteError::Refused)?;
         if descriptor.pool() != &expected_pool
-            || ![self.node_public_key, statement.holder()]
-                .iter()
-                .all(|&key| {
-                    verified.member(key).is_some_and(|m| m.roles().hold)
-                        && epoch
-                            .signed_epoch()
-                            .statement()
-                            .nodes()
-                            .iter()
-                            .any(|n| n.node_public_key() == key)
-                })
-            || statement.mint_share().statement().pool() != &expected_pool
-            || statement.record().selected_node_public_key() != self.node_public_key
+            || ![self.node_public_key, handoff.holder()].iter().all(|&key| {
+                verified.member(key).is_some_and(|m| m.roles().hold)
+                    && epoch
+                        .signed_epoch()
+                        .statement()
+                        .nodes()
+                        .iter()
+                        .any(|n| n.node_public_key() == key)
+            })
+            || handoff.mint_share_any().pool() != &expected_pool
+            || handoff.record().selected_node_public_key() != self.node_public_key
         {
             return Err(RemoteShareWriteError::Refused);
         }
@@ -329,7 +327,7 @@ impl LoadedCustodyProviderState {
             return Err(RemoteShareWriteError::Refused);
         }
         let stored = store
-            .provision_handoff_share_classified(handoff, &self.node_custody_secret, now)
+            .provision_handoff_any_share_classified(handoff, &self.node_custody_secret, now)
             .map_err(|error| {
                 if error.proves_not_stored() {
                     RemoteShareWriteError::Refused
@@ -402,8 +400,8 @@ pub fn parse_state_root_from_provider_init(
     }
 }
 
-/// The most roots one provider process holds (user decision 2026-11-12
-/// 10:26; D5's eight pools per node). The Runtime's `max_roots` cannot raise it.
+/// The most roots one provider process holds (D5's eight pools per node). The
+/// Runtime's `max_roots` cannot raise it.
 pub const MAX_CUSTODY_ROOTS_V1: usize = 8;
 
 /// The root folder of the first pool a Runtime provisions, under `base_path`.

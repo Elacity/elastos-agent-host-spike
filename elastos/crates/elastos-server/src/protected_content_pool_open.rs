@@ -7,7 +7,7 @@
 //! opens each server's session with that delivery key. The content key stays
 //! inside the pool: this Home's own decrypt provider is never called.
 //!
-//! One release per Wallet approval (user 2026-11-13 04:45). The session lives
+//! One release per Wallet approval. The session lives
 //! to the signed rights expiry, capped by the earliest attestation expiry;
 //! the release operation (≤ 60 s) bounds only the node release.
 //!
@@ -17,6 +17,7 @@
 //! policy, device signing, release coordinator, chain and record store
 //! ([`PoolOpenPorts`]).
 
+pub(crate) mod local_open;
 mod session_close;
 use session_close::close_entry_sessions;
 pub(crate) use session_close::{
@@ -25,7 +26,7 @@ pub(crate) use session_close::{
 
 use std::sync::Arc;
 
-use ed25519_dalek::Signer as _;
+use crate::crypto::DomainSigner;
 use elastos_protected_content_contracts::{
     AuthenticatedRuntimeReleaseOperationV2, CanonicalContract, DeliveryKeyIdentityV1,
     DeliveryPublicKeyBytesV1, Digest32, KeyReleaseOutcomeV1, NodeContributionRefV1, NodePublicKey,
@@ -485,16 +486,15 @@ pub(crate) fn pool_release_statement(
 /// Signs a V2 release statement with the device key. The port that calls it
 /// loads the key for the call and drops it (S4-R4-F3).
 pub(crate) fn sign_release_operation_v2_with(
-    device_key: &ed25519_dalek::SigningKey,
+    device_key: &impl DomainSigner,
     statement: RuntimeReleaseOperationStatementV2,
 ) -> anyhow::Result<SignedRuntimeReleaseOperationV2> {
     let signature = device_key
-        .sign(
+        .sign_statement(
             &statement
                 .canonical_bytes()
                 .map_err(|_| anyhow::anyhow!("the pool release operation is not canonical"))?,
-        )
-        .to_bytes()
+        )?
         .to_vec();
     SignedRuntimeReleaseOperationV2::new(statement, signature)
         .map_err(|error| anyhow::anyhow!("the pool release operation is invalid: {error:?}"))
@@ -505,7 +505,7 @@ pub(crate) fn sign_release_operation_v2_with(
 /// contribution is verified first, against the item's epoch and the server's
 /// recipient, at `now`: an open needs fresh proofs.
 pub(crate) fn sign_terminal_receipt_v2_with(
-    device_key: &ed25519_dalek::SigningKey,
+    device_key: &impl DomainSigner,
     operation: &AuthenticatedRuntimeReleaseOperationV2,
     server_contributions: &[SignedNodeContributionV1],
     recipient: &RecipientKeyIdentityV1,
@@ -526,7 +526,7 @@ pub(crate) fn sign_terminal_receipt_v2_with(
         })
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| anyhow::anyhow!("a pool contribution does not verify: {error:?}"))?;
-    let statement = operation.statement();
+    let statement = operation;
     let issued_at = server_contributions
         .iter()
         .map(|contribution| contribution.statement().issued_at())
@@ -547,7 +547,7 @@ pub(crate) fn sign_terminal_receipt_v2_with(
     let receipt = TerminalReceiptStatementV1::new(
         operation.operation_hash(),
         operation.binding().clone(),
-        TerminalReceiptIssuerKey::new(device_key.verifying_key().to_bytes())
+        TerminalReceiptIssuerKey::new(device_key.public_key())
             .map_err(|_| anyhow::anyhow!("local Runtime device signing key is invalid"))?,
         KeyReleaseOutcomeV1::Released,
         refs,
@@ -556,12 +556,11 @@ pub(crate) fn sign_terminal_receipt_v2_with(
     )
     .map_err(|error| anyhow::anyhow!("the terminal receipt is invalid: {error:?}"))?;
     let signature = device_key
-        .sign(
+        .sign_statement(
             &receipt
                 .canonical_bytes()
                 .map_err(|_| anyhow::anyhow!("the terminal receipt is not canonical"))?,
-        )
-        .to_bytes()
+        )?
         .to_vec();
     SignedTerminalReceiptV1::new(receipt, signature)
         .map_err(|error| anyhow::anyhow!("the terminal receipt is invalid: {error:?}"))
@@ -569,9 +568,9 @@ pub(crate) fn sign_terminal_receipt_v2_with(
 
 /// The device issuer of `device_key`.
 pub(crate) fn device_issuer_of(
-    device_key: &ed25519_dalek::SigningKey,
+    device_key: &impl DomainSigner,
 ) -> anyhow::Result<RuntimeOperationIssuerKeyV1> {
-    RuntimeOperationIssuerKeyV1::new(device_key.verifying_key().to_bytes())
+    RuntimeOperationIssuerKeyV1::new(device_key.public_key())
         .map_err(|_| anyhow::anyhow!("local Runtime device signing key is invalid"))
 }
 
@@ -632,7 +631,7 @@ fn no_eligible_server() -> anyhow::Error {
     pool_unresolved_error(PoolResolveError::NoEligibleServer)
 }
 
-fn pool_unavailable(detail: String) -> anyhow::Error {
+pub(crate) fn pool_unavailable(detail: String) -> anyhow::Error {
     runtime_custody_open_unavailable(
         RUNTIME_CUSTODY_DECRYPT_UNAVAILABLE_MESSAGE,
         &anyhow::anyhow!(detail),
@@ -644,7 +643,7 @@ fn pool_unavailable(detail: String) -> anyhow::Error {
 /// answer would re-run the open with a new Wallet request, so the open ends
 /// with the typed `content_unavailable` refusal and Retry; only a terminal
 /// denial stays `Denied`.
-fn after_approval_failure(error: anyhow::Error) -> anyhow::Error {
+pub(crate) fn after_approval_failure(error: anyhow::Error) -> anyhow::Error {
     match error.downcast_ref::<RuntimeCustodyOpenProgress>() {
         Some(progress) if !progress.resumable() => error,
         _ => RuntimeCustodyPoolContentUnavailable::error(&error),
@@ -848,7 +847,7 @@ pub(crate) struct PoolOpenContext<'a> {
 pub(crate) struct PoolOpened {
     pub(crate) handle: PoolViewerHandle,
     /// The session's end: the signed rights expiry, capped by the
-    /// attestations (user 2026-11-13 04:45).
+    /// attestations.
     pub(crate) expires_at: u64,
     pub(crate) sessions: PoolViewerSessions,
     /// The verified descriptor's read-ahead bound, a pacing hint for the
@@ -930,7 +929,7 @@ async fn prepare_servers<S: PoolSessionCalls + ?Sized>(
 
 /// The release's contributions, or the open's answer when there are none
 /// (F9 on `rights_denied`).
-async fn release_contributions<P: PoolOpenPorts + ?Sized>(
+pub(crate) async fn release_contributions<P: PoolOpenPorts + ?Sized>(
     ports: &P,
     outcome: RuntimeReleaseCoordinatorOutcome,
     now: u64,
@@ -1087,7 +1086,7 @@ where
                     approval_request_id: approval_request_id.clone(),
                     sessions: PoolPendingSessions::from_prepared(&prepared)?,
                 })?;
-                // User decision 2026-11-13 13:05: the delivery key the Wallet
+                // The delivery key the Wallet
                 // text shows as its `Delivery key:` line is kept in the log
                 // only, once, when the approval is created, matched by the
                 // approval request and the audit id; the viewer is not shown
@@ -1294,7 +1293,7 @@ where
 // Read and close (T4.5)
 // ---------------------------------------------------------------------------
 
-/// The read answer at the session's end (C3, user 2026-11-13 04:45): the
+/// The read answer at the session's end (C3): the
 /// Player or Reader keeps its place and runs the open once; its rights
 /// approval is the one Wallet prompt.
 pub(crate) const POOL_SESSION_RENEWAL_REQUIRED: &str = "pool_session_renewal_required";

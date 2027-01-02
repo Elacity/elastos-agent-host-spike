@@ -173,23 +173,40 @@ def copy_declared_icon_set(source_root, installed_root, manifest):
         atomic_copy_file(source, installed_root / icon_dir / f"icon-{size}.png")
 
 
-def stamp_component_capsules(components_path, data_dir, root, platform, capsules):
+# Where the sealed form of an app lies that takes the place of its page in a release.
+SEALED_APPS = {"assistant": "assistant/sealed", "browser": "browser/sealed", "chat-room": "chat-room/app",
+               "inbox": "inbox/sealed", "wallet-walletconnect": "wallet-walletconnect/sealed",
+               "library": "library/sealed", "marketplace": "marketplace/sealed", "wallet": "_next/wallet",
+               "people": "_next/people"}
+
+
+def stamp_component_capsules(components_path, data_dir, root, platform, capsules, app_sources=None):
     manifest = json.loads(components_path.read_text())
     capsule_entries = manifest.setdefault("capsules", {})
     obsolete_sidecars = []
 
     for name in capsules:
-        source_manifest_path = root / "capsules" / name / "capsule.json"
         installed_root = data_dir / "capsules" / name
         installed_manifest_path = installed_root / "capsule.json"
-        if not source_manifest_path.is_file() or not installed_manifest_path.is_file():
+        if not installed_manifest_path.is_file():
+            continue
+        installed_manifest = json.loads(installed_manifest_path.read_text())
+        source_root = (app_sources or {}).get(name)
+        if source_root is None:
+            source_root = root / "capsules" / name
+            # The installed-journey fixtures also stamp a web page directly.
+            if name in SEALED_APPS and installed_manifest.get("execution") == "component":
+                source_root = root / "capsules" / SEALED_APPS[name]
+                if not (source_root / "capsule.json").is_file():
+                    raise SystemExit(f"{name} source capsule manifest missing: {source_root}")
+        source_manifest_path = source_root / "capsule.json"
+        if not source_manifest_path.is_file():
             continue
         source_manifest = json.loads(source_manifest_path.read_text())
         if not stamps_source_capsule(source_manifest):
             continue
-        installed_manifest = json.loads(installed_manifest_path.read_text())
         entrypoint = installed_manifest["entrypoint"]
-        built_entrypoint = root / "capsules" / name / entrypoint
+        built_entrypoint = source_root / entrypoint
         installed_entrypoint = installed_root / entrypoint
         if not built_entrypoint.is_file():
             raise SystemExit(f"{name} source capsule entrypoint missing: {built_entrypoint}")
@@ -201,6 +218,13 @@ def stamp_component_capsules(components_path, data_dir, root, platform, capsules
             raise SystemExit(
                 f"{name} built/installed entrypoint mismatch: {built_hash} != {installed_hash}"
             )
+
+        if name == "gba-nonogram":
+            for notice in ("LICENSE", "ATTRIBUTION.md"):
+                source = source_root / notice
+                installed = installed_root / notice
+                if not source.is_file() or not installed.is_file() or sha256_file(source) != sha256_file(installed):
+                    raise SystemExit(f"{name} missing or changed {notice}")
 
         entry = capsule_entries.setdefault(name, {})
         # This is a source installation, not the copied release archive.
@@ -216,6 +240,10 @@ def stamp_component_capsules(components_path, data_dir, root, platform, capsules
         entry["execution"] = installed_manifest.get("execution")
         entry["bus_contract"] = installed_manifest.get("bus_contract")
         entry["wit_world_sha256"] = installed_manifest.get("wit_world_sha256")
+        if "wit_interfaces" in installed_manifest:
+            entry["wit_interfaces"] = installed_manifest["wit_interfaces"]
+        else:
+            entry.pop("wit_interfaces", None)
         entry["projections"] = installed_manifest.get("projections") or []
         if installed_manifest.get("role") == "content" and installed_manifest.get("type") == "data":
             entry["role"] = "content"
@@ -255,9 +283,25 @@ def finalize_source_home_capsules(
     capsules,
     retired_capsules,
     managed_state_path,
+    app_sources=(),
 ):
     active = validated_capsule_names(capsules, "active")
-    first_party = set(source_capsule_names(root))
+    sources = {}
+    components = {name: root / "capsules" / SEALED_APPS[name]
+                  for name in ("chat-room", "inbox", "library", "marketplace", "assistant", "wallet-walletconnect")
+                  if name in active}
+    for name, directory in [*components.items(), *app_sources]:
+        source = Path(directory)
+        base = root / "capsules" / name
+        if name not in active or source not in (base / "sealed", base / "app", root / "capsules/_next" / name):
+            raise SystemExit(f"unexpected source for {name}")
+        card = json.loads((source / "capsule.json").read_text())
+        if card.get("name") != name or not stamps_source_capsule(card):
+            raise SystemExit(f"unexpected app manifest for {name}")
+        if name in components and (components[name] != source or card.get("execution") != "component"):
+            raise SystemExit(f"unexpected source for {name}")
+        sources[name] = source
+    first_party = set(source_capsule_names(root)) | set(sources)
     missing = sorted(set(active) - first_party)
     if missing:
         raise SystemExit(
@@ -267,8 +311,8 @@ def finalize_source_home_capsules(
     removed = remove_managed_inactive_capsules(
         data_dir, active, retired, managed_state_path
     )
-    materialize_provider_contracts(data_dir, root, active)
-    stamp_component_capsules(components_path, data_dir, root, platform, active)
+    materialize_provider_contracts(data_dir, root, [name for name in active if name not in sources])
+    stamp_component_capsules(components_path, data_dir, root, platform, active, sources)
     atomic_write_json(
         managed_state_path,
         {"schema": MANAGED_STATE_SCHEMA, "capsules": active},
@@ -285,6 +329,7 @@ def parse_args():
     parser.add_argument("--root", required=True, type=Path)
     parser.add_argument("--platform", required=True)
     parser.add_argument("--capsule", action="append", default=[])
+    parser.add_argument("--app-source", nargs=2, action="append", default=[])
     parser.add_argument("--retired-capsule", action="append", default=[])
     parser.add_argument("--managed-state", type=Path)
     return parser.parse_args()
@@ -309,6 +354,7 @@ def main():
         capsules=args.capsule,
         retired_capsules=args.retired_capsule,
         managed_state_path=args.managed_state,
+        app_sources=args.app_source,
     )
     if removed:
         print("[source-home] removed managed inactive capsules: " + ", ".join(removed))

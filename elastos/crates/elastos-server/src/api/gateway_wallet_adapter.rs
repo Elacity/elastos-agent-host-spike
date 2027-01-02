@@ -122,7 +122,7 @@ impl<'a> RuntimeWalletAdapter<'a> {
             let message = response
                 .get("message")
                 .and_then(serde_json::Value::as_str)
-                .unwrap_or("Wallet provider rejected the request");
+                .unwrap_or(say!("server.wallet_provider_rejected_the_request"));
             anyhow::bail!("Wallet provider response failed: {message}");
         }
         let data = response

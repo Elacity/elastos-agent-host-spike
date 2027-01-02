@@ -6,6 +6,12 @@ pub mod manager;
 pub mod recovery;
 pub mod store;
 pub mod wipe;
+#[cfg(all(
+    test,
+    not(elastos_unsupported_os_check),
+    any(target_os = "linux", target_os = "macos")
+))]
+pub(crate) use key::imp::tests::KEY_TEST_LOCK;
 pub use key::{EnclaveKey, EnclaveKeyId, ENCLAVE_KEY_BYTES};
 pub use manager::{EnclaveHandle, EnclaveManager, ShutdownReceipt};
 pub use recovery::{recover_abandoned_enclaves, RecoverySummary};

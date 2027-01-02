@@ -1,11 +1,12 @@
 //! A fresh mint may lend its encrypted folder to the members that accepted its
 //! share. The read capability exists only while Creator awaits the copy receipts.
 use super::{carrier_peer_refusal, now_secs, validate_content_cid, MemberCopyAsk};
+use crate::crypto::DomainSigner as _;
 use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use elastos_protected_content_contracts::{
-    CanonicalContract, Digest32, NodePublicKey, SignedPoolDescriptorAnyV1, SignedPoolMintHandoffV1,
-    SignedPoolMintShareAnyV1,
+    CanonicalContract, Digest32, NodePublicKey, SignedPoolDescriptorAnyV1,
+    SignedPoolMintHandoffAnyV1, SignedPoolMintHandoffV1, SignedPoolMintShareAnyV1,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -39,7 +40,7 @@ struct Payload {
 struct VerifiedGrant {
     share: SignedPoolMintShareAnyV1,
     expiry: u64,
-    handoff: Option<SignedPoolMintHandoffV1>,
+    handoff: Option<SignedPoolMintHandoffAnyV1>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -88,7 +89,7 @@ impl MintReplicaScope {
             crate::collaboration_profile_authority::load_existing_device_signing_key(data_dir)?
                 .context("missing minting Home identity")?;
         ensure!(
-            key.verifying_key().as_bytes() == share.minter_runtime_issuer().as_bytes(),
+            key.public_key() == *share.minter_runtime_issuer().as_bytes(),
             "mint belongs to a different Home"
         );
         let statement = STANDARD.encode(share.canonical_bytes()?);
@@ -128,7 +129,7 @@ impl MintReplicaScope {
                 handoff: handoff.cloned(),
             })?;
             let (signature, signer_did) =
-                crate::crypto::domain_separated_sign(&key, DOMAIN, &serde_json::to_vec(&payload)?);
+                crate::crypto::sign_in_domain(&key, DOMAIN, &serde_json::to_vec(&payload)?)?;
             let proof = serde_json::json!({ "payload": payload, "signature": signature, "signer_did": signer_did });
             if member == did {
                 local_grant = Some((member.to_owned(), proof));
@@ -455,10 +456,11 @@ fn verify_grant(
         .handoff
         .map(|encoded| {
             ensure!(encoded.len() <= handoff::MAX_ENCODED_HANDOFF_BYTES);
-            let signed = SignedPoolMintHandoffV1::from_canonical_bytes(&STANDARD.decode(encoded)?)?;
-            let statement = signed.verify_at(now)?;
+            let signed =
+                SignedPoolMintHandoffAnyV1::from_canonical_bytes(&STANDARD.decode(encoded)?)?;
+            signed.verify_at(now)?;
             ensure!(
-                SignedPoolMintShareAnyV1::from(statement.mint_share().clone()) == share,
+                signed.mint_share_any() == share,
                 "handoff belongs to a different mint"
             );
             Ok::<_, anyhow::Error>(signed)
@@ -501,7 +503,7 @@ pub(super) fn attach_ack(data_dir: &Path, grant: &Value, response: &mut Value) -
         crate::collaboration_profile_authority::load_existing_device_signing_key(data_dir)?
             .context("missing custody Home identity")?;
     let (signature, signer_did) =
-        crate::crypto::domain_separated_sign(&key, RECEIPT_DOMAIN, &serde_json::to_vec(&payload)?);
+        crate::crypto::sign_in_domain(&key, RECEIPT_DOMAIN, &serde_json::to_vec(&payload)?)?;
     response["data"]["mint_replica_ack"] =
         serde_json::json!({ "payload": payload, "signature": signature, "signer_did": signer_did });
     Ok(())
@@ -554,9 +556,10 @@ pub(super) fn confirm_handoff(
         return Ok(());
     };
     ensure!(encoded.len() <= handoff::MAX_ENCODED_HANDOFF_BYTES);
-    let ticket = SignedPoolMintHandoffV1::from_canonical_bytes(&STANDARD.decode(encoded)?)?;
+    let ticket = SignedPoolMintHandoffAnyV1::from_canonical_bytes(&STANDARD.decode(encoded)?)?;
     let now = now_secs();
-    let holder = ticket.verify_at(now)?.holder();
+    ticket.verify_at(now)?;
+    let holder = ticket.holder();
     let active = ACTIVE
         .lock()
         .map_err(|_| anyhow::anyhow!("mint transfers unavailable"))?;
@@ -898,7 +901,7 @@ mod tests {
         );
         let body = PoolMintShareStatementV2::new(
             *descriptor.pool(),
-            RuntimeOperationIssuerKeyV1::new(key.verifying_key().to_bytes()).unwrap(),
+            RuntimeOperationIssuerKeyV1::new(key.public_key()).unwrap(),
             envelope,
             ContentAccessIdV1::new([4; 16]).unwrap(),
             8453,
@@ -906,8 +909,8 @@ mod tests {
         )
         .unwrap();
         let signature = key
-            .sign(&body.canonical_bytes().unwrap())
-            .to_bytes()
+            .sign_statement(&body.canonical_bytes().unwrap())
+            .unwrap()
             .to_vec();
         let share = SignedPoolMintShareV2::new(body, signature).unwrap().into();
         let cid = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
@@ -974,11 +977,12 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .remove("retained_handoff");
-        let (signature, signer_did) = crate::crypto::domain_separated_sign(
+        let (signature, signer_did) = crate::crypto::sign_in_domain(
             &key,
             RECEIPT_DOMAIN,
             &serde_json::to_vec(&old_payload).unwrap(),
-        );
+        )
+        .unwrap();
         old_reply["data"]["mint_replica_ack"] = serde_json::json!({
             "payload": old_payload, "signature": signature, "signer_did": signer_did
         });

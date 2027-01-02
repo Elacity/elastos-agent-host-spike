@@ -2,7 +2,7 @@
 """Rows for AP4 slice 1a: the by-CID mapping and the staging script.
 
 Every row drives the real script as a subprocess. Expected values are written
-here as literals: the product manifests' own keys, the uCity ROM's sha256, and
+here as literals: the product manifests' own keys, the Nonogram ROM's sha256, and
 two CIDs of valid form. Nothing is compared with a value the code under test
 produced.
 """
@@ -20,9 +20,9 @@ REPO_ROOT = HERE.parent.parent
 DERIVE = HERE / "derive_manifest.py"
 PREPARE = HERE / "prepare_bundles.py"
 
-PAGE_MANIFEST = REPO_ROOT / "capsules" / "gba-emulator" / "capsule.json"
-CONTENT_MANIFEST = REPO_ROOT / "capsules" / "gba-ucity" / "capsule.json"
-PAGE_SOURCE = REPO_ROOT / "capsules" / "gba-emulator" / "browser"
+PAGE_MANIFEST = HERE / "page" / "capsule.json"
+CONTENT_MANIFEST = REPO_ROOT / "capsules" / "gba-nonogram" / "capsule.json"
+PAGE_SOURCE = HERE / "page" / "browser"
 CORE_SOURCE = REPO_ROOT / "examples" / "gba-viewer" / "core"
 CORE_COMPONENT = CORE_SOURCE / "gba-viewer-core.component.wasm"
 CORE_FILES = {"capsule.json", "gba-viewer-core.component.wasm"}
@@ -34,7 +34,7 @@ PAGE_CID = "bafybeigg4bqmwko7ft4lkehcd6hvuzi2wx3w4kix7xgvkoheyrvbcc4nry"
 CORE_NAME = "gba-viewer-core"
 
 # facts.md section 1.3, read back with `shasum -a 256` when these rows were written.
-UCITY_SHA256 = "069230a67939896c15cba86f0bffe31d12655597e2ac4cfed5b832e216b57bff"
+NONOGRAM_SHA256 = "e9947cf38f5b537f694ee3bd76dcc21dd6f4ed1b96bf33ae36940b9d20e1164b"
 
 PAGE_KEYS = {
     "schema", "name", "version", "description", "author", "role", "type",
@@ -49,6 +49,7 @@ PAGE_FILES = {
     "browser/UPSTREAM.md",
     "browser/assets/fonts/Inter-latin-var.woff2",
     "browser/elastos-accent-picker.js",
+    "browser/elastos-keyboard.js",
     "browser/elastos-theme.js",
     "browser/elastos-ui.css",
     "browser/emulator.js",
@@ -100,14 +101,26 @@ def fake_checkout(base):
     (fake / "examples" / "gba-viewer").mkdir(parents=True)
     for script in ("derive_manifest.py", "prepare_bundles.py"):
         shutil.copy(HERE / script, fake / "examples" / "gba-viewer" / script)
-    shutil.copytree(REPO_ROOT / "capsules" / "gba-emulator",
-                    fake / "capsules" / "gba-emulator", symlinks=True)
-    (fake / "capsules" / "gba-ucity").mkdir(parents=True)
-    shutil.copy(CONTENT_MANIFEST, fake / "capsules" / "gba-ucity" / "capsule.json")
+    shutil.copytree(HERE / "page", fake / "examples" / "gba-viewer" / "page", symlinks=True)
+    (fake / "capsules" / "gba-nonogram").mkdir(parents=True)
+    shutil.copy(CONTENT_MANIFEST, fake / "capsules" / "gba-nonogram" / "capsule.json")
     return fake
 
 
 class Rows(unittest.TestCase):
+    def test_derive_keeps_modular_interfaces(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary).resolve()
+            source = json.loads(PAGE_MANIFEST.read_text())
+            source.pop("bus_contract")
+            source["wit_interfaces"] = {"elastos:core@0.1": "1" * 64}
+            path = root / "capsule.json"
+            path.write_text(json.dumps(source))
+            result = derive(path, root / "out", CORE_CID, CORE_NAME)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            written = json.loads((root / "out/capsule.json").read_text())
+            self.assertEqual(written["wit_interfaces"], source["wit_interfaces"])
+
     def test_r1_the_page_manifest_is_derived_by_the_mapping(self):
         """r1 the derived page manifest has no interfaces or permissions"""
         with tempfile.TemporaryDirectory(prefix="gba-r1-") as temporary:
@@ -166,9 +179,9 @@ class Rows(unittest.TestCase):
             result = prepare(out)
             self.assertEqual(result.returncode, 0, result.stderr)
 
-            staged_rom = out / "content" / "ucity.gba"
-            product_rom = REPO_ROOT / "capsules" / "gba-ucity" / "ucity.gba"
-            self.assertEqual(sha256(staged_rom), UCITY_SHA256)
+            staged_rom = out / "content" / "nonogram.gba"
+            product_rom = REPO_ROOT / "capsules" / "gba-nonogram" / "nonogram.gba"
+            self.assertEqual(sha256(staged_rom), NONOGRAM_SHA256)
             self.assertEqual(staged_rom.read_bytes(), product_rom.read_bytes())
 
             staged_pages = {
@@ -197,14 +210,14 @@ class Rows(unittest.TestCase):
 
             receipt = (out / "receipt.txt").read_text().splitlines()
             self.assertEqual(
-                f"content/ucity.gba staged={UCITY_SHA256} product={UCITY_SHA256}",
-                next(line for line in receipt if line.startswith("content/ucity.gba ")),
+                f"content/nonogram.gba staged={NONOGRAM_SHA256} product={NONOGRAM_SHA256}",
+                next(line for line in receipt if line.startswith("content/nonogram.gba ")),
             )
             products = {
                 f"page/{name}": PAGE_SOURCE / name[len("browser/"):]
                 for name in PAGE_FILES
             }
-            products["content/ucity.gba"] = product_rom
+            products["content/nonogram.gba"] = product_rom
             recorded = {}
             expected = set(products) | {"page/capsule.json", "content/capsule.json"}
             if core_built:
@@ -229,17 +242,19 @@ class Rows(unittest.TestCase):
             self.assertEqual(set(recorded), expected)
 
             # One changed staged byte is caught before anything else is written.
-            staged_rom.write_bytes(staged_rom.read_bytes()[:-1] + b"\x00")
+            changed = bytearray(staged_rom.read_bytes())
+            changed[-1] ^= 1
+            staged_rom.write_bytes(changed)
             again = prepare(out)
             self.assertEqual(again.returncode, 1, again.stdout)
             self.assertEqual(
-                again.stderr, "prepare_bundles_sha256_differs: content/ucity.gba\n",
+                again.stderr, "prepare_bundles_sha256_differs: content/nonogram.gba\n",
             )
 
     def test_r5_an_output_folder_inside_the_repo_is_refused(self):
         """r5 an output folder inside the checkout is refused"""
         # Run in a throwaway checkout, so a planted (removed) refusal writes
-        # only there and never inside the real checkout (#1670 Codex r1 Low).
+        # only there and never inside the real checkout.
         with tempfile.TemporaryDirectory(prefix="gba-r5-") as temporary:
             fake = fake_checkout(pathlib.Path(temporary).resolve())
             viewer = fake / "examples" / "gba-viewer"
@@ -247,7 +262,7 @@ class Rows(unittest.TestCase):
             self.assertFalse(inside.exists())
             result = run(
                 viewer / "derive_manifest.py",
-                "--capsule", str(fake / "capsules" / "gba-emulator" / "capsule.json"),
+                "--capsule", str(viewer / "page" / "capsule.json"),
                 "--out", str(inside), "--cid", CORE_CID,
                 "--requires-name", CORE_NAME,
             )
@@ -308,8 +323,8 @@ class Rows(unittest.TestCase):
             # A throwaway checkout: the two scripts and the product folders,
             # with the ROM replaced by a symlink to the real ROM.
             fake = fake_checkout(base)
-            rom = fake / "capsules" / "gba-ucity" / "ucity.gba"
-            rom.symlink_to(REPO_ROOT / "capsules" / "gba-ucity" / "ucity.gba")
+            rom = fake / "capsules" / "gba-nonogram" / "nonogram.gba"
+            rom.symlink_to(REPO_ROOT / "capsules" / "gba-nonogram" / "nonogram.gba")
             out = base / "out"
             result = run(
                 fake / "examples" / "gba-viewer" / "prepare_bundles.py",
@@ -320,7 +335,7 @@ class Rows(unittest.TestCase):
             self.assertEqual(
                 result.stderr, f"prepare_bundles_source_symlink: {rom}\n",
             )
-            self.assertFalse((out / "content" / "ucity.gba").exists())
+            self.assertFalse((out / "content" / "nonogram.gba").exists())
 
     def test_r9_a_manifest_under_a_symlinked_folder_is_refused(self):
         """r9 derive_manifest refuses a product manifest reached through a symlinked folder"""

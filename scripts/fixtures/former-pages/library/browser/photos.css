@@ -1,0 +1,570 @@
+/* The place "Photos" of Library: tiles by month, and one photo large. */
+
+.photos {
+  position: relative;
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--panel);
+}
+
+.shell[data-place="photos"] .toolbar {
+  flex: 0 0 auto;
+}
+
+.photos-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 0 24px 24px;
+  outline: none;
+}
+
+.photos-floor {
+  position: relative;
+}
+
+.photos-head {
+  position: absolute;
+  top: 0;
+  inset-inline-start: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  height: 46px;
+  padding: 16px 2px 0;
+  box-sizing: border-box;
+  color: var(--ink);
+  font-size: 15px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.photos-head small {
+  color: var(--el-soft);
+  font-size: 13px;
+  font-weight: 400;
+}
+
+.photo-tile {
+  position: absolute;
+  top: 0;
+  inset-inline-start: 0;
+  display: grid;
+  width: var(--photo-tile);
+  height: var(--photo-tile);
+  margin: 0;
+  border: 0;
+  padding: 0;
+  overflow: hidden;
+  border-radius: 4px;
+  background: var(--panel-soft);
+  color: var(--muted);
+  cursor: pointer;
+  -webkit-touch-callout: none;
+  touch-action: manipulation;
+  user-select: none;
+}
+
+.photo-tile img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  animation: photo-comes 160ms var(--el-ease);
+}
+
+.photo-tile[data-shown="waiting"] {
+  animation: photo-waits 1.8s ease-in-out infinite alternate;
+}
+
+@keyframes photo-comes {
+  from { opacity: 0; }
+}
+
+@keyframes photo-waits {
+  to { background: var(--el-lift, rgba(255, 255, 255, 0.1)); }
+}
+
+.photo-tile-words {
+  align-self: end;
+  padding: 8px;
+  overflow: hidden;
+  font-size: 11px;
+  line-height: 1.35;
+  text-align: start;
+  text-overflow: ellipsis;
+  overflow-wrap: anywhere;
+}
+
+.photo-tile img:not([hidden]) + .photo-tile-words {
+  display: none;
+}
+
+/* A file that Home cannot draw: a sign, and its name under it. */
+.photo-tile[data-shown="damaged"]::before,
+.photo-tile[data-shown="other-kind"]::before,
+.photo-tile[data-shown="too-large"]::before {
+  content: "";
+  width: 30px;
+  height: 30px;
+  margin: 34px auto 0;
+  background: var(--el-soft);
+  -webkit-mask: url("icons/photo-broken.svg") center / contain no-repeat;
+  mask: url("icons/photo-broken.svg") center / contain no-repeat;
+}
+
+.photo-tile:focus-visible {
+  outline: 3px solid var(--el-accent);
+  outline-offset: -3px;
+}
+
+.photos[data-choosing="true"] .photo-tile::after {
+  content: "";
+  position: absolute;
+  inset-inline-end: 7px;
+  bottom: 7px;
+  width: 20px;
+  height: 20px;
+  box-sizing: border-box;
+  border: 2px solid #fff;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.28);
+}
+
+.photos[data-choosing="true"] .photo-tile[aria-pressed="true"]::after {
+  background: var(--el-accent) url("icons/photo-chosen.svg") center / 12px no-repeat;
+}
+
+.photo-tile[aria-pressed="true"] img {
+  opacity: 0.72;
+}
+
+.photos-month {
+  position: absolute;
+  top: 8px;
+  left: 50%;
+  margin: 0;
+  padding: 5px 14px;
+  transform: translateX(-50%);
+  border-radius: 999px;
+  background: var(--menu-fill);
+  box-shadow: var(--el-shadow-1);
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 600;
+  pointer-events: none;
+}
+
+.photos-month[hidden],
+.photos-floor[hidden],
+.photos-empty[hidden],
+.photos-chosen[hidden] {
+  display: none;
+}
+
+.photos-empty {
+  display: grid;
+  gap: 12px;
+  justify-items: center;
+  max-width: 340px;
+  margin: 18vh auto 0;
+  color: var(--muted);
+  line-height: 1.5;
+  text-align: center;
+}
+
+.photos-empty h2 {
+  color: var(--ink);
+}
+
+.photos-chosen {
+  position: absolute;
+  right: 50%;
+  bottom: 16px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  width: max-content;
+  max-width: calc(100% - 24px);
+  box-sizing: border-box;
+  padding-block: 8px; padding-inline: 16px 10px;
+  transform: translateX(50%);
+  border: 1px solid var(--line);
+  border-radius: 28px;
+  background: var(--menu-fill);
+  box-shadow: var(--el-shadow-2);
+  color: var(--ink);
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+.photos-chosen .btn {
+  border-radius: 999px;
+}
+
+.photos-leave .photo-sign,
+.photos-add-phone {
+  display: none;
+}
+
+.photos-add {
+  padding: 8px 16px;
+  border-radius: 9px;
+}
+
+/* The bar of Library has nothing for photos but the way back and "Add". */
+.shell[data-place="photos"] #up-button,
+.shell[data-place="photos"] #upload-button,
+.shell[data-place="photos"] .toolbar-search,
+.shell[data-place="photos"] .window-navbar-layout-toggle,
+.shell[data-place="photos"] #more-button,
+.shell[data-place="photos"] #content,
+.shell:not([data-place="photos"]) .photos-add,
+.shell:has(.photos-empty:not([hidden])) .photos-add {
+  display: none;
+}
+
+.shell[data-place="photos"] .pathbar {
+  border-color: transparent;
+  background: transparent;
+}
+
+.shell[data-place="photos"] .crumb-current {
+  font-size: 18px;
+}
+
+/* -- one photo large ------------------------------------------------------- */
+
+.photo-large {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  max-width: none;
+  height: 100%;
+  max-height: none;
+  margin: 0;
+  border: 0;
+  padding: 0;
+  overflow: hidden;
+  background: #0b0c0f;
+  color: #f5f7fa;
+  outline: none;
+}
+
+.photo-large[open] {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+}
+
+.photo-large-bar {
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  /* The three buttons of Home's window stand at the left. */
+  padding-block: 8px; padding-inline: 88px 12px;
+}
+
+.photo-large-words {
+  display: grid;
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0 8px;
+  line-height: 1.35;
+}
+
+.photo-large-words strong,
+.photo-large-words span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.photo-large-words strong {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.photo-large-words span {
+  color: rgba(245, 247, 250, 0.62);
+  font-size: 12px;
+}
+
+.photo-large-button {
+  display: grid;
+  flex: 0 0 auto;
+  width: 40px;
+  height: 40px;
+  place-items: center;
+  border: 0;
+  border-radius: 999px;
+  padding: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+.photo-large-close {
+  margin-inline-start: 12px;
+}
+
+.photo-large-button:hover {
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.photo-large-button:focus-visible {
+  outline: 2px solid var(--el-accent);
+  outline-offset: -2px;
+}
+
+.photo-large-button[hidden] {
+  display: none;
+}
+
+.photo-large-button:disabled {
+  cursor: default;
+  opacity: 0.28;
+}
+
+.photo-sign {
+  width: 22px;
+  height: 22px;
+  fill: none;
+  stroke: currentColor;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-width: 1.8;
+}
+
+.photo-large-stage {
+  position: relative;
+  display: grid;
+  min-height: 0;
+  place-items: center;
+  overflow: hidden;
+  touch-action: pan-y pinch-zoom;
+}
+
+/* The small picture stands exactly where the large one will be. */
+.photo-large-picture {
+  display: block;
+  width: min(100cqw, 100cqh * var(--photo-wide, 1.5));
+  max-width: 100%;
+  max-height: 100%;
+  aspect-ratio: var(--photo-shape, auto);
+  object-fit: contain;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+.photo-large-stage {
+  container-type: size;
+}
+
+.photo-large-picture[hidden] {
+  display: none;
+}
+
+.photo-large-small {
+  filter: blur(1px);
+}
+
+.photo-large-stage[data-zoom] {
+  display: block;
+  overflow: auto;
+  cursor: zoom-out;
+  touch-action: auto;
+}
+
+.photo-large-stage[data-zoom] .photo-large-picture {
+  max-width: none;
+  max-height: none;
+}
+
+.photo-large-trouble {
+  position: absolute;
+  right: 50%;
+  bottom: 52px;
+  max-width: min(440px, calc(100% - 32px));
+  margin: 0;
+  padding: 10px 16px;
+  transform: translateX(50%);
+  border-radius: 12px;
+  background: rgba(20, 22, 27, 0.92);
+  font-size: 13px;
+  line-height: 1.5;
+  text-align: center;
+}
+
+.photo-large-trouble:empty {
+  display: none;
+}
+
+.photo-large-picture[hidden] ~ .photo-large-trouble {
+  bottom: auto;
+  top: 50%;
+  transform: translate(50%, -50%);
+}
+
+.photo-large-side {
+  position: absolute;
+  z-index: 1;
+  top: 50%;
+  width: 48px;
+  height: 48px;
+  margin-top: -24px;
+  background: rgba(20, 22, 27, 0.55);
+}
+
+.photo-large-side:disabled {
+  visibility: hidden;
+}
+
+.photo-large-left { inset-inline-start: 16px; }
+.photo-large-right { inset-inline-end: 16px; }
+
+.photo-large-place {
+  position: absolute;
+  right: 50%;
+  bottom: max(14px, env(safe-area-inset-bottom, 0px));
+  margin: 0;
+  padding: 4px 12px;
+  transform: translateX(50%);
+  border-radius: 999px;
+  background: rgba(20, 22, 27, 0.6);
+  color: rgba(245, 247, 250, 0.8);
+  font-size: 12px;
+}
+
+/* -- a photo in a folder --------------------------------------------------- */
+
+.content .file-photo {
+  filter: none;
+}
+
+.content[data-view="grid"] .file-photo img {
+  width: 58px;
+  max-width: 58px;
+  height: 45px;
+  border-radius: 3px;
+  object-fit: cover;
+}
+
+.content[data-view="list"] .file-photo img {
+  width: 17px;
+  height: 17px;
+  max-width: 17px;
+  max-height: 17px;
+  border-radius: 2px;
+  object-fit: cover;
+}
+
+/* -- phone ----------------------------------------------------------------- */
+
+:root[data-el-form-factor="phone"] .photos-scroll {
+  padding: 0 3px 96px;
+}
+
+:root[data-el-form-factor="phone"] .photos-head {
+  height: 42px;
+  padding: 13px 15px 0;
+}
+
+:root[data-el-form-factor="phone"] .photo-tile {
+  border-radius: 2px;
+}
+
+:root[data-el-form-factor="phone"] .photos-add {
+  display: none;
+}
+
+:root[data-el-form-factor="phone"] .photos-add-phone {
+  position: absolute;
+  inset-inline-end: 16px;
+  bottom: 16px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 52px;
+  padding: 0 24px;
+  border-radius: 999px;
+  box-shadow: var(--el-shadow-2);
+  font-size: 16px;
+}
+
+:root[data-el-form-factor="phone"] .photos-scroll:has(.photos-empty:not([hidden])) ~ .photos-add-phone,
+:root[data-el-form-factor="phone"] .photos[data-choosing="true"] .photos-add-phone {
+  display: none;
+}
+
+:root[data-el-form-factor="phone"] .photos-empty .btn {
+  min-height: 48px;
+  padding: 0 24px;
+  border-radius: 999px;
+  font-size: 16px;
+}
+
+/* One row for the thumb: the way out first, as in the large view. */
+:root[data-el-form-factor="phone"] .photos-chosen {
+  gap: 6px;
+  padding-block: 6px; padding-inline: 4px 8px;
+}
+
+:root[data-el-form-factor="phone"] .photos-chosen .btn {
+  min-height: 44px;
+}
+
+:root[data-el-form-factor="phone"] .photos-leave {
+  order: -1;
+  width: 44px;
+  border-color: transparent;
+  padding: 0 11px;
+  background: transparent;
+}
+
+/* The line at the bottom of Library has the count too. */
+@media (max-width: 359px) {
+  :root[data-el-form-factor="phone"] .photos-chosen > span {
+    display: none;
+  }
+}
+
+:root[data-el-form-factor="phone"] .photos-leave span {
+  display: none;
+}
+
+:root[data-el-form-factor="phone"] .photos-leave .photo-sign {
+  display: block;
+}
+
+:root[data-el-form-factor="phone"] .photo-large-button {
+  width: 44px;
+  height: 44px;
+}
+
+:root[data-el-form-factor="phone"] .photo-large-bar {
+  padding: max(8px, env(safe-area-inset-top, 0px)) max(4px, env(safe-area-inset-right, 0px)) 8px max(4px, env(safe-area-inset-left, 0px));
+}
+
+:root[data-el-form-factor="phone"] .photo-large-close {
+  order: -1;
+  margin-inline-start: 0;
+}
+
+/* A finger goes from photo to photo. The two buttons stay for the keyboard
+   and for a screen reader. */
+:root[data-el-form-factor="phone"] .photo-large-side:not(:focus-visible) {
+  opacity: 0;
+  pointer-events: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .photo-tile,
+  .photo-tile img {
+    animation: none;
+  }
+}

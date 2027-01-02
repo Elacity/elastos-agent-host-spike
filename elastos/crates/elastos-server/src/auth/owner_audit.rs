@@ -25,7 +25,7 @@ const FILE_LIMIT: u64 = 16 * 1024;
 const LIMIT: usize = AUDIT_RETENTION_LIMIT;
 /// The entry that says a list was gone.
 const LOST: &str = "audit.owner_list.lost";
-pub(crate) const FINDING: &str = "The owner's list is missing or older than it was. Either an older version of Home was used here, or it was changed.";
+pub(crate) const FINDING: &str = say!("server.the_owners_list_is_missing_or_older_than_it");
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -166,20 +166,21 @@ fn keep(
     events: Vec<RuntimeAuditEventV1>,
     links: Vec<AuditChainLinkV1>,
 ) -> anyhow::Result<()> {
-    let (signing_key, signer_did) = elastos_identity::load_or_create_did(data_dir)?;
-    let sign = |bytes: &[u8]| crate::crypto::domain_separated_sign(&signing_key, DOMAIN, bytes).0;
+    let signing_key = elastos_identity::runtime_signer(data_dir)?;
+    let sign =
+        |bytes: &[u8]| Ok::<_, anyhow::Error>(sign_in_domain(&signing_key, DOMAIN, bytes)?.0);
     let mut list = OwnerAuditList {
         schema: SCHEMA.to_string(),
         through: begins(state),
         since,
         events,
         links,
-        signer_did,
+        signer_did: signing_key.did().to_string(),
         signature: String::new(),
         unsaved: Default::default(),
     };
     let payload = list.payload()?;
-    list.signature = sign(&payload);
+    list.signature = sign(&payload)?;
     let mut file = Required {
         schema: FILE.to_string(),
         activated_at: activated_at(state),
@@ -190,7 +191,7 @@ fn keep(
         signer_did: list.signer_did.clone(),
         signature: String::new(),
     };
-    file.signature = sign(&file.payload()?);
+    file.signature = sign(&file.payload()?)?;
     list.unsaved = Arc::new(Mutex::new(Some(file)));
     state.owner_audit = Some(list);
     Ok(())

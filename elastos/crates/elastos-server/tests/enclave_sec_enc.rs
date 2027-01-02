@@ -121,6 +121,7 @@ fn killed_enclave_is_wiped_on_host_restart_while_live_enclave_survives() -> anyh
 #[cfg(target_os = "linux")]
 #[test]
 fn rlimit_memlock_zero_refuses_enclave_creation_in_subprocess() -> anyhow::Result<()> {
+    use elastos_common::test_process::TestCommand as _;
     if let Some(home) = env::var_os("ENCLAVE_TEST_HOME") {
         let zero = libc::rlimit {
             rlim_cur: 0,
@@ -137,7 +138,7 @@ fn rlimit_memlock_zero_refuses_enclave_creation_in_subprocess() -> anyhow::Resul
     }
     let tmp = tempfile::tempdir()?;
     let test = stringify!(rlimit_memlock_zero_refuses_enclave_creation_in_subprocess);
-    assert!(subprocess(tmp.path(), test)?.status()?.success());
+    assert!(subprocess(tmp.path(), test)?.test_status()?.success());
     assert!(!tmp.path().join("enclaves").try_exists()?);
     Ok(())
 }

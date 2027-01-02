@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { VIEW } from "./lib/home-desk-pretended.mjs";
 
 const moduleVersion = "home-wallpaper-20261030b";
 const requests = [];
@@ -247,9 +248,9 @@ class FakeEventSource {
 const summary = {
   authority: { signed_in: true },
   active_shell: {
-    active: "home-gui",
+    active: "home-desk",
     candidates: [
-      { name: "home-gui", title: "Home GUI", role: "shell", launchable: true, route: "/apps/home/" },
+      { name: "home-desk", title: "Home GUI", role: "shell", launchable: true, route: "/apps/home/" },
       { name: "home-cli", title: "Home CLI", role: "shell", launchable: true, route: "/apps/home-cli/" },
     ],
   },
@@ -277,6 +278,7 @@ const summary = {
 let deferredRootShellLaunch = null;
 let failNextRootShellLaunchTarget = "";
 let nextSummaryFailure = null;
+let viewStarts = true;
 const rootShellLaunchCounts = {
   "home-gui": 0,
   "home-cli": 0,
@@ -372,8 +374,10 @@ globalThis.fetch = async (url, init = {}) => {
     summary.active_shell.active = body?.active || summary.active_shell.active;
     return jsonResponse({ active: summary.active_shell.active });
   }
+  // The view runs and has nothing to show in this smoke.
+  if (String(url).startsWith("/api/apps/home/desk")) return new Promise(() => {});
   if (url === "/api/apps/home/launch") {
-    if (body?.target === "home-gui") {
+    if (body?.target === "home-desk") {
       assert(body?.query?.shell_mode === "root", "setup did not launch Home GUI in root mode", body);
       rootShellLaunchCounts["home-gui"] += 1;
       if (deferredRootShellLaunch?.target === "home-gui") {
@@ -386,11 +390,7 @@ globalThis.fetch = async (url, init = {}) => {
         failNextRootShellLaunchTarget = "";
         throw new Error("simulated root shell launch failure");
       }
-      return jsonResponse({
-        attach_kind: "iframe",
-        route: "/apps/home-gui/?shell_mode=root&home_origin=http%3A%2F%2Flocalhost%3A61180#home_token=gui-token",
-        target: "home-gui",
-      });
+      return jsonResponse(viewStarts ? VIEW : { ...VIEW, launch_status: "failed", launch_detail: "the view did not start" });
     }
     if (body?.target === "system") {
       return jsonResponse({
@@ -434,7 +434,7 @@ const activeShellFrame = elementForSelector("#active-shell-frame");
 const shellHostRecovery = elementForSelector("#shell-host-recovery");
 const shellHostRecoveryHomeButton = elementForSelector("#shell-host-recovery-home");
 assert(document.body.dataset.homeShell === "desktop", "setup did not mount Home GUI", document.body.dataset);
-assert(activeShellFrame.dataset.route.includes("/apps/home-gui/"), "setup did not launch isolated Home GUI", activeShellFrame.dataset);
+assert(activeShellFrame.dataset.route.includes("/home/desktop"), "setup did not launch isolated Home GUI", activeShellFrame.dataset);
 
 const guiMessages = [];
 const guiFrameWindow = {
@@ -560,7 +560,7 @@ dispatchMessage(cliFrameWindow, {
 });
 activeShellFrame.contentWindow = guiFrameWindow;
 await waitFor(
-  () => activeShellFrame.dataset.route.includes("/apps/home-gui/"),
+  () => activeShellFrame.dataset.route.includes("/home/desktop"),
   "Desktop relaunch setup did not restore Home GUI",
   () => ({ requests, shellState: hostCore.shellState }),
 );
@@ -596,16 +596,53 @@ assert(
 );
 click(shellHostRecoveryHomeButton);
 await waitFor(
-  () => requests.some((request) => request.url === "/api/apps/home/active-shell" && request.body?.active === "home-gui"),
+  () => requests.some((request) => request.url === "/api/apps/home/active-shell" && request.body?.active === "home-desk"),
   "Desktop recovery did not force an active-shell change while summary was stale",
   () => ({ requests, shellState: hostCore.shellState }),
 );
 await waitFor(
-  () => activeShellFrame.dataset.route.includes("/apps/home-gui/"),
+  () => activeShellFrame.dataset.route.includes("/home/desktop"),
   "Desktop recovery did not relaunch Home GUI after a stale-summary Terminal failure",
   () => ({ requests, shellState: hostCore.shellState, summary: summary.active_shell }),
 );
-summary.active_shell.active = "home-gui";
+// The person works in Terminal, and then the view of the Desktop does not start.
+summary.active_shell.active = "home-cli";
+await hostCore.shellState.requestSummaryRefresh();
+await waitFor(() => activeShellFrame.dataset.route.includes("/apps/home-cli/"), "Terminal did not open", () => ({ route: activeShellFrame.dataset.route }));
+
+// Home offers one Desktop, and its view does not start. The person tries again, or works in Terminal.
+const terminalButton = elementForSelector("#shell-host-recovery-terminal");
+const candidatesBefore = summary.active_shell.candidates;
+summary.active_shell = { ...summary.active_shell, active: "home-desk", candidates: [
+  ...candidatesBefore] };
+const deskStarts = () => requests.filter((request) => request.url === "/api/apps/home/launch" && request.body?.target === "home-desk").length;
+const chosenShells = () => requests.filter((request) => request.url === "/api/apps/home/active-shell").map((request) => request.body?.active);
+globalThis.location = window.location;
+viewStarts = false;
+await hostCore.shellState.requestSummaryRefresh();
+const notStarted = () => shellHostRecovery.hidden === false && shellHostRecovery.dataset.target === "home-gui"
+  && !shellHostRecoveryHomeButton.disabled;
+await waitFor(notStarted, "A Desktop whose view does not start said nothing", () => ({ requests: requests.slice(-4), recovery: shellHostRecovery.dataset }));
+assert(elementForSelector("#shell-host-recovery-title").textContent === "Could not start Desktop", "the recovery names another desktop",
+  elementForSelector("#shell-host-recovery-title").textContent);
+assert(shellHostRecoveryHomeButton.textContent === "Try again" && terminalButton.hidden === false, "a person without a desktop cannot go on",
+  [shellHostRecoveryHomeButton.textContent, terminalButton.hidden]);
+const [before, chosenBefore] = [deskStarts(), chosenShells().length];
+click(shellHostRecoveryHomeButton);
+await waitFor(() => deskStarts() === before + 1 && notStarted(), "Try again did not start the view once more", () => ({ starts: deskStarts(), before }));
+assert(chosenShells().length === chosenBefore, "Try again chose another desktop", chosenShells());
+click(terminalButton);
+await waitFor(() => activeShellFrame.dataset.route.includes("/apps/home-cli/"), "Terminal did not open in place of the Desktop",
+  () => ({ chosen: chosenShells(), route: activeShellFrame.dataset.route }));
+assert(chosenShells().at(-1) === "home-cli" && shellHostRecovery.hidden, "Terminal was not chosen", chosenShells());
+// Back from Terminal the same Desktop comes, and this time its view starts.
+viewStarts = true;
+activeShellFrame.contentWindow = guiFrameWindow;
+dispatchMessage(guiFrameWindow, { type: "home:close-self", activeShell: "home-desk", homeToken: "root-token" });
+await waitFor(() => activeShellFrame.dataset.route.includes("/home/desktop"), "the Desktop did not come back from Terminal",
+  () => ({ chosen: chosenShells(), route: activeShellFrame.dataset.route, shellState: hostCore.shellState.activeShellRootTarget }));
+assert(chosenShells().at(-1) === "home-desk", "the way back led to another desktop", chosenShells());
+summary.active_shell = { ...summary.active_shell, active: "home-desk", candidates: candidatesBefore };
 await hostCore.shellState.requestSummaryRefresh();
 
 nextSummaryFailure = failedResponse(401, "Unauthorized", "expired");

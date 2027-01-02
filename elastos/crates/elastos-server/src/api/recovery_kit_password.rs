@@ -81,20 +81,25 @@ pub(super) fn password_protected_full_recovery_bundle(
     Ok(package)
 }
 
+fn is_other(package: &Value, field: &str, ours: &str) -> bool {
+    let theirs = package.pointer(&format!("/protection/{field}"));
+    theirs
+        .and_then(Value::as_str)
+        .is_some_and(|theirs| theirs != ours)
+}
+
+/// The lock of this kit is of a kind that is not known here.
+pub(super) fn is_later_package(package: &Value) -> bool {
+    is_later(package)
+        || is_other(package, "cipher", "aes-256-gcm")
+        || is_other(package, "kdf", "argon2id")
+}
+
 pub(super) fn full_recovery_bundle_from_password_package(
     package: &Value,
     password: &str,
 ) -> anyhow::Result<WipingJson> {
-    let later = |field: &str, ours: &str| {
-        let theirs = package.pointer(&format!("/protection/{field}"));
-        theirs
-            .and_then(Value::as_str)
-            .is_some_and(|theirs| theirs != ours)
-    };
-    anyhow::ensure!(
-        !is_later(package) && !later("cipher", "aes-256-gcm") && !later("kdf", "argon2id"),
-        KitOfALaterVersion
-    );
+    anyhow::ensure!(!is_later_package(package), KitOfALaterVersion);
     if package.get("schema").and_then(Value::as_str) != Some(FULL_RECOVERY_BUNDLE_PACKAGE_SCHEMA) {
         anyhow::bail!("unsupported full recovery bundle package schema");
     }
@@ -131,7 +136,7 @@ pub(super) fn full_recovery_bundle_from_password_package(
         )
         .map_err(|_| {
             // Another way from the password to the key: then the password can be right.
-            if later("kdf_params", FULL_RECOVERY_BUNDLE_KDF_PARAMS) {
+            if is_other(package, "kdf_params", FULL_RECOVERY_BUNDLE_KDF_PARAMS) {
                 return KitOfALaterVersion.into();
             }
             anyhow::anyhow!("invalid full recovery bundle password or ciphertext")

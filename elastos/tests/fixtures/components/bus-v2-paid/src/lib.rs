@@ -1,16 +1,16 @@
 //! A small paid app. It shows its paid content only after it has checked,
 //! with its own code, a proof that Home signed over its own fresh challenge.
 wit_bindgen::generate!({
-    inline: "package elastos:paid-app; world paid { include elastos:bus/product-capsule-v2@2.0.0; import elastos:access/proof@0.1.0; }",
-    path: ["../../../../wit-bus-v2", "../../../../wit-access"],
+    inline: "package elastos:paid-app; world paid { include elastos:core/core@0.1.0; import elastos:ui/ui@0.2.0; import elastos:access/proof@0.1.0; }",
+    path: ["../../../../wit/packages-earlier/core-0.1", "../../../../wit/packages-earlier/ui-0.2", "../../../../wit/packages-earlier/access-0.1"],
     world: "elastos:paid-app/paid",
     generate_all,
 });
 
 use elastos::access::proof::{check, holder, AccessError};
-use elastos::bus::types::{BusError, Event};
-use elastos::bus::ui::{present, Block, Button, Span};
-use elastos::bus::{identity, random};
+use elastos::core::types::{BusError, Event};
+use elastos::core::{identity, random};
+use elastos::ui::ui::{present, Block, Button, Span};
 use elastos_common::access_proof::{verify, AccessProof, AccessProofChallenge};
 
 /// The item this app sells. It is part of the code the publisher signed, so
@@ -143,7 +143,7 @@ fn unpack(text: &str) -> Option<(AccessProof, Vec<u8>)> {
 
 struct Paid;
 
-impl exports::elastos::bus::lifecycle::Guest for Paid {
+impl exports::elastos::core::lifecycle::Guest for Paid {
     async fn run(mut events: wit_bindgen::StreamReader<Event>) -> Result<(), BusError> {
         let context = identity::context();
         let (Some(home), Some(_)) = (context.device, context.principal) else {

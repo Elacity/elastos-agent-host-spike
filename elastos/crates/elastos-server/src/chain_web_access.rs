@@ -6,18 +6,20 @@
 //! address while a request is open.
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use elastos_runtime::provider::dispatch::DispatchFence;
 use elastos_runtime::provider::{
-    bridge::ProviderBridge, CapsuleProvider, ChainHelper, Provider, ProviderError, ResourceRequest,
-    ResourceResponse,
+    bridge::{ProviderBridge, ProviderConfig, ProviderResponse},
+    CapsuleProvider, ChainHelper, Provider, ProviderError, ResourceRequest, ResourceResponse,
 };
 use serde_json::{json, Value};
 use tracing::Instrument;
 use url::Url;
 
-use crate::carrier_www::{check_allowed, refusal_text, withdrawn};
+use crate::api::gateway::{WALLET_BASE_RPC, WALLET_ESC_RPC};
+use crate::carrier_www::{allows_host, check_allowed, refusal_text, withdrawn};
+use crate::paid_apps::USE_SAVED_CHAIN_OP;
 
 /// Requests the helper answers from its own settings, with no connection.
 /// `init` is not one of them on purpose: it can name new addresses, and those
@@ -55,10 +57,33 @@ pub struct OwnerAllowedChain {
     chain: Arc<CapsuleProvider>,
     bridge: Arc<ProviderBridge>,
     home: PathBuf,
-    /// The network whose answers some requests compare, and the extra
-    /// addresses they ask for that.
-    compared_network: Option<String>,
+    #[cfg(test)]
+    pub(crate) test_routes: std::collections::HashMap<String, Vec<String>>,
+    compared: RwLock<Compared>,
+    /// One change of the settings at a time.
+    changing: tokio::sync::Mutex<()>,
+}
+
+/// The network whose answers some requests compare, and the extra addresses
+/// they ask for that.
+#[derive(Default)]
+struct Compared {
+    network: Option<String>,
     evidence: Vec<String>,
+}
+
+impl Compared {
+    /// `network` is the record that the helper got.
+    fn of(network: &Value) -> Self {
+        let mut evidence = Vec::new();
+        collect_evidence(network, &mut evidence);
+        evidence.sort_unstable();
+        evidence.dedup();
+        Self {
+            network: network["id"].as_str().map(str::to_owned),
+            evidence,
+        }
+    }
 }
 
 /// Home's own question, never an app's: which hosts would these requests need?
@@ -79,18 +104,53 @@ impl OwnerAllowedChain {
         home: &Path,
         protected_network: Option<&Value>,
     ) -> Self {
-        let network = protected_network.unwrap_or(&Value::Null);
-        let mut evidence = Vec::new();
-        collect_evidence(network, &mut evidence);
-        evidence.sort_unstable();
-        evidence.dedup();
+        let compared = Compared::of(protected_network.unwrap_or(&Value::Null));
         Self {
             chain: Arc::new(CapsuleProvider::with_scheme(bridge.clone(), "chain")),
             bridge,
             home: owner_home(home),
-            compared_network: network["id"].as_str().map(str::to_owned),
-            evidence,
+            #[cfg(test)]
+            test_routes: Default::default(),
+            compared: RwLock::new(compared),
+            changing: Default::default(),
         }
+    }
+
+    fn compared(&self) -> std::sync::RwLockReadGuard<'_, Compared> {
+        self.compared
+            .read()
+            .unwrap_or_else(|held| held.into_inner())
+    }
+
+    /// Give the running helper the chain that this Home has saved. The helper
+    /// holds one such chain and keeps it until Home starts again.
+    async fn use_saved_chain(&self) -> anyhow::Result<()> {
+        let _one = self.changing.lock().await;
+        let (extra, network) = crate::paid_apps::saved_chain_helper_settings(&self.home)?;
+        if let Some(known) = &self.compared().network {
+            anyhow::ensure!(network["id"] == known.as_str(), "another chain is in use");
+            return Ok(());
+        }
+        let config = ProviderConfig {
+            extra,
+            ..Default::default()
+        };
+        #[cfg(unix)]
+        let answer = self.bridge.accept_following_init(config).await?;
+        #[cfg(not(unix))]
+        let answer = self
+            .bridge
+            .request(elastos_runtime::provider::bridge::ProviderRequest::Init { config })
+            .await?;
+        if let ProviderResponse::Error { code, message } = answer {
+            anyhow::bail!("the chain helper refused the chain: {code}: {message}");
+        }
+        let mut compared = self
+            .compared
+            .write()
+            .unwrap_or_else(|held| held.into_inner());
+        *compared = Compared::of(&network);
+        Ok(())
     }
 
     /// With a network, the hosts of its plain requests. Without one, the hosts
@@ -98,7 +158,7 @@ impl OwnerAllowedChain {
     fn needed_hosts(&self, network: Option<&str>) -> Vec<String> {
         let urls = match network {
             Some(network) => self.addresses("balance", Some(network)),
-            None if self.compared_network.is_some() => self.addresses("", None),
+            None if self.compared().network.is_some() => self.addresses("", None),
             None => None,
         };
         let hosts = urls.unwrap_or_default();
@@ -107,15 +167,25 @@ impl OwnerAllowedChain {
         hosts.into_iter().collect()
     }
 
+    fn chain_addresses(&self, network: Option<&str>) -> Vec<String> {
+        #[cfg(test)]
+        if let Some(routes) = network.and_then(|name| self.test_routes.get(name)) {
+            return routes.clone();
+        }
+        self.bridge.chain_addresses(network)
+    }
+
     /// Every address this request can reach. An unreadable one refuses it.
     fn addresses(&self, op: &str, network: Option<&str>) -> Option<Vec<Url>> {
         let compares = !NETWORK_OPS.contains(&op);
         // A comparing request that names no network is about the compared one.
-        let network = network.or(self.compared_network.as_deref().filter(|_| compares));
-        let mut urls = self.bridge.chain_addresses(network);
+        let compared = self.compared();
+        let network = network.or(compared.network.as_deref().filter(|_| compares));
+        let mut urls = self.chain_addresses(network);
         if compares || network.is_none() {
-            urls.extend_from_slice(&self.evidence);
+            urls.extend_from_slice(&compared.evidence);
         }
+        drop(compared);
         let urls: Option<Vec<Url>> = urls.iter().map(|url| Url::parse(url).ok()).collect();
         urls.filter(|urls| !urls.is_empty())
     }
@@ -174,7 +244,7 @@ fn collect_evidence(value: &Value, found: &mut Vec<String>) {
 fn refusal(url: Option<Url>) -> String {
     match url {
         Some(url) => refusal_text(&url),
-        None => "This Home knows no address for this request.".into(),
+        None => say!("server.this_home_knows_no_address_for_this_request").into(),
     }
 }
 
@@ -207,7 +277,32 @@ impl Provider for OwnerAllowedChain {
         let op = request["op"].as_str().unwrap_or_default();
         let network = request["network"].as_str();
         if op == ADDRESSES_OP {
+            if request["wallet_chain"] == true {
+                // A wallet may reuse only the exact public route in use.
+                // Looking it up makes no request and records no refusal.
+                let public = network.and_then(|name| {
+                    let rpc = match name {
+                        "esc-mainnet" => WALLET_ESC_RPC,
+                        "base-mainnet" => WALLET_BASE_RPC,
+                        _ => return None,
+                    };
+                    let url = Url::parse(rpc).ok()?;
+                    (self.chain_addresses(Some(name)) == [rpc]
+                        && allows_host(&self.home, url.host_str()?))
+                    .then_some(rpc)
+                });
+                return Ok(json!({"status":"ok", "data":{"public_rpc":public}}));
+            }
             return Ok(json!({"status":"ok", "data":{"hosts":self.needed_hosts(network)}}));
+        }
+        if op == USE_SAVED_CHAIN_OP {
+            return Ok(match self.use_saved_chain().await {
+                Ok(()) => json!({"status": "ok"}),
+                Err(error) => {
+                    tracing::warn!(error = %format!("{error:#}"), "the saved chain is not in use");
+                    json!({"status": "error", "code": "chain_not_in_use", "message": error.to_string()})
+                }
+            });
         }
         // The task does not inherit the caller's own permission check.
         let fence = fence.or_else(DispatchFence::current);
@@ -275,6 +370,11 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         crate::carrier_www::set_policy(home.path(), true, None).unwrap();
         let chain = OwnerAllowedChain::new(silent_helper(), home.path(), None);
+        let wallet = json!({"op":ADDRESSES_OP, "network":"esc-mainnet", "wallet_chain":true});
+        assert_eq!(
+            chain.send_raw(&wallet).await.unwrap(),
+            json!({"status":"ok", "data":{"public_rpc":null}})
+        );
         for request in [
             json!({"op":"balance", "network":"base-mainnet"}),
             json!({"op":"status"}),

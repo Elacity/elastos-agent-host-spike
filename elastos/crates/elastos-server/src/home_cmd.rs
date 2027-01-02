@@ -58,48 +58,42 @@ const COMPONENTS: &[(&str, &str)] = &[
 ];
 
 const PLATFORM_LAYERS: &[(&str, &str)] = &[
-    (
-        "Home",
-        "The front door of your sovereign local computer.",
-    ),
+    ("Home", say!("cli.the_front_door_of_your_sovereign_local")),
     (
         "Apps",
-        "Things you launch from Home, such as chat and file tools.",
+        say!("cli.things_you_launch_from_home_such_as_chat_and"),
     ),
+    ("ElastOS", say!("cli.the_trusted_local_host_that_runs_apps")),
     (
-        "ElastOS",
-        "The trusted local host that runs apps, services, and capability checks.",
-    ),
-    (
-        "Carrier",
-        "The network between ElastOS homes for elastos:// discovery, messaging, and content exchange.",
+        say!("cli.connections"),
+        say!("cli.the_network_between_elastos_homes_for_elastos"),
     ),
 ];
 
 const SYSTEM_SERVICES: &[SystemServiceSpec] = &[
     SystemServiceSpec {
-        name: "Local World",
-        role: "Provides rooted localhost:// spaces such as Users, UsersAI, and Public.",
+        name: say!("cli.local_world"),
+        role: say!("cli.provides_rooted_localhost_spaces_such_as"),
         backing: &["localhost-provider"],
     },
     SystemServiceSpec {
         name: "Identity",
-        role: "Provides the DID identity of this Home and signs local identity operations.",
+        role: say!("cli.provides_the_did_identity_of_this_home_and"),
         backing: &["did-provider"],
     },
     SystemServiceSpec {
         name: "WebSpaces",
-        role: "Resolves localhost://WebSpaces/<moniker>/... into dynamic typed handles instead of ordinary storage paths.",
+        role: say!("cli.resolves_localhost_webspaces_into_dynamic"),
         backing: &["webspace-provider"],
     },
     SystemServiceSpec {
-        name: "Content Exchange",
-        role: "Moves shared content when this Home needs transport or verification.",
+        name: say!("cli.content_exchange"),
+        role: say!("cli.moves_shared_content_when_this_home_needs"),
         backing: &["ipfs-provider", "kubo"],
     },
     SystemServiceSpec {
-        name: "Full-screen Apps",
-        role: "Supports immersive full-screen app capsules such as packaged chat in microVM and WASM form.",
+        name: say!("cli.full_screen_apps"),
+        role: say!("cli.supports_immersive_full_screen_app_capsules"),
         backing: &["crosvm", "vmlinux"],
     },
 ];
@@ -108,29 +102,29 @@ const SYSTEM_SERVICES: &[SystemServiceSpec] = &[
 const CORE_ACTIONS: &[ActionSpec] = &[
     ActionSpec {
         id: "identity-nickname-set",
-        label: "Set nickname",
-        description: "Set the DID-backed local nickname used by Chat and shown in Home.",
+        label: say!("cli.set_nickname"),
+        description: say!("cli.set_the_did_backed_local_nickname_used_by"),
         args: &["identity", "nickname", "set"],
         core: true,
     },
     ActionSpec {
         id: "room-approve",
-        label: "Approve web guest",
-        description: "Approve the next pending Chat join request from the public link.",
+        label: say!("cli.approve_web_guest"),
+        description: say!("cli.approve_the_next_pending_chat_join_request"),
         args: &[],
         core: false,
     },
     ActionSpec {
         id: "room-deny",
-        label: "Deny web guest",
-        description: "Deny the next pending Chat join request from the public link.",
+        label: say!("cli.deny_web_guest"),
+        description: say!("cli.deny_the_next_pending_chat_join_request_from"),
         args: &[],
         core: false,
     },
     ActionSpec {
         id: "room-revoke-all",
-        label: "Disconnect browsers",
-        description: "Disconnect all active web guest sessions from Chat.",
+        label: say!("cli.disconnect_browsers"),
+        description: say!("cli.disconnect_all_active_web_guest_sessions_from"),
         args: &[],
         core: false,
     },
@@ -774,7 +768,7 @@ async fn dashboard_loop(
         match intent.action.as_str() {
             "quit" => {
                 if gateway_owned_home_terminal()
-                    && emit_gateway_home_terminal_host_intent("shell-switch:home-gui", &snapshot)?
+                    && emit_gateway_home_terminal_host_intent("shell-switch:home-desk", &snapshot)?
                 {
                     break Ok(());
                 }
@@ -787,7 +781,7 @@ async fn dashboard_loop(
                 notice = Some(
                     match dispatch_home_cli_invoke_intent(&access, &data_dir, intent.invoke).await {
                         Ok(message) => message,
-                        Err(err) => format!("Invoke failed: {}", err),
+                        Err(err) => format!(say!("cli.invoke_failed_err"), err = err),
                     },
                 );
             }
@@ -804,7 +798,7 @@ async fn dashboard_loop(
                         );
                         message
                     }
-                    Err(err) => format!("Action failed: {}", err),
+                    Err(err) => format!(say!("cli.action_failed_err"), err = err),
                 });
             }
         }
@@ -886,6 +880,22 @@ fn gateway_terminal_parent_missing(parent_pid: libc::pid_t) -> bool {
     io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
+fn is_desktop_switch(action_id: &str) -> bool {
+    matches!(
+        action_id.strip_prefix("shell-switch:").map(str::trim),
+        Some("home-desk" | "home-gui")
+    )
+}
+
+fn terminal_desktop_target(snapshot: &HomeSnapshot) -> Option<&'static str> {
+    let candidates = snapshot.active_shell["candidates"].as_array()?;
+    ["home-desk", "home-gui"].into_iter().find(|name| {
+        candidates
+            .iter()
+            .any(|candidate| candidate["name"] == *name && candidate["launchable"] == true)
+    })
+}
+
 fn home_terminal_host_intent_for_action(
     action_id: &str,
     snapshot: &HomeSnapshot,
@@ -932,15 +942,7 @@ fn home_terminal_host_intent_for_action(
             .targets
             .iter()
             .any(|target| target.target == "inbox" && target.target_kind == "app");
-        let desktop_launchable = snapshot.active_shell["candidates"]
-            .as_array()
-            .map(|candidates| {
-                candidates.iter().any(|candidate| {
-                    candidate["name"] == "home-gui" && candidate["launchable"] == true
-                })
-            })
-            .unwrap_or(false);
-        if !inbox_target_available || !desktop_launchable {
+        if !inbox_target_available || terminal_desktop_target(snapshot).is_none() {
             return None;
         }
         return Some(serde_json::json!({
@@ -974,15 +976,14 @@ fn home_terminal_host_intent_for_action(
         }));
     }
 
-    let target = action_id.strip_prefix("shell-switch:")?.trim();
-    if target != "home-gui" {
+    if !is_desktop_switch(action_id) {
         return None;
     }
     Some(serde_json::json!({
         "schema": "elastos.home.terminal-host-intent/v1",
         "action": "active-shell",
         "action_id": action_id,
-        "target": "home-gui",
+        "target": terminal_desktop_target(snapshot).unwrap_or("home-desk"),
     }))
 }
 
@@ -1069,7 +1070,7 @@ async fn dispatch_home_cli_invoke_intent(
             .get("message")
             .and_then(|value| value.as_str())
             .or_else(|| body.get("error").and_then(|value| value.as_str()))
-            .unwrap_or("Runtime rejected the invoke request");
+            .unwrap_or(say!("cli.runtime_rejected_the_invoke_request"));
         let code = body
             .get("code")
             .and_then(|value| value.as_str())
@@ -1094,7 +1095,7 @@ fn home_cli_invoke_principal(data_dir: &Path) -> anyhow::Result<String> {
             .filter(|value| !value.is_empty())
             .context("browser Home CLI principal is unavailable");
     }
-    let (_, did) = elastos_identity::load_or_create_did(data_dir)?;
+    let did = elastos_identity::runtime_did(data_dir)?;
     Ok(elastos_runtime::auth::PrincipalId::device_did(&did)
         .as_str()
         .to_string())
@@ -1108,14 +1109,14 @@ fn validate_home_cli_invoke_result(
         != Some("elastos.capsules.invoke-result/v1")
         || body.get("status").and_then(serde_json::Value::as_str) != Some("ok")
     {
-        anyhow::bail!("Runtime invoke response is not a successful ESP result");
+        anyhow::bail!(say!("cli.runtime_invoke_response_is_not_a_successful"));
     }
     let actual = body
         .get("request_binding")
         .cloned()
-        .context("Runtime invoke response is missing its exact request binding")?;
+        .context(say!("cli.runtime_invoke_response_is_missing_its_exact"))?;
     let actual: elastos_server::esp_binding::EspRequestBinding = serde_json::from_value(actual)
-        .context("Runtime invoke response has an invalid request binding")?;
+        .context(say!("cli.runtime_invoke_response_has_an_invalid"))?;
     if &actual != expected
         || body.get("request_id").and_then(serde_json::Value::as_str)
             != Some(expected.request_id.as_str())
@@ -1125,10 +1126,10 @@ fn validate_home_cli_invoke_result(
             != expected.interface.as_deref()
         || body.get("method").and_then(serde_json::Value::as_str) != Some(expected.method.as_str())
     {
-        anyhow::bail!("Runtime invoke response does not match the exact request");
+        anyhow::bail!(say!("cli.runtime_invoke_response_does_not_match_the"));
     }
     if body.get("output").is_none() {
-        anyhow::bail!("Runtime invoke response is missing its bound output");
+        anyhow::bail!(say!("cli.runtime_invoke_response_is_missing_its_bound"));
     }
     Ok(())
 }
@@ -1595,8 +1596,11 @@ fn gather_notification_host_actions(snapshot: &HomeSnapshot) -> Vec<ActionInfo> 
         let title = home_target_title(target);
         actions.push(ActionInfo {
             id: action_id.to_string(),
-            label: format!("Open {title}"),
-            description: format!("Open {title} to handle this trusted Home notification."),
+            label: format!(say!("cli.open_title"), title = title),
+            description: format!(
+                say!("cli.open_title_to_handle_this_trusted_home"),
+                title = title
+            ),
             command: format!("home: open {title}"),
             ready: true,
             reason: None,
@@ -1673,7 +1677,21 @@ async fn write_snapshot(
     session: &HomeSession,
     snapshot: &HomeSnapshot,
 ) -> anyhow::Result<()> {
-    let data = serde_json::to_vec_pretty(snapshot)?;
+    // Runtime takes two megabytes in one request, and a byte is up to four there.
+    const MOST: usize = 500_000;
+    let mut data = serde_json::to_vec(snapshot)?;
+    // It grows with the apps: 340,000 with those of a release. So the details go
+    // first, then the list, and what this release leaves out is always said.
+    if data.len() > MOST {
+        let mut short = snapshot.clone();
+        short.capsule_interfaces = None;
+        data = serde_json::to_vec(&short)?;
+        if data.len() > MOST {
+            let all = short.capsule_catalog.take();
+            short.capsule_catalog = all.map(|all| serde_json::json!({"policy": all["policy"]}));
+            data = serde_json::to_vec(&short)?;
+        }
+    }
     write_localhost_file(
         access,
         &format!("{}/snapshot.json", session.uri_root.trim_end_matches('/')),
@@ -1722,7 +1740,7 @@ async fn run_home_capsule(
     let app = renderer_router(access.clone(), session.uri_root.clone(), &token);
     let (dir, session) = (data_dir.to_owned(), session.clone());
     tokio::select! {
-        result = async { axum::serve(listener, app).await } => result.context("Home renderer connection ended"),
+        result = async { axum::serve(listener, app).await } => result.context(say!("cli.home_renderer_connection_ended")),
         result = tokio::task::spawn_blocking(move || run_home_cli_renderer(&dir, &url, &token, &session)) => result?,
     }
 }
@@ -1795,7 +1813,10 @@ fn run_home_cli_renderer(
         .status()
         .with_context(|| format!("failed to start Home CLI renderer {}", renderer.display()))?;
     if !status.success() {
-        anyhow::bail!("Home CLI renderer exited with {}", status);
+        anyhow::bail!(
+            say!("cli.home_cli_renderer_exited_with_status"),
+            status = status
+        );
     }
     Ok(())
 }
@@ -1841,7 +1862,7 @@ fn confined_home_cli_command(
     _data_dir: &Path,
     _prepared: &crate::setup::verified_executable::VerifiedExecutable,
 ) -> anyhow::Result<Command> {
-    anyhow::bail!("Home CLI is refused: Windows has no confined helper launcher")
+    anyhow::bail!(say!("cli.home_cli_is_refused_windows_has_no_confined"))
 }
 
 /// The device behind this command's own standard input, when it is a terminal.
@@ -1864,14 +1885,14 @@ fn resolve_home_cli_renderer_program(data_dir: &Path) -> anyhow::Result<PathBuf>
         .join(HOME_CLI_CAPSULE_NAME);
     let metadata = fs::symlink_metadata(&installed).with_context(|| {
         format!(
-            "Home is incomplete. Run the installer again to repair Home.\nHome CLI native renderer missing at {}",
-            installed.display()
+            say!("cli.home_is_incomplete_run_the_installer_again_to"),
+            installed = installed.display()
         )
     })?;
     if !metadata.is_file() {
         anyhow::bail!(
-            "Home CLI native renderer must be a regular file: {}",
-            installed.display()
+            say!("cli.home_cli_native_renderer_must_be_a_regular"),
+            installed = installed.display()
         );
     }
     #[cfg(unix)]
@@ -1879,8 +1900,8 @@ fn resolve_home_cli_renderer_program(data_dir: &Path) -> anyhow::Result<PathBuf>
         use std::os::unix::fs::PermissionsExt;
         if metadata.permissions().mode() & 0o111 == 0 {
             anyhow::bail!(
-                "Home CLI native renderer is not executable: {}",
-                installed.display()
+                say!("cli.home_cli_native_renderer_is_not_executable"),
+                installed = installed.display()
             );
         }
     }
@@ -1892,8 +1913,8 @@ fn resolve_home_cli_renderer_program(data_dir: &Path) -> anyhow::Result<PathBuf>
         .read_exact(&mut header)
         .with_context(|| {
             format!(
-                "Home CLI renderer is an invalid native executable: {}",
-                installed.display()
+                say!("cli.home_cli_renderer_is_an_invalid_native"),
+                installed = installed.display()
             )
         })?;
     let native = match (std::env::consts::OS, std::env::consts::ARCH) {
@@ -1917,8 +1938,8 @@ fn resolve_home_cli_renderer_program(data_dir: &Path) -> anyhow::Result<PathBuf>
     };
     if !native {
         anyhow::bail!(
-            "Home CLI renderer is an invalid native executable: {}",
-            installed.display()
+            say!("cli.home_cli_renderer_is_an_invalid_native"),
+            installed = installed.display()
         );
     }
     Ok(installed)
@@ -1933,11 +1954,8 @@ async fn dispatch_action(
     if let Some(capsule_name) = action_id.strip_prefix("capsule-") {
         return dispatch_capsule_action(capsule_name, snapshot).await;
     }
-    if action_id == "shell-switch:home-gui" {
-        return Ok(
-            "Shell switch needs the browser Home host. Open Home in a browser, then run `system shell home-gui` from Home CLI."
-                .to_string(),
-        );
+    if is_desktop_switch(action_id) {
+        return Ok(say!("cli.shell_switch_needs_the_browser_home_host_open").to_string());
     }
     if action_id.starts_with("people-") {
         return dispatch_people_action(action_id, snapshot, coords).await;
@@ -1945,22 +1963,23 @@ async fn dispatch_action(
     let home = default_data_dir();
     if let Some(id) = action_id.strip_prefix("notification-read:") {
         return match elastos_server::notifications::mark_read(&home, None, true, id, None)? {
-            true => Ok("Marked inbox entry read.".to_string()),
-            false => Ok("That inbox entry was already read or is no longer present.".to_string()),
+            true => Ok(say!("cli.marked_inbox_entry_read").to_string()),
+            false => Ok(say!("cli.that_inbox_entry_was_already_read_or_is_no").to_string()),
         };
     }
     if let Some(id) = action_id.strip_prefix("notification-dismiss:") {
         return match elastos_server::notifications::dismiss(&home, None, true, id, None)? {
-            true => Ok("Dismissed inbox entry.".to_string()),
-            false => Ok("That inbox entry is already gone.".to_string()),
+            true => Ok(say!("cli.dismissed_inbox_entry").to_string()),
+            false => Ok(say!("cli.that_inbox_entry_is_already_gone").to_string()),
         };
     }
     if let Some(request_id) = action_id.strip_prefix("room-approve-request:") {
         return match elastos_server::room_service::approve_request(&default_data_dir(), request_id)?
         {
             Some(outcome) => Ok(format!(
-                "Approved Chat web guest access for {} on {}.",
-                outcome.display_name, outcome.device_label
+                say!("cli.approved_chat_web_guest_access_for_display"),
+                display_name = outcome.display_name,
+                device_label = outcome.device_label
             )),
             None => Ok(elastos_server::api::gateway::QUESTION_OVER.to_string()),
         };
@@ -1972,8 +1991,9 @@ async fn dispatch_action(
             "Denied in Home",
         )? {
             Some(outcome) => Ok(format!(
-                "Denied Chat web guest access for {} on {}.",
-                outcome.display_name, outcome.device_label
+                say!("cli.denied_chat_web_guest_access_for_display_name"),
+                display_name = outcome.display_name,
+                device_label = outcome.device_label
             )),
             None => Ok(elastos_server::api::gateway::QUESTION_OVER.to_string()),
         };
@@ -1984,10 +2004,11 @@ async fn dispatch_action(
             session_id,
         )? {
             Some(outcome) => Ok(format!(
-                "Disconnected Chat web guest session for {} on {}.",
-                outcome.display_name, outcome.device_label
+                say!("cli.disconnected_chat_web_guest_session_for"),
+                display_name = outcome.display_name,
+                device_label = outcome.device_label
             )),
-            None => Ok("That Chat web guest session is already gone.".to_string()),
+            None => Ok(say!("cli.that_chat_web_guest_session_is_already_gone").to_string()),
         };
     }
     if action_id == "room-policy-toggle-guests" {
@@ -2002,9 +2023,9 @@ async fn dispatch_action(
             },
         )?;
         return Ok(if updated.allow_guest_invites {
-            "Opened public Chat join requests.".to_string()
+            say!("cli.opened_public_chat_join_requests").to_string()
         } else {
-            "Closed public Chat join requests.".to_string()
+            say!("cli.closed_public_chat_join_requests").to_string()
         });
     }
     if action_id == "room-policy-toggle-members" {
@@ -2019,9 +2040,9 @@ async fn dispatch_action(
             },
         )?;
         return Ok(if updated.allow_member_invites {
-            "Opened ElastOS user invites for Chat.".to_string()
+            say!("cli.opened_elastos_user_invites_for_chat").to_string()
         } else {
-            "Closed ElastOS user invites for Chat.".to_string()
+            say!("cli.closed_elastos_user_invites_for_chat").to_string()
         });
     }
     if action_id == "room-policy-toggle-member-hosts" {
@@ -2036,14 +2057,17 @@ async fn dispatch_action(
             },
         )?;
         return Ok(if updated.allow_members_to_host_guests {
-            "Allowed trusted ElastOS users to approve web guests.".to_string()
+            say!("cli.allowed_trusted_elastos_users_to_approve_web").to_string()
         } else {
-            "Restricted web guest approvals to conversation managers.".to_string()
+            say!("cli.restricted_web_guest_approvals_to").to_string()
         });
     }
 
     let Some(action) = action_spec(action_id) else {
-        anyhow::bail!("Unknown Home action: {}", action_id);
+        anyhow::bail!(
+            say!("cli.unknown_home_action_action_id"),
+            action_id = action_id
+        );
     };
 
     match action_readiness(action_id, snapshot) {
@@ -2068,28 +2092,36 @@ async fn dispatch_people_action(
             .contacts
             .iter()
             .find(|contact| contact.contact_id == contact_id)
-            .ok_or_else(|| anyhow::anyhow!("People contact is no longer available"))?;
+            .ok_or_else(|| anyhow::anyhow!(say!("cli.people_contact_is_no_longer_available")))?;
         if !contact.can_message {
-            anyhow::bail!("People contact is not message-ready yet");
+            anyhow::bail!(say!("cli.people_contact_is_not_message_ready_yet"));
         }
         if people_contact_conversation(contact).is_none() {
-            anyhow::bail!("People contact has no message route in the current Runtime facts");
+            anyhow::bail!(say!("cli.people_contact_has_no_message_route_in_the"));
         }
         let label = people_contact_display_name(contact, "contact");
-        return Ok(format!("Open Chat on the Desktop to message {label}."));
+        return Ok(format!(
+            say!("cli.open_chat_on_the_desktop_to_message_label"),
+            label = label
+        ));
     }
-    anyhow::bail!("Unknown People action: {}", action_id)
+    anyhow::bail!(
+        say!("cli.unknown_people_action_action_id"),
+        action_id = action_id
+    )
 }
 
 fn people_api_action(action_id: &str) -> Option<anyhow::Result<PeopleApiAction>> {
     if let Some(contact_id) = action_id.strip_prefix("people-remove-contact:") {
         if contact_id.trim().is_empty() {
-            return Some(Err(anyhow::anyhow!("People contact id is missing")));
+            return Some(Err(anyhow::anyhow!(say!(
+                "cli.people_contact_id_is_missing"
+            ))));
         }
         return Some(Ok(PeopleApiAction {
             path: "/api/apps/people/contacts/remove".to_string(),
             body: serde_json::json!({ "contact_id": contact_id }),
-            success_message: "Removed from People.",
+            success_message: say!("cli.removed_from_people"),
         }));
     }
     None
@@ -2121,9 +2153,9 @@ async fn people_api_post(
     let text = response.text().await.unwrap_or_default();
     if !status.is_success() {
         anyhow::bail!(
-            "Runtime People route failed with {}: {}",
-            status.as_u16(),
-            text
+            say!("cli.runtime_people_route_failed_with_as_u16_text"),
+            as_u16 = status.as_u16(),
+            text = text
         );
     }
     Ok(serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({ "message": text })))
@@ -2156,17 +2188,23 @@ async fn dispatch_capsule_action(
     snapshot: &HomeSnapshot,
 ) -> anyhow::Result<String> {
     if capsule_name == HOME_CLI_CAPSULE_NAME {
-        return Ok("Home CLI is already active.".to_string());
+        return Ok(say!("cli.home_cli_is_already_active").to_string());
     }
     let Some(capsule) = snapshot
         .capsule_catalog
         .as_ref()
         .and_then(|catalog| capsule_catalog_entry(catalog, capsule_name))
     else {
-        anyhow::bail!("Capsule {} is not installed.", capsule_name);
+        anyhow::bail!(
+            say!("cli.capsule_capsule_name_is_not_installed"),
+            capsule_name = capsule_name
+        );
     };
     if !catalog_capsule_has_cli_projection(capsule) {
-        anyhow::bail!("Capsule {} is not a Home CLI launch action.", capsule_name);
+        anyhow::bail!(
+            say!("cli.capsule_capsule_name_is_not_a_home_cli_launch"),
+            capsule_name = capsule_name
+        );
     }
     run_capsule_action(Path::new(&snapshot.data_dir), capsule_name).await
 }
@@ -2193,17 +2231,18 @@ async fn run_action(action: ActionSpec, snapshot: &HomeSnapshot) -> anyhow::Resu
             let nickname =
                 crate::identity_cmd::set_local_nickname(&default_data_dir(), None).await?;
             Ok(format!(
-                "Saved DID nickname as '{}'. You are back at Home.",
-                nickname
+                say!("cli.saved_did_nickname_as_nickname_you_are_back"),
+                nickname = nickname
             ))
         }
         ActionLaunch::ManagedRoomApprove => {
             match elastos_server::room_service::approve_next_request(&default_data_dir())? {
                 Some(outcome) => Ok(format!(
-                    "Approved Chat web guest access for {} on {}.",
-                    outcome.display_name, outcome.device_label
+                    say!("cli.approved_chat_web_guest_access_for_display"),
+                    display_name = outcome.display_name,
+                    device_label = outcome.device_label
                 )),
-                None => Ok("No pending Chat web guest requests.".to_string()),
+                None => Ok(say!("cli.no_pending_chat_web_guest_requests").to_string()),
             }
         }
         ActionLaunch::ManagedRoomDeny => {
@@ -2212,10 +2251,11 @@ async fn run_action(action: ActionSpec, snapshot: &HomeSnapshot) -> anyhow::Resu
                 "Denied in Home",
             )? {
                 Some(outcome) => Ok(format!(
-                    "Denied Chat web guest access for {} on {}.",
-                    outcome.display_name, outcome.device_label
+                    say!("cli.denied_chat_web_guest_access_for_display_name"),
+                    display_name = outcome.display_name,
+                    device_label = outcome.device_label
                 )),
-                None => Ok("No pending Chat web guest requests.".to_string()),
+                None => Ok(say!("cli.no_pending_chat_web_guest_requests").to_string()),
             }
         }
         ActionLaunch::ManagedRoomRevokeAll => {
@@ -2233,11 +2273,12 @@ async fn run_action(action: ActionSpec, snapshot: &HomeSnapshot) -> anyhow::Resu
                         .collect::<Vec<_>>()
                         .join(", ");
                     Ok(format!(
-                        "Disconnected {} Chat web guest session(s): {}.",
-                        outcome.revoked_count, detail
+                        say!("cli.disconnected_revoked_count_chat_web_guest"),
+                        revoked_count = outcome.revoked_count,
+                        detail = detail
                     ))
                 }
-                None => Ok("No active Chat web guest sessions.".to_string()),
+                None => Ok(say!("cli.no_active_chat_web_guest_sessions").to_string()),
             }
         }
         ActionLaunch::External(args) => {
@@ -2256,11 +2297,15 @@ async fn run_action(action: ActionSpec, snapshot: &HomeSnapshot) -> anyhow::Resu
                 .map(|code| code.to_string())
                 .unwrap_or_else(|| "signal".to_string());
             if status.success() {
-                Ok(format!("Returned home from {}.", action.label))
+                Ok(format!(
+                    say!("cli.returned_home_from_label"),
+                    label = action.label
+                ))
             } else {
                 Ok(format!(
-                    "{} ended with exit {}. You are back at Home.",
-                    action.label, exit
+                    say!("cli.label_ended_with_exit_exit_you_are_back_at"),
+                    label = action.label,
+                    exit = exit
                 ))
             }
         }
@@ -2285,13 +2330,20 @@ async fn run_capsule_action(data_dir: &Path, capsule_name: &str) -> anyhow::Resu
     prepared.attach_std(&mut command, false)?;
     let status = command.status()?;
     if status.success() {
-        Ok(format!("Returned home from {}.", capsule_name))
+        Ok(format!(
+            say!("cli.returned_home_from_capsule_name"),
+            capsule_name = capsule_name
+        ))
     } else {
         let exit = status
             .code()
             .map(|code| code.to_string())
             .unwrap_or_else(|| "signal".to_string());
-        anyhow::bail!("{capsule_name} ended with exit {exit}. You are back at Home.")
+        anyhow::bail!(
+            say!("cli.capsule_name_ended_with_exit_exit_you_are"),
+            capsule_name = capsule_name,
+            exit = exit
+        )
     }
 }
 
@@ -2373,8 +2425,10 @@ fn action_command_with_kvm(
     kvm_supported: bool,
 ) -> String {
     if action.id == "identity-nickname-set" {
-        return "home: set the local DID profile nickname used across chat and people surfaces"
-            .to_string();
+        return format!(
+            "home: {}",
+            told!("cli.set_the_did_backed_local_nickname_used_by")
+        );
     }
     if action.id == "room-approve" {
         return "home: approve the next pending Chat web guest request".to_string();
@@ -2456,9 +2510,7 @@ fn load_existing_did(data_dir: &Path) -> Option<String> {
         return None;
     }
 
-    elastos_identity::load_or_create_did(data_dir)
-        .ok()
-        .map(|(_, did)| did)
+    elastos_identity::runtime_did(data_dir).ok()
 }
 
 async fn load_runtime_nickname(
@@ -2503,122 +2555,9 @@ fn load_default_source(data_dir: &Path) -> anyhow::Result<Option<SourceStatus>> 
     }))
 }
 
-fn gather_roots(data_dir: &Path) -> Vec<RootStatus> {
-    ALL_ROOTS
-        .iter()
-        .map(|root| {
-            let path = if FILE_BACKED_ROOTS.contains(root) {
-                Some(data_dir.join(root))
-            } else {
-                None
-            };
-            let (description, example) = root_descriptor(root);
-
-            RootStatus {
-                name: (*root).to_string(),
-                kind: if DYNAMIC_ROOTS.contains(root) {
-                    "dynamic".to_string()
-                } else {
-                    "file-backed".to_string()
-                },
-                uri: format!("localhost://{}", root),
-                exists: path.as_ref().is_some_and(|p| p.exists()),
-                path: path.map(|p| p.display().to_string()),
-                description: description.to_string(),
-                example: example.to_string(),
-            }
-        })
-        .collect()
-}
-
-fn gather_components(data_dir: &Path) -> Vec<ComponentStatus> {
-    COMPONENTS
-        .iter()
-        .map(|(name, kind)| {
-            let installed_path = data_dir.join("bin").join(name);
-            let resolved_path = crate::find_installed_provider_binary(name);
-            let installed = installed_path.is_file();
-            let (available, source) = match resolved_path.as_ref() {
-                Some(path) if path == &installed_path => {
-                    if crate::setup::verify_installed_component(data_dir, name, path).is_ok() {
-                        (true, "installed")
-                    } else {
-                        (false, "stale")
-                    }
-                }
-                None => (false, "missing"),
-                Some(_) => (true, "installed"),
-            };
-
-            ComponentStatus {
-                name: (*name).to_string(),
-                kind: (*kind).to_string(),
-                installed,
-                available,
-                source: source.to_string(),
-                installed_path: installed_path.display().to_string(),
-                resolved_path: resolved_path.map(|path| path.display().to_string()),
-            }
-        })
-        .collect()
-}
-
-fn gather_cached_capsules(data_dir: &Path) -> Vec<String> {
-    let mut entries = Vec::new();
-    let cache_dir = data_dir.join("capsules");
-    if let Ok(read_dir) = fs::read_dir(cache_dir) {
-        for entry in read_dir.flatten() {
-            if entry.path().is_dir() {
-                entries.push(entry.file_name().to_string_lossy().to_string());
-            }
-        }
-    }
-    entries.sort();
-    entries
-}
-
-/// Discover installed capsules and produce launch actions for user-facing ones.
-///
-/// Uses the installed-active catalog and keeps only capsules whose canonical
-/// projection declares an available CLI surface.
-fn gather_capsule_actions(catalog: &serde_json::Value) -> Vec<ActionInfo> {
-    let mut actions = Vec::new();
-    let capsules = catalog["capsules"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>();
-    for capsule in capsules {
-        if !catalog_capsule_has_cli_projection(capsule) {
-            continue;
-        }
-        let Some(name) = capsule.get("name").and_then(|value| value.as_str()) else {
-            continue;
-        };
-        let label = capsule
-            .get("title")
-            .and_then(|value| value.as_str())
-            .unwrap_or(name);
-        let description = capsule
-            .get("description")
-            .and_then(|value| value.as_str())
-            .unwrap_or_default();
-        let command = format!(
-            "elastos capsule {} --lifecycle interactive --interactive",
-            name
-        );
-        actions.push(ActionInfo {
-            id: format!("capsule-{}", name),
-            label: label.to_string(),
-            description: description.to_string(),
-            command,
-            ready: true,
-            reason: None,
-        });
-    }
-    actions.sort_by(|a, b| a.label.cmp(&b.label));
-    actions
-}
+#[path = "home_cmd_inventory.rs"]
+mod inventory;
+use inventory::{gather_cached_capsules, gather_capsule_actions, gather_components, gather_roots};
 
 /// The local runtime to report: an operator runtime (`elastos serve`), else the
 /// managed runtime that runs Browser Home's capsules, else Browser Home's gateway.
@@ -2642,12 +2581,12 @@ async fn live_runtime_coords(data_dir: &Path) -> Option<runtime_control::Runtime
 /// and where it is.
 async fn home_state_line(data_dir: &Path) -> String {
     let Some(home) = runtime_control::running_home(data_dir).await else {
-        return "Home is stopped. Start it with `elastos home --browser`.".to_string();
+        return say!("cli.home_is_stopped_start_it_with_elastos_home").to_string();
     };
     let state = match runtime_control::ask_whether_home_is_open(&home).await {
-        Ok(true) => "Home is unlocked.",
-        Ok(false) => "Home is locked.",
-        Err(_) => "Home runs, but it did not say whether it is locked.",
+        Ok(true) => say!("cli.home_is_unlocked"),
+        Ok(false) => say!("cli.home_is_locked"),
+        Err(_) => say!("cli.home_runs_but_it_did_not_say_whether_it_is"),
     };
     match home.home_url.as_str() {
         "" => state.to_string(),
@@ -2667,7 +2606,7 @@ async fn gather_runtime_status(data_dir: &Path) -> RuntimeStatus {
             community: None,
             ticket: None,
             running_capsules: Vec::new(),
-            note: Some("No active local ElastOS service".to_string()),
+            note: Some(say!("cli.no_active_local_elastos_service").to_string()),
         };
     };
 
@@ -2721,7 +2660,10 @@ async fn gather_runtime_status(data_dir: &Path) -> RuntimeStatus {
     status.community = fetch_community_status(&client, &coords.api_url, &client_token).await;
     // Both roles read the same link fact; gateway has no capsule peer capability.
     if coords.is_gateway_runtime() {
-        status.note = Some(format!("Home runs at {}", coords.home_url));
+        status.note = Some(format!(
+            say!("cli.home_runs_at_home_url"),
+            home_url = coords.home_url
+        ));
         detach_status_shell(&client, &coords.api_url, &client_token).await;
         return status;
     }
@@ -2777,6 +2719,7 @@ async fn gather_home_summary_projection(
     let response = match client
         .get(&url)
         .header("x-elastos-home-token", token)
+        .header("x-elastos-home-desktop", "home-desk")
         .send()
         .await
     {
@@ -3103,7 +3046,7 @@ fn write_home_state_probe(
     out: &mut impl std::io::Write,
     snapshot: &HomeSnapshot,
 ) -> anyhow::Result<()> {
-    writeln!(out, "ElastOS Home State Probe")?;
+    writeln!(out, say!("cli.elastos_home_state_probe"))?;
     writeln!(out, "  Version:   {}", snapshot.version)?;
     writeln!(out, "  User:      {}", snapshot.user)?;
     match snapshot.nickname_error.as_deref() {
@@ -3146,20 +3089,24 @@ fn write_home_state_probe(
     if snapshot.runtime.running {
         writeln!(
             out,
-            "  Network:   {}",
-            match snapshot.runtime.peer_count {
-                _ if snapshot
-                    .runtime
-                    .community
-                    .as_ref()
-                    .is_some_and(|status| status["state"] == "waiting_for_peers") =>
-                    "Carrier bootstrap ready; waiting for another Home".to_string(),
-                // No Community status yet: the Carrier is up and no peer is known.
-                Some(0) if snapshot.runtime.community.is_none() => "Carrier ready".to_string(),
-                Some(1) => "1 Carrier peer known".to_string(),
-                Some(peers) => format!("{} Carrier peers known", peers),
-                None => "checking Carrier peers".to_string(),
-            }
+            "{}",
+            said!(
+                "cli.connection_status",
+                status = match snapshot.runtime.peer_count {
+                    _ if snapshot
+                        .runtime
+                        .community
+                        .as_ref()
+                        .is_some_and(|status| status["state"] == "waiting_for_peers") =>
+                        told!("cli.carrier_bootstrap_ready_waiting_for_another").to_string(),
+                    // No Community status yet: the Carrier is up and no peer is known.
+                    Some(0) if snapshot.runtime.community.is_none() =>
+                        told!("cli.carrier_ready").to_string(),
+                    Some(1) => told!("cli.one_known_peer").to_string(),
+                    Some(peers) => said!("cli.known_peers", peers = peers),
+                    None => told!("cli.checking_peers").to_string(),
+                }
+            )
         )?;
     }
     if let Some(detail) = snapshot
@@ -3171,13 +3118,13 @@ fn write_home_state_probe(
         let detail =
             if let Some(wait) = detail.strip_prefix("Reconnecting to Community. Next check in ") {
                 format!("reconnecting, next check in {}", wait.trim_end_matches('.'))
-            } else if detail == "Reconnecting to Community…" {
+            } else if detail == say!("cli.reconnecting_to_community") {
                 "reconnecting, checking the link".to_string()
-            } else if detail == "Community is unavailable on this Home." {
+            } else if detail == say!("cli.community_is_unavailable_on_this_home") {
                 "status unavailable".to_string()
-            } else if detail == "Connecting to Community…" {
+            } else if detail == say!("cli.connecting_to_community") {
                 "connecting".to_string()
-            } else if detail == "This Home needs permission from the Community network to join." {
+            } else if detail == say!("cli.this_home_needs_permission_from_the_community") {
                 "waiting for permission".to_string()
             } else if let Some(detail) = detail.strip_prefix("Community is ") {
                 detail.trim_end_matches('.').to_string()
@@ -3246,7 +3193,7 @@ fn write_home_state_probe(
             .is_some(),
     );
     if snapshot.runtime.running {
-        writeln!(out, "  Carrier:   {}", carrier)?;
+        writeln!(out, "{}", said!("cli.peers_status", status = carrier))?;
         writeln!(out, "  Delivery:  {}", delivery)?;
     }
     writeln!(out, "  Roots:     localhost://Users, localhost://UsersAI")?;
@@ -3306,7 +3253,7 @@ fn write_home_state_probe(
     }
     writeln!(out)?;
 
-    writeln!(out, "Launch From Home")?;
+    writeln!(out, say!("cli.launch_from_home"))?;
     for action in &snapshot.actions {
         writeln!(
             out,
@@ -3319,7 +3266,7 @@ fn write_home_state_probe(
     Ok(())
 }
 
-/// The People section's Carrier and Delivery lines. A count Home has not
+/// The People section's Peers and Delivery lines. A count Home has not
 /// learned yet says so instead of reading as an outage (#391).
 fn people_carrier_status(
     peer_count: Option<usize>,
@@ -3327,14 +3274,14 @@ fn people_carrier_status(
 ) -> (String, &'static str) {
     match peer_count {
         Some(peers) => (
-            format!("{} known", peers),
+            said!("cli.peer_count_known", peers = peers),
             if has_community_status {
                 "see Community status above"
             } else {
                 "checking"
             },
         ),
-        None => ("checking".to_string(), "checking"),
+        None => (told!("cli.peer_count_checking").to_string(), "checking"),
     }
 }
 
@@ -3351,34 +3298,34 @@ fn current_user() -> String {
 fn root_descriptor(root: &str) -> (&'static str, &'static str) {
     match root {
         "AppCapsules" => (
-            "Installed AppCapsules, including ordinary apps and special WebSpace-style capsules.",
+            say!("cli.installed_appcapsules_including_ordinary_apps"),
             "localhost://AppCapsules/Ela.city",
         ),
         "ElastOS" => (
-            "Local trust, update, service, and system registry state for this Home.",
+            say!("cli.local_trust_update_service_and_system"),
             "localhost://ElastOS/SystemRegistry",
         ),
         "Local" => (
-            "Scratch space for temporary work, session state, and things that are not public yet.",
+            say!("cli.scratch_space_for_temporary_work_session"),
             "localhost://Local/Shared",
         ),
         "Public" => (
-            "Shared files root for things you want to open or pass around.",
+            say!("cli.shared_files_root_for_things_you_want_to_open"),
             "localhost://Public/manual.pdf",
         ),
         "Users" => (
-            "Personal home directories, documents, settings, saved games, and per-user app data.",
+            say!("cli.personal_home_directories_documents_settings"),
             "localhost://Users/<principal-root>/.AppData/LocalHost/Chat",
         ),
         "UsersAI" => (
-            "Resident AI home directories mirroring Users for sovereign agent surfaces in this Home.",
+            say!("cli.resident_ai_home_directories_mirroring_users"),
             "localhost://UsersAI/Codex",
         ),
         "WebSpaces" => (
-            "Named handles that resolve into content, peers, identity, and AI surfaces without exposing raw provider details.",
+            say!("cli.named_handles_that_resolve_into_content_peers"),
             "localhost://WebSpaces/Elastos",
         ),
-        _ => ("Local Home root.", "localhost://"),
+        _ => (say!("cli.local_home_root"), "localhost://"),
     }
 }
 
@@ -3461,15 +3408,14 @@ fn gather_room_actions(snapshot: &HomeSnapshot) -> Vec<ActionInfo> {
         actions.push(ActionInfo {
             id: "room-policy-toggle-guests".to_string(),
             label: if snapshot.room.allow_guest_invites {
-                "Close public join requests".to_string()
+                say!("cli.close_public_join_requests").to_string()
             } else {
-                "Open public join requests".to_string()
+                say!("cli.open_public_join_requests").to_string()
             },
             description: if snapshot.room.allow_guest_invites {
-                "Stop new web guests from requesting access through the public Chat link."
-                    .to_string()
+                say!("cli.stop_new_web_guests_from_requesting_access").to_string()
             } else {
-                "Allow new web guests to request access through the public Chat link.".to_string()
+                say!("cli.allow_new_web_guests_to_request_access").to_string()
             },
             command: "home: toggle public Chat join requests".to_string(),
             ready: true,
@@ -3478,14 +3424,14 @@ fn gather_room_actions(snapshot: &HomeSnapshot) -> Vec<ActionInfo> {
         actions.push(ActionInfo {
             id: "room-policy-toggle-members".to_string(),
             label: if snapshot.room.allow_member_invites {
-                "Close ElastOS user invites".to_string()
+                say!("cli.close_elastos_user_invites").to_string()
             } else {
-                "Open ElastOS user invites".to_string()
+                say!("cli.open_elastos_user_invites").to_string()
             },
             description: if snapshot.room.allow_member_invites {
-                "Stop issuing new invites for trusted ElastOS users.".to_string()
+                say!("cli.stop_issuing_new_invites_for_trusted_elastos").to_string()
             } else {
-                "Allow new invites for trusted ElastOS users.".to_string()
+                say!("cli.allow_new_invites_for_trusted_elastos_users").to_string()
             },
             command: "home: toggle ElastOS user invites for Chat".to_string(),
             ready: true,
@@ -3494,14 +3440,14 @@ fn gather_room_actions(snapshot: &HomeSnapshot) -> Vec<ActionInfo> {
         actions.push(ActionInfo {
             id: "room-policy-toggle-member-hosts".to_string(),
             label: if snapshot.room.allow_members_to_host_guests {
-                "Restrict web guest approvals".to_string()
+                say!("cli.restrict_web_guest_approvals").to_string()
             } else {
-                "Allow trusted guest approvals".to_string()
+                say!("cli.allow_trusted_guest_approvals").to_string()
             },
             description: if snapshot.room.allow_members_to_host_guests {
-                "Limit web guest approvals to conversation managers.".to_string()
+                say!("cli.limit_web_guest_approvals_to_conversation").to_string()
             } else {
-                "Allow trusted ElastOS users to approve web guests from their Homes.".to_string()
+                say!("cli.allow_trusted_elastos_users_to_approve_web").to_string()
             },
             command: "home: toggle whether trusted ElastOS users may approve web guests"
                 .to_string(),
@@ -3513,18 +3459,23 @@ fn gather_room_actions(snapshot: &HomeSnapshot) -> Vec<ActionInfo> {
         actions.push(ActionInfo {
             id: format!("room-approve-request:{}", request.request_id),
             label: format!(
-                "Approve {} on {}",
-                request.display_name, request.device_label
+                say!("cli.approve_display_name_on_device_label"),
+                display_name = request.display_name,
+                device_label = request.device_label
             ),
-            description: "Approve this specific web guest join request.".to_string(),
+            description: say!("cli.approve_this_specific_web_guest_join_request").to_string(),
             command: "home: approve this specific Chat web guest request".to_string(),
             ready: true,
             reason: None,
         });
         actions.push(ActionInfo {
             id: format!("room-deny-request:{}", request.request_id),
-            label: format!("Deny {} on {}", request.display_name, request.device_label),
-            description: "Deny this specific web guest join request.".to_string(),
+            label: format!(
+                say!("cli.deny_display_name_on_device_label"),
+                display_name = request.display_name,
+                device_label = request.device_label
+            ),
+            description: say!("cli.deny_this_specific_web_guest_join_request").to_string(),
             command: "home: deny this specific Chat web guest request".to_string(),
             ready: true,
             reason: None,
@@ -3534,10 +3485,11 @@ fn gather_room_actions(snapshot: &HomeSnapshot) -> Vec<ActionInfo> {
         actions.push(ActionInfo {
             id: format!("room-revoke-session:{}", session.session_id),
             label: format!(
-                "Disconnect {} on {}",
-                session.display_name, session.device_label
+                say!("cli.disconnect_display_name_on_device_label"),
+                display_name = session.display_name,
+                device_label = session.device_label
             ),
-            description: "Disconnect this specific web guest session.".to_string(),
+            description: say!("cli.disconnect_this_specific_web_guest_session").to_string(),
             command: "home: disconnect this specific Chat web guest session".to_string(),
             ready: true,
             reason: None,
@@ -3802,13 +3754,13 @@ pub(crate) mod tests {
             String::from_utf8(out).unwrap()
         };
         let unknown = render(None);
-        assert!(unknown.contains("  Carrier:   checking\n"), "{unknown}");
+        assert!(unknown.contains("  Peers:     checking\n"), "{unknown}");
         assert!(unknown.contains("  Delivery:  checking\n"), "{unknown}");
         assert!(!unknown.contains("0 known"), "{unknown}");
         let none = render(Some(0));
-        assert!(none.contains("  Carrier:   0 known\n"), "{none}");
+        assert!(none.contains("  Peers:     0 known\n"), "{none}");
         assert!(none.contains("  Delivery:  checking\n"));
-        assert!(render(Some(2)).contains("  Carrier:   2 known\n"));
+        assert!(render(Some(2)).contains("  Peers:     2 known\n"));
     }
 
     #[test]
@@ -3823,7 +3775,7 @@ pub(crate) mod tests {
         write_home_state_probe(&mut output, &snapshot).unwrap();
         let text = String::from_utf8(output).unwrap();
         assert!(text.contains("Community: reconnecting, next check in 5 seconds"));
-        assert!(text.contains("2 Carrier peers known"));
+        assert!(text.contains("2 peers known"));
         assert!(!text.contains("peers reachable"));
         assert!(!text.contains("2 reachable"));
         for (state, detail, expected) in [
@@ -3836,7 +3788,7 @@ pub(crate) mod tests {
             ("starting", "Connecting to Community…", "connecting"),
             (
                 "waiting_for_grant",
-                "This Home needs permission from the Community network to join.",
+                "This Home needs permission from the Community to join.",
                 "waiting for permission",
             ),
             (
@@ -3855,7 +3807,7 @@ pub(crate) mod tests {
             write_home_state_probe(&mut output, &snapshot).unwrap();
             let text = String::from_utf8(output).unwrap();
             assert!(text.contains(&format!("  Community: {expected}\n")));
-            assert!(text.contains("2 Carrier peers known"));
+            assert!(text.contains("2 peers known"));
         }
     }
 
@@ -3887,14 +3839,14 @@ pub(crate) mod tests {
         write_home_state_probe(&mut output, &snapshot).unwrap();
         assert!(String::from_utf8(output)
             .unwrap()
-            .contains("Carrier bootstrap ready; waiting for another Home"));
+            .contains("Ready and waiting for another Home"));
         snapshot.runtime.community =
             Some(serde_json::json!({"state":"reconnecting", "detail":"Reconnecting"}));
         let mut output = Vec::new();
         write_home_state_probe(&mut output, &snapshot).unwrap();
         let text = String::from_utf8(output).unwrap();
-        assert!(text.contains("0 Carrier peers known"));
-        assert!(!text.contains("bootstrap ready"));
+        assert!(text.contains("0 peers known"));
+        assert!(!text.contains("Ready and waiting for another Home"));
         assert!(!text.contains("send a line"));
     }
 
@@ -3911,7 +3863,7 @@ pub(crate) mod tests {
         write_home_state_probe(&mut out, &snapshot).unwrap();
         let rendered = String::from_utf8(out).unwrap();
         assert!(
-            rendered.contains("Carrier bootstrap ready; waiting for another Home"),
+            rendered.contains("Ready and waiting for another Home"),
             "{rendered}"
         );
         assert!(
@@ -3932,11 +3884,11 @@ pub(crate) mod tests {
         let mut out = Vec::new();
         write_home_state_probe(&mut out, &snapshot).unwrap();
         let rendered = String::from_utf8(out).unwrap();
+        assert!(rendered.contains("  Connection: Ready\n"), "{rendered}");
         assert!(
-            rendered.contains("  Network:   Carrier ready\n"),
+            !rendered.contains("Ready and waiting for another Home"),
             "{rendered}"
         );
-        assert!(!rendered.contains("Carrier bootstrap ready"), "{rendered}");
         assert!(!rendered.contains("Ticket:"), "{rendered}");
     }
 
@@ -4785,14 +4737,23 @@ int main(int argc, char **argv) {
             "fixture data_dir {} escapes the test temp dir",
             data_dir.display()
         );
-        write_home_cmd_test_capsule(&data_dir, "home-gui", "shell", Vec::new());
-        // Terminal as it ships: a sealed app that needs no setting.
-        activate_home_cmd_test_capsule(&data_dir, "home-cli");
-        let view = data_dir.join("capsules/home-cli");
-        fs::create_dir_all(&view).unwrap();
-        let manifest = include_str!("../../../../capsules/home-cli/capsule.json");
-        fs::write(view.join("capsule.json"), manifest).unwrap();
-        fs::write(view.join("home-cli.component.wasm"), b"\0asm").unwrap();
+        // The desktop and Terminal as they ship: sealed apps that need no setting.
+        for (name, manifest) in [
+            (
+                "home-desk",
+                include_str!("../../../../capsules/home-desk/capsule.json"),
+            ),
+            (
+                "home-cli",
+                include_str!("../../../../capsules/home-cli/capsule.json"),
+            ),
+        ] {
+            activate_home_cmd_test_capsule(&data_dir, name);
+            let view = data_dir.join("capsules").join(name);
+            fs::create_dir_all(&view).unwrap();
+            fs::write(view.join("capsule.json"), manifest).unwrap();
+            fs::write(view.join(format!("{name}.component.wasm")), b"\0asm").unwrap();
+        }
         write_home_cmd_active_shell_state(&data_dir, "person:test-home-cli", "home-cli");
 
         let snapshot = gather_snapshot().await.unwrap();
@@ -4801,14 +4762,14 @@ int main(int argc, char **argv) {
             snapshot.active_shell["schema"],
             "elastos.home.active-shell/v1"
         );
-        assert_eq!(snapshot.active_shell["active"], "home-gui");
+        assert_eq!(snapshot.active_shell["active"], "home-desk");
         let shell_candidates = snapshot.active_shell["candidates"].as_array().unwrap();
         assert!(shell_candidates
             .iter()
             .any(|candidate| candidate["name"] == "home-cli"));
         assert!(shell_candidates
             .iter()
-            .any(|candidate| candidate["name"] == "home-gui"));
+            .any(|candidate| candidate["name"] == "home-desk"));
 
         let catalog = snapshot.capsule_catalog.as_ref().unwrap();
         assert_eq!(catalog["schema"], "elastos.capsules.catalog/v1");
@@ -4818,9 +4779,9 @@ int main(int argc, char **argv) {
             .any(|capsule| capsule["name"] == "home-cli" && capsule["launchable"] == true));
         assert!(capsules
             .iter()
-            .any(|capsule| capsule["name"] == "home-gui" && capsule["launchable"] == true));
+            .any(|capsule| capsule["name"] == "home-desk" && capsule["launchable"] == true));
         assert!(capsules.iter().all(|capsule| {
-            capsule["name"] != "gba-emulator" && capsule["name"] != "gba-ucity"
+            capsule["name"] != "gba-emulator" && capsule["name"] != "gba-nonogram"
         }));
 
         let interfaces = snapshot.capsule_interfaces.as_ref().unwrap();
@@ -5350,17 +5311,17 @@ int main(int argc, char **argv) {
         )
         .is_none());
 
-        let shell_intent =
-            home_terminal_host_intent_for_action("shell-switch:home-gui", &snapshot).unwrap();
-        assert_eq!(
-            shell_intent,
-            serde_json::json!({
-                "schema": "elastos.home.terminal-host-intent/v1",
-                "action": "active-shell",
-                "action_id": "shell-switch:home-gui",
-                "target": "home-gui",
-            })
-        );
+        for action_id in ["shell-switch:home-desk", "shell-switch:home-gui"] {
+            assert_eq!(
+                home_terminal_host_intent_for_action(action_id, &snapshot).unwrap(),
+                serde_json::json!({
+                    "schema": "elastos.home.terminal-host-intent/v1",
+                    "action": "active-shell",
+                    "action_id": action_id,
+                    "target": "home-desk",
+                })
+            );
+        }
         assert!(home_terminal_host_intent_for_action("shell-switch:home-cli", &snapshot).is_none());
         assert!(home_terminal_host_intent_for_action("shell-switch:browser", &snapshot).is_none());
 
@@ -5383,17 +5344,26 @@ int main(int argc, char **argv) {
     }
 
     #[test]
+    fn terminal_switch_leads_to_the_one_desktop_by_either_name() {
+        let mut snapshot = sample_snapshot_with_components(&[]);
+        snapshot.session.mode = "browser_pty".to_string();
+        for (desk_launchable, target) in [(true, "home-desk"), (false, "home-gui")] {
+            snapshot.active_shell["candidates"] = serde_json::json!([
+                {"name": "home-gui", "launchable": true},
+                {"name": "home-desk", "launchable": desk_launchable}
+            ]);
+            for action in ["shell-switch:home-desk", "shell-switch:home-gui"] {
+                let intent = home_terminal_host_intent_for_action(action, &snapshot).unwrap();
+                assert_eq!(intent["target"], target);
+                assert_eq!(intent["action_id"], action);
+            }
+        }
+    }
+
+    #[test]
     fn unresolved_inbox_review_requests_become_desktop_inbox_handoffs() {
         let mut snapshot = sample_snapshot_with_components(&[]);
         snapshot.session.mode = "browser_pty".to_string();
-        snapshot.active_shell = serde_json::json!({
-            "schema": "elastos.home.active-shell/v1",
-            "active": "home-cli",
-            "candidates": [{
-                "name": "home-gui",
-                "launchable": true
-            }]
-        });
         snapshot.targets.push(HomeTargetStatus {
             target: "inbox".to_string(),
             title: "Inbox".to_string(),
@@ -5403,19 +5373,23 @@ int main(int argc, char **argv) {
             ..HomeTargetStatus::default()
         });
 
-        assert_eq!(
-            home_terminal_host_intent_for_action(
-                "inbox-review-notification:wallet-approval-request:wallet-approval:test",
-                &snapshot
-            )
-            .unwrap(),
-            serde_json::json!({
-                "schema": "elastos.home.terminal-host-intent/v1",
-                "action": "switch-shell-open-target",
-                "action_id": "inbox-review-notification:wallet-approval-request:wallet-approval:test",
-                "target": "inbox",
-            })
-        );
+        let action = "inbox-review-notification:wallet-approval-request:wallet-approval:test";
+        for desktop in ["home-desk", "home-gui"] {
+            snapshot.active_shell["candidates"] = serde_json::json!([
+                {"name": desktop, "launchable": true}
+            ]);
+            assert_eq!(
+                home_terminal_host_intent_for_action(action, &snapshot).unwrap(),
+                serde_json::json!({
+                    "schema": "elastos.home.terminal-host-intent/v1",
+                    "action": "switch-shell-open-target",
+                    "action_id": action,
+                    "target": "inbox",
+                })
+            );
+            snapshot.active_shell["candidates"][0]["launchable"] = serde_json::json!(false);
+            assert!(home_terminal_host_intent_for_action(action, &snapshot).is_none());
+        }
     }
 
     #[test]
@@ -5909,6 +5883,57 @@ int main(int argc, char **argv) {
         server.abort();
     }
 
+    /// An installed Home with all apps of a release wrote 2.2 megabytes here, and
+    /// the terminal ended with an error before it had begun.
+    #[tokio::test]
+    async fn the_terminal_starts_in_a_home_with_many_apps() {
+        use std::sync::{Arc, Mutex};
+        type Kept = Arc<Mutex<Vec<u8>>>;
+        async fn keep(
+            axum::extract::State(kept): axum::extract::State<Kept>,
+            axum::Json(body): axum::Json<serde_json::Value>,
+        ) -> axum::Json<serde_json::Value> {
+            *kept.lock().unwrap() = serde_json::from_value(body["content"].clone()).unwrap();
+            axum::Json(serde_json::json!({"status": "ok"}))
+        }
+
+        let kept = Kept::default();
+        // With no word about a limit, as Runtime has this route.
+        let app = axum::Router::new()
+            .route("/api/provider/localhost/write", axum::routing::post(keep))
+            .with_state(kept.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let access =
+            create_session_access(&reqwest::Client::new(), &format!("http://{addr}"), "host");
+        let session = HomeSession {
+            uri_root: "localhost://Local/Shared/Home/sessions/test".to_string(),
+            path: PathBuf::new(),
+        };
+        let app = serde_json::json!({"name": "app", "facts": vec!["a fact"; 100]});
+        for (apps, details, kept_apps, kept_details) in [
+            (200_000, 200_000, true, true),
+            (400_000, 400_000, true, false),
+            (4_000_000, 400_000, false, false),
+        ] {
+            let many = |bytes: usize| vec![app.clone(); bytes / app.to_string().len()];
+            let mut snapshot = sample_snapshot_with_components(&["home", "library"]);
+            let policy = serde_json::json!({"left_out": ["people"]});
+            snapshot.capsule_catalog =
+                Some(serde_json::json!({"policy": policy, "capsules": many(apps)}));
+            snapshot.capsule_interfaces = Some(serde_json::json!({"interfaces": many(details)}));
+            write_snapshot(&access, &session, &snapshot).await.unwrap();
+            let read: HomeSnapshot = serde_json::from_slice(&kept.lock().unwrap()).unwrap();
+            assert_eq!(read.components.len(), 2, "{apps}");
+            let catalog = read.capsule_catalog.unwrap();
+            assert_eq!(catalog["policy"], policy, "{apps}");
+            assert_eq!(catalog.get("capsules").is_some(), kept_apps, "{apps}");
+            assert_eq!(read.capsule_interfaces.is_some(), kept_details, "{apps}");
+        }
+        server.abort();
+    }
+
     fn renderer_post(
         uri: &str,
         bearer: Option<&str>,
@@ -6308,10 +6333,7 @@ int main(int argc, char **argv) {
         let mut out = Vec::new();
         write_home_state_probe(&mut out, &snapshot).unwrap();
         let rendered = String::from_utf8(out).unwrap();
-        assert!(
-            rendered.contains("  Network:   Carrier ready\n"),
-            "{rendered}"
-        );
+        assert!(rendered.contains("  Connection: Ready\n"), "{rendered}");
         assert!(!rendered.contains("Ticket:"), "{rendered}");
     }
 

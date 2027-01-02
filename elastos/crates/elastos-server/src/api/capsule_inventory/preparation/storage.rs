@@ -57,11 +57,18 @@ fn check_data_root(meta: &Metadata) -> anyhow::Result<()> {
 }
 
 fn check_file(meta: &Metadata, limit: u64) -> anyhow::Result<()> {
+    ensure!(meta.nlink() == 1, "unsafe preparation file");
+    check_saved_file(meta, limit)
+}
+
+/// A file read without the lock. A save that comes meanwhile takes its name away
+/// and leaves its content.
+fn check_saved_file(meta: &Metadata, limit: u64) -> anyhow::Result<()> {
     ensure!(
         meta.is_file()
             && meta.uid() == unsafe { libc::geteuid() }
             && meta.mode() & 0o7777 == 0o600
-            && meta.nlink() == 1
+            && meta.nlink() <= 1
             && meta.len() <= limit,
         "unsafe preparation file"
     );
@@ -84,9 +91,17 @@ fn open_at(dir: &File, name: &CStr, flags: i32) -> std::io::Result<File> {
 }
 
 fn optional_file(dir: &File, name: &CStr) -> anyhow::Result<Option<File>> {
+    checked_file(dir, name, check_file)
+}
+
+fn checked_file(
+    dir: &File,
+    name: &CStr,
+    check: fn(&Metadata, u64) -> anyhow::Result<()>,
+) -> anyhow::Result<Option<File>> {
     match open_at(dir, name, libc::O_RDONLY) {
         Ok(file) => {
-            check_file(&file.metadata()?, MAX_STATE_BYTES)?;
+            check(&file.metadata()?, MAX_STATE_BYTES)?;
             Ok(Some(file))
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -107,12 +122,9 @@ fn read_state(dir: &File) -> anyhow::Result<(PreparationInventory, Option<Stamp>
     let (state, original) = match optional_file(dir, STATE)? {
         Some(mut file) => {
             let before = stamp(&file.metadata()?);
-            let mut bytes = Vec::new();
-            (&mut file)
-                .take(MAX_STATE_BYTES + 1)
-                .read_to_end(&mut bytes)?;
+            let bytes = state_bytes(&mut file)?;
             ensure!(
-                bytes.len() as u64 <= MAX_STATE_BYTES && stamp(&file.metadata()?) == before,
+                stamp(&file.metadata()?) == before,
                 "preparation state changed during read"
             );
             (
@@ -126,10 +138,30 @@ fn read_state(dir: &File) -> anyhow::Result<(PreparationInventory, Option<Stamp>
     Ok((state, original))
 }
 
+fn state_bytes(file: &mut File) -> anyhow::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    file.take(MAX_STATE_BYTES + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= MAX_STATE_BYTES,
+        "preparation state exceeds its byte bound"
+    );
+    Ok(bytes)
+}
+
 /// The last durably saved inventory, read without the inventory lock.
 /// Status reads use it so a download's progress saves never make them wait
 /// or fail. Any change still takes the lock and reloads.
 pub(super) fn saved_inventory(data_path: &Path) -> anyhow::Result<PreparationInventory> {
+    match saved_inventory_once(data_path) {
+        Ok(state) => Ok(state),
+        Err(_) => match saved_inventory_once(data_path) {
+            Ok(state) => Ok(state),
+            Err(_) => Inventory::open(data_path, false)?.load(),
+        },
+    }
+}
+
+fn saved_inventory_once(data_path: &Path) -> anyhow::Result<PreparationInventory> {
     let data = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
@@ -139,8 +171,12 @@ pub(super) fn saved_inventory(data_path: &Path) -> anyhow::Result<PreparationInv
     check_directory(&dir.metadata()?, true)?;
     // Refuse the same unsafe lock and temporary shapes a locked read refuses.
     check_file(&open_at(&dir, LOCK, libc::O_RDONLY)?.metadata()?, 0)?;
-    let state = read_state(&dir)?.0;
-    let _ = optional_file(&dir, NEXT)?;
+    let state = match checked_file(&dir, STATE, check_saved_file)? {
+        Some(mut file) => serde_json::from_slice(&state_bytes(&mut file)?)?,
+        None => PreparationInventory::default(),
+    };
+    state.validate()?;
+    let _ = checked_file(&dir, NEXT, check_saved_file)?;
     Ok(state)
 }
 
@@ -917,5 +953,33 @@ mod tests {
         set(root.path(), 0o777);
         assert!(Inventory::open(root.path(), false).is_err());
         set(root.path(), 0o700);
+    }
+
+    #[test]
+    fn saved_inventory_survives_a_progress_save_that_replaces_the_file() {
+        let root = tempfile::tempdir().unwrap();
+        let inventory = Inventory::open(root.path(), true).unwrap();
+        inventory.load().unwrap();
+        inventory
+            .save(&super::super::PreparationInventory::default())
+            .unwrap();
+        drop(inventory);
+        let path = root.path().to_path_buf();
+        let writer = std::thread::spawn({
+            let path = path.clone();
+            move || {
+                let inventory = Inventory::open(&path, false).unwrap();
+                for n in 0..400 {
+                    let mut state = inventory.load().unwrap();
+                    state.pruned_issued_floor_ms = n;
+                    inventory.save(&state).unwrap();
+                }
+            }
+        });
+        for _ in 0..800 {
+            saved_inventory(&path).expect("a progress save must not make a lockless read fail");
+        }
+        writer.join().unwrap();
+        saved_inventory(&path).expect("the last saved inventory must still read");
     }
 }

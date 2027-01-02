@@ -4,9 +4,10 @@ import test from "node:test";
 import vm from "node:vm";
 import { runtimePageOwner, sameRuntimePageOwner } from "../capsules/browser/browser/browser-page-cleanup.js";
 import { isAuthoritySessionError } from "../capsules/browser/browser/browser-status.js";
+import { spoken } from "./words.mjs";
 
-const browserSource = readFileSync(new URL("../capsules/browser/browser/browser.js", import.meta.url), "utf8");
-const apiSource = readFileSync(new URL("../capsules/browser/browser/browser-runtime-api.js", import.meta.url), "utf8");
+const browserSource = spoken(readFileSync(new URL("../capsules/browser/browser/browser.js", import.meta.url), "utf8"));
+const apiSource = spoken(readFileSync(new URL("../capsules/browser/browser/browser-runtime-api.js", import.meta.url), "utf8"));
 function declaration(source, name) {
   const start = source.search(new RegExp(`(?:async )?function ${name}\\(`));
   const end = source.slice(start).search(/\n\}(?=\n|$)/);
@@ -363,6 +364,12 @@ for (const kind of ["display_status", "malformed_response", "timeout", "no_first
  const h=harness();const result=await h.state.failRuntimeOwnedPage(kind,"fixture failure");
  assert.equal(result.state,"pending");assert.equal(h.failures.length,1);
  assert.equal(h.messages.at(-1),"This page stopped working. Close this Browser window, then open Browser again.");
+});
+
+for (const [kind, reason] of [["viewer_no_h264", ", because it has no H.264"], ["viewer_no_picture_format", ""]]) test(`${kind}: a web browser without the picture reads that it needs another one`, async()=>{
+ const h=harness();await h.state.failRuntimeOwnedPage(kind,"fixture failure");
+ assert.equal(h.failures.length,1);
+ assert.equal(h.messages.at(-1),`This web browser cannot show websites from Browser${reason}. Open Home in another web browser, such as Firefox or Google Chrome.`);
 });
 
 test("a viewer on another computer reads where Browser shows websites", async()=>{

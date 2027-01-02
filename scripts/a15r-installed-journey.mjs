@@ -1197,7 +1197,7 @@ async function approveGrants(deadlineMs) {
       const action = entry.action_ref?.action_id || "";
       if (!action.startsWith("capability-approve-request:")) continue;
       const resource = resourceOf(entry.body);
-      if (resource.startsWith("elastos://inspect/submit_agent_plan")) continue;
+      if (resource.startsWith("localhost://inspect/submit_agent_plan")) continue;
       const reply = await call("POST", "/api/apps/inbox/actions", state.inboxToken, { action_id: action });
       state.grants.push({ resource, status: reply.status, body: entry.body, result: reply.text.slice(0, 180) });
       acted = true;
@@ -1914,7 +1914,7 @@ async function main() {
     const summary = await inbox();
     const submits = entries(summary).filter((entry) => (
       String(entry.action_ref?.action_id || "").startsWith("capability-approve-request:")
-      && resourceOf(entry.body).startsWith("elastos://inspect/submit_agent_plan")
+      && resourceOf(entry.body).startsWith("localhost://inspect/submit_agent_plan")
       && String(entry.body || "").includes(state.agentA)
     ));
     if (submits.length === 1) {
@@ -1979,7 +1979,7 @@ async function main() {
     const summary = await inbox();
     const others = entries(summary).filter((entry) => (
       String(entry.action_ref?.action_id || "").startsWith("capability-approve-request:")
-      && resourceOf(entry.body).startsWith("elastos://inspect/submit_agent_plan")
+      && resourceOf(entry.body).startsWith("localhost://inspect/submit_agent_plan")
       && state.agentB
       && String(entry.body || "").includes(state.agentB)
     ));
@@ -2144,7 +2144,7 @@ async function main() {
     for (const entry of entries(summary)) {
       if (
         String(entry.action_ref?.action_id || "").startsWith("capability-approve-request:")
-        && resourceOf(entry.body).startsWith("elastos://inspect/submit_agent_plan")
+        && resourceOf(entry.body).startsWith("localhost://inspect/submit_agent_plan")
         && String(entry.body || "").includes(state.agentB)
       ) {
         await call("POST", "/api/apps/inbox/actions", state.inboxToken, { action_id: entry.action_ref.action_id });
@@ -2421,7 +2421,7 @@ function loadInstall() {
 function binarySha256s(install) {
   const binaries = {};
   for (const key of [
-    "runtime_sha256", "provider_sha256", "did_sha256", "shell_sha256", "wasm_sha256",
+    "runtime_sha256", "provider_sha256", "did_sha256", "worker_sha256", "wasm_sha256",
     "components_sha256", "release_sha256", "release_head_sha256", "sources_sha256",
   ]) binaries[key] = install?.[key] || "";
   return binaries;

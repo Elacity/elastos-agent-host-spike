@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src &#x27;none&#x27;; style-src &#x27;self&#x27;; font-src &#x27;self&#x27;; img-src &#x27;self&#x27;; base-uri &#x27;none&#x27;; form-action &#x27;none&#x27;">
+  <meta name="referrer" content="no-referrer">
+  <title>Bring out an update | ElastOS for developers</title>
+  <link rel="icon" href="../assets/elastos-mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="developers.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header><a href="index.html"><img src="../assets/elastos-mark.svg" width="28" height="28" alt="">ElastOS for developers</a></header>
+  <div class="sides">
+    <nav class="menu" aria-label="Pages">
+<h2>Begin</h2><ul><li><a href="index.html">Make an app for ElastOS</a></li><li><a href="start.html">Your first app</a></li><li><a href="app.html">How an app works</a></li><li><a href="files.html">Files and saved data</a></li><li><a href="test.html">Test an app</a></li></ul>
+<h2>The interface</h2><ul><li><a href="interfaces.html">Overview</a></li><li><a href="interface-core.html">Core</a></li><li><a href="interface-ui.html">Screen</a></li><li><a href="interface-modules.html">Parts</a></li><li><a href="interface-messaging.html">Messages</a></li><li><a href="interface-access.html">Proof of a paid item</a></li></ul>
+<h2>Rules</h2><ul><li><a href="permissions.html">Asking for permissions</a></li><li><a href="manifest.html">capsule.json</a></li><li><a href="limits.html">Limits</a></li></ul>
+<h2>Give it to people</h2><ul><li><a href="publish.html">Publish an app</a></li><li><a href="updates.html" aria-current="page">Bring out an update</a></li><li><a href="withdraw.html">Withdraw an app</a></li><li><a href="paid.html">Sell an app</a></li></ul>
+<h2>Look up</h2><ul><li><a href="commands.html">The commands</a></li><li><a href="bus-v1.html">From Bus v1</a></li><li><a href="refusals.html">Every refusal</a></li><li><a href="examples.html">Examples</a></li></ul>
+    </nav>
+    <main id="main">
+      <h1>Bring out an update</h1>
+<nav class="here" aria-label="On this page"><ul><li><a href="#a-new-version">A new version</a></li><li><a href="#how-it-reaches-people">How it reaches people</a></li><li><a href="#an-update-that-asks-for-more">An update that asks for more</a></li><li><a href="#rules-for-the-next-version">Rules for the next version</a></li></ul></nav>
+<p>An update is the same app with a higher version, signed with the same key. The person keeps their saved data.</p>
+<h2 id="a-new-version"><a href="#a-new-version">A new version</a></h2>
+<p>This goes on with the app from <a href="publish.html">Publish an app</a>. Change something, for example the title:</p>
+<figure class="replace"><figcaption>In src/lib.rs, change this</figcaption><pre tabindex="0"><code>page.heading(1, "Shopping")?;</code></pre></figure>
+<figure class="with"><figcaption>to this</figcaption><pre tabindex="0"><code>page.heading(1, "My shopping")?;</code></pre></figure>
+<p>If you forget to raise the version, nothing is published:</p>
+<figure class="run"><figcaption>Terminal</figcaption><pre tabindex="0"><code>elastos capsule build --replace
+elastos publish dist/bundle --bundle --key "&lt;publisher-key&gt;"</code></pre></figure>
+<figure class="says"><figcaption>It prints</figcaption><pre tabindex="0"><code>Error: Publish a newer app version: raise `version` in capsule.json and build again</code></pre></figure>
+<figure class="merge"><figcaption>In capsule.json</figcaption><pre tabindex="0"><code>{
+  "version": "1.1.0"
+}</code></pre></figure>
+<figure class="run"><figcaption>Terminal</figcaption><pre tabindex="0"><code>cargo test
+elastos capsule build --replace
+elastos publish dist/bundle --bundle --key "&lt;publisher-key&gt;"</code></pre></figure>
+<figure class="says"><figcaption>It prints</figcaption><pre tabindex="0"><code>Signed a copy of your app with your own key. Your folder is unchanged.
+  bundle_cid:     &lt;second-id&gt;</code></pre></figure>
+<p>The build prints an ID first. The one that counts stands below "Signed a copy".</p>
+<h2 id="how-it-reaches-people"><a href="#how-it-reaches-people">How it reaches people</a></h2>
+<p>While your Home runs, another Home checks your list automatically when it starts and then every hour. When a newer version is there, Home reports it in Inbox without installing it on its own.</p>
+<p>Installing the update stays the owner's own step:</p>
+<ul><li>In Inbox or Marketplace they choose the new version and install it.</li><li>In a terminal, <code>elastos catalog refresh --publisher &lt;your key&gt;</code> checks your list right away, and brings every app of yours that they have up to date. If the new version asks for no more than the old one, it is there without another question.</li></ul>
+<p>The person opens the new version the next time. An app that is still open can be closed for it, so save what matters when it changes.</p>
+<h2 id="an-update-that-asks-for-more"><a href="#an-update-that-asks-for-more">An update that asks for more</a></h2>
+<p>If the new version has more in <code>asks</code>, the person decides. Until then they keep the version that they have, and it goes on working.</p>
+<figure class="merge"><figcaption>In capsule.json</figcaption><pre tabindex="0"><code>{
+  "version": "1.2.0",
+  "asks": [{ "resource": "localhost://Users/self/.AppData/lists/*", "actions": ["read", "write"] }]
+}</code></pre></figure>
+<figure class="run"><figcaption>Terminal</figcaption><pre tabindex="0"><code>elastos capsule build --replace</code></pre></figure>
+<figure class="says"><figcaption>It prints</figcaption><pre tabindex="0"><code>bundle_cid: &lt;built-id&gt;
+bundle_dir: …</code></pre></figure>
+<figure class="run"><figcaption>Terminal</figcaption><pre tabindex="0"><code>elastos publish dist/bundle --bundle --key "&lt;publisher-key&gt;"</code></pre></figure>
+<figure class="says"><figcaption>It prints</figcaption><pre tabindex="0"><code>Signed a copy of your app with your own key. Your folder is unchanged.
+  bundle_cid:     &lt;third-id&gt;</code></pre></figure>
+<p>Inbox shows your friend what is new in the list. After a yes the update is there.</p>
+<p>After a no they keep the old version, and looking for updates does not ask again about this one. So explain a new permission in the description, and bring it in an update of its own.</p>
+<h2 id="rules-for-the-next-version"><a href="#rules-for-the-next-version">Rules for the next version</a></h2>
+<ul><li><strong>Read what the last version wrote.</strong> The folder of the app stays. Give your files a version number of their own, and keep the code that reads the old ones.</li><li><strong>Never lose a file.</strong> Write the new form first, then stop using the old one.</li><li><strong>Never go back in the number.</strong> Home does not install a lower version, and not the same version with other files. To take a mistake back, publish the old source under a new, higher number.</li><li><strong>Keep the name and the key.</strong> An app with another name or another key is another app, with an empty folder.</li><li><strong>Renew the library now and then.</strong> <code>elastos capsule renew</code> brings the app library and the interface files of your <code>elastos</code>.</li></ul>
+      <nav class="turn" aria-label="Pages before and after"><a class="before" href="publish.html">Publish an app</a><a class="next" href="withdraw.html">Withdraw an app</a></nav>
+    </main>
+  </div>
+  <footer>Built from the ElastOS source. These pages load nothing from other places and count nobody.</footer>
+</body>
+</html>

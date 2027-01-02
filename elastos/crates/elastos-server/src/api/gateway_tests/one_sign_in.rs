@@ -235,6 +235,94 @@ async fn a_refused_sign_in_keeps_the_session_the_browser_had() {
     assert!(active(&home.root, &home.session) && unlocked(&home.root));
 }
 
+/// On a full disk the owner gets in to make room, because Home gives up what it
+/// kept for that. A wrong answer and a passkey that was removed cost nothing. With
+/// room again a sign-in keeps some for the next time.
+#[tokio::test]
+async fn a_full_disk_lets_the_owner_in_and_nobody_else_costs_the_reserve() {
+    let (_dir, root) = home();
+    wrap_home(&root, PHRASE);
+    let (_, credential) = install_real_approver(&root, OWNER, b"full-disk-owner");
+    let (gone, removed) = install_real_approver(&root, "person:local:bo", b"full-disk-removed");
+    crate::auth::revoke_passkey_binding(&root, &gone, crate::auth::now_ts()).unwrap();
+    let reserve = crate::disk_reserve::tests::kept(&root);
+    let mut browser = Browser::new(router(&root).0);
+    let full = crate::disk_reserve::tests::full(&root);
+    for (wrong, key) in [(true, &credential), (false, &removed)] {
+        let begin = "/api/auth/passkey/authenticate/begin";
+        let begin = browser.post(begin, json!({})).await;
+        let mut challenge = begin["options"]["publicKey"]["challenge"].clone();
+        if wrong {
+            challenge = json!("AAAA");
+        }
+        let answer = json!({
+            "ceremony_id": begin["ceremony_id"],
+            "response": signed_assertion(&challenge, key, 1),
+        });
+        let complete = "/api/auth/passkey/authenticate/complete";
+        let (status, body) = browser.call(complete, Some(answer)).await;
+        assert!(!status.is_success(), "{body}");
+        assert!(reserve.exists(), "wrong answer: {wrong}, {body}");
+    }
+    let session = browser.sign_in(&credential, 1).await;
+    assert!(active(&root, &session));
+    assert!(!reserve.exists(), "the disk is still full");
+    drop(full);
+    let next = browser.sign_in(&credential, 2).await;
+    assert!(active(&root, &next) && reserve.exists());
+}
+
+/// The Runtime's own address for a sign-in makes the same room.
+#[tokio::test]
+async fn a_full_disk_lets_the_owner_in_at_the_runtimes_own_address() {
+    use crate::api::handlers::identity::{
+        authenticate_begin, authenticate_complete, IdentityState,
+    };
+    use axum::{extract::State, Extension, Json};
+    use elastos_runtime::primitives::audit::AuditLog;
+    use elastos_runtime::session::{SessionRegistry, SessionType};
+    let (_dir, root) = home();
+    wrap_home(&root, PHRASE);
+    let (_, credential) = install_real_approver(&root, OWNER, b"full-disk-owner");
+    let manager = elastos_identity::IdentityManager::new(root.clone()).unwrap();
+    let sessions = Arc::new(SessionRegistry::new(Arc::new(AuditLog::new())));
+    let session = sessions.create_session(SessionType::Shell, None).await;
+    let state = IdentityState {
+        manager: Arc::new(tokio::sync::Mutex::new(manager)),
+        session_registry: sessions,
+        audit_log: None,
+        data_dir: root.clone(),
+    };
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert("origin", "http://localhost:61180".parse().unwrap());
+    let asked = || {
+        (
+            State(state.clone()),
+            headers.clone(),
+            Extension(session.clone()),
+        )
+    };
+    let reserve = crate::disk_reserve::tests::kept(&root);
+    let _full = crate::disk_reserve::tests::full(&root);
+    for right in [false, true] {
+        let (runtime, sent, who) = asked();
+        let begin = authenticate_begin(runtime, sent, who).await;
+        let Json(begin) = begin.map_err(|(status, _)| status).unwrap();
+        let mut challenge = json!(begin)["publicKey"]["challenge"].clone();
+        if !right {
+            challenge = json!("AAAA");
+        }
+        let answer = signed_assertion(&challenge, &credential, 1);
+        let answer = Json(serde_json::from_value(answer).unwrap());
+        let (runtime, sent, who) = asked();
+        let done = authenticate_complete(runtime, sent, who, answer).await;
+        let done = done.map(drop).map_err(|(status, _)| status);
+        let expected = right.then_some(()).ok_or(StatusCode::UNAUTHORIZED);
+        assert_eq!(done, expected);
+        assert_eq!(reserve.exists(), !right, "right answer: {right}");
+    }
+}
+
 /// A guest account that is made in the owner's browser takes the browser over,
 /// so the owner is signed out there.
 #[tokio::test]

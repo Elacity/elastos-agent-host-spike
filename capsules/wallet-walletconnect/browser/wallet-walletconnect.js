@@ -1,8 +1,9 @@
+import "./words.js";
 import {installWalletConnectStorage} from './walletconnect-storage.mjs';
 import {createWalletConnectClient,walletConnectMessages} from './walletconnect-client.mjs';
 import {connectionView,reduceSummary,mountConnection, captureConnectionPresentation, connectionKey} from './wallet-connection-view.mjs';
 import {windowPresentation, walletConnectView, errorStage, baseActions, signableRequest, connectorId, sameAccount} from './walletconnect-window-state.mjs';
-import {createHomeClipboardClient} from "/apps/home/home-clipboard-client.js?v=home-20261111a";
+import {createHomeClipboardClient} from "/apps/home/home-clipboard-client.js?v=home-20261227a";
 
 const CONNECTOR_ID = connectorId;
 const root = document.querySelector('#wallet-window');
@@ -26,6 +27,7 @@ let shownError;
 let outcome, activeRequest, selectedId, deadline, qrData, qrControls, currentView, renderKey;
 let showPicker = false, addingAccount = false;
 let startAsked = 0, readRevision = 0, connectionRead = false;
+let requestedSelection;
 // The wallet that was just connected. The window leaves once nothing of it is on its way to Home any more.
 let leaving = false, reads = 0;
 let copying=false;
@@ -113,9 +115,7 @@ root.addEventListener('click', async event => {
     return;
   }
   if (action === 'select-request') {
-    addingAccount=false;
-    selectedId = button.dataset.focusKey.slice('select-request:'.length);showPicker=false;
-    connectionPage=undefined;const saved=requestOutcomes.get(selectedId);outcome=saved?.outcome;unrecordedHash=saved?.hash;dispatchedRequestId=saved?.dispatched?selectedId:undefined;activeRequest=requests.find(row=>row.request_id===selectedId);if(activeRequest&&saved?.walletName)activeRequest={...activeRequest,walletName:saved.walletName};draw();return;
+    return selectRequest(button.dataset.focusKey.slice('select-request:'.length));
   }
   if (action === 'view-requests') {addingAccount=false;connectionPage=undefined;outcome=undefined;activeRequest=undefined;selectedId=undefined;showPicker=true;draw();return;}
   if (action === 'copy-link' || action === 'copy-address') {
@@ -144,9 +144,25 @@ root.addEventListener('keydown',event=>{
   else root.querySelector(`[data-action="${result.focus}"]`)?.focus();
 });
 window.addEventListener('pagehide',()=>mounted?.dispose());
+function selectRequest(id) {
+  addingAccount=false;
+  connectionPage=undefined;
+  activeRequest=requests.find(row=>row.request_id===id);
+  selectedId=activeRequest?.request_id;
+  showPicker=!activeRequest&&requests.length>0;
+  const saved=requestOutcomes.get(selectedId);
+  outcome=saved?.outcome;
+  unrecordedHash=saved?.hash;
+  dispatchedRequestId=saved?.dispatched?selectedId:undefined;
+  if(activeRequest&&saved?.walletName)activeRequest={...activeRequest,walletName:saved.walletName};
+  draw();
+}
 window.addEventListener('message',event=>{
   const data=event.data;
-  if(event.source!==window.top||event.origin!==homeOrigin||data?.type!=='home:wallet-connector-event'||data.connectorId!==CONNECTOR_ID||data.event!=='start')return;
+  if(event.source!==window.top||event.origin!==homeOrigin||data?.type!=='home:wallet-connector-event'||data.connectorId!==CONNECTOR_ID)return;
+  if(data.event==='select-request' && typeof data.value==='string' && data.value) requestedSelection=data.value;
+  else if(data.event==='start') requestedSelection=undefined;
+  else return;
   // A request that came while this window stood open is read first, and then keeps the window:
   // the start waits for a read as new as the press.
   startAsked=walletStateRevision+1;
@@ -160,6 +176,7 @@ function startIfAsked() {
   if(hostEffectInFlight?currentPhase==='disconnecting':!connectionRead)return;
   startAsked=0;
   if(hostEffectInFlight||unresolvedPayment())return;
+  if(requestedSelection)return selectRequest(requestedSelection);
   // One more address can wait; a request does not.
   if(requests.length){
     if(!activeRequest&&(outcome||connectionPage)){outcome=undefined;connectionPage=undefined;addingAccount=false;draw();}
@@ -196,7 +213,7 @@ function draw() {
   const shownSignin=signinRequest || signinResult?.request;
   if(shownSignin) {
     startAsked=0; // The sign-in has the window, and a press from before does not follow it.
-    const account={name:(connectionState?.session?.name||'your wallet').slice(0,40),mark:'wallet',connection:'WalletConnect',accounts:[{address:shownSignin.address,networks:[shownSignin.chain_namespace==='eip155:20'?'Elastos Smart Chain':'Base']}]};
+    const account={name:(connectionState?.session?.name||say("wallet-walletconnect.your_wallet")).slice(0,40),mark:'wallet',connection:'WalletConnect',accounts:[{address:shownSignin.address,networks:[shownSignin.chain_namespace==='eip155:20'?'Elastos Smart Chain':'Base']}]};
     currentView=connectionView({window:'walletconnect',stage:signinResult?.stage||(currentPhase==='checking'?'checking-response':'request-phone'),purpose:'home-signin',signinAction:shownSignin.action,signinComplete:signinResult?.complete,summary:reduceSummary(shownSignin,{connector:CONNECTOR_ID}),account,homeOrigin,supportedActions:canRequestClose?['stop-waiting','close-window']:['stop-waiting']});
     mounted=mountConnection(root,currentView,mounted);renderKey='signin:'+shownSignin.request_id;return;
   }
@@ -312,7 +329,7 @@ async function loadWalletState(revision) {
   ]);
   if (revision !== walletStateRevision) return false;
   // A list that Home could not read is not an empty one.
-  if (accountSummary?.available === false || requestSummary?.available === false) throw new Error('Home could not read its wallet lists.');
+  if (accountSummary?.available === false || requestSummary?.available === false) throw new Error(say.english("wallet-walletconnect.home_could_not_read_its_wallet_lists"));
   linkedAccounts=Array.isArray(accountSummary?.accounts) ? accountSummary.accounts : [];
   requests=(Array.isArray(requestSummary?.approval_requests) ? requestSummary.approval_requests : []).filter(signableRequest).map(row=>({...row,capsule_id:readText(row.capsule_id)}));
   if (selectedId && !requests.some(row=>row.request_id===selectedId)) selectedId=undefined;
@@ -374,24 +391,26 @@ async function cancelWalletWait() {
 async function requestCapsuleWalletEffect(action) {
   const epoch=actionEpoch;recoveryAction=action;pendingEffect=undefined;
   watchConnection();
-  if (!frameHomeToken || hostEffectInFlight) throw new Error('A wallet request is already active.');
+  if (!frameHomeToken || hostEffectInFlight) throw new Error(say.english("wallet-walletconnect.a_wallet_request_is_already_active"));
   hostEffectInFlight=true;connectionRead=false;draw();watchConnection();
   try {
     if (['link','approve'].includes(action.kind)) {
       const consent=await api('internet',{method:'POST',body:JSON.stringify({action:'request'})});
-      if(epoch!==actionEpoch)throw new Error('Wallet connection cancelled.');
+      if(epoch!==actionEpoch)throw new Error(say.english("wallet-walletconnect.wallet_connection_cancelled"));
       permissionStatus=consent.status;
       if (consent.status === 'granted') ownerConsentNeeded=false;
       if (consent.status !== 'granted') {
         pendingEffect={requestId:consent.request?.id,expiresAt:(consent.request?.issued_at+1800)*1000,action,run:action.kind === 'link' ? ()=>onConnect({fresh:action.fresh !== false}) : ()=>onRequestClick(action.approvalRequestId)};
         watchConnection();showInternetRequest();
-        throw Object.assign(new Error('WalletConnect needs internet access. An admin of this Home can allow it in Inbox. Then continue here.'),{tone:'muted'});
+        throw Object.assign(new Error(say.english("wallet-walletconnect.walletconnect_needs_internet_access_an_admin")),{tone:'muted'});
       }
     }
     const result=await connector.effect(action);
     if (epoch === actionEpoch) {
-      if (action.kind === 'approve') {outcome=result.effect === 'transaction' ? 'transaction-done' : 'request-done';activeRequest.status='completed';}
-      else outcome=action.kind === 'link' ? result.status === 'already-linked' ? 'account-already-linked' : walletChanged ? undefined : 'linked' : 'disconnected';
+      if (action.kind === 'approve') {
+        outcome=result.effect === 'transaction' ? 'transaction-done' : 'request-done';
+        activeRequest.status=result.status === 'sent_after_dismissal' ? 'dismissed' : 'completed';
+      } else outcome=action.kind === 'link' ? result.status === 'already-linked' ? 'account-already-linked' : walletChanged ? undefined : 'linked' : 'disconnected';
       if(result.status === 'linked'){addingAccount=false;connectionPage=undefined;}
       if(action.kind === 'disconnect')connectionState={};
       draw();
@@ -418,7 +437,7 @@ async function requestCapsuleWalletEffect(action) {
 function showInternetRequest() {window.top.postMessage({type:'home:open-target',target:'inbox',query:{notification_id:'walletconnect-internet:permission'},homeToken:frameHomeToken},homeOrigin);}
 async function copyConnectionLink(uri,{signal}) {
   signal.throwIfAborted();
-  if (!homeClipboard.canRequest()) throw new Error('Home Clipboard is unavailable.');
+  if (!homeClipboard.canRequest()) throw new Error(say.english("wallet-walletconnect.home_clipboard_is_unavailable"));
   const requestId=homeClipboard.newRequestId(),cancel=()=>homeClipboard.cancel(requestId);
   signal.addEventListener('abort',cancel,{once:true});
   try {await homeClipboard.writeText(uri,{purpose:'wallet.connection-link',requestId});signal.throwIfAborted();}
@@ -443,11 +462,11 @@ async function fetchJson(url,init) {
     try {const body=JSON.parse(detail);code=body.code||body.error;} catch {}
     if (code === 'walletconnect_admin_required') {
       ownerConsentNeeded=true;permissionStatus='off';pendingEffect=undefined;draw();watchConnection();
-      throw Object.assign(new Error('An admin of this Home can allow WalletConnect internet access in Inbox.'),{tone:'muted'});
+      throw Object.assign(new Error(say.english("wallet-walletconnect.an_admin_of_this_home_can_allow_walletconnect")),{tone:'muted'});
     }
     if (code === 'walletconnect_update_finishing') throw Object.assign(new Error(walletConnectMessages.updateFinishing),{tone:'muted'});
     if (response.status === 403) {launchExpired=true;draw();watchConnection();}
-    throw new Error(response.status === 403 ? 'This wallet window expired. Close it and open WalletConnect again.' : detail.trim() || 'ElastOS could not complete this request. Try again.');
+    throw new Error(response.status === 403 ? say.english("wallet-walletconnect.this_wallet_window_expired_close_it_and_open") : detail.trim() || say.english("wallet-walletconnect.elastos_could_not_complete_this_request_try"));
   }
   return response.json();
 }
@@ -492,9 +511,9 @@ addEventListener('message',async event=>{
       await connector.effect({kind:'status'});
       result=signinSelection=await connector.effect({kind:'signin-select'});
     } else {
-      if(!signinSelection||data.address!==signinSelection.address||data.chain_id!==signinSelection.chain_id)throw new Error('Wallet changed');
+      if(!signinSelection||data.address!==signinSelection.address||data.chain_id!==signinSelection.chain_id)throw new Error(say.english("wallet-walletconnect.wallet_changed"));
       const status=await connector.effect({kind:'status'}),selected=status.session;
-      if(!selected||selected.address?.toLowerCase()!==data.address.toLowerCase()||selected.chain!==`eip155:${data.chain_id}`)throw new Error('Wallet changed');
+      if(!selected||selected.address?.toLowerCase()!==data.address.toLowerCase()||selected.chain!==`eip155:${data.chain_id}`)throw new Error(say.english("wallet-walletconnect.wallet_changed"));
       if(data.operation==='check')result={};
       else if(data.operation==='connect-apps') {
         signinResult=undefined;appUseRequest=ownedRequest={request_id:data.requestId};hostEffectInFlight=true;draw();

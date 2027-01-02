@@ -4,7 +4,212 @@ import test from "node:test";
 import { bindWebAccess, webAccessRequest as wallet, notAllowedText as walletText, requireSaved as walletSaved } from "../capsules/wallet/browser/wallet-web-access.js";
 import { createWalletStateLoader } from "../capsules/wallet/browser/wallet-state.js";
 import { askWebAccess, requestedHosts } from "../capsules/home/browser/web-access-confirm.js";
-import { webAccessRequest as market, notAllowedText as marketText, requireSaved as marketSaved } from "../capsules/marketplace/browser/web-access.js";
+import { webAccessRequest as market, notAllowedText as marketText, requireSaved as marketSaved } from "../scripts/fixtures/former-pages/marketplace/browser/web-access.js";
+import { spoken } from "./words.mjs";
+import { createContentReader } from "../scripts/fixtures/former-pages/marketplace/browser/src/content-reads.js";
+
+const update = {
+  type: "elastos:runtime-events", schema: "elastos.home.runtime-events/v1",
+  events: [{ kind: "web-access.changed", scope: "web-access" }],
+};
+
+test("an open Wallet reads balances again when Home reports an address change", () => {
+  const source = readFileSync(new URL("../capsules/wallet/browser/wallet.js", import.meta.url), "utf8");
+  const handlers = source.slice(source.indexOf("function onRuntimeEvents("), source.indexOf("function onWalletActionClick("));
+  const top = {};
+  let refreshes = 0;
+  const receive = new Function("window", "homeParentOrigin", "refreshWalletState",
+    handlers + "\nreturn onRuntimeEvents;")({ top }, "https://home.test", async () => { refreshes++; });
+  receive({ source: top, origin: "https://home.test", data: update });
+  assert.equal(refreshes, 1);
+});
+
+const marketplace = readFileSync(new URL("../scripts/fixtures/former-pages/marketplace/browser/marketplace.js", import.meta.url), "utf8");
+function marketFunction(name) {
+  const start = marketplace.search(new RegExp(`^  (async )?function ${name}\\(`, "m"));
+  assert.ok(start > 0, name);
+  return marketplace.slice(start, marketplace.indexOf("\n  }\n", start) + 5);
+}
+
+test("Marketplace refreshes permission and retries failed reads on the open tab", async () => {
+  const top = {};
+  const event = { source: top, origin: "https://home.test", data: update };
+  for (const tab of ["discover", "explore", "shops"]) {
+    const state = {
+      destination: tab === "discover" ? "discover" : "media", mediaTab: tab, protectedContent: true,
+      webAccess: { items: true }, webAccessSaves: 0, catalogReadAt: Date.now(),
+      catalogLoaded: true, catalogFailed: true, shopsLoaded: true, shopsUnavailable: true,
+    };
+    const reads = [];
+    const receive = new Function("window", "state", "reads", `
+      const homeParentOrigin = "https://home.test", CATALOG_STALE_MS = 300000;
+      const listingMetadataAsked = new Set(), contentReader = { retryMissingImages() {} };
+      const accessWatch = { forget() { reads.push("access"); } }, payTokens = new Map();
+      const webAccess = { load: async () => null };
+      async function loadCatalogItems() {
+        reads.push("catalog"); state.catalogLoaded = true; state.catalogFailed = false;
+      }
+      const homeToken = "t", publicError = message => message, say = key => key;
+      const renderSurfaceState = () => {}, shopFromAnswer = row => row, loadShopAccess = async () => {};
+      let offline = true;
+      async function fetchWithTimeout() {
+        reads.push("shops");
+        if (offline) {
+          offline = false;
+          throw new Error("offline");
+        }
+        return { ok: true, json: async () => ({ channels: [] }) };
+      }
+      async function loadPayTokens() { reads.push("tokens"); payTokens.set("token", {}); }
+      function renderSections() {}
+      function render() { ensureMediaTabData(); state.banner = state.webAccess; }
+      ${["handleTrustedHomeMessage", "readWebAccess", "ensureMediaTabData", "loadShopsData"].map(marketFunction).join("\n")}
+      return handleTrustedHomeMessage;
+    `)({ top }, state, reads);
+    async function changed() {
+      reads.length = 0;
+      await receive(event);
+      await new Promise(setImmediate);
+      return reads.sort();
+    }
+    const expected = tab === "discover" ? ["access"] : ["access", tab === "shops" ? "shops" : "catalog", "tokens"];
+    assert.deepEqual(await changed(), expected, tab);
+    assert.equal(state.webAccess, null, tab);
+    assert.equal(state.banner, null, tab);
+    if (tab === "shops") {
+      assert.equal(state.shopsLoadError, "offline");
+      assert.deepEqual(await changed(), ["access", "shops"]);
+      assert.equal(state.shopsLoadError, null);
+    }
+    assert.deepEqual(await changed(), ["access"], "keep successful reads");
+  }
+});
+
+for (const tab of ["explore", "shops"]) test(`open ${tab} replaces directory results after removal and restoration`, async () => {
+  const top = {};
+  const state = {
+    destination: "media", mediaTab: tab, webAccessSaves: 0, mediaListings: [{ mintId: "mine" }],
+    catalog: [{ mintId: "old" }], catalogReady: true, catalogLoaded: true, catalogReadAt: Date.now(),
+    shops: [{ address: "old" }], shopsLoaded: true,
+  };
+  const pending = [];
+  const page = new Function("window", "state", "fetchWithTimeout", `
+    const homeParentOrigin = "https://home.test", homeToken = "t", CATALOG_STALE_MS = 300000;
+    const listingMetadataAsked = new Set(), contentReader = { retryMissingImages() {} };
+    const accessWatch = { forget() {} }, payTokens = new Map([["token", {}]]);
+    const webAccess = { load: async () => null }, renderSurfaceState = () => {};
+    const shopFromAnswer = row => row, catalogItemFromAnswer = row => row, loadShopAccess = async () => {};
+    let catalogReadSeq = 0, catalogRetryUsed = true;
+    const syncProtectedContent = () => {}, syncOwnedCopies = () => {}, updateInstalledBadge = () => {};
+    const syncHomeMenuManifest = () => {}, openPendingModelDetail = () => {}, checkShownRow = () => {};
+    const selectDestination = () => ensureMediaTabData();
+    function renderSections({ force } = {}) {
+      if (!state.menuOpen || force) state.cards = exploreSourceItems();
+    }
+    ${["handleTrustedHomeMessage", "readWebAccess", "ensureMediaTabData", "loadShopsData",
+      "loadCatalogItems", "readCatalogOnce", "exploreSourceItems", "render"].map(marketFunction).join("\n")}
+    return { receive: handleTrustedHomeMessage, exploreSourceItems };
+  `)({ top }, state, url => new Promise(resolve => pending.push({ url, resolve })));
+  const changed = () => page.receive({ source: top, origin: "https://home.test", data: update });
+  const answer = async (read, value) => {
+    read.resolve({ ok: true, json: async () => value });
+    await new Promise(setImmediate);
+  };
+  const rows = id => ({ items: [{ mintId: id, quantity: "" }], channels: [{ address: id }] });
+  state.menuOpen = tab === "explore";
+  state.cards = page.exploreSourceItems();
+  await changed();
+  assert.deepEqual(state.cards, [{ mintId: "mine" }], "an open card menu must not defer removal");
+  assert.deepEqual(page.exploreSourceItems(), [{ mintId: "mine" }]);
+  assert.deepEqual(state.shops, []);
+  assert.equal(pending.length, 1);
+  assert.match(pending[0].url, tab === "shops" ? /\/channels$/ : /\/items\b/);
+  await changed();
+  assert.equal(pending.length, 2);
+  await answer(pending[1], { unavailable: true, items: [], channels: [] });
+  await answer(pending[0], rows("late"));
+  assert.deepEqual(state.catalog, []);
+  assert.deepEqual(state.shops, []);
+  await changed();
+  assert.equal(pending.length, 3);
+  await answer(pending[2], rows("new"));
+  if (tab === "shops") assert.deepEqual(state.shops, [{ address: "new" }]);
+  else assert.deepEqual(page.exploreSourceItems().map(row => row.mintId), ["mine", "new"]);
+});
+
+test("Explore requests metadata for exactly the cards drawn across groups and the local shelf", () => {
+  const listings = Array.from({ length: 40 }, (_, id) => ({
+    id, catalogOnly: id < 25, mimeType: id < 22 || id === 39 ? "video/mp4" : "application/pdf",
+  }));
+  const groups = marketplace.slice(marketplace.indexOf("const EXPLORE_GROUPS ="), marketplace.indexOf("const EXPLORE_ROW_LIMIT ="));
+  const draw = new Function("listings", `
+    const say = key => key, escapeHtml = say, escapeAttr = say;
+    ${groups}
+    const els = { storeSections: {} }, state = { mediaTab: "explore", catalogReady: true, catalogNeedsApproval: true };
+    const filteredMediaListings = () => listings, sortExploreListings = rows => rows;
+    const shelfNotice = () => "", marketNotice = shelfNotice, renderExploreChips = shelfNotice, bindAppActions = shelfNotice;
+    const drawn = [], asked = [];
+    function renderMediaCard(row) { drawn.push(row.id); return ""; }
+    function requestListingMetadata(rows) { asked.push(...rows.map(row => row.id)); }
+    ${["renderExploreSections", "exploreSplitListings", "exploreLocalSectionMarkup", "groupExploreListings",
+      "exploreGroupFor", "exploreGroupId"].map(marketFunction).join("\n")}
+    return filter => {
+      drawn.length = asked.length = 0;
+      state.exploreFilter = filter;
+      renderExploreSections();
+      return { drawn, asked };
+    };
+  `)(listings);
+  const all = draw("all");
+  assert.ok(all.drawn.length > 20);
+  assert.deepEqual(all.asked, all.drawn);
+  const videos = draw("videos");
+  assert.deepEqual(videos.drawn, [39, 0, 1, 2]);
+  assert.deepEqual(videos.asked, videos.drawn);
+});
+
+test("an open Marketplace retries missing titles and covers once after an address change", async () => {
+  const functions = ["handleTrustedHomeMessage", "requestListingMetadata", "metadataFacts", "cardTitle"].map(marketFunction).join("\n");
+  let available = false;
+  const calls = [];
+  const reader = createContentReader({
+    token: "t", createObjectURL: () => "blob:cover",
+    fetchImpl: async path => {
+      calls.push(path);
+      return { ok: available, json: async () => ({ name: "Harbor" }), blob: async () => ({}) };
+    },
+  });
+  const listing = { mintId: "one", metadataCid: "b" + "a".repeat(55), displayName: "file" };
+  const cover = "b" + "c".repeat(55);
+  const top = {};
+  const page = new Function("window", "contentReader", "listing", "cover", `
+    const homeParentOrigin = "https://home.test", state = { destination: "media" };
+    const accessWatch = { forget() {} }, readWebAccess = async () => {}, payTokens = new Map([["token", {}]]);
+    const listingMetadataAsked = new Set(), listingMetadata = new Map(), itemKey = item => item.mintId;
+    const MAX_LISTING_TITLE_CHARS = 100;
+    let pending;
+    const renderSections = () => { pending = Promise.all([requestListingMetadata([listing]), contentReader.imageUrl(cover)]); };
+    const render = renderSections;
+    ${functions}
+    return { receive: handleTrustedHomeMessage, paint: renderSections, settled: () => pending, title: () => cardTitle(listing) };
+  `)({ top }, reader, listing, cover);
+  page.paint();
+  await page.settled();
+  assert.equal(page.title(), "file");
+  assert.equal(reader.readyImageUrl(cover), "");
+  available = true;
+  page.paint();
+  await page.settled();
+  assert.equal(calls.length, 2);
+  const event = { source: top, origin: "https://home.test", data: update };
+  page.receive(event);
+  await page.settled();
+  assert.equal(page.title(), "Harbor");
+  assert.equal(reader.readyImageUrl(cover), "blob:cover");
+  page.receive(event);
+  await page.settled();
+  assert.equal(calls.length, 4, "successful reads survive later changes");
+});
 
 const needs = [
   { host: "base.example", purpose: "balances", network: "base-mainnet" },
@@ -31,7 +236,7 @@ test("Wallet asks only for the balances it was refused, and names each address",
 
 // The page's own functions, with nothing around them but what they draw into.
 async function drawn(state, saved = false) {
-  const source = readFileSync(new URL("../capsules/marketplace/browser/marketplace.js", import.meta.url), "utf8");
+  const source = spoken(readFileSync(new URL("../scripts/fixtures/former-pages/marketplace/browser/marketplace.js", import.meta.url), "utf8"));
   const cut = (name) => {
     const start = source.search(new RegExp(`^  (async )?function ${name}\\(`, "m"));
     assert.ok(start > 0, `${name} is in marketplace.js`);
@@ -196,6 +401,27 @@ test("a full list is named, instead of asking for the passkey again", () => {
   }
 });
 
+test("Wallet reports a storage failure separately from a declined change", () => {
+  assert.throws(() => walletSaved({ status: 503, ok: false }), error => {
+    const message = walletText(error);
+    assert.match(message, /storage.*try again/i);
+    assert.doesNotMatch(message, /passkey/i);
+    return true;
+  });
+});
+
+test("Wallet names the purpose of the price address in German", () => {
+  const previous = elastosWords.language();
+  try {
+    elastosWords.set("de");
+    const ask = wallet({ needs, can_allow: true }, new Set(["base-mainnet"]));
+    assert.match(ask.text, /Kontostand und Preise/);
+    assert.match(ask.where, /Preise: prices.example/);
+  } finally {
+    elastosWords.set(previous);
+  }
+});
+
 test("old prices ask for permission too", () => {
   const prices = [{ host: "prices.example", purpose: "prices" }];
   const { title, text, where } = wallet({ needs: prices, can_allow: true }, new Set(), true);
@@ -221,6 +447,27 @@ test("Wallet asks Home whenever prices are old, not only when there are none", a
   assert.equal(parts.button.hidden, false);
   assert.equal(parts.strong.textContent, "Get new prices");
   assert.equal(parts.small.textContent, "Prices: prices.example.");
+});
+
+test("Wallet distinguishes a saved address from a failed balance refresh", async () => {
+  const parts = { strong: {}, p: {}, small: {}, button: { addEventListener: (_, press) => { parts.press = press; } } };
+  const section = { querySelector: name => parts[name] };
+  const said = [];
+  const access = bindWebAccess({
+    section, shellHeaders: () => ({}), showStatus: text => said.push(text),
+    requestPasskeyStepUp: async () => "token",
+    fetchJson: async () => ({ needs, can_allow: true }),
+    refresh: async () => { throw new Error("unavailable"); },
+  });
+  await access.update([{ refused: true, network: "base-mainnet" }], {});
+  const before = globalThis.fetch;
+  globalThis.fetch = async () => ({ ok: true, status: 200 });
+  try { await parts.press(); } finally { globalThis.fetch = before; }
+  assert.equal(section.hidden, true);
+  assert.equal(said.length, 1);
+  assert.match(said[0], /saved|allowed/i);
+  assert.match(said[0], /refresh|try again/i);
+  assert.doesNotMatch(said[0], /nothing was changed|passkey/i);
 });
 
 test("Wallet's old request is gone once Home saved the yes, even if nothing answers after it", async () => {

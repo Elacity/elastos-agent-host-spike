@@ -4,7 +4,7 @@
 //! alone says who sells that item and for how much. The purchase is the one of
 //! `gateway_marketplace_buy`: one recorded attempt, one exact request in Wallet,
 //! and the chain's own answer at the end. This file adds what an app needs
-//! before anybody pays: it came from its publisher and Home would install it, no
+//! before anybody pays: Home checked the bundle from its publisher, no
 //! wallet of this person holds the pass already, and the account has the money.
 
 use super::*;
@@ -14,15 +14,27 @@ use crate::protected_content_market::{
     self as market, RuntimeMarketItem, RuntimeMarketOffer, RuntimeMarketPurchaseRecord,
 };
 use crate::protected_content_runtime as custody;
+use crate::update::on_heap;
 use anyhow::Context;
 use elastos_common::AccessPolicy;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
+// The other side of a pass: the maker puts it up for sale.
+#[path = "gateway_marketplace_sell.rs"]
+mod gateway_marketplace_sell;
+pub(super) use gateway_marketplace_sell::{
+    decimal, paid_apps, pass_channels, passes_on_sale, sell_pass,
+};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) use gateway_marketplace_sell::{SellRequest, SwitchRequest};
+
 /// Why a pass is not sold to this person now. Nothing was paid, except where a
 /// reason says otherwise. The page has a sentence for each.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PassRefusal {
+    /// The owner has not turned paid apps on.
+    Off,
     /// This Home has no settings for the chain that holds the pass.
     Unsupported,
     /// The chain or the Wallet gave no answer about the pass or its price.
@@ -42,11 +54,15 @@ enum PassRefusal {
     /// The chain took the payment request and refused it. The fee is spent, the
     /// price is not.
     ChainRefused,
+    /// The purchase that this press goes on with is over: another window heard
+    /// its end. Only a new press buys anew.
+    Ended,
 }
 
 impl PassRefusal {
     const fn code(self) -> &'static str {
         match self {
+            Self::Off => "paid_apps_off",
             Self::Unsupported => "pass_unsupported",
             Self::Unchecked => "pass_unchecked",
             Self::NotSold => "pass_not_sold",
@@ -55,6 +71,7 @@ impl PassRefusal {
             Self::NotEnoughMoney => "not_enough_money",
             Self::BoughtBefore => "bought_before",
             Self::ChainRefused => "chain_refused",
+            Self::Ended => "purchase_ended",
         }
     }
 }
@@ -74,6 +91,9 @@ struct PassRequest {
     /// The terms the person pressed Buy on.
     #[serde(default)]
     agreed: Option<AgreedTerms>,
+    /// Nobody pressed Buy now: this only goes on with a recorded purchase.
+    #[serde(default)]
+    go_on: bool,
 }
 
 #[derive(Clone, Deserialize)]
@@ -124,7 +144,15 @@ struct Pressed((String, Value));
 
 impl Pressed {
     fn begin(whose: String, offer: &RuntimeMarketOffer) -> Self {
-        let press = (whose, json!(runtime_market_recorded_offer(offer)));
+        // These are the display terms. The chain supplies the processor later.
+        let press = (
+            whose,
+            json!({
+                "seller": offer.seller.to_ascii_lowercase(),
+                "price": offer.price,
+                "pay_token": offer.pay_token.to_ascii_lowercase(),
+            }),
+        );
         PRESSED.lock().unwrap().push(press.clone());
         Self(press)
     }
@@ -198,17 +226,21 @@ pub(super) async fn app_pass(
     done.await.unwrap_or_else(|error| refused(&error.into()))
 }
 
-/// An offer that can have a pass: it is signed and current, it names an item,
-/// and Wallet can show the app's name as it is.
+/// An offer that can have a pass: it names an item, Wallet can show the app's
+/// name as it is, and it is signed and current.
 fn paid_offer(notice: &CapsuleAnnouncementV1) -> anyhow::Result<()> {
-    crate::marketplace_capsule_discovery::verify_capsule_announcement(notice)?;
     let app = &notice.payload;
     let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"._-".contains(&byte);
     anyhow::ensure!(
         app.access.is_some() && app.name.bytes().all(plain),
         "invalid_announcement"
     );
-    Ok(())
+    crate::marketplace_capsule_discovery::verify_capsule_announcement(notice)
+}
+
+/// Only the day of the offer is over: everything else about it is right.
+fn has_ended(error: &anyhow::Error) -> bool {
+    error.to_string() == "offer_ended"
 }
 
 /// The answer to a press that got no pass yet: a wait, or a name for the page
@@ -252,15 +284,26 @@ impl Asker {
     }
 
     async fn look(&self, notice: &CapsuleAnnouncementV1) -> Response {
-        if let Err(error) = paid_offer(notice) {
-            return refused(&error);
+        // What a person bought or buys is still theirs when the offer has ended.
+        let ended = match paid_offer(notice) {
+            Err(error) if !has_ended(&error) => return refused(&error),
+            offer => offer.err(),
+        };
+        if let Some(copies) = self.numbered(notice) {
+            return match ended {
+                Some(ended) => refused(&ended),
+                None => Json(copies.look().await).into_response(),
+            };
         }
         let seen = async {
             let pass = self.pass(notice).await?;
             self.now(&pass).await
         };
         let answer = seen.await.unwrap_or_else(|error| told(&error, false).1);
-        Json(answer).into_response()
+        match ended {
+            Some(ended) if answer["state"] == "offered" => refused(&ended),
+            _ => Json(answer).into_response(),
+        }
     }
 
     async fn buy(&self, request: PassRequest) -> Response {
@@ -269,27 +312,59 @@ impl Asker {
         let Some(Ok(agreed)) = agreed else {
             return refused(&anyhow::anyhow!("invalid_announcement"));
         };
-        if let Err(error) = paid_offer(&notice) {
-            return refused(&error);
+        let ended = match paid_offer(&notice) {
+            Err(error) if !has_ended(&error) => return refused(&error),
+            offer => offer.err(),
+        };
+        if let Some(copies) = self.numbered(&notice) {
+            // The register keeps a copy at once, so there is nothing to go on
+            // with.
+            if ended.is_some() || request.go_on {
+                return self.look(&notice).await;
+            }
+            // Test coins are worth nothing, and the register keeps the copy. So
+            // Install fetches the app and checks it, not this press before it.
+            return match self.may_come(&notice, true).await {
+                Ok(None) => Json(copies.buy(&agreed.price).await).into_response(),
+                Ok(Some(asked)) => (StatusCode::CONFLICT, Json(asked)).into_response(),
+                Err(error) => refused(&error),
+            };
         }
         let pass = match self.pass(&notice).await {
             Ok(pass) => pass,
             Err(error) => {
-                let (status, answer) = told(&error, false);
+                let app = &notice.payload;
+                let uri = market::app_pass_uri(&app.publisher_did, &app.name);
+                let started =
+                    market::has_runtime_market_purchase(&self.state.data_dir, self.person(), &uri);
+                let (status, answer) = told(&error, started);
                 return (status, Json(answer)).into_response();
             }
         };
-        let _pressed = Pressed::begin(self.whose(&pass), &agreed);
+        let whose = self.whose(&pass);
+        let in_flight = request.go_on && Pressed::offer(&whose).is_some();
+        let _pressed = (!request.go_on).then(|| Pressed::begin(whose, &agreed));
         // An app that Home would not take is not worth its price. Once the
         // payment is out, only its end counts.
         let recorded = self.recorded(&pass);
         let started = !matches!(recorded, Ok(None));
-        if !matches!(&recorded, Ok(Some(record)) if record.is_paid()) {
+        if in_flight && !started {
+            return Json(json!({"state": "waiting", "stage": ""})).into_response();
+        }
+        if let (Some(ended), false, false) = (&ended, started, request.go_on) {
+            return refused(ended);
+        }
+        // Without a purchase to go on with, nothing is asked of the publisher.
+        let over = request.go_on && !started;
+        if !over && !matches!(&recorded, Ok(Some(record)) if record.is_paid()) {
             let asked = matches!(&recorded, Ok(Some(record))
                 if !runtime_market_attempt_unraised(&self.state, record));
             match self.may_come(&notice, asked).await {
                 Ok(None) => {}
-                Ok(Some(asked)) => return asked,
+                Ok(Some(mut asked)) => {
+                    asked["started"] = json!(started);
+                    return (StatusCode::CONFLICT, Json(asked)).into_response();
+                }
                 Err(error) => {
                     let mut answer = refusal(&error);
                     answer["started"] = json!(started);
@@ -297,7 +372,7 @@ impl Asker {
                 }
             }
         }
-        match self.purchase(&pass, &agreed).await {
+        match on_heap(|| self.purchase(&pass, &agreed, request.go_on)).await {
             Ok(answer) => Json(answer).into_response(),
             // A record that cannot be read may be a purchase all the same.
             Err(error) => {
@@ -308,18 +383,27 @@ impl Asker {
         }
     }
 
+    /// The edition of an app whose copies have numbers. A register keeps those,
+    /// and no chain is asked.
+    fn numbered(&self, notice: &CapsuleAnnouncementV1) -> Option<gateway_owned_copies::Sale> {
+        let policy = notice.payload.access.as_ref();
+        gateway_owned_copies::Sale::of(&self.state, self.person(), policy)
+    }
+
     /// Whether Home would take the app, and its publisher is approved. `Some`
     /// is the question that waits for the owner, the same as for Install. Until
     /// Wallet is `asked`, the app itself comes from its publisher each time and
-    /// has to pass all that Install checks, except the pass.
+    /// has to pass the bundle checks. Install checks the pass before starting a worker.
     async fn may_come(
         &self,
         notice: &CapsuleAnnouncementV1,
         asked: bool,
-    ) -> anyhow::Result<Option<Response>> {
+    ) -> anyhow::Result<Option<Value>> {
         use crate::third_party_install::{could_install, fetch_offered};
         let (home, app) = (&self.state.data_dir, &notice.payload);
-        could_install(home, notice)?;
+        // What waits in Wallet goes on also when the day of the offer is over,
+        // and still has to pass what Home knows about the app.
+        could_install(home, notice, asked)?;
         let runtime = installing_runtime(home).await?;
         let trusted = app.trusted(runtime.signature_verifier().await.approved_publishers());
         if trusted {
@@ -331,15 +415,25 @@ impl Asker {
             return Ok(None);
         }
         gateway_home_publisher_trust::ask_owner(home, &app.publisher_did, &app.name)?;
-        let asked = json!({"code": "publisher_trust_required", "publisher_did": app.publisher_did,
-            "fingerprint": app.publisher_fingerprint});
-        Ok(Some((StatusCode::CONFLICT, Json(asked)).into_response()))
+        Ok(Some(
+            json!({"code": "publisher_trust_required", "publisher_did": app.publisher_did,
+            "fingerprint": app.publisher_fingerprint}),
+        ))
     }
 
     /// The pass that the offer names, on the one chain with that name.
     async fn pass(&self, notice: &CapsuleAnnouncementV1) -> anyhow::Result<Pass> {
         let app = notice.payload.clone();
         let policy = app.access.clone().ok_or(PassRefusal::Unsupported)?;
+        let word = crate::paid_apps::paid_apps_word(&self.state.data_dir);
+        if word.map_err(|_| PassRefusal::Unchecked)? == Some(false) {
+            return Err(PassRefusal::Off.into());
+        }
+        // Without a word of the owner a new Home knows no chain with passes.
+        let unknown = match crate::paid_apps::paid_apps_enabled(&self.state.data_dir) {
+            true => PassRefusal::Unsupported,
+            false => PassRefusal::Off,
+        };
         let token_id = crate::decimal_uint256_to_hex_quantity(&policy.item_id)
             .ok_or(PassRefusal::Unsupported)?;
         let chains = wallet_chain_provider_data(&self.state, json!({"op": "networks"}))
@@ -348,7 +442,7 @@ impl Asker {
         let rows = chains["networks"].as_array().into_iter().flatten();
         let mut named = rows.filter(|row| row["id"] == policy.chain.as_str());
         let (chain, None) = (named.next(), named.next()) else {
-            return Err(PassRefusal::Unsupported.into());
+            return Err(unknown.into());
         };
         let text = |field: &str| Some(chain?[field].as_str()?.to_string());
         let (Some(chain_id), Some(chain_name), Some(coin)) = (
@@ -356,8 +450,13 @@ impl Asker {
             text("display_name"),
             text("native_symbol"),
         ) else {
-            return Err(PassRefusal::Unsupported.into());
+            return Err(unknown.into());
         };
+        // Wallet knows the same chain without what a pass needs.
+        let rights = chain.and_then(|row| row["rights_methods"].as_array());
+        if unknown == PassRefusal::Off && rights.is_none_or(|methods| methods.is_empty()) {
+            return Err(PassRefusal::Off.into());
+        }
         Ok(Pass {
             app,
             policy,
@@ -404,6 +503,13 @@ impl Asker {
         )
     }
 
+    /// One press or look at a time works on a purchase.
+    fn driver_lock(&self, pass: &Pass) -> anyhow::Result<Arc<tokio::sync::Mutex<()>>> {
+        // The lock goes by the item, whoever serves it.
+        let item = pass.item(pass.policy.contract.clone());
+        market::runtime_market_purchase_driver_lock(&self.state.data_dir, self.person(), &item)
+    }
+
     /// The chain has given the pass, so a payment that was still waiting for
     /// that ends now. Nothing here can ask Wallet for anything.
     async fn settle(&self, record: Option<RuntimeMarketPurchaseRecord>) {
@@ -425,7 +531,7 @@ impl Asker {
             external_signer: false,
             connector_id: None,
         };
-        self.drive_from(record, payer, true).await
+        on_heap(|| self.drive_from(record, payer, true)).await
     }
 
     async fn drive_from(
@@ -466,7 +572,13 @@ impl Asker {
             .map_err(|_| anyhow::Error::from(PassRefusal::Unchecked))?;
         match self.holds(pass).await {
             Ok(true) => {
-                self.settle(record).await;
+                // A press that works on it settles it as well.
+                if let Ok(lock) = self.driver_lock(pass) {
+                    if let Ok(_driver) = lock.try_lock() {
+                        // A press may have gone on with it, or begun, since the first look.
+                        self.settle(self.recorded(pass).ok().flatten()).await;
+                    }
+                }
                 return Ok(json!({"state": "held"}));
             }
             // A person without a wallet can still look at the price.
@@ -480,6 +592,8 @@ impl Asker {
             offer["currency"] = currency.clone();
             Some(offer)
         };
+        // Currency names are for display. A pending purchase keeps its exact terms.
+        let pending = |offer: Value| named(&offer).unwrap_or(offer);
         if let Some(record) = record {
             if is_complete(&record) {
                 return Err(PassRefusal::BoughtBefore.into());
@@ -488,11 +602,11 @@ impl Asker {
             // `mine` is false for a purchase that Marketplace started elsewhere.
             return Ok(json!({"state": "buying", "paid": record.is_paid(),
                 "mine": record.app_pass().is_some(), "chain": pass.chain_name,
-                "offer": offer.as_ref().and_then(named)}));
+                "offer": offer.map(pending)}));
         }
         if let Some(offer) = pressed {
             return Ok(json!({"state": "buying", "paid": false, "mine": true,
-                "chain": pass.chain_name, "offer": named(&offer)}));
+                "chain": pass.chain_name, "offer": pending(offer)}));
         }
         let offers = self.offers(pass).await?.offers;
         if offers.is_empty() {
@@ -522,8 +636,24 @@ impl Asker {
 
     /// Start the purchase, or go on with the recorded one. One press or many,
     /// one page or two: there is one record and one request in Wallet.
-    async fn purchase(&self, pass: &Pass, agreed: &RuntimeMarketOffer) -> anyhow::Result<Value> {
+    /// With `go_on` only a recorded one goes on, and nothing starts.
+    async fn purchase(
+        &self,
+        pass: &Pass,
+        agreed: &RuntimeMarketOffer,
+        go_on: bool,
+    ) -> anyhow::Result<Value> {
+        let lock = self.driver_lock(pass)?;
+        // One press at a time works on a recorded purchase. Before it is recorded
+        // nobody waits: a chain that is silent for the first press would hold up
+        // the next one, and of two presses only one makes a record.
+        let mut driver = match self.recorded(pass)? {
+            Some(_) => Some(lock.lock().await),
+            None => None,
+        };
         let recorded = self.recorded(pass)?;
+        // Another press may have heard the end of it while this one waited.
+        let over = recorded.is_none() && (go_on || driver.is_some());
         match self.holds(pass).await {
             // Whoever holds the pass pays for nothing, whatever still waits in
             // Wallet.
@@ -531,6 +661,7 @@ impl Asker {
                 self.settle(recorded).await;
                 return Ok(json!({"state": "held"}));
             }
+            _ if over => return Err(PassRefusal::Ended.into()),
             Ok(false) => {}
             // The payment is out. A chain that does not answer changes nothing,
             // and neither does a wallet that is no longer here.
@@ -553,14 +684,48 @@ impl Asker {
                     &pass.namespace(),
                 )
                 .await?;
-                let resuming = recorded.is_some();
-                let (record, buyer) = match recorded {
-                    Some(record) => self.resume(record, agreed, &buyer).await?,
-                    None => self.start(pass, agreed, buyer).await?,
+                // A request in Wallet whose offer is another one now would cost
+                // its fee and bring no pass.
+                let recorded = match recorded {
+                    Some(record) if record.app_pass().is_some() => {
+                        let (state, authority) = (&self.state, &self.authority);
+                        let raised = !runtime_market_attempt_unraised(state, &record);
+                        let ended = raised
+                            && close_changed_market_attempt(
+                                state,
+                                authority,
+                                &record,
+                                &agreed.seller,
+                            )
+                            .await?;
+                        (!ended).then_some(record)
+                    }
+                    recorded => recorded,
                 };
-                self.drive_from(record, buyer, resuming).await
+                let (record, buyer, resuming) = match recorded {
+                    Some(record) => {
+                        let (record, buyer) =
+                            on_heap(|| self.resume(record, agreed, &buyer)).await?;
+                        (record, buyer, true)
+                    }
+                    None => {
+                        let (record, buyer, joined) =
+                            on_heap(|| self.start(pass, agreed, buyer)).await?;
+                        if driver.is_none() {
+                            driver = Some(lock.lock().await);
+                        }
+                        // Another press may have gone on with it meanwhile, or
+                        // have ended it. What Home does not keep asks Wallet for
+                        // nothing.
+                        let now = self.recorded(pass)?;
+                        let now = now.filter(|now| now.attempt_id == record.attempt_id);
+                        (now.ok_or(PassRefusal::Ended)?, buyer, joined)
+                    }
+                };
+                on_heap(|| self.drive_from(record, buyer, resuming)).await
             }
         };
+        drop(driver);
         done.map_err(|error| {
             if error.is::<RuntimeMarketBuyReverted>() {
                 return PassRefusal::ChainRefused.into();
@@ -605,21 +770,19 @@ impl Asker {
         Ok((record, buyer))
     }
 
+    /// `true`: another press had recorded the purchase first.
     async fn start(
         &self,
         pass: &Pass,
         agreed: &RuntimeMarketOffer,
         buyer: RuntimeCustodyCreatorAccount,
-    ) -> anyhow::Result<(RuntimeMarketPurchaseRecord, RuntimeCustodyCreatorAccount)> {
+    ) -> anyhow::Result<(
+        RuntimeMarketPurchaseRecord,
+        RuntimeCustodyCreatorAccount,
+        bool,
+    )> {
         let (state, person) = (&self.state, self.person());
-        let item = RuntimeMarketItem {
-            chain_namespace: pass.namespace(),
-            network: pass.policy.chain.clone(),
-            ledger: pass.policy.contract.clone(),
-            token_id: pass.token_id.clone(),
-            operative: self.offers(pass).await?.operative,
-            kid: None,
-        };
+        let item = pass.item(self.offers(pass).await?.operative);
         let elsewhere = custody::load_runtime_custody_purchase_for_chain_item(
             &state.data_dir,
             person,
@@ -646,13 +809,29 @@ impl Asker {
         // recorded is the purchase, and the other goes on with it.
         use market::RuntimeMarketCreateOutcome::{Created, Existing, ListingPurchase};
         match market::create_runtime_market_purchase(&state.data_dir, &record)? {
-            Created => Ok((record, buyer)),
-            Existing(winner) => Box::pin(self.resume(*winner, agreed, &buyer)).await,
+            Created => Ok((record, buyer, false)),
+            Existing(winner) => {
+                let (record, buyer) = Box::pin(self.resume(*winner, agreed, &buyer)).await?;
+                Ok((record, buyer, true))
+            }
             ListingPurchase(purchase) => {
                 Err(runtime_market_listing_purchase_refusal(&purchase, line!()))
             }
         }
     }
+}
+
+/// The provider estimates the data fee per transaction. Before a token
+/// allowance, reserve it for both the allowance and the payment.
+fn transaction_fee(step: &Value, later_gas: u128) -> Option<u128> {
+    let gas = saturating_amount(step["gas_limit"].as_str()?)?.saturating_add(later_gas);
+    let price = saturating_amount(step["gas_price"].as_str()?)?;
+    let data = saturating_amount(step["funds"].get("data_fee")?.as_str()?)?;
+    let transactions = if later_gas == 0 { 1 } else { 2 };
+    Some(
+        gas.saturating_mul(price)
+            .saturating_add(data.saturating_mul(transactions)),
+    )
 }
 
 /// Whether the account has the price and the highest fee of each request that is
@@ -694,10 +873,19 @@ pub(super) async fn has_money(
     if own < value {
         return Err(PassRefusal::NotEnoughMoney.into());
     }
-    let step = json!({"op": "prepare_transaction", "from": from, "to": next.to, "value": next.value, "data": next.data});
-    let step = ask(step).await.map_err(no_answer)?;
-    let gas = amount(&step["gas_limit"])?.saturating_add(later_gas);
-    let needed = value.saturating_add(gas.saturating_mul(amount(&step["gas_price"])?));
+    let step = json!({"op": "prepare_transaction", "with_funds": true, "from": from, "to": next.to, "value": next.value, "data": next.data});
+    let step = ask(step).await.map_err(|error| {
+        // An estimate can fail for lack of funds before it gives a fee.
+        let why = error.1.to_ascii_lowercase();
+        if why.contains("eth_estimategas") && why.contains("insufficient funds") {
+            PassRefusal::NotEnoughMoney
+        } else {
+            no_answer(error)
+        }
+    })?;
+    let own = own.min(amount(&step["funds"]["balance"])?);
+    let fee = transaction_fee(&step, later_gas).ok_or(PassRefusal::Unchecked)?;
+    let needed = value.saturating_add(fee);
     let mut enough = needed < u128::MAX && own >= needed;
     let offer = &purchase.offer;
     if offer.pay_token != RUNTIME_CUSTODY_NATIVE_PAY_TOKEN {
@@ -717,6 +905,17 @@ pub(super) async fn has_money(
 impl Pass {
     fn namespace(&self) -> String {
         format!("eip155:{}", self.chain_id)
+    }
+
+    fn item(&self, operative: String) -> RuntimeMarketItem {
+        RuntimeMarketItem {
+            chain_namespace: self.namespace(),
+            network: self.policy.chain.clone(),
+            ledger: self.policy.contract.clone(),
+            token_id: self.token_id.clone(),
+            operative,
+            kid: None,
+        }
     }
 }
 
@@ -750,7 +949,7 @@ fn cheapest_of_each(offers: &[Value]) -> impl Iterator<Item = &Value> {
 
 /// A hex amount of money. More than 2^128 of the smallest unit is more than any
 /// account has, so it counts as that.
-fn saturating_amount(hex: &str) -> Option<u128> {
+pub(super) fn saturating_amount(hex: &str) -> Option<u128> {
     let digits = hex.strip_prefix("0x")?;
     if digits.is_empty() || !digits.bytes().all(|digit| digit.is_ascii_hexdigit()) {
         return None;
@@ -766,6 +965,25 @@ fn saturating_amount(hex: &str) -> Option<u128> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pending_usdc_press_keeps_the_terms_for_continue() -> anyhow::Result<()> {
+        let terms = AgreedTerms {
+            seller: "0x1111111111111111111111111111111111111111".into(),
+            price: "0xf4240".into(),
+            pay_token: "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913".into(),
+        }
+        .offer()?;
+        let id = "pending-usdc";
+        let press = Pressed::begin(id.into(), &terms);
+        let shown = Pressed::offer(id).unwrap();
+        assert_eq!(shown["seller"], terms.seller);
+        assert_eq!(shown["price"], terms.price);
+        assert_eq!(shown["pay_token"], terms.pay_token);
+        drop(press);
+        assert!(Pressed::offer(id).is_none());
+        Ok(())
+    }
 
     #[test]
     fn the_lowest_price_of_each_currency_is_shown() {
@@ -809,10 +1027,28 @@ mod tests {
             lapsed["message"],
             "This request expired before you answered it in your wallet. Try again."
         );
+        let given_up = after(Outcome::SaidNotSent);
+        assert_eq!(given_up["code"], "maybe_sent");
+        assert_eq!(
+            given_up["message"],
+            custody::RUNTIME_CUSTODY_SAID_NOT_SENT_MESSAGE
+        );
+        assert_eq!(
+            given_up["message"],
+            "This request may be sent already. Look in Wallet under Activity before you start again."
+        );
+        let forgotten = after(Outcome::Forgotten);
+        assert_eq!(forgotten["code"], "maybe_sent");
+        assert_eq!(
+            forgotten["message"],
+            custody::RUNTIME_CUSTODY_APPROVAL_HANDOFF_EXPIRED_MESSAGE
+        );
         for (reason, code) in [
             (Reason::Rejected, "approval_rejected"),
             (Reason::Expired, "approval_expired"),
             (Reason::MaybeSent, "maybe_sent"),
+            (Reason::SaidNotSent, "maybe_sent"),
+            (Reason::Forgotten, "maybe_sent"),
         ] {
             let closed = RuntimeCustodyApprovalClosed::new(reason);
             assert_eq!(told(&anyhow::Error::new(closed), true).1["code"], code);

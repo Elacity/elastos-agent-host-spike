@@ -1,0 +1,13 @@
+{
+  "core.new_capability_signing_key_generated_all": "Ein neuer Schlüssel für Erlaubnisse ist erzeugt. Alle früher ausgegebenen Token sind ungültig.",
+  "core.signing_key_changed_reload_before_rotating": "Der Schlüssel für Erlaubnisse hat sich geändert. Lade neu, bevor du ihn wechselst.",
+  "core.signing_key_rotated_reason_reason_epoch": "Der Schlüssel für Erlaubnisse ist gewechselt (Grund: {reason}). Stand {old_epoch} → {new_epoch}. Alle früheren Token sind ungültig.",
+  "core.this_homes_permission_key_what_error_path": "Der Schlüssel für Erlaubnisse dieses Homes {what}: {error} ({path}). Ohne gesicherten Schlüssel läuft Home nicht. Prüfe, ob der Ordner beschreibbar ist und Platz hat. Ist die Datei beschädigt, lege sie beiseite, während Home beendet ist: Home macht dann einen neuen Schlüssel, und jede frühere Erlaubnis endet.",
+  "core.this_platform_cannot_safely_replace_the": "Dieses System kann den Schlüssel für Erlaubnisse oder ihren Stand nicht sicher ersetzen.",
+  "core.the_saved_permission_state_is_newer_than_the": "Der gesicherte Stand der Erlaubnisse ist neuer als der dieses Programms. Er blieb, wie er ist.",
+  "core.invalid_capability_epoch_keep_home_stopped": "Der Stand der Erlaubnisse ist ungültig. Lass Home beendet und spiele den letzten geprüften Stand dieses Homes zurück.",
+  "core.fetched_content_is_not_a_capsule_bundle_with": "Der geholte Inhalt ist kein App-Paket mit capsule.json und geprüftem Einstieg. Eine einzelne WASM-Datei lässt sich auf diesem Weg nicht mehr starten.",
+  "core.fetched_capsule_bundle_is_missing_capsule": "Im geholten App-Paket fehlt capsule.json. Zum Starten ist ein echtes Paket nötig.",
+  "core.runtime_model_run_binding_unavailable": "Die Bindung für den Lauf des Modells ist nicht da",
+  "core.many_questions_of_this_app_wait_in_inbox": "In Inbox warten schon viele Fragen dieser App. Beantworte einige davon und versuche es dann noch einmal."
+}

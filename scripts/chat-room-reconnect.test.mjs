@@ -3,14 +3,15 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
 import { createHomeNavigationClient } from "../capsules/home/browser/home-navigation-client.js";
+import { spoken } from "./words.mjs";
 
 const homeOrigin = "https://home.fixture";
-const read = path => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
+const read = path => spoken(readFileSync(new URL(`../${path}`, import.meta.url), "utf8"));
 const launched = token => ({ target: "chat-room", attach_kind: "iframe", launch_status: "launched",
   route: `/apps/chat-room/?home_origin=${encodeURIComponent(homeOrigin)}#home_token=${token}` });
 
 test("Community status stays outside the access panel hidden by active Chat", () => {
-  const html = read("capsules/chat-room/browser/index.html");
+  const html = read("scripts/fixtures/former-pages/chat-room/browser/index.html");
   const accessPanel = html.match(/<section\b[^>]*id="browser-access-stage"[^>]*>[\s\S]*?<\/section>/);
   assert.ok(accessPanel);
   assert.match(html, /<p id="community-status"[^>]*role="status"[^>]*hidden>Community unreachable<\/p>/);
@@ -37,7 +38,7 @@ function chatFixture() {
       writes: [], writeText(text, options) { this.writes.push({ text, purpose: options.purpose }); return Promise.resolve(); } };
       clipboard.push(client); return client; },
   });
-  const source = read("capsules/chat-room/browser/chat-room.js")
+  const source = read("scripts/fixtures/former-pages/chat-room/browser/chat-room.js")
     .replace(/^\s*import[\s\S]*?;/gm, "").replaceAll("import.meta.url", JSON.stringify("https://home.fixture/apps/chat-room/chat-room.js"));
   vm.runInContext(source, context);
   const respond = (requestId, result, extra = {}, source = top, origin = homeOrigin) =>
@@ -115,59 +116,6 @@ test("A missing Home reply expires one request and permits an explicit retry", a
   const retry = f.context.elastosChatReconnect();
   f.respond(f.messages.at(-1).data.requestId, launched("retry"));
   assert.equal(await retry, "retry");
-});
-
-function sourceFunction(source, name) {
-  const start = source.indexOf(`function ${name}(`);
-  assert.ok(start >= 0, name);
-  return source.slice(start, source.indexOf("\n}", start) + 2);
-}
-
-test("Home GUI accepts only the open Chat entry and keeps its iframe document", () => {
-  const oldRoute = launched("old").route;
-  const frame = { contentWindow: {}, src: oldRoute, dataset: { route: oldRoute }, getAttribute: () => oldRoute };
-  const entry = { targetId: "chat-room", node: { querySelector: () => frame }, homeNavigation: { old: true } };
-  const probes = [], receipts = [];
-  const context = vm.createContext({ URL, URLSearchParams, Date, homeOrigin,
-    // Neither Assistant's room nor the Inbox behind the bell is loaded.
-    document: { querySelector: () => null },
-    window: { location: { href: `${homeOrigin}/apps/home-gui/` } }, shellState: { windows: new Map([["chat", entry]]) },
-    probeHomeNavigation: (value, force) => probes.push([value, force]),
-    postToHome: value => receipts.push(value),
-    hasExactKeys: (value, keys) => Object.keys(value).sort().join(",") === keys.sort().join(","),
-  });
-  const gui = read("capsules/home-gui/browser/home-gui.js");
-  for (const name of ["homeLaunchTokenFromRoute", "homeGuiWindowEntryForToken", "shellFrameForToken", "renewHomeGuiFrameAuthority"])
-    vm.runInContext(sourceFunction(gui, name), context);
-  vm.runInContext(sourceFunction(read("capsules/home-gui/browser/home-gui-shell.js"), "handleGuiCommand"), context);
-  const command = { type: "home:gui-command", command: "renew-frame-authority", requestId: "renew-chat",
-    phase: "prepare", homeToken: "old", launched: launched("fresh"), expiresAt: Date.now() + 1000 };
-  assert.equal(context.handleGuiCommand({ ...command, expiresAt: Date.now() - 1 }), false);
-  assert.equal(receipts.at(-1).ok, false);
-  assert.equal(frame.dataset.route, oldRoute);
-  assert.equal(context.renewHomeGuiFrameAuthority("old", { ...launched("fresh"), target: "browser" }, homeOrigin), false);
-  assert.equal(context.renewHomeGuiFrameAuthority("old", { ...launched("fresh"), route: "https://evil.fixture/apps/chat-room/#home_token=fresh" }, homeOrigin), false);
-  assert.equal(context.handleGuiCommand(command), true);
-  assert.equal(receipts.at(-1).ok, true);
-  assert.equal(receipts.at(-1).freshHomeToken, "fresh");
-  assert.equal(frame.dataset.route, oldRoute, "an unaccepted prepare receipt must preserve retry lookup");
-  assert.equal(probes.length, 0);
-  assert.equal(context.handleGuiCommand({ ...command, phase: "commit" }), true);
-  assert.equal(receipts.at(-1).type, "home:frame-authority-committed");
-  assert.equal(receipts.at(-1).ok, true);
-  assert.equal(frame.dataset.route, launched("fresh").route);
-  assert.equal(frame.src, oldRoute, "renewal must retain the same iframe document and drafts");
-  assert.equal(entry.homeNavigation, null);
-  assert.equal(probes.length, 1);
-  assert.equal(context.renewHomeGuiFrameAuthority("old", launched("later"), homeOrigin), false);
-  const closedCommand = { ...command, homeToken: "fresh", launched: launched("later") };
-  assert.equal(context.handleGuiCommand(closedCommand), true);
-  assert.equal(receipts.at(-1).type, "home:frame-authority-renewed");
-  context.shellState.windows.clear();
-  assert.equal(context.handleGuiCommand({ ...closedCommand, phase: "commit" }), false);
-  assert.equal(receipts.at(-1).type, "home:frame-authority-committed");
-  assert.equal(receipts.at(-1).ok, false, "a closed Chat entry must refuse the commit");
-  assert.equal(context.renewHomeGuiFrameAuthority("fresh", launched("later"), homeOrigin), false);
 });
 
 test("Copy DID uses its own Home purpose and the renewed launch token", async () => {

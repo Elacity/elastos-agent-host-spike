@@ -1933,7 +1933,7 @@ fn model_forged_child_journal_does_not_replace_the_returned_root() {
 fn model_readme_states_the_reference_model_boundary() {
     let readme = include_str!("../README.md");
     assert!(readme.contains(
-        "reference model, not the Runtime; counts toward no M1 check; the Runtime half is Anders's (#464, #463, #181)"
+        "reference model, not the Runtime; counts toward no M1 check; the Runtime half belongs to Runtime (#464, #463, #181)"
     ));
 }
 

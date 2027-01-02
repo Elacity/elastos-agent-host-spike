@@ -37,12 +37,12 @@ that nobody tests with another model or engine by accident; any other file is NO
 import json
 import os
 import re
-import shutil
 import signal
 import socket
 import subprocess
 import sys
 import time
+import release_apps
 import v3home
 from pathlib import Path
 
@@ -69,7 +69,8 @@ def given(variable, name, known):
     if not path.is_file():
         raise Outside("tool", f"{name} is not on this machine; set {variable}")
     if box.sha256(path) != known:
-        raise NoResult(f"{name} is not the file this test was written for; its SHA-256 is {box.sha256(path)}")
+        raise NoResult(f"{name} ({variable}) is another file than this test needs: its SHA-256 is {box.sha256(path)}, and "
+                       f"the one that belongs to this source has {known}")
     return path
 
 
@@ -192,10 +193,8 @@ def add_engine(home, installed):
     installed.update(facts)
     components = json.loads((home.data / "components.json").read_text())
     components["external"]["llama-server"] = entry
-    components["external"]["assistant"] = json.loads((ROOT / "components.json").read_text())["external"]["assistant"]
-    shutil.copytree(ROOT / "capsules/assistant", home.data / "capsules/assistant",
-                    ignore=shutil.ignore_patterns("*.test.mjs", "node_modules", "target"))
     (home.data / "components.json").write_text(json.dumps(components, sort_keys=True) + "\n")
+    release_apps.install(home, ("assistant",))  # Assistant as a release packs it
 
 
 def refusals(home):

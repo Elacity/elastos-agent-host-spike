@@ -7,13 +7,19 @@ import {observeWindowErrors,walletWindowLifetime} from './lib/walletconnect-phon
 import {refreshWalletWindow} from './lib/walletconnect-window-refresh.mjs';
 import {windowResources,windowTestOptions} from './lib/walletconnect-window-resources.mjs';
 const output=process.env.WALLETCONNECT_WINDOW_SCREENS;
+// Nothing that the window has asked Home for is still on its way.
+const readsEnded=r=>r.frame.waitForFunction(()=>{const life=window.__walletFixtureLifetime;return !life.fetches&&!life.bodies;});
+// The window tells Home when a link or an answer is done, and reads once more after it. Until that read has ended the
+// window can draw the step before it for a moment.
+const homeTold=r=>r.page.evaluate(()=>window.events.filter(event=>event.type==='home:refresh-summary').length);
+const windowRests=async(r,told)=>{await until(async()=>await homeTold(r)>told,'the window told Home that it is done');await readsEnded(r);};
 for(const engine of ['chromium','webkit'])for(const change of ['supported network','unsupported network','empty accounts'])test(`selection notice says only the true sentence for ${change} in ${engine}`,windowTestOptions(engine,60000),async t=>{
  const r=await setup(t,engine);r.peer.choose({chains:['eip155:8453',change==='unsupported network'?'eip155:137':'eip155:1']});await r.link();
  if(change==='empty accounts')await r.peer.emptyAccounts();else await r.peer.changeChain(change==='supported network'?'eip155:1':'eip155:137');
  const stage=change==='empty accounts'?'account-unavailable-unknown':change==='supported network'?'saved-unlinked':'network-unsupported';
  await r.state(stage);
  const text=await r.frame.locator('main').innerText();
- const sentence=change==='empty accounts'?'Your wallet is not showing an account.':change==='supported network'?'Your wallet is using a different network.':'This network is not supported here.';
+ const sentence=change==='empty accounts'?'Your wallet is not showing an account.':change==='supported network'?'Your wallet is using a different chain.':'This chain is not supported here.';
  assert.equal(text.split(sentence).length-1,1,'the true status appears once');
  assert.doesNotMatch(text,/Your wallet is using a different account\./);
  if(change!=='empty accounts')assert.doesNotMatch(text,/Your wallet is not showing an account\./);
@@ -35,12 +41,6 @@ async function refreshAndWaitForRedraw(r,change,words){
  assert.equal(await prior.evaluate(node=>node.isConnected),false,'the window was drawn anew');await prior.dispose();
 }
 const newReason=(r,reason)=>refreshAndWaitForRedraw(r,()=>{r.fixture.state.approvals[0].reason=reason;},()=>reason);
-// Nothing that the window has asked Home for is still on its way.
-const readsEnded=r=>r.frame.waitForFunction(()=>{const life=window.__walletFixtureLifetime;return !life.fetches&&!life.bodies;});
-// The window tells Home when a link or an answer is done, and reads once more after it. Until that read has ended the
-// window can draw the step before it for a moment.
-const homeTold=r=>r.page.evaluate(()=>window.events.filter(event=>event.type==='home:refresh-summary').length);
-const windowRests=async(r,told)=>{await until(async()=>await homeTold(r)>told,'the window told Home that it is done');await readsEnded(r);};
 async function setup(t,engine,mutation){
  const {fixture,peer,browser,defer}=await windowResources(t,engine);
  const page=await browser.newPage({viewport:{width:480,height:560}}),{errors}=observeWindowErrors(page,fixture);
@@ -327,7 +327,7 @@ for(const engine of ['chromium','webkit'])test(`background wallet redraw keeps H
 
 for(const engine of ['chromium','webkit'])test(`unsupported wallet network is named and cannot be linked in ${engine}`,windowTestOptions(engine,60000),async t=>{
  const r=await setup(t,engine);r.peer.choose({chains:['eip155:8453','eip155:137']});await r.link();await r.peer.changeChain('eip155:137');await r.state('network-unsupported');
- assert.match(await r.frame.locator('main').innerText(),/Unsupported network.*137/);assert.equal(await r.frame.locator('[data-action=finish]').count(),0);assert.equal(r.fixture.state.verified,1);
+ assert.match(await r.frame.locator('main').innerText(),/Unsupported chain.*137/);assert.equal(await r.frame.locator('[data-action=finish]').count(),0);assert.equal(r.fixture.state.verified,1);
  await r.capture('network-unsupported');assert.equal(await r.frame.locator('[data-action=back-to-connection]').count(),0);await r.peer.changeChain('eip155:8453');await r.state('linked');assert.deepEqual(r.errors,[]);
 });
 for(const engine of ['chromium','webkit'])for(const phase of ['idle','ownership','signature','result'])test(`relay drops and returns during ${phase} in ${engine}`,windowTestOptions(engine,60000),async t=>{
@@ -719,7 +719,7 @@ for(const engine of ['chromium','webkit'])test(`one Inbox entry owns cleanup and
  const r=await setup(t,engine);
  await r.page.evaluate(()=>addEventListener('message',event=>{if(event.data?.type==='home:open-target')window.internetTarget=event.data;}));
  r.fixture.state.cleanupPending=true;r.fixture.setPermission('revoked');await r.refresh();await r.state('internet-clearing');
- assert.match(await r.frame.locator('main').innerText(),/Choose Finish disconnecting in Inbox before you allow internet access again\./);
+ assert.match(await r.frame.locator('main').innerText(),/Choose Finish disconnecting in Inbox before you allow web access again\./);
  assert.equal(await r.frame.locator('[data-action=connect]').count(),0);
  assert.equal(await r.frame.locator('[data-action="back-to-connection"]').count(),0);
  await r.capture('internet-clearing');await r.click('inbox');

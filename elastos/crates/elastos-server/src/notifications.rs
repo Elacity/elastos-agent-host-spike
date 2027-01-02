@@ -17,6 +17,7 @@ const ROOM_ACCESS_REQUEST_KIND: &str = "room_access_request";
 const ROOM_ACCESS_REQUEST_ID_PREFIX: &str = "room-access-request:";
 const ROOM_ACCESS_REQUEST_TTL_SECS: u64 = 10 * 60;
 const EXTERNAL_HTTP_REQUEST_KIND: &str = "external_http_request";
+const SHARE_RESTORE_KIND: &str = "share_restore";
 const CONTACT_REQUEST_KIND: &str = "contact_request";
 const CONTACT_REQUEST_ID_PREFIX: &str = "contact-request:";
 const CUSTODY_NODE_REQUEST_KIND: &str = crate::custody_surface::INBOX_KIND_NODE_REQUEST;
@@ -145,7 +146,7 @@ impl NotificationEntryRecord {
             Some(owner) => viewer == Some(owner),
             None if matches!(
                 self.kind.as_str(),
-                ROOM_ACCESS_REQUEST_KIND | EXTERNAL_HTTP_REQUEST_KIND
+                ROOM_ACCESS_REQUEST_KIND | EXTERNAL_HTTP_REQUEST_KIND | SHARE_RESTORE_KIND
             ) =>
             {
                 admin
@@ -209,6 +210,67 @@ enum NotificationEventDisposition {
     Resolved,
 }
 
+pub(crate) enum ShareRestoreNotice {
+    Waiting,
+    Failed,
+}
+
+/// One Home-wide entry while shared files are unavailable. A completed
+/// restore clears the previous entry, including one from an earlier start.
+pub(crate) fn share_restore_notice(
+    data_dir: &Path,
+    notice: Option<ShareRestoreNotice>,
+) -> anyhow::Result<()> {
+    if notice.is_none() && !notifications_path(data_dir)?.try_exists()? {
+        return Ok(());
+    }
+    let _store = lock_store(data_dir)?;
+    let (path, mut store) = store_to_change(data_dir)?;
+    let mut created_at = now_ts();
+    let before = store.entries.len();
+    store.entries.retain(|entry| {
+        if entry.kind != SHARE_RESTORE_KIND {
+            return true;
+        }
+        created_at = created_at.max(entry.created_at.saturating_add(1));
+        false
+    });
+    if let Some(notice) = notice {
+        // The Inbox signature includes the id, while read and dismiss also check the time.
+        let (id, body) = match notice {
+            ShareRestoreNotice::Waiting => (
+                "share_restore:waiting",
+                say!("server.share_restore_waiting"),
+            ),
+            ShareRestoreNotice::Failed => {
+                ("share_restore:failed", say!("server.share_restore_failed"))
+            }
+        };
+        store.entries.push(NotificationEntryRecord {
+            // Each occurrence has its own dismissal in the event history,
+            // even if a successful restore cleared the last one this second.
+            id: format!("{id}:{:032x}", rand::random::<u128>()),
+            source_app: "home".into(),
+            kind: SHARE_RESTORE_KIND.into(),
+            title: say!("server.share_restore_title").into(),
+            body: body.into(),
+            action_ref: None,
+            created_at,
+            expires_at: None,
+            severity: NotificationSeverity::Attention,
+            read: false,
+            acted: false,
+            dismissed: false,
+            owner_profile_did: None,
+            message_seq: None,
+            dismissed_at: None,
+        });
+    } else if store.entries.len() == before {
+        return Ok(());
+    }
+    write_json_atomic(&path, &store)
+}
+
 pub fn sync_room_notifications(data_dir: &Path, summary: &RoomSummary) -> anyhow::Result<()> {
     let path = notifications_path(data_dir)?;
     // Nobody asks to join, and nothing was kept before: no folder is made for that.
@@ -253,8 +315,10 @@ pub fn sync_room_notifications(data_dir: &Path, summary: &RoomSummary) -> anyhow
         if let Some(existing) = store.entries.iter_mut().find(|entry| entry.id == id) {
             existing.title = format!("{} wants to join Chat", request.display_name);
             existing.body = format!(
-                "{} on {} wants to join {}.",
-                request.display_name, request.device_label, room_title
+                say!("server.display_name_on_device_label_wants_to_join"),
+                display_name = request.display_name,
+                device_label = request.device_label,
+                room_title = room_title
             );
             existing.action_ref = Some(NotificationActionRef {
                 app: summary.room_slug.clone(),
@@ -272,8 +336,10 @@ pub fn sync_room_notifications(data_dir: &Path, summary: &RoomSummary) -> anyhow
             kind: ROOM_ACCESS_REQUEST_KIND.to_string(),
             title: format!("{} wants to join Chat", request.display_name),
             body: format!(
-                "{} on {} wants to join {}.",
-                request.display_name, request.device_label, room_title
+                say!("server.display_name_on_device_label_wants_to_join"),
+                display_name = request.display_name,
+                device_label = request.device_label,
+                room_title = room_title
             ),
             action_ref: Some(NotificationActionRef {
                 app: summary.room_slug.clone(),
@@ -298,8 +364,10 @@ pub fn sync_room_notifications(data_dir: &Path, summary: &RoomSummary) -> anyhow
                     source_app: summary.room_slug.clone(),
                     title: format!("{} wants to join Chat", request.display_name),
                     body: format!(
-                        "{} on {} wants to join {}.",
-                        request.display_name, request.device_label, room_title
+                        say!("server.display_name_on_device_label_wants_to_join"),
+                        display_name = request.display_name,
+                        device_label = request.device_label,
+                        room_title = room_title
                     ),
                     action_ref: Some(NotificationActionRef {
                         app: summary.room_slug.clone(),
@@ -367,7 +435,7 @@ pub fn project_contact_request_notifications(
         let title =
             contact_request_notification_title(&request.display_name, request.handle.as_deref());
         // Decline answers with the signed Profile too, so the card says so.
-        let body = "Then you can write to each other. They chose this name themselves. Either answer shows them your name. Without an answer, the request ends by itself.".to_string();
+        let body = say!("server.then_you_can_write_to_each_other_they_chose").to_string();
         summary.entries.push(NotificationEntryView {
             id,
             source_app: "people".to_string(),
@@ -500,33 +568,29 @@ pub fn project_custody_request_notifications(
             },
             body: match request.stage {
                 CustodyRequestStage::Waiting => format!(
-                    "{} asks this Home to be a node in their custody pool for {} days, \
-                     run by {} in {}. {} Approving needs your passkey.",
-                    request.owner_name,
-                    request.term_days,
-                    request.run_by,
-                    request.location,
-                    crate::custody_surface::NODE_REQUEST_DUTIES
+                    say!("server.owner_name_asks_this_home_to_be_a_node_in"),
+                    owner_name = request.owner_name,
+                    term_days = request.term_days,
+                    run_by = request.run_by,
+                    location = request.location,
+                    node_request_duties = crate::custody_surface::NODE_REQUEST_DUTIES
                 ),
                 CustodyRequestStage::Resumable => format!(
-                    "Approving {}'s request did not finish, and nothing was set up yet. \
-                     {} Approve again to finish, or decline it.",
-                    request.owner_name,
-                    crate::custody_surface::NODE_REQUEST_DUTIES
+                    say!("server.approving_owner_name_s_request_did_not_finish"),
+                    owner_name = request.owner_name,
+                    node_request_duties = crate::custody_surface::NODE_REQUEST_DUTIES
                 ),
                 CustodyRequestStage::Finishing => format!(
-                    "Approving {}'s request did not finish. {} Approve again to finish \
-                     setting up this Home as their custody node.",
-                    request.owner_name,
-                    crate::custody_surface::NODE_REQUEST_DUTIES
+                    say!("server.approving_owner_name_s_request_did_not_finish_2"),
+                    owner_name = request.owner_name,
+                    node_request_duties = crate::custody_surface::NODE_REQUEST_DUTIES
                 ),
                 CustodyRequestStage::Incomplete => format!(
-                    "This Home's custody state is incomplete and needs repair. \
-                     Decline {}'s request to tell them.",
-                    request.owner_name
+                    say!("server.this_homes_custody_state_is_incomplete_and"),
+                    owner_name = request.owner_name
                 ),
                 CustodyRequestStage::ServesAnother => {
-                    "This Home serves another owner now. Decline this request.".to_string()
+                    say!("server.this_home_serves_another_owner_now_decline").to_string()
                 }
             },
             action_ref: Some(NotificationActionRef {
@@ -559,204 +623,8 @@ pub fn project_custody_request_notifications(
         .count();
 }
 
-/// The public metadata card's state (META-PUBLIC A4 §1.3), first match wins
-/// in the order of its variants. Built once per read from one snapshot that
-/// both the card and its Home events signature use.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PublicMetadataCard {
-    /// The withdrawal marker is present, or unreadable.
-    Stopping { stop_pending: Option<String> },
-    /// The consent record cannot be read.
-    ConsentUnreadable,
-    /// Enabled, and sharing is offered.
-    Sharing,
-    /// Enabled, and sharing is not offered now; `reason` names why.
-    Paused { reason: String },
-    /// No record or Disabled, and sharing is offered.
-    Offer { step_up_request: serde_json::Value },
-    /// No record or Disabled, and sharing is not offered: no card.
-    Hidden,
-}
-
-/// The public store's last definite reading (never a live provider read).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PublicMetadataStoreReading {
-    pub running: bool,
-    pub ready: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PublicMetadataCardState {
-    pub card: PublicMetadataCard,
-    pub store: Option<PublicMetadataStoreReading>,
-    /// When the state it shows began (the marker's or the consent's time).
-    pub since: u64,
-}
-
-const PUBLIC_METADATA_CARD_ID: &str = "public-metadata";
-const PUBLIC_METADATA_KINDS: [&str; 5] = [
-    crate::custody_surface::INBOX_KIND_PUBLIC_METADATA_CONSENT,
-    crate::custody_surface::INBOX_KIND_PUBLIC_METADATA_SHARING,
-    crate::custody_surface::INBOX_KIND_PUBLIC_METADATA_PAUSED,
-    crate::custody_surface::INBOX_KIND_PUBLIC_METADATA_STOPPING,
-    crate::custody_surface::INBOX_KIND_PUBLIC_METADATA_UNREADABLE,
-];
-
-impl PublicMetadataCardState {
-    fn kind(&self) -> Option<&'static str> {
-        Some(match self.card {
-            PublicMetadataCard::Stopping { .. } => {
-                crate::custody_surface::INBOX_KIND_PUBLIC_METADATA_STOPPING
-            }
-            PublicMetadataCard::ConsentUnreadable => {
-                crate::custody_surface::INBOX_KIND_PUBLIC_METADATA_UNREADABLE
-            }
-            PublicMetadataCard::Sharing => {
-                crate::custody_surface::INBOX_KIND_PUBLIC_METADATA_SHARING
-            }
-            PublicMetadataCard::Paused { .. } => {
-                crate::custody_surface::INBOX_KIND_PUBLIC_METADATA_PAUSED
-            }
-            PublicMetadataCard::Offer { .. } => {
-                crate::custody_surface::INBOX_KIND_PUBLIC_METADATA_CONSENT
-            }
-            PublicMetadataCard::Hidden => return None,
-        })
-    }
-
-    /// The admin's Home events line (A45-F3):
-    /// `public-metadata:<card kind>:<liveness>:<ready>:<stop_pending sha256
-    /// prefix>`. No time and no peer count, so it moves only when the card
-    /// would.
-    pub fn realtime_signature(&self) -> String {
-        let liveness = match self.store {
-            Some(reading) if reading.running => "running",
-            Some(_) => "down",
-            None => "none",
-        };
-        let ready = self.store.is_some_and(|reading| reading.ready);
-        let stop_pending = match &self.card {
-            PublicMetadataCard::Stopping {
-                stop_pending: Some(reason),
-            } => hex::encode(Sha256::digest(reason.as_bytes()))[..16].to_string(),
-            _ => String::new(),
-        };
-        format!(
-            "public-metadata:{}:{liveness}:{ready}:{stop_pending}",
-            self.kind().unwrap_or("none")
-        )
-    }
-}
-
-fn public_metadata_entry(state: &PublicMetadataCardState) -> Option<NotificationEntryView> {
-    let kind = state.kind()?;
-    let stop = || NotificationActionRef {
-        app: "inbox".to_string(),
-        action_id: crate::custody_surface::INBOX_ACTION_PUBLIC_METADATA_STOP.to_string(),
-    };
-    let (title, body, action_ref, severity, read, step_up_request) = match &state.card {
-        PublicMetadataCard::Stopping { stop_pending } => (
-            "Stopping metadata sharing".to_string(),
-            match stop_pending {
-                None => "Stopping…".to_string(),
-                Some(reason) => format!("Still stopping: {reason}. Your Home keeps trying."),
-            },
-            stop(),
-            if stop_pending.is_some() {
-                NotificationSeverity::Attention
-            } else {
-                NotificationSeverity::Info
-            },
-            stop_pending.is_none(),
-            None,
-        ),
-        PublicMetadataCard::ConsentUnreadable => (
-            "Metadata sharing".to_string(),
-            "Metadata sharing state can't be read. Stop sharing to reset it.".to_string(),
-            stop(),
-            NotificationSeverity::Attention,
-            false,
-            None,
-        ),
-        PublicMetadataCard::Sharing => (
-            "Metadata sharing is on".to_string(),
-            format!(
-                "Your Home shares minted assets' metadata on public IPFS.{}",
-                match state.store {
-                    Some(reading) if reading.running && reading.ready => {
-                        " Its public IPFS node is ready."
-                    }
-                    Some(reading) if reading.running => " Its public IPFS node is starting.",
-                    Some(_) => " Its public IPFS node is not running.",
-                    None => "",
-                }
-            ),
-            stop(),
-            NotificationSeverity::Info,
-            true,
-            None,
-        ),
-        PublicMetadataCard::Paused { reason } => (
-            "Metadata sharing is paused".to_string(),
-            format!("Metadata sharing is paused on this Home ({reason}). Your consent is kept."),
-            stop(),
-            NotificationSeverity::Info,
-            true,
-            None,
-        ),
-        // A quiet standing card: info AND an explicit `read: true`, since an
-        // info entry alone still counts unread. It keeps no read or dismiss
-        // state of its own.
-        PublicMetadataCard::Offer { step_up_request } => (
-            "Share minted assets' metadata on public IPFS?".to_string(),
-            crate::public_metadata_consent::CONSENT_WORDING.to_string(),
-            NotificationActionRef {
-                app: "inbox".to_string(),
-                action_id: crate::custody_surface::INBOX_ACTION_PUBLIC_METADATA_ENABLE.to_string(),
-            },
-            NotificationSeverity::Info,
-            true,
-            Some(step_up_request.clone()),
-        ),
-        PublicMetadataCard::Hidden => return None,
-    };
-    Some(NotificationEntryView {
-        id: PUBLIC_METADATA_CARD_ID.to_string(),
-        source_app: "creator".to_string(),
-        kind: kind.to_string(),
-        title,
-        body,
-        action_ref: Some(action_ref),
-        created_at: state.since,
-        expires_at: None,
-        severity,
-        read,
-        acted: false,
-        dismissed: false,
-        passkey_approval: step_up_request.is_some(),
-        step_up_request,
-    })
-}
-
-/// Projects the public metadata card into one read response. Pure: the
-/// caller builds the snapshot (admin only), and this never reads state.
-pub fn project_public_metadata_notifications(
-    summary: &mut NotificationSummary,
-    state: &PublicMetadataCardState,
-) {
-    summary
-        .entries
-        .retain(|entry| !PUBLIC_METADATA_KINDS.contains(&entry.kind.as_str()));
-    if let Some(entry) = public_metadata_entry(state) {
-        summary.entries.push(entry);
-    }
-    summary.unread_count = summary.entries.iter().filter(|entry| !entry.read).count();
-    summary.attention_count = summary
-        .entries
-        .iter()
-        .filter(|entry| entry.severity == NotificationSeverity::Attention)
-        .count();
-}
+mod public_metadata;
+pub use public_metadata::*;
 
 /// Records, once per pool, that this Home's node is in its owner's signed
 /// pool. The entry belongs to the admin Profile the owner told, and an older
@@ -878,8 +746,8 @@ pub(crate) fn weekly_home_keys_reminder(
                 id: id.clone(),
                 source_app: "home".to_string(),
                 kind: HOME_KEYS_KIND.to_string(),
-                title: "Set a Home passphrase".to_string(),
-                body: "It protects your private files and Wallet on this device. Open Home keys in the ElastOS menu.".to_string(),
+                title: say!("server.set_a_home_passphrase").to_string(),
+                body: say!("server.it_protects_your_private_files_and_wallet_on").to_string(),
                 action_ref: None,
                 created_at: now,
                 expires_at: None,
@@ -919,7 +787,7 @@ fn contact_request_notification_id(request_hash: &str) -> String {
 
 /// Records that a direct message arrived, one live entry per conversation.
 /// A repeat message resurfaces the entry; reading the conversation in Chat
-/// resolves it through [`mark_acted_for_action`] with the same action id.
+/// resolves the version that was present when the read began.
 /// The sender name is the signed Profile name the receive path verified —
 /// this module never invents one.
 pub fn upsert_direct_message_notification(
@@ -937,8 +805,14 @@ pub fn upsert_direct_message_notification(
         .entries
         .retain(|entry| entry.kind != DIRECT_MESSAGE_KIND || entry.owner_profile_did.is_some());
     let owner = Some(owner_profile_did.to_string());
-    let title = format!("New message from {sender_display_name}");
-    let body = format!("{sender_display_name} sent you a message in Chat.");
+    let title = format!(
+        say!("server.new_message_from_sender_display_name"),
+        sender_display_name = sender_display_name
+    );
+    let body = format!(
+        say!("server.sender_display_name_sent_you_a_message_in"),
+        sender_display_name = sender_display_name
+    );
     let action_ref = Some(NotificationActionRef {
         app: "chat-room".to_string(),
         action_id: direct_message_notification_action_id(conversation_id),
@@ -1076,8 +950,8 @@ pub(crate) fn sync_community_message_notification(
                 id,
                 source_app: "chat-room".to_string(),
                 kind: COMMUNITY_MESSAGE_KIND.to_string(),
-                title: "New Community messages".to_string(),
-                body: "New messages are available in Community.".to_string(),
+                title: say!("server.new_community_messages").to_string(),
+                body: say!("server.new_messages_are_available_in_community").to_string(),
                 action_ref: Some(NotificationActionRef {
                     app: "chat-room".to_string(),
                     action_id: "chat-open-community".to_string(),
@@ -1295,11 +1169,60 @@ fn external_http_request_notification_id(request_id: &str) -> String {
     format!("external-http-request:{request_id}")
 }
 
+/// A read can settle only the notice that preceded its message snapshot.
+pub(crate) struct DirectMessageNotice {
+    owner: String,
+    action: String,
+    version: u64,
+}
+
+pub(crate) fn direct_message_notice(
+    data_dir: &Path,
+    owner: &str,
+    conversation: &str,
+) -> anyhow::Result<Option<DirectMessageNotice>> {
+    let id = direct_message_notification_id(conversation);
+    let path = notifications_path(data_dir)?;
+    let store = read_json_or_default::<NotificationStore>(&path)?;
+    let notice = store.entries.into_iter().find(|entry| {
+        entry.id == id
+            && entry.kind == DIRECT_MESSAGE_KIND
+            && entry.visible_to(Some(owner), false)
+            && !entry.acted
+            && !entry.dismissed
+    });
+    Ok(notice.map(|entry| DirectMessageNotice {
+        owner: owner.into(),
+        action: direct_message_notification_action_id(conversation),
+        version: entry.created_at,
+    }))
+}
+
+impl DirectMessageNotice {
+    pub(crate) fn resolve(self, data_dir: &Path) -> anyhow::Result<usize> {
+        mark_acted_at(
+            data_dir,
+            Some(&self.owner),
+            &self.action,
+            Some(self.version),
+        )
+    }
+}
+
 /// Resolves the entries `viewer` may see whose action is `action_id`.
 pub fn mark_acted_for_action(
     data_dir: &Path,
     viewer: Option<&str>,
     action_id: &str,
+) -> anyhow::Result<usize> {
+    mark_acted_at(data_dir, viewer, action_id, None)
+}
+
+fn mark_acted_at(
+    data_dir: &Path,
+    viewer: Option<&str>,
+    action_id: &str,
+    version: Option<u64>,
 ) -> anyhow::Result<usize> {
     let _store = lock_store(data_dir)?;
     let (path, mut store) = store_to_change(data_dir)?;
@@ -1311,6 +1234,7 @@ pub fn mark_acted_for_action(
             .as_ref()
             .map(|action_ref| action_ref.action_id.as_str())
             == Some(action_id)
+            && version.is_none_or(|seen| entry.created_at == seen)
             && !entry.acted
             && entry.visible_to(viewer, viewer.is_none())
         {
@@ -1349,19 +1273,36 @@ pub fn mark_read(
     id: &str,
     seen: Option<u64>,
 ) -> anyhow::Result<bool> {
+    mark_all_read(data_dir, viewer, admin, &[(id, seen)]).map(|updated| updated > 0)
+}
+
+/// Marks the entries with these ids read, in one write: how many were new. Beside
+/// each id is the time of the entry that the person saw, as in [`mark_read`].
+pub fn mark_all_read(
+    data_dir: &Path,
+    viewer: Option<&str>,
+    admin: bool,
+    ids: &[(&str, Option<u64>)],
+) -> anyhow::Result<usize> {
     let _store = lock_store(data_dir)?;
     let (path, mut store) = store_to_change(data_dir)?;
 
-    let mut updated = false;
+    let ids = ids
+        .iter()
+        .copied()
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let mut updated = 0;
     for entry in &mut store.entries {
-        let shown = entry.id == id && seen.is_none_or(|seen| entry.created_at <= seen);
+        let shown = ids
+            .get(entry.id.as_str())
+            .is_some_and(|seen| seen.is_none_or(|seen| entry.created_at <= seen));
         if shown && !entry.read && entry.visible_to(viewer, admin) {
             entry.read = true;
-            updated = true;
+            updated += 1;
         }
     }
 
-    if updated {
+    if updated > 0 {
         write_json_atomic(&path, &store)?;
     }
     Ok(updated)
@@ -1410,6 +1351,49 @@ pub fn dismiss(
     Ok(updated)
 }
 
+/// Removes what belongs to one Profile. The person moved to another Home.
+#[cfg(unix)]
+pub(crate) fn forget_person(data_dir: &Path, profile_did: &str) -> anyhow::Result<()> {
+    let _lock = lock_store(data_dir)?;
+    let path = notifications_path(data_dir)?;
+    let mut store = read_json_or_default::<NotificationStore>(&path)?;
+    let before = store.entries.len();
+    let events_path = notification_events_path(data_dir)?;
+    let mut events = read_json_or_default::<NotificationEventStore>(&events_path)?;
+    let events_before = events.entries.len();
+    let theirs: std::collections::BTreeSet<String> = store
+        .entries
+        .iter()
+        .filter(|entry| entry.owner_profile_did.as_deref() == Some(profile_did))
+        .map(|entry| entry.id.clone())
+        .collect();
+    events
+        .entries
+        .retain(|event| match &event.owner_profile_did {
+            Some(owner) => owner != profile_did,
+            None => !theirs.contains(&event.id) && !names(event, profile_did),
+        });
+    store
+        .entries
+        .retain(|entry| match &entry.owner_profile_did {
+            Some(owner) => owner != profile_did,
+            None => !theirs.contains(&entry.id) && !names(entry, profile_did),
+        });
+    if events.entries.len() != events_before {
+        write_json_atomic(&events_path, &events)?;
+    }
+    if store.entries.len() != before {
+        write_json_atomic(&path, &store)?;
+    }
+    Ok(())
+}
+
+/// Whether a stored entry holds this Profile anywhere.
+#[cfg(unix)]
+fn names(entry: &impl Serialize, profile_did: &str) -> bool {
+    serde_json::to_string(entry).is_ok_and(|text| text.contains(profile_did))
+}
+
 /// The store as a writer changes it, under the caller's [`lock_store`].
 fn store_to_change(data_dir: &Path) -> anyhow::Result<(PathBuf, NotificationStore)> {
     let path = notifications_path(data_dir)?;
@@ -1452,7 +1436,11 @@ fn record_event(data_dir: &Path, event: NotificationEventRecord) -> anyhow::Resu
     if store.schema.trim().is_empty() {
         store.schema = NOTIFICATION_EVENTS_SCHEMA.to_string();
     }
-    if store.entries.iter().any(|entry| entry.id == event.id) {
+    if store
+        .entries
+        .iter()
+        .any(|entry| entry.id == event.id && entry.owner_profile_did == event.owner_profile_did)
+    {
         return Ok(());
     }
     store.entries.push(event);
@@ -1466,17 +1454,17 @@ fn room_access_request_notification_id(request_id: &str) -> String {
     format!("{ROOM_ACCESS_REQUEST_ID_PREFIX}{request_id}")
 }
 
+/// Only a file that was never written stands for the default. An empty one lost
+/// what it held, so it is refused like any other damaged file.
 fn read_json_or_default<T>(path: &Path) -> anyhow::Result<T>
 where
     T: serde::de::DeserializeOwned + Default,
 {
-    if !path.exists() {
-        return Ok(T::default());
-    }
-    let bytes = fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
-    if bytes.is_empty() {
-        return Ok(T::default());
-    }
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(T::default()),
+        Err(err) => return Err(err).with_context(|| format!("failed to read {}", path.display())),
+    };
     serde_json::from_slice(&bytes).with_context(|| format!("invalid {}", path.display()))
 }
 
@@ -1524,6 +1512,74 @@ mod tests {
 
     const ALICE: &str = "did:key:z6MkAlice";
     const BOB: &str = "did:key:z6MkBob";
+
+    #[test]
+    fn share_restore_is_visible_and_dismissible_only_by_admins() {
+        let home = tempfile::tempdir().unwrap();
+        let data = home.path();
+        share_restore_notice(data, Some(ShareRestoreNotice::Failed)).unwrap();
+        let admin = || load_summary_for(data, Some(ALICE), true).unwrap();
+        let entry = admin().entries.remove(0);
+        let seen = Some(entry.created_at);
+        assert!(load_summary_for(data, Some(BOB), false)
+            .unwrap()
+            .entries
+            .is_empty());
+        assert!(!mark_read(data, Some(BOB), false, &entry.id, seen).unwrap());
+        assert!(!dismiss(data, Some(BOB), false, &entry.id, seen).unwrap());
+        assert_eq!(admin().unread_count, 1);
+        assert!(dismiss(data, Some(ALICE), true, &entry.id, seen).unwrap());
+        assert!(admin().entries.is_empty());
+    }
+
+    #[test]
+    fn share_restore_records_each_dismissal_once() {
+        let home = tempfile::tempdir().unwrap();
+        let data = home.path();
+        for _ in 0..2 {
+            share_restore_notice(data, Some(ShareRestoreNotice::Failed)).unwrap();
+            let entry = load_summary(data).unwrap().entries.remove(0);
+            let seen = Some(entry.created_at);
+            assert!(dismiss(data, None, true, &entry.id, seen).unwrap());
+            assert!(!dismiss(data, None, true, &entry.id, seen).unwrap());
+            share_restore_notice(data, None).unwrap();
+        }
+        let events: NotificationEventStore =
+            read_json_or_default(&notification_events_path(data).unwrap()).unwrap();
+        assert_eq!(events.entries.len(), 2);
+        assert_ne!(events.entries[0].id, events.entries[1].id);
+    }
+
+    #[test]
+    fn share_restore_failure_replaces_waiting_and_rejects_stale_actions() {
+        let home = tempfile::tempdir().unwrap();
+        let data = home.path();
+        share_restore_notice(data, Some(ShareRestoreNotice::Waiting)).unwrap();
+        // Force the previous stamp ahead of the clock, even across a second boundary.
+        let (path, mut store) = store_to_change(data).unwrap();
+        let waiting = &mut store.entries[0];
+        waiting.created_at = now_ts() + 60;
+        let seen = waiting.created_at;
+        let old_id = waiting.id.clone();
+        write_json_atomic(&path, &store).unwrap();
+
+        share_restore_notice(data, Some(ShareRestoreNotice::Failed)).unwrap();
+        let summary = load_summary_for(data, Some(ALICE), true).unwrap();
+        assert_eq!(summary.entries.len(), 1);
+        let failed = &summary.entries[0];
+        assert_ne!(failed.id, old_id, "the Inbox signature includes the id");
+        assert!(failed.created_at > seen);
+        for id in [&old_id, &failed.id] {
+            assert!(!mark_read(data, Some(ALICE), true, id, Some(seen)).unwrap());
+            assert!(!dismiss(data, Some(ALICE), true, id, Some(seen)).unwrap());
+        }
+        assert_eq!(
+            load_summary_for(data, Some(ALICE), true)
+                .unwrap()
+                .unread_count,
+            1
+        );
+    }
 
     fn owned_summary(data: &Path, owner: &str) -> NotificationSummary {
         let mut summary = load_summary(data).unwrap();
@@ -2064,6 +2120,22 @@ mod tests {
     }
 
     #[test]
+    fn reading_a_chat_only_resolves_the_notice_present_before_the_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path();
+        let talk = "direct:a";
+        let notice = || direct_message_notice(data, ALICE, talk).unwrap();
+        assert!(notice().is_none());
+        upsert_direct_message_notification(data, ALICE, talk, "Bob", 100).unwrap();
+        let shown = notice().unwrap();
+        upsert_direct_message_notification(data, ALICE, talk, "Bob", 100).unwrap();
+        assert_eq!(shown.resolve(data).unwrap(), 0);
+        assert_eq!(owned_summary(data, ALICE).unread_count, 1);
+        assert_eq!(notice().unwrap().resolve(data).unwrap(), 1);
+        assert!(notice().is_none());
+    }
+
+    #[test]
     fn reading_or_dismissing_the_old_message_leaves_the_new_one_unread() {
         let tmp = tempfile::tempdir().unwrap();
         let id = direct_message_notification_id("direct:a");
@@ -2124,6 +2196,37 @@ mod tests {
             events.entries[0].notification_id,
             "room-access-request:req-1"
         );
+    }
+
+    /// Both files with alerts: one that lost what it held is damage and not an
+    /// empty Inbox, so it is refused and stays as it is.
+    #[test]
+    fn an_emptied_alert_file_is_refused_and_stays() {
+        for file in [notifications_path, notification_events_path] {
+            let tmp = tempfile::tempdir().unwrap();
+            sync_room_notifications(tmp.path(), &sample_summary()).unwrap();
+            let path = file(tmp.path()).unwrap();
+            fs::write(&path, b"").unwrap();
+            let refusal = dismiss(tmp.path(), None, true, "room-access-request:req-1", None)
+                .expect_err("an emptied file was read");
+            assert_eq!(refusal.to_string(), format!("invalid {}", path.display()));
+            assert_eq!(fs::read(&path).unwrap(), b"");
+        }
+    }
+
+    /// Only a file that is not there was never written. One that this computer
+    /// cannot open is there.
+    #[cfg(unix)]
+    #[test]
+    fn an_alert_file_that_cannot_be_opened_is_not_a_missing_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join(NOTIFICATIONS_FILE);
+        assert!(read_json_or_default::<NotificationStore>(&path)
+            .unwrap()
+            .entries
+            .is_empty());
+        std::os::unix::fs::symlink(&path, &path).unwrap();
+        assert!(read_json_or_default::<NotificationStore>(&path).is_err());
     }
 
     #[test]
@@ -2394,5 +2497,56 @@ mod tests {
             hidden.realtime_signature(),
             "public-metadata:none:none:false:"
         );
+    }
+
+    /// Two accounts of one Home can share a Community notice id. Clearing one
+    /// account leaves the other account's notice.
+    #[cfg(unix)]
+    #[test]
+    fn forget_person_leaves_another_accounts_shared_notice() {
+        let tmp = tempfile::tempdir().unwrap();
+        let scope = ("network-one", "community-one");
+        assert!(sync_community_message_notification(
+            tmp.path(),
+            ALICE,
+            scope,
+            7,
+            Some(3),
+            now_ts()
+        )
+        .unwrap());
+        assert!(
+            sync_community_message_notification(tmp.path(), BOB, scope, 9, Some(4), now_ts())
+                .unwrap()
+        );
+        for owner in [ALICE, BOB] {
+            upsert_direct_message_notification(tmp.path(), owner, "direct:shared", ALICE, now_ts())
+                .unwrap();
+        }
+        forget_person(tmp.path(), ALICE).unwrap();
+        let events_path = notification_events_path(tmp.path()).unwrap();
+        let events = read_json_or_default::<NotificationEventStore>(&events_path).unwrap();
+        assert_eq!(events.entries.len(), 1);
+        assert_eq!(events.entries[0].owner_profile_did.as_deref(), Some(BOB));
+        let path = notifications_path(tmp.path()).unwrap();
+        let store = read_json_or_default::<NotificationStore>(&path).unwrap();
+        assert!(
+            store
+                .entries
+                .iter()
+                .all(|entry| { entry.owner_profile_did.as_deref() != Some(ALICE) }),
+            "Alice's notices are gone"
+        );
+        let bob = store
+            .entries
+            .iter()
+            .find(|entry| entry.owner_profile_did.as_deref() == Some(BOB))
+            .unwrap();
+        assert_eq!(bob.id, community_message_notification_id(scope));
+        assert_eq!(bob.message_seq, Some(9));
+        assert!(store.entries.iter().any(|entry| {
+            entry.owner_profile_did.as_deref() == Some(BOB)
+                && entry.id == direct_message_notification_id("direct:shared")
+        }));
     }
 }

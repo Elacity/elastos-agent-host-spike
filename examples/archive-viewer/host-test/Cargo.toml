@@ -24,5 +24,6 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 # The Runtime's vendored and patched Carrier crates (elastos/Cargo.toml [patch.crates-io]):
 # this harness links elastos-server, so it must build the same iroh-relay and iroh-gossip.
 [patch.crates-io]
+iroh-base = { path = "../../../elastos/vendor/iroh-base" }
 iroh-relay = { path = "../../../elastos/vendor/iroh-relay" }
 iroh-gossip = { path = "../../../elastos/vendor/iroh-gossip" }

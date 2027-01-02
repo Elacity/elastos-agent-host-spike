@@ -6,9 +6,9 @@ use std::collections::BTreeMap;
 
 use super::*;
 use crate::object_authority::ObjectAuthorityV1;
-use crate::object_store::{LibraryObjectStore, NoteOfNew};
+use crate::object_store::{LibraryObjectStore, Onto};
 
-const PERSON: &str = "did:key:z6MkTwoWindows";
+pub(super) const PERSON: &str = "did:key:z6MkTwoWindows";
 
 /// Where the first window is when the second one acts.
 enum At {
@@ -26,6 +26,7 @@ enum At {
 type OtherWindow = Box<dyn FnOnce(&str)>;
 
 thread_local! {
+    static FULL_AFTER_SAVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static OTHER_WINDOW: std::cell::RefCell<Option<(At, OtherWindow)>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -92,7 +93,7 @@ impl LibraryObjectStore for TwoWindows {
         uri: &str,
         p: &Path,
         bytes: &[u8],
-        new: Option<NoteOfNew<'_>>,
+        onto: Onto<'_>,
     ) -> anyhow::Result<()> {
         let own = uri.contains("/.AppData/");
         it_is_time(uri, |at| match at {
@@ -100,11 +101,14 @@ impl LibraryObjectStore for TwoWindows {
             At::Noting => own && uri.contains("/Library/Trash/"),
             At::HasSaved(_) | At::HasRead(_) => false,
         });
-        let saved = home_store(d).write(d, a, uri, p, bytes, new);
+        let saved = home_store(d).write(d, a, uri, p, bytes, onto);
         it_is_time(
             uri,
             |at| matches!(at, At::HasSaved(end) if uri.ends_with(end)),
         );
+        if saved.is_ok() && FULL_AFTER_SAVE.take() {
+            return Err(std::io::Error::from(std::io::ErrorKind::StorageFull).into());
+        }
         saved
     }
 
@@ -124,13 +128,13 @@ impl LibraryObjectStore for TwoWindows {
     }
 }
 
-struct Home {
-    dir: tempfile::TempDir,
-    root: String,
+pub(super) struct Home {
+    pub(super) dir: tempfile::TempDir,
+    pub(super) root: String,
 }
 
 impl Home {
-    fn new(encrypted: bool) -> Self {
+    pub(super) fn new(encrypted: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         crate::auth::store_test_human_principal(dir.path(), PERSON);
         let root = crate::auth::principal_localhost_root(PERSON);
@@ -140,15 +144,15 @@ impl Home {
         Self { dir, root }
     }
 
-    fn uri(&self, place: &str) -> String {
+    pub(super) fn uri(&self, place: &str) -> String {
         format!("{}/{place}", self.root)
     }
 
-    fn path(&self, place: &str) -> PathBuf {
+    pub(super) fn path(&self, place: &str) -> PathBuf {
         rooted_localhost_fs_path(self.dir.path(), &self.uri(place)).unwrap()
     }
 
-    fn ask(&self, mut request: Value) -> anyhow::Result<Value> {
+    pub(super) fn ask(&self, mut request: Value) -> anyhow::Result<Value> {
         request["principal_id"] = json!(PERSON);
         let mut context = LibraryContext::existing(self.dir.path(), PERSON)?;
         context.store = &TwoWindows;
@@ -156,12 +160,12 @@ impl Home {
         handle_library_request_in_context(self.dir.path(), &context, request)
     }
 
-    fn upload(&self, place: &str, bytes: &[u8]) {
+    pub(super) fn upload(&self, place: &str, bytes: &[u8]) {
         upload(self.dir.path(), &self.uri(place), bytes);
     }
 
     /// What the file holds, or `None` where none is.
-    fn holds(&self, place: &str) -> Option<Vec<u8>> {
+    pub(super) fn holds(&self, place: &str) -> Option<Vec<u8>> {
         let there = self.path(place).exists();
         there.then(|| read(self.dir.path(), &self.uri(place)))
     }
@@ -416,6 +420,63 @@ fn a_file_that_is_saved_again_during_a_move_keeps_what_was_saved() {
     }
 }
 
+#[test]
+fn a_move_does_not_lock_the_index_twice_when_the_destination_disappears() {
+    let (send, done) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let home = Home::new(true);
+        let dir = home.dir.path();
+        for (place, cid) in [
+            ("Documents/Src/a.txt", "source"),
+            ("Documents/Dst/a.txt", "old"),
+        ] {
+            home.upload(place, cid.as_bytes());
+            let record = serde_json::from_value(json!({
+                "schema": "elastos.library.publish-record/v1",
+                "object_uri": home.uri(place), "cid": cid, "published_at": 1,
+                "publication_id": cid, "receipt": {}, "availability": {"status": "local_pinned"}
+            }))
+            .unwrap();
+            write_publish_record(dir, PERSON, &record).unwrap();
+            assert!(cid_is_published_here(dir, cid));
+        }
+        let mut context = LibraryContext::existing(dir, PERSON).unwrap();
+        context.store = &TwoWindows;
+        let folder = |place| library_target(dir, PERSON, &home.uri(place)).unwrap();
+        let from = folder("Documents/Src");
+        let to = folder("Documents/Dst");
+        let target = home.path("Documents/Dst/a.txt");
+        meanwhile(At::HasRead("/Src/a.txt"), move |_| {
+            fs::remove_file(target).unwrap()
+        });
+        let run = || {
+            move_library_directory_in_context(
+                dir,
+                &context,
+                &StartWalkRule::new(dir, &home.root),
+                &from,
+                &to,
+                &mut LeftLinks::default(),
+            )
+        };
+        let refused = run().unwrap_err();
+        came_too_late();
+        assert_eq!(code(&refused), "stale_revision", "{refused:#}");
+        assert_eq!(home.holds("Documents/Src/a.txt").unwrap(), b"source");
+        assert_eq!(home.holds("Documents/Dst/a.txt"), None);
+        assert!(cid_is_published_here(dir, "source"));
+        assert!(!cid_is_published_here(dir, "old"));
+        run().unwrap();
+        assert_eq!(home.holds("Documents/Dst/a.txt").unwrap(), b"source");
+        assert!(cid_is_published_here(dir, "source"));
+        assert!(!cid_is_published_here(dir, "old"));
+        send.send(()).unwrap();
+    });
+    let result = done.recv_timeout(std::time::Duration::from_secs(45));
+    assert_ne!(result, Err(std::sync::mpsc::RecvTimeoutError::Timeout));
+    worker.join().unwrap();
+}
+
 /// Another window deletes the copy at the new place before the old file goes. The
 /// old one is the only one then: it stays, and the same request moves it.
 #[test]
@@ -450,9 +511,11 @@ fn a_file_whose_copy_is_deleted_during_a_move_stays_where_it_was() {
 #[test]
 fn a_folder_in_place_of_the_copy_keeps_the_old_file() {
     for encrypted in [false, true] {
-        // The copy was just saved, or a stop left it and the same request finishes.
-        for finishes in [false, true] {
-            let case = format!("encrypted {encrypted}, finishes {finishes}");
+        // On retry the folder can arrive before the move checks the copy or
+        // while it reads the source after finding the copy in place.
+        for (finishes, during_read) in [(false, false), (true, false), (true, true)] {
+            let case =
+                format!("encrypted {encrypted}, finishes {finishes}, during read {during_read}");
             let home = Home::new(encrypted);
             home.upload("Documents/a.txt", b"first");
             let mut rename = json!({"op": "rename", "uri": home.uri("Documents/a.txt")});
@@ -467,17 +530,24 @@ fn a_folder_in_place_of_the_copy_keeps_the_old_file() {
                 assert_eq!(home.holds("Documents/b.txt").unwrap(), b"first", "{case}");
             }
             let copy = home.path("Documents/b.txt");
-            let at = match finishes {
-                true => At::Saving("/b.txt"),
-                false => At::HasSaved("/b.txt"),
-            };
-            meanwhile(at, move |_| {
+            let replace = move |_: &str| {
                 std::fs::remove_file(&copy).unwrap();
                 std::fs::create_dir(copy).unwrap();
-            });
+            };
+            if finishes {
+                meanwhile(At::HasRead("/b.txt"), move |uri| {
+                    if during_read {
+                        meanwhile(At::HasRead("/a.txt"), replace);
+                    } else {
+                        replace(uri);
+                    }
+                });
+            } else {
+                meanwhile(At::HasSaved("/b.txt"), replace);
+            }
             let refused = home.ask(rename).unwrap_err();
             came_too_late();
-            let told = if finishes {
+            let told = if finishes && !during_read {
                 "name_taken"
             } else {
                 "stale_revision"
@@ -1565,6 +1635,23 @@ fn a_yes_to_empty_trash_takes_no_later_item_that_the_disk_calls_the_same() {
     }
 }
 
+#[test]
+fn upload_refusals_use_library_messages_for_local_faults() {
+    let path = anyhow!("failed to read \"/data/Users/abc/Documents/report.pdf\"");
+    let raw = anyhow::Error::from(std::io::Error::other("write failed"));
+    for error in [path, raw] {
+        assert_eq!(
+            upload_refusal(&error),
+            provider_error("library_error", LIBRARY_INTERNAL_ERROR_MESSAGE)
+        );
+    }
+    let full = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::StorageFull));
+    assert_eq!(
+        upload_refusal(&full),
+        provider_error("not_enough_space", FULL_DISK_MESSAGE)
+    );
+}
+
 /// An item of an earlier version has a note without a number, and a note can be
 /// damaged. When Home cannot read the note of a later item, it does not take that
 /// for the earlier one: neither Empty Trash nor a single yes or restore gets it.
@@ -1777,4 +1864,265 @@ fn a_file_whose_rename_or_move_stopped_anywhere_is_there_once_again() {
             assert!(twice > 0, "{op}: no stop left the photo at both places");
         }
     }
+}
+
+#[test]
+fn read_and_save_answers_describe_the_bytes_this_window_saw() {
+    for encrypted in [false, true] {
+        for op in ["read", "write"] {
+            let home = Home::new(encrypted);
+            let path = "Documents/note.txt";
+            let uri = home.uri(path);
+            let first = base64::engine::general_purpose::STANDARD.encode(b"first");
+            let (at, request) = if op == "read" {
+                home.upload(path, b"first");
+                (At::HasRead("/note.txt"), json!({"op":op, "uri":uri}))
+            } else {
+                (
+                    At::HasSaved("/note.txt"),
+                    json!({"op":op, "uri":uri, "data":first, "create_only":true}),
+                )
+            };
+            let dir = home.dir.path().to_owned();
+            meanwhile(at, move |name| save_again(&dir, name, b"second"));
+            let reply = home.ask(request).unwrap();
+            came_too_late();
+            if op == "read" {
+                assert_eq!(reply["data"], first);
+            }
+            let object = &reply["object"];
+            let head = FileHead::of(b"first");
+            assert_eq!(object["revision"], head.revision());
+            assert_eq!(object["size"], head.size);
+            assert_eq!(object["content_cid"], head.content_cid().unwrap());
+            let seen = &object["revision"];
+            for next in [
+                json!({"op":"write","uri":uri,"if_revision":seen,"data":first}),
+                json!({"op":"rename","uri":uri,"if_revision":seen,"name":"later.txt"}),
+            ] {
+                assert_eq!(code(&home.ask(next).unwrap_err()), "stale_revision");
+            }
+            assert_eq!(home.holds(path).unwrap(), b"second");
+        }
+    }
+}
+
+#[test]
+fn full_disk_reports_only_the_replacement_after_rolling_back_new_files() {
+    use std::io::Write as _;
+    let home = Home::new(false);
+    home.upload("Pictures/a.txt", b"old");
+    let entries = ["a.txt", "b.txt", "c.txt"];
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for name in entries {
+        zip.start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(name.as_bytes()).unwrap();
+    }
+    home.upload("Documents/Pack.zip", &zip.finish().unwrap().into_inner());
+    meanwhile(At::HasSaved("c.txt"), |_| FULL_AFTER_SAVE.set(true));
+    let error = home
+        .ask(json!({
+            "op":"archive_extract_entries", "uri":home.uri("Documents/Pack.zip"),
+            "entries":entries, "destination_uri":home.uri("Pictures"), "conflict_policy":"replace"
+        }))
+        .unwrap_err();
+    came_too_late();
+    assert_eq!(home.names("Pictures"), ["a.txt"]);
+    assert_eq!(home.holds("Pictures/a.txt").unwrap(), b"a.txt");
+    let reply = provider_error_from("library", &error);
+    let message = reply["message"].as_str().unwrap();
+    assert!(message.contains(FULL_DISK_MESSAGE), "{message}");
+    assert!(
+        message.ends_with("Files extracted before this: 1, in Pictures."),
+        "{message}"
+    );
+    let events = home
+        .ask(json!({"op":"events", "uri":home.uri("Pictures")}))
+        .unwrap();
+    let last = events["events"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["op"], "archive_extract_entries");
+    assert_eq!(last["details"]["receipt"]["status"], "stopped");
+    assert_eq!(last["details"]["receipt"]["progress"]["written_entries"], 1);
+}
+
+#[test]
+fn full_disk_rolls_back_only_this_copy_or_extraction() {
+    use std::io::Write as _;
+    for op in ["copy", "extract_archive", "archive_extract_entries"] {
+        for newer in [false, true] {
+            let home = Home::new(false);
+            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            for name in ["a.txt", "b.txt"] {
+                home.upload(&format!("Documents/Album/{name}"), name.as_bytes());
+                zip.start_file(name, zip::write::SimpleFileOptions::default())
+                    .unwrap();
+                zip.write_all(name.as_bytes()).unwrap();
+            }
+            home.upload("Documents/Pack.zip", &zip.finish().unwrap().into_inner());
+            std::fs::create_dir_all(home.path("Pictures")).unwrap();
+            let pack = home.uri("Documents/Pack.zip");
+            let (folder, request) = match op {
+                "copy" => (
+                    "Pictures/Album",
+                    json!({"op":op, "uri":home.uri("Documents/Album"), "target_parent_uri":home.uri("Pictures")}),
+                ),
+                "extract_archive" => {
+                    // Two entries for one name still make just one new file.
+                    let mut tar = tar::Builder::new(Vec::new());
+                    for (name, text) in [("a.txt", "old"), ("a.txt", "a.txt"), ("b.txt", "b.txt")] {
+                        let mut header = tar::Header::new_gnu();
+                        header.set_size(text.len() as u64);
+                        header.set_mode(0o600);
+                        header.set_cksum();
+                        tar.append_data(&mut header, name, text.as_bytes()).unwrap();
+                    }
+                    home.upload("Documents/Pack.tar", &tar.into_inner().unwrap());
+                    (
+                        "Documents/Pack",
+                        json!({"op":op, "uri":home.uri("Documents/Pack.tar")}),
+                    )
+                }
+                _ => (
+                    "Pictures",
+                    json!({"op":op, "uri":pack, "entries":["a.txt","b.txt"], "destination_uri":home.uri("Pictures"), "conflict_policy":"skip"}),
+                ),
+            };
+            let dir = home.dir.path().to_owned();
+            meanwhile(At::HasSaved(".txt"), move |first| {
+                if newer {
+                    save_again(&dir, first, b"newer save");
+                }
+                meanwhile(At::HasSaved(".txt"), |_| FULL_AFTER_SAVE.set(true));
+            });
+            let error = home.ask(request.clone()).unwrap_err();
+            came_too_late();
+            assert!(is_full_disk(&error), "{op}: {error:#}");
+            if newer {
+                let left = home.names(folder);
+                assert_eq!(left.len(), 1);
+                assert_eq!(
+                    home.holds(&format!("{folder}/{}", left[0])).unwrap(),
+                    b"newer save"
+                );
+            } else {
+                if folder == "Pictures" {
+                    assert!(home.names(folder).is_empty());
+                } else {
+                    assert!(!home.path(folder).exists());
+                }
+                home.ask(request).unwrap();
+                assert_eq!(home.names(folder), ["a.txt", "b.txt"]);
+                assert_eq!(home.holds(&format!("{folder}/a.txt")).unwrap(), b"a.txt");
+            }
+        }
+    }
+}
+
+/// One window opens a plain file from before the passphrase while another
+/// program saves it again. Both windows then read what was saved last.
+#[test]
+fn opening_a_file_from_before_the_passphrase_keeps_what_was_saved_meanwhile() {
+    let home = Home::new(true);
+    let report = home.path("Documents/report.md");
+    std::fs::create_dir_all(report.parent().unwrap()).unwrap();
+    std::fs::write(&report, b"draft one").unwrap();
+    crate::auth::before_the_next_object_commit(|path| std::fs::write(path, b"draft two").unwrap());
+    assert_eq!(home.holds("Documents/report.md").unwrap(), b"draft two");
+    let on_disk = std::fs::read(&report).unwrap();
+    assert_ne!(on_disk, b"draft two", "it is sealed now");
+    assert_eq!(home.holds("Documents/report.md").unwrap(), b"draft two");
+    assert_eq!(std::fs::read(&report).unwrap(), on_disk);
+}
+
+/// Library looked at the file and is about to save. Then an app saves it, or a
+/// program on this computer writes it, also in the last moment before the new
+/// file has its name. That stays, and who came too late is told.
+#[test]
+fn a_save_replaces_only_the_file_that_the_person_saw() {
+    for encrypted in [false, true] {
+        for last_moment in [false, true] {
+            let case = format!("encrypted {encrypted}, last moment {last_moment}");
+            let home = Home::new(encrypted);
+            home.upload("Documents/list.txt", b"list one");
+            let uri = home.uri("Documents/list.txt");
+            let revision = || {
+                let seen = home.ask(json!({"op": "stat", "uri": uri})).unwrap();
+                seen["object"]["revision"].clone()
+            };
+            let save = |revision: Value, text: &[u8]| {
+                let data = base64::engine::general_purpose::STANDARD.encode(text);
+                home.ask(json!({"op": "write", "uri": uri, "data": data, "if_revision": revision}))
+            };
+            let (dir, place) = (home.dir.path().to_owned(), uri.clone());
+            let app_saves = move || save_again(&dir, &place, b"list two");
+            if last_moment {
+                // Home holds its lock here, so this is a program beside Home. It
+                // puts the file there that it has made before.
+                let theirs = home.path("Documents/theirs");
+                app_saves();
+                std::fs::rename(home.path("Documents/list.txt"), &theirs).unwrap();
+                home.upload("Documents/list.txt", b"list one");
+                crate::auth::before_the_next_object_commit(move |path| {
+                    std::fs::rename(&theirs, path).unwrap()
+                });
+            } else {
+                meanwhile(At::Saving("/list.txt"), move |_| app_saves());
+            }
+            let refused = save(revision(), b"list 1.1").unwrap_err();
+            came_too_late();
+            assert_eq!(code(&refused), "stale_revision", "{case}: {refused:#}");
+            assert_eq!(
+                home.holds("Documents/list.txt").unwrap(),
+                b"list two",
+                "{case}"
+            );
+            save(revision(), b"list 2.1").unwrap();
+            assert_eq!(
+                home.holds("Documents/list.txt").unwrap(),
+                b"list 2.1",
+                "{case}"
+            );
+            assert_eq!(home.names("Documents"), ["list.txt"], "{case}");
+        }
+    }
+}
+
+/// The same for an app, whose save goes through Home and not through Library.
+#[test]
+fn a_save_of_an_app_replaces_only_the_revision_that_it_names() {
+    use crate::auth::PrincipalRootObjectPrecondition as Before;
+    let home = Home::new(true);
+    for name in ["list one", "list two"] {
+        home.upload("Documents/list.txt", name.as_bytes());
+        std::fs::rename(home.path("Documents/list.txt"), home.path(name)).unwrap();
+    }
+    let (uri, path) = (
+        home.uri("Documents/list.txt"),
+        home.path("Documents/list.txt"),
+    );
+    std::fs::rename(home.path("list one"), &path).unwrap();
+    let save = |text: &[u8]| {
+        let revision = crate::auth::principal_root_object_revision(PERSON, &uri, text);
+        let (dir, root, before) = (home.dir.path(), &home.root, Before::Revision(&revision));
+        crate::auth::write_principal_root_object_if_revision(
+            dir,
+            PERSON,
+            root,
+            &uri,
+            &path,
+            b"list 1.1",
+            before,
+        )
+    };
+    let theirs = home.path("list two");
+    crate::auth::before_the_next_object_commit(move |path| std::fs::rename(&theirs, path).unwrap());
+    let refused = save(b"list one").unwrap_err();
+    assert!(
+        refused.is::<crate::auth::PrincipalRootObjectWriteConflict>(),
+        "{refused:#}"
+    );
+    assert_eq!(home.holds("Documents/list.txt").unwrap(), b"list two");
+    save(b"list two").unwrap();
+    assert_eq!(home.holds("Documents/list.txt").unwrap(), b"list 1.1");
 }

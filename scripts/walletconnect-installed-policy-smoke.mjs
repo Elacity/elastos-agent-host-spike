@@ -8,13 +8,18 @@ import { createServer } from "node:net";
 import { dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { importProductSmokePlaywright, productSmokeLaunchOptions } from "./product-smoke-browser.mjs";
+import { readyDesktop } from "./lib/home-place.mjs";
 
 const [binary, dataArgument, homeArgument] = process.argv.slice(2);
 assert(binary && dataArgument && homeArgument, "runtime, isolated data and Home required");
 const data = resolve(dataArgument), home = resolve(homeArgument);
 const capsule = join(data, "capsules/wallet-walletconnect");
-for (const file of ["capsule.json", "browser/index.html", "vendor/adapter.json", "vendor/reown-appkit.js"]) {
+for (const file of ["capsule.json", "wallet-walletconnect.component.wasm"]) {
   await access(join(capsule, file));
+}
+assert.equal(JSON.parse(await readFile(join(capsule, "capsule.json"), "utf8")).execution, "component");
+for (const file of ["browser", "vendor/adapter.json", "vendor/reown-appkit.js"]) {
+  await assert.rejects(access(join(capsule, file)), { code: "ENOENT" }, `the sealed WalletConnect has no ${file}`);
 }
 const config = join(data, "ElastOS/SystemServices/WalletConnect/config.json");
 await assert.rejects(access(config), { code: "ENOENT" }, "default Home has no operator project");
@@ -64,10 +69,10 @@ try {
   const registered = page.waitForResponse(response => response.url().endsWith("/api/auth/passkey/register/complete"));
   await page.locator("#home-unlock-primary").click();
   assert((await registered).ok(), "isolated owner registers through Home");
-  await page.frameLocator("#active-shell-frame").locator("#desktop").waitFor({ state: "visible", timeout: 60000 });
+  await readyDesktop(page);
   assert(homeToken, "Home carries its signed launch authority");
-  async function api(path, token, body, frame = page) {
-    return frame.evaluate(async ({ path, token, body }) => {
+  async function api(path, token, body) {
+    return page.evaluate(async ({ path, token, body }) => {
       const response = await fetch(path, {
         method: body ? "POST" : "GET",
         headers: { "content-type": "application/json", "x-elastos-home-token": token },
@@ -79,30 +84,20 @@ try {
   async function launch(target) {
     return api("/api/apps/home/launch", homeToken, { target, query: { home_origin: base } });
   }
-  async function appToken(target) {
-    const response = await launch(target);
-    assert.equal(response.status, 200, `${target} launches`);
-    const token = new URLSearchParams(new URL(response.body.route, base).hash.slice(1)).get("home_token");
-    assert(token, `${target} has capsule authority`);
-    // Capsules own opaque origins. Fetch their projections from a real sandboxed
-    // frame with the route and authority returned by Home's launch surface.
-    await page.evaluate(({ route, target }) => {
-      const iframe = document.createElement("iframe");
-      iframe.id = `installed-policy-${target}`;
-      iframe.sandbox = "allow-scripts allow-forms";
-      iframe.src = route;
-      document.body.append(iframe);
-    }, { route: response.body.route, target });
-    const frame = await (await page.locator(`#installed-policy-${target}`).elementHandle()).contentFrame();
-    await frame.waitForURL(url => url.pathname.startsWith(`/apps/${target}/`));
-    return { token, frame };
+  // Home draws both apps itself, so they have no page. What one of them asks has no address behind it.
+  async function appAsks(target, path) {
+    const { status, body } = await launch(target);
+    assert.equal(status, 200, `${target} launches`);
+    assert.equal(body.attach_kind, "screen", `Home draws ${target}`);
+    assert(body.app_token, `${target} has capsule authority`);
+    const response = await context.request.get(base + path, { headers: { "x-elastos-home-token": body.app_token, origin: "null" } });
+    return { status: response.status(), body: await response.json() };
   }
-  const wallet = await appToken("wallet"), marketplace = await appToken("marketplace");
   async function policy(configured) {
-    const summary = await api("/api/apps/wallet/wallet/summary", wallet.token, undefined, wallet.frame);
+    const summary = await appAsks("wallet", "/api/apps/wallet/wallet/summary");
     assert.equal(summary.status, 200, "Wallet summary responds");
     assert.equal(summary.body.approval_methods.walletconnect.available, configured, "Wallet offers only configured connector");
-    const catalog = await api("/api/capsules/catalog", marketplace.token, undefined, marketplace.frame);
+    const catalog = await appAsks("marketplace", "/api/capsules/catalog");
     assert.equal(catalog.status, 200, "Marketplace catalog responds");
     const row = catalog.body.capsules.find(row => row.name === "wallet-walletconnect");
     assert.equal(Boolean(row?.launchable), configured, "Marketplace offers only configured connector");
@@ -110,12 +105,17 @@ try {
     const launched = await launch("wallet-walletconnect");
     assert.equal(launched.status === 200, configured, "Home launches only configured connector");
     if (!configured) assert(launched.status >= 400 && launched.status < 500, `Home refuses unconfigured launch: status ${launched.status}, body ${JSON.stringify(launched.body)}`);
+    if (configured) {
+      assert.equal(launched.body.attach_kind, "screen", "Home draws WalletConnect");
+      assert.equal(launched.body.app, "wallet-walletconnect");
+    }
   }
   await policy(false);
   // A disposable project file exercises operator configuration without relay access.
   await writeFile(project, "installed-policy-fixture", { flag: "wx", mode: 0o600 });
-  const adapter = JSON.parse(await readFile(join(capsule, "vendor/adapter.json"), "utf8"));
-  assert.equal(adapter.sdk_sha256, createHash("sha256").update(await readFile(join(capsule, "vendor/reown-appkit.js"))).digest("hex"));
+  const vendor = new URL("../capsules/wallet-walletconnect/vendor/", import.meta.url);
+  const adapter = JSON.parse(await readFile(new URL("adapter.json", vendor), "utf8"));
+  assert.equal(adapter.sdk_sha256, createHash("sha256").update(await readFile(new URL("reown-appkit.js", vendor))).digest("hex"));
   await mkdir(dirname(config), { recursive: true, mode: 0o700 });
   await chmod(dirname(config), 0o700);
   await writeFile(config, JSON.stringify({ schema: "elastos.walletconnect.connector/v1",

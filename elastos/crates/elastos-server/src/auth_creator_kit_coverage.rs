@@ -292,22 +292,27 @@ pub(crate) fn mark_recovery_kit_handed_to_person(
         if protector.kind != PrincipalRootProtectorKind::RecoveryKit {
             anyhow::bail!("recovery kit protector kind mismatch");
         }
-        let archived = super::recovery_kit_from_archive(
+        let archived = super::stored_recovery_kit(
             data_dir,
+            &kit.principal_id,
             protector
                 .archive
                 .as_ref()
                 .ok_or_else(|| anyhow!("recovery kit archive is missing"))?,
         )?;
         super::verify_recovery_kit_material(&archived)?;
-        if archived != *kit {
+        if !super::same_kit(&archived, kit) {
             anyhow::bail!("recovery kit archive binding mismatch");
         }
         protector.verified_at.get_or_insert(now);
-        if let Some(coverage) = coverage {
+        // The clock can have been put back since the kit's key was made. The record
+        // takes a time only between these two, and the person has the kit all the same.
+        let made_at = protector.created_at;
+        protection.updated_at = now.max(protection.updated_at).max(made_at);
+        if let Some(mut coverage) = coverage {
+            coverage.exported_at = coverage.exported_at.clamp(made_at, protection.updated_at);
             protector.profile_coverage = Some(coverage);
         }
-        protection.updated_at = now.max(protection.updated_at);
         super::validate_sign_in_file_protection(protection)?;
         let protection_updated_at = protection.updated_at;
         let export_event_id = latest_recovery_export_event_id(state, &kit.principal_id);
@@ -346,8 +351,10 @@ pub(crate) fn profile_coverage_from_people_identity(
 ) -> anyhow::Result<Option<elastos_runtime::auth::RecoveryProfileCoverageV1>> {
     people_identity
         .map(|identity| {
+            // The key and not the ID: a Kit from before an exchange has the same
+            // ID, and the stolen key.
             let profile_did = identity
-                .pointer("/profile_authority_bundle/signed_profile/payload/profile_did")
+                .pointer("/profile_authority_bundle/signed_profile/signer_did")
                 .and_then(serde_json::Value::as_str)
                 .ok_or_else(|| anyhow!("verified recovery Profile identity is missing"))?;
             Ok(elastos_runtime::auth::RecoveryProfileCoverageV1 {

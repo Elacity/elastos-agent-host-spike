@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import {
@@ -95,7 +96,32 @@ test("space refusal reports required and available decimal GB after safe cleanup
       code: "insufficient_free_space", required_bytes: 8589934592, available_bytes: 8589934591,
     };
     error.payload.message = "private engine error text";
-    assert.equal(friendlyOpenError(error), "Browser needs 8.59 GB free on the computer that opens its websites. That computer has 8.58 GB free. Free some space there, then open Browser again.");
+    const words = "Browser needs 8.59 GB free on the computer that opens its websites. That computer has 8.58 GB free. Free some space there, then open Browser again.";
+    assert.equal(friendlyOpenError(error), words);
+    // As the machine of this Home answers: it had its way out already.
+    error.payload.outcome.effects.stream_acquired = true;
+    assert.equal(friendlyOpenError(error) === words, state === "terminal_post_effect_cleanup");
+  }
+});
+
+test("a first website that does not open is not told as a fault of Browser", () => {
+  // The answer of Runtime, which keeps the Engine's own words to itself.
+  const code = "website_did_not_open";
+  const runtime = readFileSync(new URL("../../../elastos/crates/elastos-server/src/api/gateway_browser.rs", import.meta.url), "utf8");
+  assert(runtime.includes(`=> "${code}"`), "Runtime says this code");
+  const error = openError("terminal_post_effect_cleanup");
+  error.payload.code = code;
+  assert.equal(friendlyOpenError(error), "This website did not open. Check the address, or try again.");
+  // What is still being closed stays visible, and is no fault of Browser either.
+  const words = "This website did not open. Check the address. Browser is still closing what it had started, so wait a moment before you try again.";
+  for (const [effects, ownership] of [
+    [{}], [{ page_acquired: true, vm_acquired: true }],
+    [{ page_acquired: null, vm_acquired: null, stream_acquired: true }, "launch_reconciliation_pending"],
+  ]) {
+    const pending = openError("cleanup_pending", effects);
+    Object.assign(pending.payload.outcome, ownership && { ownership });
+    pending.payload.code = code;
+    assert.equal(friendlyOpenError(pending), words);
   }
 });
 
@@ -134,7 +160,8 @@ test("a page behind a VPN app that hides addresses names the app and what to cha
     error.payload.code = "real_address_unavailable";
     error.message = "private engine error text";
     const why = "A VPN app on this computer hides the real address. Turn off its fake-IP mode.";
-    assert.equal(friendlyOpenError(error), state === "cleanup_pending" ? `${why} ${generic}` : why);
+    const closing = "Browser is still closing what it had started, so wait a moment before you try again.";
+    assert.equal(friendlyOpenError(error), state === "cleanup_pending" ? `${why} ${closing}` : why);
   }
 });
 
@@ -336,7 +363,7 @@ test("readiness failures explain the repair while cleanup retains priority", () 
     ["host_unsupported", /Browser virtualization is unavailable on the selected host/],
     ["readiness_unsupported", /update to report readiness/],
     ["control_unavailable", /Restore its connection/],
-    ["preparation_required", /needs preparation.*missing on the computer that runs this Engine.*open Browser again.*run: elastos setup/],
+    ["preparation_required", /needs preparation.*missing on the computer that runs this Engine.*open Browser again.*run `elastos setup` and restart Home/],
   ]);
   for (const [reason, message] of expected) {
     const error = openError("terminal_pre_effect_failure");

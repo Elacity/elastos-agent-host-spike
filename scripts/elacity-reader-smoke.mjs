@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 //
-// Runs Elacity Reader in a real engine, in the frame it actually runs in: a
-// child frame with no standing of its own, exactly as Home gives it. Nothing
+// Runs Elacity Reader in a real engine, both in its own tab and in the
+// child frame with no standing of its own that Home still gives it. Nothing
 // here is a stand-in for a parser — the markup cases below are handed to the
 // engine's own parser, which is the half the unit tests cannot reach.
 //
@@ -16,6 +16,7 @@
 //   * the two ways a background thread is refused at this kind of origin, so
 //     the document renderer's choice stays measured rather than remembered.
 
+import { tabRules } from "./lib/tab-opening.mjs";
 import { createServer } from "node:http";
 import { requireProductSmokePlaywright, productSmokeLaunchOptions } from "./product-smoke-browser.mjs";
 import { deflateSync } from "node:zlib";
@@ -25,7 +26,7 @@ import { fileURLToPath } from "node:url";
 
 const repoRoot = resolve(fileURLToPath(new URL("../", import.meta.url)));
 const browserRoot = join(repoRoot, "capsules/elacity-reader/browser");
-const homeNavigationClientPath = join(repoRoot, "capsules/home/browser/home-navigation-client.js");
+const homeRoot = join(repoRoot, "capsules/home/browser");
 const { chromium } = requireProductSmokePlaywright();
 
 const { buildStoredZip } = await import(
@@ -373,8 +374,8 @@ function startServer() {
         response.end(body);
         return;
       }
-      if (url.pathname === "/apps/home/home-navigation-client.js") {
-        const body = await readFile(homeNavigationClientPath);
+      if (["/apps/home/home-navigation-client.js", "/apps/home/words-client.js", "/apps/home/tab-client.js"].includes(url.pathname)) {
+        const body = await readFile(join(homeRoot, url.pathname.slice("/apps/home/".length)));
         response.writeHead(200, {
           ...ASSET_HEADERS,
           "content-length": body.length,
@@ -395,6 +396,9 @@ function startServer() {
           ...ASSET_HEADERS,
           "content-length": body.length,
           "content-type": CONTENT_TYPES[extname(path)] || "application/octet-stream",
+          // As Home serves it. This smoke still looks at it in a frame.
+          ...(relative === "index.html" && { "content-security-policy":
+            tabRules("elacity-reader", `http://${request.headers.host}`).replace(/; frame-ancestors [^;]*/, "") }),
         });
         response.end(body);
         return;
@@ -431,8 +435,7 @@ function startServer() {
   return { calls, notFound, server };
 }
 
-function respond(operation, body) {
-  const fixture = FIXTURES.get(String(body.mint_id || ""));
+function respond(operation, body, fixture = FIXTURES.get(String(body.mint_id || "")), handle = HANDLE) {
   if (!fixture) {
     return { status: 404, payload: { status: "error", message: "This file is unavailable." } };
   }
@@ -445,7 +448,7 @@ function respond(operation, body) {
           schema: OPEN_SCHEMA,
           content_kind: fixture.kind || "object",
           mint_id: body.mint_id,
-          viewer_session_handle: HANDLE,
+          viewer_session_handle: handle,
           expires_at: 1_780_000_000,
           content_type: fixture.contentType,
           plaintext_bytes: fixture.bytes.length,
@@ -466,7 +469,7 @@ function respond(operation, body) {
           schema: PART_SCHEMA,
           content_kind: "object",
           mint_id: body.mint_id,
-          viewer_session_handle: HANDLE,
+          viewer_session_handle: handle,
           chunk_index: index,
           encoding: "base64",
           data: Buffer.from(slice).toString("base64"),
@@ -570,21 +573,338 @@ function auditChapter(audit, where) {
 // Run
 // ---------------------------------------------------------------------------
 
+// The Reader side of the 5a stand-in in home-tab-smoke.mjs. Both purchases
+// share one browser context. Each page has its own visit and viewer handles.
+async function readerTabs(browser, port) {
+  const portrait = { width: 375, height: 667 };
+  const context = await browser.newContext({ viewport: portrait, isMobile: true, hasTouch: true });
+  const errors = [];
+  context.on("weberror", event => errors.push(String(event.error())));
+  context.on("console", message => {
+    if (message.type() === "error") errors.push(message.text());
+  });
+
+  async function open(source, mintId, fixture, { invalidStart, pause } = {}) {
+    const page = await context.newPage();
+    page.setDefaultTimeout(5000);
+    const opening = crypto.randomUUID();
+    const address = `http://127.0.0.1:${port}/apps/elacity-reader/#opening=${opening}`;
+    const state = { opening, status: "pending", acknowledged: false };
+    const actions = [];
+    const calls = [];
+    let visit;
+    let handle;
+    await page.route("**/api/apps/home/tab", route => {
+      const request = route.request();
+      const body = request.postDataJSON();
+      const { action } = body;
+      actions.push(action);
+      assert(request.method() === "POST" && body.opening === opening, "the tab kept its opening");
+      if (action === "start") {
+        visit = crypto.randomUUID();
+        const start = invalidStart ?? { mint_id: mintId };
+        return route.fulfill({ json: { ...state, target: "elacity-reader", source, visit, start } });
+      }
+      assert(body.visit === visit && visit, "the tab used its current visit");
+      if (action === "ready") {
+        state.status = "ready";
+        state.acknowledged = true;
+      } else if (action === "failed" && invalidStart) {
+        state.status = "failed";
+      } else if (action === "done") {
+        assert(state.status === "ready", "Reader returned before accepting its book");
+        state.choice = body.choice;
+        state.status = "ended";
+      } else assert(["status", "leave"].includes(action), "unexpected tab action", action);
+      return route.fulfill({ json: state });
+    });
+    await page.route("**/api/provider/object/*", route => {
+      const request = route.request();
+      const op = request.url().split("/").pop();
+      const body = request.postDataJSON();
+      assert(request.headers()["x-elastos-home-token"] === opening, "Reader used the wrong opening", source);
+      assert(body.mint_id === mintId, "Reader changed the purchase", source);
+      if (op === "open_viewer") handle = crypto.randomUUID().replaceAll("-", "").repeat(2);
+      else assert(handle && body.viewer_session_handle === handle, "Reader changed the session", source);
+      calls.push(op === "read_viewer" ? `read ${body.chunk_index}` : op);
+      const answer = respond(op, body, fixture, handle);
+      return route.fulfill({ status: answer.status, json: answer.payload });
+    });
+    await page.addInitScript(pause => {
+      // Exercise the shared return message when the browser keeps the tab.
+      window.close = () => { window.triedClose = true; };
+      const revoke = URL.revokeObjectURL;
+      window.released = [];
+      URL.revokeObjectURL = url => { released.push(url); revoke.call(URL, url); };
+      if (pause === "assemble") {
+        const read = Blob.prototype.arrayBuffer;
+        Blob.prototype.arrayBuffer = async function () {
+          const bytes = await read.call(this);
+          document.getElementById("reader-back").click();
+          return bytes;
+        };
+        return;
+      }
+      if (pause === "render") {
+        const create = URL.createObjectURL;
+        URL.createObjectURL = blob => {
+          window.picture = create.call(URL, blob);
+          window.stage = document.getElementById("reader-stage");
+          document.getElementById("reader-back").click();
+          return window.picture;
+        };
+        return;
+      }
+      if (!pause) return;
+      // Hold the first reply even if the bytes have already arrived. Count
+      // requests at dispatch, before the browser can queue them for delivery.
+      const send = window.fetch;
+      window.sent = [];
+      window.fetch = async (url, options) => {
+        const op = url.split("/").pop();
+        window.sent.push(op);
+        const response = await send(url, options);
+        if (op === pause && !window.resumeReply) {
+          window.pendingSignal = options.signal;
+          const body = await response.text();
+          await new Promise(resolve => { window.resumeReply = resolve; });
+          return new Response(body, response);
+        }
+        return response;
+      };
+    }, pause);
+    await page.goto(address);
+    await page.waitForFunction(() => document.querySelector("#reader-back:not([hidden]), #reader-direct-launch:not([hidden]), dialog[open]"));
+    if (invalidStart) {
+      assert(actions.join() === "start,failed" && !state.acknowledged && !calls.length, "Reader accepted an invalid start", actions);
+      await page.locator("dialog[open]").getByRole("link", { name: "Open Home" }).waitFor();
+      await page.close();
+      return;
+    }
+    assert(state.acknowledged && page.url() === address, "Reader did not accept the fixed start", { source, actions });
+    async function finish(button = "Back") {
+      await page.getByRole("button", { name: button, exact: true }).click();
+      const dialog = page.locator("dialog[open]");
+      assert((await dialog.innerText()).includes(source) && await page.evaluate(() => window.triedClose),
+        "the return must name the source when the tab stays open", source);
+      assert(await dialog.getByRole("link", { name: "Open Home" }).getAttribute("href") === "/home/", "Home is reachable");
+      assert(JSON.stringify(state.choice) === JSON.stringify(button === "Back" ? "done" : { target: "library" }),
+        "the opening returned the wrong choice", state);
+      assert(actions.filter(action => action !== "status").join() === "start,ready,done", "Reader repeated a launch", actions);
+    }
+    return { page, calls, finish };
+  }
+
+  function book(name, missingChapter) {
+    const chapters = ["one", "two", "three"];
+    const files = {
+      "OEBPS/filler.txt": BOOK_FILLER,
+      mimetype: "application/epub+zip",
+      "META-INF/container.xml": CONTAINER_XML,
+      "OEBPS/content.opf": packageXml(chapters),
+      "OEBPS/images/plate.png": pngBytes(3, 3, [40, 90, 200]),
+    };
+    for (const chapter of chapters) {
+      if (chapter === missingChapter) continue;
+      files[`OEBPS/${chapter}.xhtml`] = `<html xmlns="http://www.w3.org/1999/xhtml"><body>
+        <h1>${name} ${chapter}</h1><img src="images/plate.png" alt="Plate"/>
+        ${"<p>A paragraph in this book runs over several lines on a phone.</p>".repeat(32)}
+      </body></html>`;
+    }
+    return { contentType: "application/epub+zip", bytes: buildStoredZip(files) };
+  }
+
+  async function place(line, gap = 0) {
+    // A picture above the line that comes later moves it by its height.
+    await line.page().waitForFunction(() =>
+      [...document.querySelectorAll(".book-sheet img")].every(picture => picture.complete && picture.naturalHeight));
+    await line.evaluate((node, gap) => {
+      const frame = node.closest(".view-book");
+      frame.style.overflowAnchor = "none";
+      delete node.dataset.scrolled;
+      frame.addEventListener("scroll", () => { node.dataset.scrolled = "yes"; }, { once: true });
+      node.scrollIntoView();
+      frame.scrollTop -= gap;
+    }, gap);
+    await line.page().waitForFunction(node => node.dataset.scrolled === "yes", await line.elementHandle());
+    const offset = await line.evaluate(node => node.getBoundingClientRect().top - node.closest(".view-book").getBoundingClientRect().top);
+    assert(Math.abs(offset - gap) < 1, "the test did not reach the requested paragraph offset", offset);
+  }
+
+  async function checkPosition(line, gap = 0) {
+    await line.page().waitForFunction(({ node, gap }) => {
+      const frame = node.closest(".view-book");
+      return frame.clientWidth && Math.abs(node.getBoundingClientRect().top - frame.getBoundingClientRect().top - gap) < 1;
+    }, { node: await line.elementHandle(), gap });
+  }
+
+  try {
+    const landscape = { width: portrait.height, height: portrait.width };
+    const a = await open("Library", "a".repeat(64), book("Islands"));
+    await a.page.getByText("Islands one").waitFor();
+    await a.page.click("#reader-next");
+    await a.page.getByText("Islands two").waitFor();
+    const b = await open("Marketplace", "b".repeat(64), book("Mountains"));
+    await b.page.getByText("Mountains one").waitFor();
+    await b.page.click("#reader-next");
+    await b.page.getByText("Mountains two").waitFor();
+    await b.page.click("#reader-next");
+    await b.page.getByText("Mountains three").waitFor();
+    const otherLine = b.page.locator(".book-sheet p").nth(9);
+    await place(otherLine);
+    await a.page.bringToFront();
+    const line = a.page.locator(".book-sheet p").nth(15);
+    await place(line);
+    await a.page.waitForFunction(() => document.querySelector(".view-book").scrollTop > 0);
+    await a.page.setViewportSize(landscape);
+    await b.page.bringToFront();
+    await a.page.bringToFront();
+    await a.page.waitForFunction(() => innerWidth > innerHeight);
+    const inView = node => {
+      const box = node.getBoundingClientRect();
+      const frame = node.closest(".view-book").getBoundingClientRect();
+      return box.bottom > frame.top && box.top < frame.bottom;
+    };
+    await checkPosition(line);
+    assert(await line.evaluate(inView), "rotation lost the paragraph");
+    await a.page.setViewportSize(portrait);
+    await a.page.waitForFunction(() => innerWidth < innerHeight);
+    await checkPosition(line);
+    const afterMargin = a.page.locator(".book-sheet p").nth(18);
+    await place(afterMargin, 8);
+    await a.page.setViewportSize(landscape);
+    await checkPosition(afterMargin, 8);
+    await place(line);
+    for (const rotateWhileHidden of [true, false]) {
+      await a.page.evaluate(() => {
+        window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+      });
+      await a.page.waitForFunction(() => document.querySelector(".view-book").clientWidth === 0);
+      if (rotateWhileHidden) {
+        await a.page.setViewportSize(portrait);
+        await a.page.waitForFunction(() => innerWidth < innerHeight);
+      }
+      await a.page.evaluate(async () => {
+        let timer, observer;
+        const deadline = new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error("the restored book stayed hidden")), 5000);
+        });
+        try {
+          // Let ResizeObserver see the hidden frame before Home can reveal it.
+          const hidden = new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+          await Promise.race([hidden, deadline]);
+          // Force a scroll reset on reveal, before ResizeObserver restores the paragraph.
+          const reset = new Promise(resolve => {
+            observer = new MutationObserver(() => {
+              if (document.body.hidden) return;
+              const frame = document.querySelector(".view-book");
+              frame.scrollTop = 0;
+              frame.dispatchEvent(new Event("scroll"));
+              resolve(true);
+            });
+            observer.observe(document.body, { attributes: true, attributeFilter: ["hidden"] });
+          });
+          window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+          return await Promise.race([reset, deadline]);
+        } finally {
+          observer?.disconnect();
+          clearTimeout(timer);
+        }
+      });
+      await a.page.locator(".view-book").waitFor();
+      await checkPosition(line);
+      assert(await line.evaluate(inView), "restoring the tab lost the paragraph", { rotateWhileHidden });
+    }
+    assert(await a.page.getByText("Islands two").count() === 1 && await a.page.inputValue("#reader-page") === "2",
+      "the first book lost its chapter");
+    const picture = await a.page.locator(".book-sheet img").getAttribute("src");
+    await a.finish();
+    assert(await a.page.evaluate(url => released.includes(url), picture), "Back kept the book picture");
+    assert(a.calls.join() === "open_viewer,read 0,read 1,close_viewer", "first book lifetime", a.calls);
+    assert(await b.page.getByText("Mountains three").isVisible() && !b.calls.includes("close_viewer"),
+      "returning from the first book closed the other");
+    await checkPosition(otherLine);
+    await b.page.click("#reader-previous");
+    await b.page.getByText("Mountains two").waitFor();
+    await b.finish();
+    assert(b.calls.join() === "open_viewer,read 0,read 1,close_viewer", "second book lifetime", b.calls);
+
+    const damaged = await open("Library", "c".repeat(64), book("Rivers", "one"));
+    await damaged.page.locator("#reader-stage .view-empty").getByText(/this chapter cannot be shown/i).waitFor();
+    await damaged.page.click("#reader-next");
+    await damaged.page.getByText("Rivers two").waitFor();
+    const recovered = damaged.page.locator(".book-sheet p").nth(15);
+    await place(recovered);
+    await damaged.page.setViewportSize(landscape);
+    await checkPosition(recovered);
+    await damaged.finish();
+
+    const unknown = "66".repeat(32);
+    for (const invalidStart of [
+      { mint_id: "z".repeat(64) }, { mint_id: unknown.slice(1) }, { mint_id: [unknown] }, { mint_id: unknown, extra: true },
+    ]) {
+      await open("Marketplace", unknown, FIXTURES.get(unknown), { invalidStart });
+    }
+
+    const image = "11".repeat(32);
+    const opening = await open("Library", image, FIXTURES.get(image), { pause: "open_viewer" });
+    await opening.page.waitForFunction(() => !!window.resumeReply);
+    await opening.finish();
+    await Promise.all([
+      opening.page.waitForResponse("**/api/provider/object/close_viewer"),
+      opening.page.evaluate(() => window.resumeReply()),
+    ]);
+    assert(opening.calls.join() === "open_viewer,close_viewer", "Back lost a late viewer", opening.calls);
+
+    const text = "22".repeat(32);
+    const reading = await open("Library", text, FIXTURES.get(text), { pause: "read_viewer" });
+    await reading.page.waitForFunction(() => !!window.resumeReply);
+    await reading.finish();
+    assert(await reading.page.evaluate(() => window.pendingSignal?.aborted), "Back did not abort the read");
+    await reading.page.evaluate(() => window.resumeReply());
+    assert(await reading.page.evaluate(() => window.sent.filter(op => op === "read_viewer").length === 1),
+      "a late reply started another read");
+    assert(reading.calls.join() === "open_viewer,read 0,close_viewer", "Back left a read running", reading.calls);
+
+    const assembling = await open("Library", image, FIXTURES.get(image), { pause: "assemble" });
+    await assembling.page.locator("dialog[open]").waitFor();
+    assert(await assembling.page.evaluate(() => released.length === 0), "Back during assembly still rendered the picture");
+    assert(assembling.calls.join() === "open_viewer,read 0,close_viewer", "Back during assembly", assembling.calls);
+
+    const rendering = await open("Library", image, FIXTURES.get(image), { pause: "render" });
+    await rendering.page.locator("dialog[open]").waitFor();
+    assert(await rendering.page.evaluate(() => !window.stage.firstChild && released.includes(window.picture)),
+      "a late render kept the picture or refilled the stage after Back");
+    assert(rendering.calls.join() === "open_viewer,read 0,close_viewer", "Back during render", rendering.calls);
+
+    const file = await open("Marketplace", unknown, FIXTURES.get(unknown), { pause: "close_viewer" });
+    const explanation = file.page.getByText(/no way to show this file/);
+    await explanation.waitFor();
+    await file.page.waitForFunction(() => !!window.resumeReply);
+    await file.page.getByRole("button", { name: "Try again" }).click();
+    assert(await file.page.evaluate(() => window.sent.filter(op => op === "open_viewer").length === 1),
+      "retry reopened the file before close_viewer finished");
+    await file.page.evaluate(() => window.resumeReply());
+    await file.page.getByText(/application\/x-unknown/).waitFor();
+    assert(await explanation.isVisible(), "retry lost the explanation");
+    await file.finish("Open Library");
+    assert(file.calls.join() === "open_viewer,read 0,close_viewer,open_viewer,read 0,close_viewer",
+      "retry must close and reopen just the original file", file.calls);
+    assert(errors.length === 0, "Reader tab errors", errors);
+  } finally {
+    await context.close();
+  }
+}
+
 async function run() {
   const { calls, notFound, server } = startServer();
   const port = await new Promise((resolvePort, reject) => {
     server.once("error", reject);
     server.listen(0, "127.0.0.1", () => resolvePort(server.address().port));
   });
-  const browser = await chromium.launch({ ...productSmokeLaunchOptions(), headless: true });
-  const page = await browser.newPage();
   const pageErrors = [];
   const consoleErrors = [];
   const dialogs = [];
-  page.on("pageerror", (error) => pageErrors.push(String(error)));
-  page.on("console", (message) => {
-    if (message.type() === "error") consoleErrors.push(message.text());
-  });
   // The page's own rules refusing something is the rules working, so those are
   // counted rather than treated as breakage — and each one is asserted below,
   // so a refusal that stops happening is a failure too.
@@ -598,12 +918,20 @@ async function run() {
       match: (text) => /worker-src/.test(text),
     },
   ];
-  page.on("dialog", async (dialog) => {
-    dialogs.push(`${dialog.type()}: ${dialog.message()}`);
-    await dialog.dismiss();
-  });
 
+  let browser;
   try {
+    browser = await chromium.launch({ ...productSmokeLaunchOptions(), headless: true });
+    const page = await browser.newPage();
+    page.on("pageerror", (error) => pageErrors.push(String(error)));
+    page.on("console", (message) => {
+      if (message.type() === "error") consoleErrors.push(message.text());
+    });
+    page.on("dialog", async (dialog) => {
+      dialogs.push(`${dialog.type()}: ${dialog.message()}`);
+      await dialog.dismiss();
+    });
+
     // --- a picture -------------------------------------------------------
     let frame = await openCase(page, "11".repeat(32), port);
     let state = await frame.evaluate(() => ({
@@ -1018,9 +1346,10 @@ async function run() {
       "every call must carry the token the page was launched with",
       calls.filter((call) => call.token !== HOME_TOKEN),
     );
-    console.log(`elacity-reader-smoke: OK (${calls.length} provider calls across ${FIXTURES.size} files)`);
+    await readerTabs(browser, port);
+    console.log(`elacity-reader-smoke: OK (${calls.length} frame provider calls across ${FIXTURES.size} files, Reader tab checks passed)`);
   } finally {
-    await browser.close().catch(() => {});
+    await browser?.close().catch(() => {});
     await new Promise((done) => server.close(() => done()));
   }
 }

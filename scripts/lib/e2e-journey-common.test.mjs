@@ -809,11 +809,12 @@ test("writeRedactedE2eReceipt finishes a camelCase secret run without backtracki
   const receipt = tempReceipt();
   try {
     const input = `xAuth${"Ba".repeat(30)}`;
-    const started = Date.now();
+    // The work of this process counts, not how long the machine gave it no turn.
+    const before = process.cpuUsage();
     writeRedactedE2eReceipt(receipt.path, input);
-    const elapsed = Date.now() - started;
+    const { user, system } = process.cpuUsage(before);
     assert.equal(readFileSync(receipt.path, "utf8"), input);
-    assert.ok(elapsed < 100, `redaction took ${elapsed}ms`);
+    assert.ok(user + system < 100_000, `redaction took ${(user + system) / 1_000}ms of work`);
   } finally {
     receipt.cleanup();
   }

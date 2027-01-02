@@ -182,13 +182,15 @@ async fn test_grant_capability_request() {
         .await;
 
     // Create capability token
-    let token = capability_manager.grant(
-        &session.id.to_string(),
-        ResourceId::new("localhost://Users/self/Documents/photos/*"),
-        Action::Read,
-        TokenConstraints::default(),
-        None,
-    );
+    let token = capability_manager
+        .issue(
+            &session.id.to_string(),
+            ResourceId::new("localhost://Users/self/Documents/photos/*"),
+            Action::Read,
+            TokenConstraints::default(),
+            None,
+        )
+        .unwrap();
 
     // Grant the request
     let result = pending_store
@@ -260,13 +262,15 @@ async fn test_deny_capability_request() {
 async fn test_grant_nonexistent_request_fails() {
     let (_, capability_manager, pending_store) = create_test_infra();
 
-    let token = capability_manager.grant(
-        "fake-session",
-        ResourceId::new("localhost://Users/self/Documents/test/*"),
-        Action::Read,
-        TokenConstraints::default(),
-        None,
-    );
+    let token = capability_manager
+        .issue(
+            "fake-session",
+            ResourceId::new("localhost://Users/self/Documents/test/*"),
+            Action::Read,
+            TokenConstraints::default(),
+            None,
+        )
+        .unwrap();
 
     let result = pending_store
         .grant_request("nonexistent-request-id", token, GrantDuration::Session)
@@ -302,13 +306,15 @@ async fn test_cannot_grant_already_granted_request() {
         )
         .await;
 
-    let token = capability_manager.grant(
-        &session.id.to_string(),
-        ResourceId::new("localhost://Users/self/Documents/photos/*"),
-        Action::Read,
-        TokenConstraints::default(),
-        None,
-    );
+    let token = capability_manager
+        .issue(
+            &session.id.to_string(),
+            ResourceId::new("localhost://Users/self/Documents/photos/*"),
+            Action::Read,
+            TokenConstraints::default(),
+            None,
+        )
+        .unwrap();
 
     // First grant should succeed
     let result1 = pending_store
@@ -374,13 +380,15 @@ async fn test_grant_once_duration() {
         )
         .await;
 
-    let token = capability_manager.grant(
-        &session.id.to_string(),
-        ResourceId::new("localhost://Users/self/Documents/photos/*"),
-        Action::Read,
-        TokenConstraints::new(0, false, None, Some(1)),
-        None,
-    );
+    let token = capability_manager
+        .issue(
+            &session.id.to_string(),
+            ResourceId::new("localhost://Users/self/Documents/photos/*"),
+            Action::Read,
+            TokenConstraints::new(0, false, None, Some(1)),
+            None,
+        )
+        .unwrap();
 
     pending_store
         .grant_request(&request.id.to_string(), token, GrantDuration::Once)
@@ -589,13 +597,15 @@ async fn test_full_capability_flow() {
     );
 
     // 5. Shell grants the request
-    let token = capability_manager.grant(
-        &capsule.id.to_string(),
-        ResourceId::new("localhost://Users/self/Documents/photos/*"),
-        Action::Read,
-        TokenConstraints::default(),
-        None,
-    );
+    let token = capability_manager
+        .issue(
+            &capsule.id.to_string(),
+            ResourceId::new("localhost://Users/self/Documents/photos/*"),
+            Action::Read,
+            TokenConstraints::default(),
+            None,
+        )
+        .unwrap();
 
     pending_store
         .grant_request(
@@ -930,13 +940,15 @@ async fn test_session_info_capabilities_count() {
         )
         .await;
 
-    let token1 = capability_manager.grant(
-        &session_id,
-        ResourceId::new("localhost://Users/self/Documents/photos/*"),
-        Action::Read,
-        TokenConstraints::default(),
-        None,
-    );
+    let token1 = capability_manager
+        .issue(
+            &session_id,
+            ResourceId::new("localhost://Users/self/Documents/photos/*"),
+            Action::Read,
+            TokenConstraints::default(),
+            None,
+        )
+        .unwrap();
 
     pending_store
         .grant_request(&req1.id.to_string(), token1, GrantDuration::Session)
@@ -959,13 +971,15 @@ async fn test_session_info_capabilities_count() {
         )
         .await;
 
-    let token2 = capability_manager.grant(
-        &session_id,
-        ResourceId::new("localhost://Users/self/Documents/docs/*"),
-        Action::Write,
-        TokenConstraints::default(),
-        None,
-    );
+    let token2 = capability_manager
+        .issue(
+            &session_id,
+            ResourceId::new("localhost://Users/self/Documents/docs/*"),
+            Action::Write,
+            TokenConstraints::default(),
+            None,
+        )
+        .unwrap();
 
     pending_store
         .grant_request(&req2.id.to_string(), token2, GrantDuration::Session)
@@ -1006,13 +1020,15 @@ async fn test_session_info_capabilities_count() {
             Action::Read,
         )
         .await;
-    let other_token = capability_manager.grant(
-        &other.id.to_string(),
-        ResourceId::new("localhost://Users/self/Documents/other/*"),
-        Action::Read,
-        TokenConstraints::default(),
-        None,
-    );
+    let other_token = capability_manager
+        .issue(
+            &other.id.to_string(),
+            ResourceId::new("localhost://Users/self/Documents/other/*"),
+            Action::Read,
+            TokenConstraints::default(),
+            None,
+        )
+        .unwrap();
     pending_store
         .grant_request(
             &other_req.id.to_string(),

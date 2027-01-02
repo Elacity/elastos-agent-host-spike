@@ -124,7 +124,16 @@ The source path has one operation sequence:
    the way on. An approval that went to an external connector is never
    declined, because the connector can sign and send without the Wallet
    knowing: that attempt is refused with `approval_in_connector` and finished
-   by Resume.
+   by Resume. One that the connector never got sent nothing: the person
+   rejected it in Wallet first, or it ran out of time. It is set aside like
+   any other attempt that sent nothing.
+
+   An attempt that a connector got can also be set aside, when its time ran out
+   or its creator says that it was not sent. The connector can still report it.
+   So the next request for this file reads the notes, and Wallet says with it
+   that an earlier one was sent, or that nobody knows. As long as such an
+   attempt is the current one, it is refused with `approval_handoff_expired`,
+   and Creator offers Start over.
 
    Archiving is crash-safe. It records the move it is about to make, then
    advances the attempt, then moves the files. A move that a crash interrupts
@@ -319,7 +328,8 @@ index (today the Elacity GraphQL endpoint) contributes an identifier and
 display text only, nothing the purchase relies on. The chain provider starts
 the first two independent sources together for item, offer, KID binding, and
 verified-listing reads. It tries further sources in order when needed and
-pins disagreeing finalized heights to the lowest observed finalized block.
+pins disagreeing finalized heights to the lowest observed finalized block. A
+source that already stands at that block is not asked again.
 Mint receipt verification reads all configured sources, up to two at a time,
 so a conflicting receipt still participates in the decision. At most 32
 sellers are read per item, and a listing states `offers_truncated` when there
@@ -364,7 +374,13 @@ so nothing in the open path itself changes. The purchase answers
 Home answers the completed purchase again or is asked for the owned copy;
 nothing reruns it on its own. Marketplace offers Download copy for such an
 item: it asks for the owned copy by its item (`download_owned_copy` with
-`{item}`), which reruns adoption and never pays. See
+`{item}`), which reruns adoption and never pays. The sheet of the item stays
+open with that button after the purchase. Until the copy is here, the item is
+also among the items of the person who paid, when the index does not list it or
+cannot be read. A listing of the same item that this Home already holds opens
+the purchase, whatever its price or seller. A copy that only another person of
+the Home holds says nothing to a row in Explore: Buy there reads the live
+offers. See
 [the market buy design](audits/2026-09-24-protected-content-market-buy-design.md)
 for the full architecture, wire shapes and the rulings made while it was
 implemented.
@@ -600,9 +616,13 @@ Card reads can ask for the access result first. When Runtime can identify the
 account and establish its access, it returns an account-bound card response
 without fetching sale offers. When listing metadata holders are unavailable,
 Runtime can still resolve the item's verified chain identity and return a
-positive account access result. Cards with no positive access result, full
-listing details, and Buy still use verified offers. Open checks access again
+positive account access result. A card that says Buy or Add Wallet is answered
+without offers too, because it shows none. Full listing details, Buy, and a card
+whose access is unknown still use verified offers. Open checks access again
 before it reads any protected content.
+When Marketplace opens again, Runtime answers with the market's list of the last
+five minutes and says how old it is, so the page asks again when the list, and not
+the page, is five minutes old. Refresh always reads a new one.
 Held access shows Open; an available offer without access shows Buy; an account
 that needs setup shows Add Wallet. Unknown results show View and retryable
 failures offer Try again. A manual retry shows Checking immediately and
@@ -645,8 +665,49 @@ pass away since. Wallet shows price, seller and chain of a purchase only when
 Runtime prepared the request itself and the instruction that is signed says the
 same.
 
-What nobody can do yet is put such a pass up for sale from Home. See
-[the open decisions](DEFERRED_WORK.md#the-pass-of-a-paid-app).
+### Selling the pass of an app
+
+Marketplace has a sheet **Paid apps** for the owner. `GET
+/api/apps/marketplace/passes` says whether paid apps are on, which passes this
+Home sells and in which currencies a price can be. `POST
+/api/apps/marketplace/passes/sell` puts a pass up for sale, or goes on with the
+recorded one: with terms it starts, with only the app's name it never does.
+
+- The maker's own wallet, the one that Wallet uses by default for that chain,
+  makes the pass with one instruction, `mint`, and is the seller. Home holds no key
+  for it. The seller has 950 of the 1000 shares of each sale; the contracts give the
+  market's owner the other 50.
+- The channel is the one that the maker writes. Home picks none.
+- Each pass opens the app for one wallet and is not sold on (`op_type` 1).
+- The text of the item on the chain is `elastos-app:<publisher>/<name>`. The
+  publisher's signed offer names the item. So each of the two names the other.
+- Before Wallet is asked, the chain says whether it would take the instruction and
+  what it costs at most, and Home compares the instruction with the terms.
+- `app-pass-sales/` keeps one record for each app name, written before Wallet is
+  asked. It has a random number that the chain binds to the item once, so the same
+  request can never make a second pass. A record that cannot be read is not a free
+  name.
+- The pass is on sale when at least two sources of the chain agree on the receipt,
+  12 blocks deep, and it names this maker, this channel, this app, the price, the
+  number and the currency. Until then the record says that it was sent.
+- Wallet explains the request only when the instruction that is signed says the
+  same as the price, the number, the channel and the app beside it.
+
+`elastos capsule pass` writes the item of the recorded sale into the project.
+
+### The switch for paid apps
+
+`POST /api/apps/marketplace/paid-apps` writes `paid_apps` to `config.toml`. It
+counts at once: a new Home gets the settings of the chain, the running chain
+helper takes them, and Home asks for its addresses in Marketplace. When that
+fails, everything is as it was. Off counts at the next check of a pass, so a
+running paid app closes when it asks again.
+
+Without the key paid apps are on where they worked before it: protected content is
+on, or the owner gave this Home the settings of a chain. The key starts none of the
+other parts of protected content, and `paid_apps = false` turns off nothing else.
+
+[What is still open](DEFERRED_WORK.md#the-pass-of-a-paid-app) is written down.
 
 ## Listing metadata
 

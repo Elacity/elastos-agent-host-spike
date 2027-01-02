@@ -3,8 +3,9 @@ import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import test from "node:test";
 import { runtimePageOwner, sameRuntimePageOwner } from "../capsules/browser/browser/browser-page-cleanup.js";
+import { spoken } from "./words.mjs";
 
-const read = (path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
+const read = (path) => spoken(readFileSync(new URL(`../${path}`, import.meta.url), "utf8"));
 const browser = read("capsules/browser/browser/browser.js");
 const service = read("scripts/browser-selkies-control-service.mjs");
 function fn(source, name) {
@@ -101,23 +102,25 @@ for (const replaced of ["page", "chooser"]) {
 
 function backend(onCommand = () => {}) {
   const calls = [];
-  const chooser = { request_id: "file-chooser:1", backend_node_id: 7 };
+  const address = "https://site.example/";
+  const chooser = { request_id: "file-chooser:1", backend_node_id: 7, address };
   const page = { debugger_url: "fixture", file_chooser: { pending: chooser } };
-  const newer = { request_id: "file-chooser:2", backend_node_id: 9 };
+  const newer = { request_id: "file-chooser:2", backend_node_id: 9, address };
   const context = vm.createContext({
-    Buffer, MAX_BROWSER_FILE_UPLOAD_BYTES: 16 * 1024 * 1024,
+    Buffer, performance, setTimeout, clearTimeout, MAX_BROWSER_FILE_UPLOAD_BYTES: 16 * 1024 * 1024,
     fs: { mkdtempSync: () => "fixture-only", writeFileSync() {} },
     path: { join: (...parts) => parts.join("/") }, os: { tmpdir: () => "fixture-only" },
     ensureBrowserFileChooserInterception: async () => {}, browserPageStateFromCdp: async () => ({}),
     withBrowserCdp: async (_page, _timeout, run) => run({ request: async (method, params) => {
       calls.push({ method, params });
       await onCommand(method, page, newer);
-      if (method === "DOM.resolveNode") return { object: { objectId: "node-7" } };
-      if (method === "Runtime.callFunctionOn") return { result: { value: { ok: true } } };
+      if (method === "DOM.resolveNode") return { object: { objectId: `node-${params.backendNodeId}` } };
+      if (method === "Runtime.callFunctionOn") return { result: { value: { file_name: "file.txt" } } };
       return {};
     } }),
   });
-  for (const name of ["sanitizeBrowserUploadFileName", "validateBrowserFileUploadEvent", "uploadFileIntoBrowserPage"]) vm.runInContext(fn(service, name), context);
+  vm.runInContext(/^const PAGE_ANSWER_MS = \d+;$/m.exec(service)[0], context);
+  for (const name of ["withTimeout", "pageAnswerLeft", "pageAsksError", "sanitizeBrowserUploadFileName", "validateBrowserFileUploadEvent", "uploadFileIntoBrowserPage"]) vm.runInContext(fn(service, name), context);
   const event = { type: "file_upload", request_id: chooser.request_id, content_base64: "ZGF0YQ==" };
   return { context, page, newer, calls, event };
 }
@@ -126,7 +129,7 @@ test("CDP upload returns the exact chooser receipt and clears only that chooser"
   const result = await f.context.uploadFileIntoBrowserPage(f.page, f.event, 1000);
   assert.equal(result.file_upload.request_id, "file-chooser:1");
   assert.equal(f.page.file_chooser.pending, null);
-  assert.equal(f.calls.find((call) => call.method === "DOM.setFileInputFiles").params.backendNodeId, 7);
+  assert.equal(f.calls.find((call) => call.method === "DOM.setFileInputFiles").params.objectId, "node-7");
 });
 test("CDP rejects absent or old chooser identity before any command", async () => {
   for (const request_id of [undefined, "file-chooser:0"]) {
@@ -135,13 +138,23 @@ test("CDP rejects absent or old chooser identity before any command", async () =
     assert.equal(f.calls.length, 0);
   }
 });
-for (const method of ["DOM.enable", "DOM.setFileInputFiles", "DOM.resolveNode", "Runtime.callFunctionOn"]) {
+for (const method of ["DOM.enable", "DOM.resolveNode"]) {
   test(`chooser replacement during ${method} preserves the new request`, async () => {
     const f = backend((command, page, newer) => { if (command === method) page.file_chooser.pending = newer; });
     await assert.rejects(f.context.uploadFileIntoBrowserPage(f.page, f.event, 1000), /no longer available/);
     assert.equal(f.page.file_chooser.pending, f.newer);
-    if (method === "DOM.enable") assert(!f.calls.some((call) => call.method === "DOM.setFileInputFiles"));
-    if (method !== "Runtime.callFunctionOn") assert(!f.calls.some((call) => call.method === "Runtime.callFunctionOn"));
+    assert(!f.calls.some((call) => ["DOM.setFileInputFiles", "Runtime.callFunctionOn"].includes(call.method)));
+  });
+}
+// The field that asked has the file by then, and a website may ask for the next one at once.
+for (const method of ["DOM.setFileInputFiles", "Runtime.callFunctionOn"]) {
+  test(`chooser replacement during ${method} preserves the new request, and the file is at the field that asked`, async () => {
+    const f = backend((command, page, newer) => { if (command === method) page.file_chooser.pending = newer; });
+    const result = await f.context.uploadFileIntoBrowserPage(f.page, f.event, 1000);
+    assert.equal(result.file_upload.request_id, "file-chooser:1");
+    assert.equal(f.page.file_chooser.pending, f.newer);
+    assert.equal(f.newer.upload_started, undefined);
+    assert.deepEqual(f.calls.filter((call) => call.method === "DOM.setFileInputFiles").map((call) => call.params.objectId), ["node-7"]);
   });
 }
 test("simultaneous uploads cannot both consume the same chooser", async () => {
@@ -154,11 +167,19 @@ test("simultaneous uploads cannot both consume the same chooser", async () => {
   assert.equal(f.calls.filter((call) => call.method === "DOM.setFileInputFiles").length, 1);
 });
 
-test("an uncertain failed upload cannot replay an effect on the same chooser", async () => {
-  const f = backend((method) => { if (method === "DOM.setFileInputFiles") throw new Error("fixture transport failure"); });
+test("a failed upload leaves its request open for the file that a person chooses again, and for one only", async () => {
+  let broken = true;
+  const f = backend((method) => { if (broken && method === "DOM.setFileInputFiles") throw new Error("fixture transport failure"); });
+  const sent = () => f.calls.filter((call) => call.method === "DOM.setFileInputFiles").length;
+  const asked = f.page.file_chooser.pending;
   await assert.rejects(f.context.uploadFileIntoBrowserPage(f.page, f.event, 1000), /transport failure/);
-  await assert.rejects(f.context.uploadFileIntoBrowserPage(f.page, f.event, 1000));
-  assert.equal(f.calls.filter((call) => call.method === "DOM.setFileInputFiles").length, 1);
+  assert.equal(sent(), 1);
+  assert.equal(f.page.file_chooser.pending, asked);
+  broken = false;
+  assert.equal((await f.context.uploadFileIntoBrowserPage(f.page, f.event, 1000)).file_upload.request_id, "file-chooser:1");
+  assert.equal(sent(), 2);
+  await assert.rejects(f.context.uploadFileIntoBrowserPage(f.page, f.event, 1000), /requires an active/);
+  assert.equal(sent(), 2);
 });
 
 const forwards = "existing Runtime event forwarding retains the chooser field";

@@ -4,6 +4,9 @@ umask 077
 # Disposable test Homes never join the Community network a release pins.
 export ELASTOS_COLLABORATION_STARTUP_MODE=isolated
 
+# Usage: bash scripts/p26-three-home-fetch.sh [--skip-build]
+# Set P26_EVIDENCE_DIR to the directory for this run.
+#
 # P2-6 slice 5: three isolated Homes on one machine. Two hold the same CID,
 # the third fetches it with min_distinct_holders 2 and keeps its signed
 # receipt set. Every saved file is checked outside the runtime process by the
@@ -21,9 +24,6 @@ export ELASTOS_COLLABORATION_STARTUP_MODE=isolated
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TARGET_DIR="${P26_TARGET_DIR:-${ROOT}/target-build}"
-EVIDENCE_DIR="${P26_EVIDENCE_DIR:-${HOME}/Sparks/office/evidence/m3-p26-s4}"
-STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
-RUN_DIR="${EVIDENCE_DIR}/run-${STAMP}"
 
 HOLDER_A_HOST="${P26_HOLDER_A_HOST:-127.0.0.1}"
 HOLDER_B_HOST="${P26_HOLDER_B_HOST:-127.0.0.1}"
@@ -34,12 +34,16 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --skip-build) SKIP_BUILD=1; shift ;;
         --help|-h)
-            sed -n '2,18p' "${BASH_SOURCE[0]}"
+            sed -n '/^# Usage:/,/^$/p' "${BASH_SOURCE[0]}"
             exit 0
             ;;
         *) echo "Unknown argument: $1" >&2; exit 1 ;;
     esac
 done
+
+EVIDENCE_DIR="${P26_EVIDENCE_DIR:?Set P26_EVIDENCE_DIR to the directory for this run}"
+STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+RUN_DIR="${EVIDENCE_DIR}/run-${STAMP}"
 
 ELASTOS_BIN="${TARGET_DIR}/debug/elastos"
 LOCALHOST_PROVIDER="${TARGET_DIR}/debug/localhost-provider"
@@ -168,6 +172,7 @@ stage_home() {
     # content its people published; a headless lab has no passkey contact flow.
     if [[ "${name}" != "requester" ]]; then
         mkdir -p "${DATA_DIR[$name]}/ElastOS/SystemServices/Publisher/artifacts"
+        printf '#!/bin/sh\n' > "${DATA_DIR[$name]}/ElastOS/SystemServices/Publisher/install.sh"
     fi
     cp "${LOCALHOST_PROVIDER}" "${DATA_DIR[$name]}/bin/localhost-provider"
     cp "${IPFS_PROVIDER}" "${DATA_DIR[$name]}/bin/ipfs-provider"
@@ -613,7 +618,7 @@ cat >"${RUN_DIR}/RUN.md" <<EOF
 - CID: ${CID}; refusal CID: ${CID_2}
 - Source file: ${SOURCE_BYTES} bytes, sha256 ${SOURCE_SHA256}. The saved source.bin hash equals this record and the fetched bytes.
 - Capabilities: holders \`elastos://content/*\` write (publish and ensure); requester \`elastos://content/fetch\` read; peer operations \`elastos://peer/*\` message, which is the action every peer operation requires. Each was requested and granted by the Home's own shell session (\`/api/capability/request\` then \`/api/capability/grant\`), and \`enforce_capability\` in the provider proxy checks the token before the provider runs.
-- Commands: \`bash scripts/p26-three-home-fetch.sh\` (build, three Homes, publish, fetch, verify, refusal). Hosts are set by P26_HOLDER_A_HOST, P26_HOLDER_B_HOST, P26_REQUESTER_HOST.
+- Commands: \`P26_EVIDENCE_DIR=/path/to/results bash scripts/p26-three-home-fetch.sh\` (build, three Homes, publish, fetch, verify, refusal). Hosts are set by P26_HOLDER_A_HOST, P26_HOLDER_B_HOST, P26_REQUESTER_HOST.
 - Verification: \`ELASTOS_P26_RUN_DIR=<this folder> cargo test --locked -p elastos-server --lib --target-dir target-build content::tests::saved_lab_distinct_holder_run_verifies -- --ignored --exact --nocapture\`; output is verify.txt.
 - Saved answers: fetch.json (success), refusal.json (distinct-holders refusal), holder-a-receipt.json, holder-b-receipt.json (each holder's signed availability receipt), local-only-miss.json, meta.json, sanitized runtime logs.
 
@@ -621,7 +626,7 @@ cat >"${RUN_DIR}/RUN.md" <<EOF
 
 Three isolated Homes with three distinct node keys ran on one machine. holder-a and holder-b each added the same 256 KiB random file, announced availability the product's normal way, and the requester fetched the CID through the normal content fetch with min_distinct_holders 2, so the fetch went only through the existing availability fallback into carrier-availability fetch and the Carrier provider invocation, with the requester's existing CID check on the returned bytes. The saved fetch answer names two distinct verified holder DIDs, carries one receipt per holder answer, and carries a receipt set signed by the requester's node key; the fetched bytes hash to the source file's SHA-256. In the refusal run holder-b was stopped and a fresh CID held only by holder-a was refused with carrier_fetch_distinct_holders, one verified receipt and the requester-signed set.
 
-The holder Homes run as publisher/seed runtimes (an empty Publisher artifacts directory), so their Carrier fetch admission accepts any peer. An ordinary Home serves only CIDs its people published, and then only to accepted contacts; a headless lab cannot pass a passkey contact handshake, so this run exercises the seed branch of that admission and not the contact branch.
+The holder Homes run as publisher/seed runtimes (a Publisher folder with an installer and no artifacts), so their Carrier fetch admission accepts any peer. An ordinary Home serves only CIDs its people published, and then only to accepted contacts; a headless lab cannot pass a passkey contact handshake, so this run exercises the seed branch of that admission and not the contact branch.
 
 ## What this run does not show
 

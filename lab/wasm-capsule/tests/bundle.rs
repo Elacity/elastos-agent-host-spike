@@ -35,7 +35,7 @@ const MODULE: &[u8] = b"\0asm\x01\0\0\0";
 /// beside the pinned `capsule.wasm` (README, "tools/bundle"). Task 068
 /// re-pinned it when `capsule.wasm` gained its `lifecycle.run` export,
 /// recomputed outside the lab code with task 024's `python3 -I` script quoted
-/// in LOG (written from cc-capsule-identity's README rules), over the bundle
+/// in LOG (written from capsule-identity's README rules), over the bundle
 /// `tools/bundle` wrote, and pinned it only because it equals what
 /// `bundle_identity` prints for the same folder.
 const REFERENCE_LAB_CID: &str = "bafybeigbjo5l3o5wmqf3ccdwfpcyci455r4c3elfpg2i6lhj5qwp2qwvou";

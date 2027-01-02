@@ -7,7 +7,7 @@ import { requireProductSmokePlaywright } from "./product-smoke-browser.mjs";
 
 // Home refuses to approve an update. The owner reads why, and what to do, at
 // the card itself: in the side panel and in the Inbox window.
-const root = new URL("../capsules/inbox/browser/", import.meta.url);
+const root = new URL("../scripts/fixtures/former-pages/inbox/browser/", import.meta.url);
 const types = { ".css": "text/css", ".html": "text/html", ".js": "text/javascript", ".svg": "image/svg+xml" };
 const advice = "The files of this app now carry another publisher's signature. Get the app again from the publisher with the key 40ab-502d-1c2e-9f00. Your saved data is still there.";
 const update = {

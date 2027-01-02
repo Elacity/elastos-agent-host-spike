@@ -13,9 +13,10 @@ from urllib.parse import unquote, urlparse
 
 ROOT = pathlib.Path(sys.argv[1]).resolve()
 STATE_DIR = pathlib.Path(sys.argv[2]).resolve()
-BROWSER_ROOT = ROOT / "capsules" / "gba-emulator" / "browser"
+BROWSER_ROOT = ROOT / "examples" / "gba-viewer" / "page" / "browser"
+HOME_ROOT = ROOT / "capsules" / "home" / "browser"
 FIXTURE_ROOT = pathlib.Path(__file__).parent
-ROM = ROOT / "capsules" / "gba-ucity" / "ucity.gba"
+ROM = ROOT / "capsules" / "gba-nonogram" / "nonogram.gba"
 RESULT = STATE_DIR / "result.json"
 STATE = {
     "put_count": 0,
@@ -32,7 +33,7 @@ LOCK = threading.Lock()
 
 
 def storage_target(path):
-    prefix = "/api/viewers/gba-emulator/storage/gba-ucity/"
+    prefix = "/api/viewers/gba-emulator/storage/gba-nonogram/"
     if not path.startswith(prefix):
         return None
     parts = path[len(prefix):].split("/")
@@ -51,14 +52,14 @@ mimetypes.add_type("text/javascript", ".js")
 
 HARNESS = r"""<!doctype html>
 <html lang="en">
-<head><meta charset="utf-8"><title>Opaque uCity acceptance</title></head>
+<head><meta charset="utf-8"><title>Opaque Nonogram acceptance</title></head>
 <body>
   <iframe id="negative-control" title="same-origin negative control"
     sandbox="allow-scripts allow-same-origin" src="/negative-control.html"></iframe>
-  <iframe id="gba-frame" title="uCity via GBA actor"
+  <iframe id="gba-frame" title="Nonogram via GBA actor"
     sandbox="allow-scripts allow-forms allow-pointer-lock allow-modals"
     allow="autoplay"
-    src="/apps/gba-emulator/?capsule=gba-ucity#home_token=opaque-frame-browser-proof"></iframe>
+    src="/apps/gba-emulator/?capsule=gba-nonogram#home_token=opaque-frame-browser-proof"></iframe>
   <script>
     const frame = document.querySelector("#gba-frame");
     const control = document.querySelector("#negative-control");
@@ -172,13 +173,13 @@ class Handler(BaseHTTPRequestHandler):
                 200, (FIXTURE_ROOT / "product-probe.js").read_bytes(), "text/javascript"
             )
             return
-        if path == "/api/viewers/gba-emulator/content/gba-ucity":
+        if path == "/api/viewers/gba-emulator/content/gba-nonogram":
             self.send_bytes(200, ROM.read_bytes(), "application/octet-stream")
             return
         if path == "/api/viewers/gba-emulator/library":
-            self.send_json(200, {"items": [{"capsule": "gba-ucity", "title": "uCity"}]})
+            self.send_json(200, {"items": [{"capsule": "gba-nonogram", "title": "Nonogram"}]})
             return
-        if path.startswith("/api/viewers/gba-emulator/storage/gba-ucity/save/"):
+        if path.startswith("/api/viewers/gba-emulator/storage/gba-nonogram/save/"):
             with LOCK:
                 target = storage_target(path)
                 if target is None or not target.exists():
@@ -189,7 +190,7 @@ class Handler(BaseHTTPRequestHandler):
                     STATE["get_after_put"] += 1
             self.send_bytes(200, body, "application/octet-stream", revision(path, body))
             return
-        if path.startswith("/api/viewers/gba-emulator/storage/gba-ucity/state/"):
+        if path.startswith("/api/viewers/gba-emulator/storage/gba-nonogram/state/"):
             with LOCK:
                 target = storage_target(path)
                 if target is None or not target.exists():
@@ -210,10 +211,11 @@ class Handler(BaseHTTPRequestHandler):
                 value = dict(STATE["trusted_input"])
             self.send_json(200, value)
             return
-        prefix = "/apps/gba-emulator/"
-        relative = path[len(prefix) :] if path.startswith(prefix) else path.lstrip("/")
-        candidate = (BROWSER_ROOT / relative).resolve()
-        if BROWSER_ROOT not in candidate.parents or not candidate.is_file():
+        # Home gives every page its words.
+        served = {"/apps/home/": HOME_ROOT, "/apps/gba-emulator/": BROWSER_ROOT, "/": BROWSER_ROOT}
+        prefix = next(prefix for prefix in served if path.startswith(prefix))
+        candidate = (served[prefix] / path[len(prefix) :]).resolve()
+        if served[prefix] not in candidate.parents or not candidate.is_file():
             self.send_json(404, {"error": "not found"})
             return
         self.send_bytes(
@@ -225,8 +227,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_PUT(self):
         path = unquote(urlparse(self.path).path)
         self.record_api_origin(path)
-        is_save = path.startswith("/api/viewers/gba-emulator/storage/gba-ucity/save/")
-        is_state = path.startswith("/api/viewers/gba-emulator/storage/gba-ucity/state/")
+        is_save = path.startswith("/api/viewers/gba-emulator/storage/gba-nonogram/save/")
+        is_state = path.startswith("/api/viewers/gba-emulator/storage/gba-nonogram/state/")
         if not is_save and not is_state:
             self.send_json(404, {"error": "not found"})
             return

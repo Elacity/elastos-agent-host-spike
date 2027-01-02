@@ -85,10 +85,10 @@ pub async fn run_serve(
             crate::print_first_run_welcome(&data_dir);
         }
 
-        eprintln!(
-            "ElastOS Runtime v{} starting on {}",
-            crate::ELASTOS_VERSION,
-            addr
+        tell_error!(
+            "cli.elastos_runtime_v_elastos_version_starting_on",
+            elastos_version = crate::ELASTOS_VERSION,
+            addr = addr
         );
         tracing::info!(
             "Starting ElastOS Runtime server v{} on {}",
@@ -128,7 +128,7 @@ pub async fn run_serve(
                 let manifest = elastos_server::bundle_admission::ordinary_manifest(manifest_data)?;
                 manifest
                     .validate()
-                    .map_err(|e| anyhow::anyhow!("Invalid manifest: {}", e))?;
+                    .map_err(|e| anyhow::anyhow!(say!("cli.invalid_manifest_value"), value = e))?;
 
                 if matches!(
                     manifest.execution_type(),
@@ -136,7 +136,7 @@ pub async fn run_serve(
                         | elastos_common::CapsuleType::NativeProvider
                         | elastos_common::CapsuleType::NativeHost
                 ) {
-                    anyhow::bail!("Web projections and native helpers use their existing Runtime-owned host paths");
+                    anyhow::bail!(say!("cli.web_projections_and_native_helpers_use_their"));
                 }
 
                 #[cfg(windows)]
@@ -150,12 +150,19 @@ pub async fn run_serve(
                     let manifest_data = manifest_data.to_vec();
                     let admitted_cid = admission.cid().to_owned();
 
-                    let vm_provider = CrosvmProvider::new(CrosvmConfig::default(), elastos_server::setup::verify_guest_kernel)
-                        .map_err(|e| anyhow::anyhow!("Failed to create crosvm provider: {}", e))?;
-                    vm_provider
-                        .init()
-                        .await
-                        .map_err(|e| anyhow::anyhow!("Failed to init crosvm provider: {}", e))?;
+                    let vm_provider = CrosvmProvider::new(
+                        CrosvmConfig::default(),
+                        elastos_server::setup::verify_guest_kernel,
+                    )
+                    .map_err(|e| {
+                        anyhow::anyhow!(
+                            say!("cli.failed_to_create_crosvm_provider_value"),
+                            value = e
+                        )
+                    })?;
+                    vm_provider.init().await.map_err(|e| {
+                        anyhow::anyhow!(say!("cli.failed_to_init_crosvm_provider_value"), value = e)
+                    })?;
 
                     let infra = crate::setup_server_infrastructure(&runtime).await?;
                     let shutdown_registry = infra.provider_registry.clone();
@@ -189,7 +196,8 @@ pub async fn run_serve(
                         .await?;
 
                         if let Some(vm_id) = vm_provider.get_vm_id(&handle.id).await {
-                            let vm_session = create_initial_vm_session(&session_registry, &vm_id).await;
+                            let vm_session =
+                                create_initial_vm_session(&session_registry, &vm_id).await;
 
                             let needs_tap = manifest.permissions.guest_network;
                             if needs_tap {
@@ -198,7 +206,10 @@ pub async fn run_serve(
                                     .set_network_for_vm(&handle.id, network.clone())
                                     .await
                                     .map_err(|e| {
-                                        anyhow::anyhow!("Failed to configure guest network: {}", e)
+                                        anyhow::anyhow!(
+                                            say!("cli.failed_to_configure_guest_network_value"),
+                                            value = e
+                                        )
                                     })?;
                             }
 
@@ -208,7 +219,10 @@ pub async fn run_serve(
                                     .next()
                                     .and_then(|p| p.parse::<u16>().ok())
                                     .ok_or_else(|| {
-                                        anyhow::anyhow!("Invalid serve address: {}", addr)
+                                        anyhow::anyhow!(
+                                            say!("cli.invalid_serve_address_addr"),
+                                            addr = addr
+                                        )
                                     })?;
                                 let net = vm_provider
                                     .get_network_for_vm(&handle.id)
@@ -218,7 +232,12 @@ pub async fn run_serve(
                                 vm_provider
                                     .set_session_for_vm(&handle.id, &vm_session.token, &api_addr)
                                     .await
-                                    .map_err(|e| anyhow::anyhow!("Failed to set session: {}", e))?;
+                                    .map_err(|e| {
+                                        anyhow::anyhow!(
+                                            say!("cli.failed_to_set_session_value"),
+                                            value = e
+                                        )
+                                    })?;
                             } else {
                                 vm_provider
                                     .append_boot_args_for_vm(
@@ -226,16 +245,20 @@ pub async fn run_serve(
                                         &format!("elastos.token={}", vm_session.token),
                                     )
                                     .await
-                                    .map_err(|e| anyhow::anyhow!("Failed to set token: {}", e))?;
+                                    .map_err(|e| {
+                                        anyhow::anyhow!(
+                                            say!("cli.failed_to_set_token_value"),
+                                            value = e
+                                        )
+                                    })?;
                             }
 
                             tracing::info!("Created session for VM {}: tap={}", vm_id, needs_tap,);
                         }
 
-                        vm_provider
-                            .start(&handle)
-                            .await
-                            .map_err(|e| anyhow::anyhow!("Failed to start VM: {}", e))?;
+                        vm_provider.start(&handle).await.map_err(|e| {
+                            anyhow::anyhow!(say!("cli.failed_to_start_vm_value"), value = e)
+                        })?;
 
                         let vm_port = handle
                             .manifest
@@ -272,11 +295,18 @@ pub async fn run_serve(
                         } else {
                             "http"
                         };
-                        println!("MicroVM capsule '{}' started", handle.manifest.name);
-                        println!("  API server: {}://{}", scheme, addr);
-                        println!("  VM service: {}://localhost:{}", scheme, vm_port);
-                        println!("  Session: configured (capsule mode)");
-                        println!("Press Ctrl+C to stop...");
+                        tell!(
+                            "cli.microvm_capsule_name_started",
+                            name = handle.manifest.name
+                        );
+                        tell!("cli.api_server_scheme_addr", scheme = scheme, addr = addr);
+                        tell!(
+                            "cli.vm_service_scheme_localhost_vm_port",
+                            scheme = scheme,
+                            vm_port = vm_port
+                        );
+                        tell!("cli.session_configured_capsule_mode");
+                        tell!("cli.press_ctrl_c_to_stop_2");
 
                         let api_bind_addr = if addr.starts_with("127.0.0.1:") {
                             addr.replacen("127.0.0.1", "0.0.0.0", 1)
@@ -300,39 +330,40 @@ pub async fn run_serve(
                             let capability_manager = capability_manager.clone();
                             let pending_store = pending_store.clone();
                             async move {
-                                if let Err(e) = elastos_server::api::server::start_server_with_sessions(
-                                    elastos_server::api::server::ServerConfig {
-                                        runtime,
-                                        session_registry,
-                                        capability_manager,
-                                        capability_store,
-                                        pending_store,
-                                        namespace_store: Some(namespace_store),
-                                        provider_registry: Some(provider_registry),
-                                        audit_log: Some(audit_log),
-                                        identity_state,
-                                        docs_dir: std::env::current_dir().ok().and_then(|d| {
-                                            let docs = d.join("..");
-                                            if docs.join("ROADMAP.md").exists() {
-                                                Some(docs)
-                                            } else {
-                                                None
-                                            }
-                                        }),
-                                        addr: api_bind_addr,
-                                        capsule_dir: None,
-                                        data_dir: None,
-                                        local_apps_dir: Some(local_apps_dir),
-                                        tls_config,
-                                        supervisor: None,
-                                        ready_tx: None,
-                                        attach_secret: None,
-                                        host_helpers,
-                                        agents_only: false,
-                                        listener: None,
-                                    },
-                                )
-                                .await
+                                if let Err(e) =
+                                    elastos_server::api::server::start_server_with_sessions(
+                                        elastos_server::api::server::ServerConfig {
+                                            runtime,
+                                            session_registry,
+                                            capability_manager,
+                                            capability_store,
+                                            pending_store,
+                                            namespace_store: Some(namespace_store),
+                                            provider_registry: Some(provider_registry),
+                                            audit_log: Some(audit_log),
+                                            identity_state,
+                                            docs_dir: std::env::current_dir().ok().and_then(|d| {
+                                                let docs = d.join("..");
+                                                if docs.join("ROADMAP.md").exists() {
+                                                    Some(docs)
+                                                } else {
+                                                    None
+                                                }
+                                            }),
+                                            addr: api_bind_addr,
+                                            capsule_dir: None,
+                                            data_dir: None,
+                                            local_apps_dir: Some(local_apps_dir),
+                                            tls_config,
+                                            supervisor: None,
+                                            ready_tx: None,
+                                            attach_secret: None,
+                                            host_helpers,
+                                            agents_only: false,
+                                            listener: None,
+                                        },
+                                    )
+                                    .await
                                 {
                                     tracing::error!("API server error: {}", e);
                                 }
@@ -364,7 +395,7 @@ pub async fn run_serve(
                     )
                     .await;
                     if result.is_ok() {
-                        println!("MicroVM stopped.");
+                        tell!("cli.microvm_stopped");
                     }
                     return result;
                 }
@@ -402,8 +433,9 @@ pub async fn run_serve(
                     if let Some(service) = carrier_service.as_mut() {
                         service.shutdown().await?;
                     }
-                    let handle =
-                        run_result.map_err(|e| anyhow::anyhow!("WASM capsule failed: {}", e))?;
+                    let handle = run_result.map_err(|e| {
+                        anyhow::anyhow!(say!("cli.wasm_capsule_failed_value"), value = e)
+                    })?;
 
                     eprintln!("[serve] WASM capsule '{}' exited", handle.manifest.name);
                     return Ok(());
@@ -421,10 +453,13 @@ pub async fn run_serve(
             return crate::serve_web_capsule(runtime, folders, &addr, false).await;
         }
 
+        elastos_server::speed::start_step("own files");
         let setup = crate::setup_server_infrastructure(&runtime);
         let Some(infra) = elastos_server::stop_request::setup_or_stop(setup).await? else {
             return Ok(());
         };
+        #[cfg(unix)]
+        elastos_server::built_webspaces::open_for_apps(&infra.provider_registry).await;
         let collaboration_context = infra.collaboration_context.clone();
         let mut collaboration_service = infra.collaboration_service;
         let mut carrier_service = infra.carrier_service;
@@ -458,9 +493,12 @@ pub async fn run_serve(
             .create_session(session::SessionType::Capsule, None)
             .await;
 
-        println!("ElastOS Runtime");
-        println!("  Capsule  localhost-provider  {}", infra.provider_cid);
-        println!("  API:     http://{}", addr);
+        tell!("cli.elastos_runtime");
+        tell!(
+            "cli.capsule_localhost_provider_provider_cid",
+            provider_cid = infra.provider_cid
+        );
+        tell!("cli.api_http_addr", addr = addr);
         // A piped stdout is block-buffered. Bind first; apply() prints the health
         // or refusal line when the file check finishes.
         let _ = std::io::Write::flush(&mut std::io::stdout());
@@ -514,11 +552,12 @@ pub async fn run_serve(
         if let Ok(expected) = std::env::var("ELASTOS_RUNTIME_BINARY_SHA256") {
             anyhow::ensure!(
                 expected.trim().is_empty() || expected == binary_sha256,
-                "Running Runtime digest differs from the managed start digest."
+                say!("cli.running_runtime_digest_differs_from_the")
             );
         }
         let policy_sha256 = std::env::var("ELASTOS_RUNTIME_POLICY_SHA256").unwrap_or_default();
-        let dependency_sha256 = std::env::var("ELASTOS_RUNTIME_DEPENDENCY_SHA256").unwrap_or_default();
+        let dependency_sha256 =
+            std::env::var("ELASTOS_RUNTIME_DEPENDENCY_SHA256").unwrap_or_default();
         let coords = crate::runtime_control::RuntimeCoords {
             api_url: format!(
                 "http://127.0.0.1:{}",
@@ -542,6 +581,7 @@ pub async fn run_serve(
         } else {
             eprintln!("[serve] Attach commands (elastos run, elastos capsule) ready");
         }
+        elastos_server::speed::started(say!("cli.the_app_runtime"));
 
         {
             let registry = infra.session_registry.clone();
@@ -659,7 +699,7 @@ async fn load_serve_microvm(
     };
     loaded
         .await
-        .map_err(|e| anyhow::anyhow!("Failed to load capsule: {}", e))
+        .map_err(|e| anyhow::anyhow!(say!("cli.failed_to_load_capsule_value"), value = e))
 }
 
 fn current_binary_sha256() -> anyhow::Result<String> {
@@ -682,6 +722,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn gateway_entry_serve_refuses_managed_root() {
+        use elastos_common::test_process::TestCommand as _;
         // run_serve reads this process's data directory. The child half proves
         // the refusal; a suite run must not mark the real home.
         if std::env::var_os("SERVE_MANAGED_ROOT_FIXTURE").is_some() {
@@ -698,7 +739,7 @@ mod tests {
             .env("HOME", home.path())
             .env("XDG_DATA_HOME", home.path())
             .env("SERVE_MANAGED_ROOT_FIXTURE", "1")
-            .output()
+            .test_output()
             .unwrap();
         let reported = format!(
             "{}{}",
@@ -1271,7 +1312,7 @@ mod tests {
         let mut manifest: elastos_common::CapsuleManifest =
             serde_json::from_str(VM_MANIFEST).unwrap();
         assert!(refuse_bounded_v2(&manifest).is_ok());
-        manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V2_CONTRACT.into());
+        elastos_common::name_app_interfaces(&mut manifest);
         let err = refuse_bounded_v2(&manifest).unwrap_err().to_string();
         assert!(err.contains("POST /api/capsules"), "{err}");
     }

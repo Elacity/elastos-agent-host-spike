@@ -13,6 +13,13 @@ const signinOnlyAddress = '0x' + 'ab'.repeat(20);
 const bothUsesLine = 'Payments in Wallet · Sign-in managed in System > Accounts';
 const signinOnlyLine = 'Sign-in managed in System > Accounts';
 const paymentOnlyLine = 'Payments in Wallet · Sign-in available in System > Accounts';
+// A frame that came into sight just now hears no press until the browser has drawn it. All of a press has five seconds.
+const press = async button => {
+  let timer;
+  const late = new Promise((_, stop) => {timer = setTimeout(() => stop(new Error(`not pressed in five seconds: ${button}`)), 5000);});
+  const pressed = async () => {await button.waitFor(); await pressSeen(button);};
+  try {await Promise.race([late, pressed()]);} finally {clearTimeout(timer);}
+};
 async function setup(engine, width, {empty = false, preload = false, pricesReady} = {}) {
   const fixture = await signinFixture({walletPreload:preload});
   const state = fixture.state;
@@ -85,7 +92,7 @@ for (const engine of ['chromium','webkit']) for (const width of [1440,390]) {
       await f.wallet.getByRole('heading',{name:'Wallets & signers',exact:true}).waitFor();
       assert.equal(await f.wallet.locator('#wallet-inventory').count(),0);
       assert.equal(await f.wallet.getByRole('button',{name:'Add wallet for apps',exact:true}).count(),0);
-      await f.wallet.getByRole('link',{name:'System > Accounts',exact:true}).click();
+      await press(f.wallet.getByRole('link',{name:'System > Accounts',exact:true}));
       await f.system.getByRole('heading',{name:'Wallets for sign-in',exact:true}).waitFor();
       assert.deepEqual(f.errors,[]);
     } finally {await f.close();}
@@ -114,7 +121,7 @@ test('Wallet offers nothing before it can answer, and says no number before it k
     assert(!early.includes('wallet-receive')&&!early.includes('wallet-send'),'without the list there is no address to send from or to');
     assert.doesNotMatch(await wallet.locator('body').innerText(),/\d address/);
     list();
-    await wallet.locator('#wallet-receive').click();
+    await press(wallet.locator('#wallet-receive'));
     await wallet.getByRole('heading',{name:'Receive',exact:true}).waitFor();
     assert.equal(await wallet.locator('#wallet-account-state').textContent(),'1 address');
     assert.equal(await wallet.locator('#wallet-send').isEnabled(),true);
@@ -149,7 +156,7 @@ for (const engine of ['chromium','webkit']) {
       const reads=f.requests;
       await f.show('wallet'); await f.refresh();
       await f.wallet.locator('#wallet-create-cta').waitFor();
-      await f.wallet.locator('#wallet-connect-cta').click();
+      await press(f.wallet.locator('#wallet-connect-cta'));
       await f.wallet.locator('#wallet-methods [data-wallet-open-method="wallet-walletconnect"]').waitFor();
       assert.equal(f.fixture.state.calls.filter(call=>call.path==='/api/apps/wallet-walletconnect/internet' && call.body).length,0);
       assert(reads.some(url=>url.pathname==='/api/wallet/prices'),'visible Wallet reads market prices');
@@ -159,8 +166,8 @@ for (const engine of ['chromium','webkit']) {
       const connector=f.page.frameLocator('iframe[data-target=wallet-walletconnect]');
       await connector.getByRole('button',{name:'Connect wallet',exact:true}).waitFor();
       assert.equal(f.fixture.state.calls.filter(call=>call.path==='/api/apps/wallet-walletconnect/internet' && call.body).length,0);
-      await connector.getByRole('button',{name:'Connect wallet',exact:true}).click();
-      await connector.getByText(/Allow WalletConnect.*internet/).first().waitFor();
+      await press(connector.getByRole('button',{name:'Connect wallet',exact:true}));
+      await connector.getByText(/Allow WalletConnect.*web access/).first().waitFor();
       assert.equal(f.fixture.state.calls.filter(call=>call.path==='/api/apps/wallet-walletconnect/internet' && call.body?.action==='request').length,1);
       assert.equal(f.fixture.state.calls.filter(call=>call.path.endsWith('/relay-admission')).length,0);
       assert.deepEqual(f.errors,[]);
@@ -225,7 +232,7 @@ for (const engine of ['chromium','webkit']) {
       assert(f.fixture.state.connected.some(account=>account.account_id==='app:metamask'));
       assert.equal(f.fixture.state.calls.filter(call=>call.path==='/api/auth/passkey-step-up/complete').length,1);
       assert.equal(f.fixture.state.calls.filter(call=>call.path==='/api/auth/wallet-methods/begin').length,0);
-      await f.wallet.getByRole('link',{name:'System > Accounts',exact:true}).click();
+      await press(f.wallet.getByRole('link',{name:'System > Accounts',exact:true}));
       await f.system.getByRole('button',{name:'Remove from sign-in',exact:true}).nth(1).waitFor();
       assert.deepEqual(f.errors,[]);
     } finally {await f.close();}
@@ -234,7 +241,7 @@ for (const engine of ['chromium','webkit']) {
     const f=await setup(engine,1440);
     try {
       await f.system.getByRole('heading',{name:'Wallets for sign-in',exact:true}).waitFor();
-      await f.system.getByRole('button',{name:'Add wallet',exact:true}).click();
+      await press(f.system.getByRole('button',{name:'Add wallet',exact:true}));
       const dialog=f.page.locator('.signin-dialog');
       await pressSeen(dialog.locator('.connection-option').filter({hasText:'MetaMask'}));
       await dialog.getByRole('button',{name:'Sign message',exact:true}).click();
@@ -246,8 +253,8 @@ for (const engine of ['chromium','webkit']) {
       await f.wallet.locator('#wallet-account-card-address').filter({hasText:'0x1212'}).waitFor();
       const metamaskRow=f.wallet.locator('#wallet-methods [data-wallet-inventory-id]').filter({hasText:'0x1212'});
       await metamaskRow.getByText(bothUsesLine,{exact:true}).waitFor();
-      await f.wallet.getByRole('link',{name:'System > Accounts',exact:true}).click();
-      await f.system.locator('[data-wallet-method]').filter({hasText:'MetaMask'}).getByRole('button',{name:'Remove from sign-in',exact:true}).click();
+      await press(f.wallet.getByRole('link',{name:'System > Accounts',exact:true}));
+      await press(f.system.locator('[data-wallet-method]').filter({hasText:'MetaMask'}).getByRole('button',{name:'Remove from sign-in',exact:true}));
       await f.system.locator('[data-wallet-method]').filter({hasText:'MetaMask'}).waitFor({state:'detached'});
       assert(f.fixture.state.connected.some(account=>account.connector_id==='wallet-metamask'));
       await f.system.getByText('Sign-in can be added through Add wallet',{exact:true}).waitFor();
@@ -267,7 +274,7 @@ for (const engine of ['chromium','webkit']) {
       f.fixture.state.balanceValues[homeAddress]['base-mainnet']=String(75n*10n**16n); await f.refresh();
       await f.wallet.locator('[data-wallet-account-detail="home-address"]').locator('.wallet-chip').filter({hasText:/0\.75 ETH$/}).waitFor({state:'attached'});
       await f.page.mouse.up();
-      await f.page.locator('iframe[data-target=wallet-metamask]').waitFor();
+      await f.page.waitForFunction(() => window.fixtureRefusedConnection === 'wallet-metamask');
       assert.deepEqual(f.errors,[]);
     } finally {await f.close();}
   });
@@ -288,7 +295,7 @@ for (const engine of ['chromium','webkit']) {
     const f=await setup(engine,390);
     try {
       f.fixture.state.connected=f.fixture.state.connected.filter(account=>account.connector_id!=='wallet-walletconnect');
-      await f.system.locator('[data-wallet-method]').filter({hasText:'WalletConnect'}).getByRole('link',{name:'Open Wallet',exact:true}).click();
+      await press(f.system.locator('[data-wallet-method]').filter({hasText:'WalletConnect'}).getByRole('link',{name:'Open Wallet',exact:true}));
       await f.wallet.locator('#wallet-account-state').filter({hasText:'3 addresses'}).waitFor();
       const expectedId=`eip155:8453:${walletconnectAddress}`;
       await f.wallet.locator(`#wallet-methods [data-wallet-inventory-id="${expectedId}"].is-highlighted`).waitFor();
@@ -324,7 +331,7 @@ for (const engine of ['chromium','webkit']) {
       await signinRow.waitFor();
       assert.equal(await signinRow.getByRole('button',{name:'Remove',exact:true}).count(),0);
       assert.match(await signinRow.locator('.wallet-card-name').textContent(),/MetaMask|Your wallet/);
-      await f.wallet.getByRole('link',{name:'System > Accounts',exact:true}).click();
+      await press(f.wallet.getByRole('link',{name:'System > Accounts',exact:true}));
       const systemSignin=f.system.locator('[data-wallet-inventory-id]').filter({hasText:signinOnlyAddress.slice(0,6)});
       await systemSignin.getByRole('button',{name:'Remove from sign-in',exact:true}).waitFor();
       await f.system.getByText('Sign-in can be added through Add wallet',{exact:true}).waitFor();
@@ -337,7 +344,7 @@ for (const engine of ['chromium','webkit']) {
       await f.wallet.locator('#wallet-modal').getByRole('button',{name:'Remove',exact:true}).click();
       await paymentMeta.waitFor({state:'detached'});
       await methods.getByText(paymentOnlyLine,{exact:true}).waitFor({state:'detached'});
-      await f.wallet.getByRole('link',{name:'System > Accounts',exact:true}).click();
+      await press(f.wallet.getByRole('link',{name:'System > Accounts',exact:true}));
       await f.system.locator('[data-wallet-method]').filter({hasText:'MetaMask'}).getByRole('button',{name:'Remove from sign-in',exact:true}).waitFor();
       assert(f.fixture.state.methods.some(method=>method.proof_binding_id==='wallet:metamask-signin-only'));
       assert.deepEqual(f.errors,[]);
@@ -352,6 +359,34 @@ for (const engine of ['chromium','webkit']) {
       await f.wallet.locator('#wallet-account-state').filter({hasText:'4 addresses'}).waitFor();
       await f.wallet.locator('#wallet-methods [data-wallet-remove-account="app:metamask"]').waitFor();
       assert.equal(await f.wallet.getByText(signinOnlyLine,{exact:true}).count(),0);
+      assert.deepEqual(f.errors,[]);
+    } finally {await f.close();}
+  });
+  test(`Wallet removes only the selected chain when inventory is unavailable in ${engine}`, windowTestOptions(engine,30000), async()=>{
+    const f=await setup(engine,390,{empty:true});
+    try {
+      const state=f.fixture.state;
+      state.inventoryFailed=true;
+      const esc={account_id:'esc', address:homeAddress, chain_namespace:'eip155:20', proof_type:'managed_evm', label:'Family'};
+      state.connected=[esc, {...esc, account_id:'base', chain_namespace:'eip155:8453'}];
+      await f.show('wallet');
+      await f.refresh();
+      const group=f.wallet.locator('[data-wallet-method-id="passkey"]');
+      await group.getByText('Passkey · 1 address',{exact:true}).waitFor();
+      const rows=group.locator('.wallet-method-account');
+      assert.equal(await rows.count(),2);
+      assert.equal(await rows.filter({hasText:'Elastos Smart Chain · '}).locator('[data-wallet-remove-account="esc"]').count(),1);
+      const base=rows.filter({hasText:'Base · '});
+      await base.locator('[data-wallet-remove-account="base"]').click();
+      const modal=f.wallet.locator('#wallet-modal');
+      await modal.getByText(/Base · /).waitFor();
+      await modal.getByRole('button',{name:'Remove',exact:true}).click();
+      await f.wallet.locator('#wallet-status').filter({hasText:/^Family \(Base\) removed\.$/}).waitFor();
+      await base.waitFor({state:'detached'});
+      assert.deepEqual(state.revokedAccounts.map(account=>account.account_id),['base']);
+      assert.deepEqual(state.connected,[esc]);
+      assert.equal(await rows.count(),1);
+      assert.match(await rows.innerText(),/Elastos Smart Chain · /);
       assert.deepEqual(f.errors,[]);
     } finally {await f.close();}
   });

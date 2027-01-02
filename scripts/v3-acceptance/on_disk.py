@@ -13,7 +13,8 @@ from pathlib import Path
 from v3home import NoResult
 
 HEX = re.compile(rb"[0-9a-fA-F]{16,}")
-BASE64 = re.compile(rb"[A-Za-z0-9+/_\-](?:[A-Za-z0-9+/_\-]|\\?[\r\n]+){14,}[A-Za-z0-9+/_\-]")
+# One sign at a time: with `[\r\n]+` in here a letter before thirty empty lines, as in Home's program, took half an hour.
+BASE64 = re.compile(rb"[A-Za-z0-9+/_\-](?:[A-Za-z0-9+/_\-]|\\?[\r\n]){14,}[A-Za-z0-9+/_\-]")
 NUMBERS = re.compile(rb"\d{1,3}(?:\s*,\s*\d{1,3}){7,}")
 # Bytes above 127, and what lies less than 32 bytes between two of them. 32 random bytes hold such a byte, but for one
 # time in four thousand million, so plain text needs no look at each of its places.
@@ -40,6 +41,19 @@ def forms(data, depth=2):
             parts.append(bytes(numbers))
     for part in parts:
         yield from forms(part, depth - 1)
+
+
+def below(top):
+    """Every path below this folder, as `Path.rglob("*")` gives them. Home puts folders away while it runs: one that went
+    between two looks is no error. One that cannot be read is no result."""
+    for folder, folders, files in os.walk(top, onerror=searched):
+        for name in folders + files:
+            yield Path(folder, name)
+
+
+def searched(error):
+    if not isinstance(error, FileNotFoundError):
+        raise NoResult(f"part of the disk could not be searched: {error}")
 
 
 def holds(*secrets):
@@ -73,12 +87,8 @@ class Disk:
 
     def files(self):
         """(name, content or None for a folder, a link or a socket) of everything that is there now."""
-        def fail(error):
-            if not isinstance(error, FileNotFoundError):
-                raise NoResult(f"part of the disk could not be searched: {error}")
-
         for top in self.folders:
-            for folder, folders, files in os.walk(top, onerror=fail):
+            for folder, folders, files in os.walk(top, onerror=searched):
                 for name in folders + files:
                     path = os.path.join(folder, name)
                     try:

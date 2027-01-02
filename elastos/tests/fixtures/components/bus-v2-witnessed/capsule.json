@@ -1,0 +1,40 @@
+{
+  "schema": "elastos.capsule/v1",
+  "version": "0.1.0",
+  "name": "bus-v2-witnessed",
+  "description": "A small paid app that believes three other nodes and not its Home.",
+  "author": "ElastOS",
+  "role": "app",
+  "type": "wasm",
+  "runtime_abi": "elastos.component/v1",
+  "wit_interfaces": {
+    "elastos:access@0.1": "def3f1dd9c8604801aebbc6d3b0863400f2538fb1c5a1c07b205b8e71aa66db7",
+    "elastos:core@0.1": "462ea00fa860b685541e9ebf9eef16f3cdf1d3aeda61e15f914d69b0263166f3",
+    "elastos:ui@0.2": "0090bfe0f995818c645fab183395999925d3ce4d2438caf5240b4c31bbf61db7"
+  },
+  "execution": "component",
+  "entrypoint": "bus-v2-witnessed.component.wasm",
+  "access": {
+    "chain": "local-test",
+    "contract": "0xabababababababababababababababababababab",
+    "item_id": "7",
+    "witnesses": [
+      {
+        "key": "did:key:z6Mkw1kwPrqwvXx6hU9kASVxNsnt7ZdZK8s3FLBMsML99SmP",
+        "address": "https://witness-1.example"
+      },
+      {
+        "key": "did:key:z6MkmiExBnVGjfXwUiGJLyHLQfLw54FJ89oSzXDVmiZxwTu8",
+        "address": "https://witness-2.example"
+      },
+      {
+        "key": "did:key:z6MkvuAYn76p5unKH68Z4GxvoSiqgjEy7mRTH6CMwqUHVTFs",
+        "address": "https://witness-3.example"
+      }
+    ]
+  },
+  "resources": {
+    "memory_mb": 16,
+    "cpu_shares": 10
+  }
+}

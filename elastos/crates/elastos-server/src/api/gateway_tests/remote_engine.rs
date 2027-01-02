@@ -2,8 +2,9 @@ use super::home_system::configured_discovery_network_profile_for_test;
 use super::*;
 use crate::api::gateway::gateway_browser::{
     browser_attach_runtime_stream_path, browser_gateway_session_status,
-    cleanup_stale_browser_pages, gateway_browser_remote, reserve_browser_launch,
-    set_browser_durable_delete_failure, BrowserLaunchLifecycle,
+    cleanup_stale_browser_pages, create_browser_open_job, fail_browser_open_job,
+    gateway_browser_remote, reserve_browser_launch, set_browser_durable_delete_failure,
+    BrowserLaunchLifecycle,
 };
 use crate::carrier::browser_engine_binding::RemoteEngineOwner;
 use elastos_runtime::provider::{ProviderCarrierInvoker, ProviderCarrierRoute, ProviderInvocation};
@@ -16,6 +17,7 @@ pub(super) struct RemoteEngineFixture {
     panic_launch: std::sync::atomic::AtomicBool,
     missing_launch_status: std::sync::atomic::AtomicBool,
     hold_input: std::sync::atomic::AtomicBool,
+    hold_status: std::sync::atomic::AtomicBool,
     bad_close: std::sync::atomic::AtomicBool,
     entered: tokio::sync::Notify,
     release: tokio::sync::Notify,
@@ -44,6 +46,7 @@ impl Provider for RemoteEngineFixture {
         }
         if request["op"] == "launch" && self.hold_launch.load(SeqCst)
             || request["op"] == "input" && self.hold_input.load(SeqCst)
+            || request["op"] == "status" && self.hold_status.load(SeqCst)
         {
             self.release.notified().await;
         }
@@ -544,6 +547,15 @@ async fn remote_engine_preparation_replay_close_and_late_input_keep_exact_native
         assert!(native.get("grant_id").is_none());
         assert!(native.get("lifecycle_generation").is_none());
     }
+    // An Engine that waits for a busy page answers too late for another Home.
+    let mut look = base.clone();
+    look["op"] = json!("page_status");
+    assert_eq!(call(look).await.unwrap()["status"], "ok");
+    assert_eq!(
+        provider.calls.lock().await.last().unwrap(),
+        &json!({"op":"page_status","page_id":page_id,
+            "principal_id":owner.storage_principal(),"fast":true})
+    );
     provider.hold_input.store(true, SeqCst);
     let mut input = base.clone();
     input["op"] = json!("input");
@@ -845,6 +857,25 @@ pub(super) async fn exercise_consumer_http_remote_engine(
         assert_eq!(signal["schema"], "elastos.browser.webrtc-signal-ack/v1");
         assert_eq!(signal["page_id"], page);
         assert_eq!(signal["type"], "answer");
+    }
+    // The two largest messages with a file pass every limit on the way: a whole
+    // one, and a part with a long name.
+    for (kind, bytes) in [("file_upload", 180 * 1024), ("file_part", 128 * 1024)] {
+        let event = json!({
+            "type":kind, "request_id":"file-chooser:1", "file_name":"é".repeat(4096),
+            "mime_type":"image/jpeg", "object_uri":"", "from":0, "size":16 * 1024 * 1024,
+            "content_base64":base64::engine::general_purpose::STANDARD.encode(vec![7_u8; bytes]),
+        });
+        let taken = request(
+            "POST",
+            format!("/api/apps/browser/pages/{page}/input"),
+            json!({ "event": event }),
+        )
+        .await;
+        assert_eq!(taken["accepted"], true, "{kind}");
+        let calls = native_calls.lock().await;
+        let input = calls.iter().rev().find(|call| call["op"] == "input");
+        assert!(input.unwrap()["event"] == event, "{kind} arrives as it was");
     }
     let terminal = request(
         "POST",
@@ -1254,6 +1285,15 @@ pub(super) async fn exercise_revoked_remote_preparation_cleanup(
     )
     .await
     .unwrap();
+    let opening = create_browser_open_job(
+        &gateway.data_dir,
+        principal,
+        "launch:revoked-prepare",
+        Some("browser:123456781234123412341234567890ab"),
+        "intent:revoked-prepare",
+    )
+    .await
+    .unwrap();
     let stream = exit
         .send_raw(
             &json!({"op":"open_stream","principal_id":principal,"target":"tls://example.com:443"}),
@@ -1309,6 +1349,11 @@ pub(super) async fn exercise_revoked_remote_preparation_cleanup(
             .is_err(),
         "the first lost cancellation retains its durable cleanup obligation"
     );
+    fail_browser_open_job(
+        &opening.handle,
+        json!({"outcome": {"state": "cleanup_pending"}}),
+    )
+    .await;
     assert!(socket.exists());
     assert!(gateway_browser_remote::consumer_binding(
         &gateway.data_dir,
@@ -1369,6 +1414,7 @@ pub(super) async fn exercise_revoked_remote_preparation_cleanup(
     assert_eq!(status["total_sessions"], 0);
     assert_eq!(status["engine_cleanup_obligations"], 0);
     assert_eq!(status["launch_reconciliation_obligations"], 0);
+    assert_eq!(status["fresh_start_allowed"], true, "{status}");
     assert_eq!(
         exit.calls
             .lock()
@@ -1518,6 +1564,19 @@ async fn remote_engine_status_after_restart_uses_settlement_authority() {
             .contains("Engine retained owner unavailable"),
         "status without settlement authority stays unavailable"
     );
+
+    // The Engine takes its time over a status. Nobody else's page waits for it.
+    provider.entered.notified().await;
+    provider
+        .hold_status
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let slow = tokio::spawn(call(source, request));
+    provider.entered.notified().await;
+    let other = gateway_browser_remote::serves_pages(root.path());
+    let other = timeout_on_a_still_clock(Duration::from_secs(2), other).await;
+    provider.release.notify_one();
+    assert_eq!(slow.await.unwrap().unwrap()["status"], "ok");
+    assert!(!other.expect("a page waited for the status of another one"));
 }
 
 /// Prepare holds the selection the Engine was asked with. A selection changed

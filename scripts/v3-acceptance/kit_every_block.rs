@@ -21,7 +21,11 @@ impl App for EveryBlock {
     fn screen(&self) -> Result<Document, String> {
         let mut page = Document::new();
         page.heading(1, "Every block")?;
-        page.paragraph(&format!("Last: {}", self.last))?;
+        // A note can fill a whole span of 1,000 bytes. 250 characters always fit.
+        let last: Vec<char> = self.last.chars().collect();
+        let mut spans = words("Last: ");
+        spans.extend(last.chunks(250).map(|part| Span::Plain(part.iter().collect())));
+        page.push(Block::Paragraph { spans })?;
         for block in [
             Block::Paragraph {
                 spans: vec![

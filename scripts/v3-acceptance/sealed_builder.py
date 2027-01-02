@@ -92,7 +92,7 @@ def build(home, project, *options):
         made = json.loads(done.stdout)
         for name in ("builder_image", "wasm_std_tree_sha256"):
             assert made[name] == pin[name], f"{project.name} was built with {name} {made[name]}, and the pin is {pin[name]}"
-        live = {name: made[name] for name in ("bundle_cid", "component_sha256")}
+        live = dict(source_sha256=source, bundle_cid=made["bundle_cid"], component_sha256=made["component_sha256"])
         why = ("this builder makes something else from the recorded source" if source == known.get("source_sha256") else
                f"the app or its library changed after the record was made; its source_sha256 is {source} now")
         assert live == {name: known.get(name) for name in live}, \

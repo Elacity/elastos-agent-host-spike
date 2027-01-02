@@ -181,19 +181,19 @@ the agent's public identity, private persona, or memory.
 
 One Home process: one agent has one live run. A second `elastos serve` or `elastos gateway` on that data root is refused by the exclusive host lock (`elastos/crates/elastos-server/src/host_lock.rs:120`, called from `serve_cmd.rs:46` and `gateway_cmd.rs:71`). A process started with `ELASTOS_ALLOW_SUBORDINATE_RUNTIME_HOST=1` does not take that lock (`serve_cmd.rs:39`).
 
-The gateway sets that variable on a managed child (`runtime_control.rs:1497`). `require_home_runtime` (`agent_admission.rs:65`) admits an agent launch only when the sign-in store is this process's data folder (`agent_admission.rs:66`, called from `agent_admission.rs:192`). The managed child's sign-in store is the parent data folder (`runtime_control.rs:1504`, read at `gateway_home_token.rs:1787`) and its data folder is the nested home (`runtime_control.rs:1510`), so the child does not start agents.
+The gateway sets that variable on a managed child (`runtime_control.rs:1497`). `require_home_runtime` (`agent_admission.rs:69`) admits an agent launch only when the sign-in store is this process's data folder (`agent_admission.rs:70`, called from `agent_admission.rs:307`). The managed child's sign-in store is the parent data folder (`runtime_control.rs:1504`, read at `gateway_home_token.rs:2555`) and its data folder is the nested home (`runtime_control.rs:1510`), so the child does not start agents.
 
 A hand-started subordinate host on the Home's own root keeps running. Its live-run token is its own. The journal revision lock is also its own (`auth.rs:495`, one mutex in the process at `auth.rs:446`). That host can hold a live run of an agent the first process also holds, and each process can write the journal.
 
 A second Start while that run is live is refused, and the refusal says "this agent is already running", including when that Start presents the same grant. A Start while a Stop still holds its token is refused, and the refusal says "this agent is stopping". A Stop that has not finished answers "stopping" (`routes.rs:580`) and leaves the run live.
 
-The run ends when that Stop finishes, when the guest fails, when the guest crashes, when that run is cancelled, or when the Home process starts again, and a later Start can then begin. An effect already in flight keeps the live-run token after that end is decided. A later Start stays refused until that effect is settled or its record is unknown, and is then allowed. When an end cannot run (`OwedEnd::Lost`, `runtime.rs:969`), the live-run token is released while the registry row may still show the run as live.
+The run ends when that Stop finishes, when the guest fails, when the guest crashes, when that run is cancelled, or when the Home process starts again, and a later Start can then begin. An effect already in flight keeps the live-run token after that end is decided. A later Start stays refused until that effect is settled or its record is unknown, and is then allowed. When an end cannot run (`OwedEnd::Lost`, `runtime_activation_end.rs:532`), the live-run token is released while the registry row may still show the run as live.
 
 Retire refuses a later Start because the agent is retired. The launch answers "the caller owns no agent with that id" (`a_retired_or_unknown_agent_refuses_its_launch`).
 
 Two different agents may run at the same time, and two Starts of one agent at the same moment produce one run.
 
-A journal under `.AppData/Agents` is written as a whole object. The write carries `create_only` when the object is new, or `if_revision` with the revision last read. Append is refused (`an_append_to_a_journal_is_refused`, `resource_bridge.rs:1441`). An ended run cannot write that journal: its manifest ceiling is gone, so the bridge answers `manifest_capability_denied` (`an_ended_run_cannot_write_after_the_next_run_starts`). A write whose revision is not the stored revision is a `revision_conflict`, the second check (`auth.rs:7626`). Journals keep the revision check. An ended run's plan step that was claimed before the end may still write (`resource_bridge.rs:477`). Outside `.AppData/Agents`, on a protected root, a plain write replaces an existing file and an append of a file that is not there creates it (`resource_bridge.rs:1476`); an append extends a file that is already there (`resource_bridge.rs:1468`). On a root with no principal-root protection, a plain write or an append is handled by the provider (`resource_bridge.rs:1387`). One live run does not change those writes.
+A journal under `.AppData/Agents` is written as a whole object. The write carries `create_only` when the object is new, or `if_revision` with the revision last read. Append is refused (`an_append_to_a_journal_is_refused`, `resource_bridge.rs:1441`). An ended run cannot write that journal: its manifest ceiling is gone, so the bridge answers `manifest_capability_denied` (`an_ended_run_cannot_write_after_the_next_run_starts`). A write whose revision is not the stored revision is a `revision_conflict`, the second check (`auth.rs:7622`). Journals keep the revision check. An ended run's plan step that was claimed before the end may still write (`resource_bridge.rs:477`). Outside `.AppData/Agents`, on a protected root, a plain write replaces an existing file and an append of a file that is not there creates it (`resource_bridge.rs:1476`); an append extends a file that is already there (`resource_bridge.rs:1468`). On a root with no principal-root protection, a plain write or an append is handled by the provider (`resource_bridge.rs:1387`). One live run does not change those writes.
 
 ## Runtime and provider architecture
 
@@ -401,7 +401,7 @@ the same Home, with the same owner key, reopens every agent of that owner.
 Another person's agents stay closed to the recovered owner, and those agents
 still open for their own owner.
 
-Key rotation replaces the owner's passkey and brings the owner's root key back through recovery; an agent has a fixed data key made at creation and no key that rotates, and a future one keeps the agent id and root.
+Key rotation replaces the owner's passkey and brings the owner's root key back through recovery; an agent has a fixed data key made at creation. Its owner can exchange its signing key with a passkey (`/api/apps/system/agents/exchange-key`): the agent id, its DID and its root stay, and a plan that the earlier key signed is refused (`an_agent_keeps_its_identity_when_its_key_is_exchanged`).
 
 These limits are part of the property:
 
@@ -482,13 +482,21 @@ applications may depend on them.
 
 ### Prototype inside Home
 
-This is a fork experiment. The upstream is unreviewed. The agent host here is a
-test capsule on a disposable Home, and it is not the installed architecture.
-Crash containment is not security isolation. The confined worker is the target.
+Home comes with an app for agents, [Agent Host](../capsules/agent-host/README.md).
+It is a Bus v2 component like Documents, and an installed Home runs it in a
+worker process of its own, without Home's keys. It keeps its notes in its own
+protected folder, reads the task its owner wrote there, hands in a plan and waits.
 
-For this prototype, an agent runs inside Home's main program. The guest runs in
-the Wasm sandbox the Runtime already uses for a component capsule. Agents are in
-the default build and off in every Home: until its owner allows them there, with
+The key that signs a release also signs which folder an agent may run as, as
+`elastos.capsule.agent/v1` in the release's `agent_apps`. Creating an agent and
+every start compare the installed folder with it. An app without that statement
+needs the same key's signature in its own manifest.
+
+The owner reads the agent's own screen in System. Home checks it like the screen
+of any app. A press on one of its buttons reaches the agent and gives it no right.
+There the owner also writes the task and opens the documents in the agent's folder.
+
+Agents are in the default build and off in every Home: until its owner allows them there, with
 the passkey, Home does not open the agent listener, does not create an attach
 secret, and does not write the agent coordinates file. Allow starts that listener on loopback, on the Home data
 folder, without a second Home start. Off stops it. It serves only a stored agent.
@@ -517,18 +525,15 @@ When the confirmation is lost, the step is `unresolved` and is not run again.
 A test provider may name the step. Stop and revocation prevent a new effect.
 An effect already under way is tracked to its outcome.
 
-The named next step is a confined worker that runs the agent without Home's
-keys.
-
-Two standing conditions are named here so later work can close them:
+Two standing conditions were named here:
 
 - Home's signed history holds start requested and completed, every grant and
   plan approval and denial, and stop requested and stopped, when that append
   lands. A dispatch outcome (`completed`, `refused`, `unresolved`) is the
   stored plan record. Its signed row is written when the append lands.
   The rows are written by the existing audit writer.
-- Condition 7 is this section: the interim above, and the confined worker as
-  the named next step. A later slice does not owe this statement again.
+- Condition 7 was the interim in which an agent ran inside Home's main program.
+  An installed Home runs an agent in a worker now, as it runs every app.
 
 The repository already establishes several parts of this model:
 

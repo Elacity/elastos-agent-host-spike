@@ -22,27 +22,35 @@ use elastos_common::collaboration_protocol::{
     SignedCollaborationMessage, COLLABORATION_MESSAGE_SCHEMA_V1,
     COLLABORATION_MESSAGE_SIGNATURE_DOMAIN_V1, MAX_COLLABORATION_PAYLOAD_BYTES,
 };
+use elastos_identity::DidSigner;
 use elastos_runtime::provider::{
     Provider, ProviderCarrierRoute, ProviderError, ProviderInvocation, ProviderInvocationTransport,
     ProviderRegistry, ProviderTransfer,
 };
+#[cfg(test)]
 use elastos_runtime::signature::SigningKey;
 use serde::{Deserialize, Serialize};
 
-use crate::collaboration_contact_store::CollaborationContactStore;
+use crate::collaboration_contact_store::{
+    CollaborationAcceptedContact, CollaborationContactStore, ContactStoreWrite,
+};
 use crate::collaboration_network::VerifiedCollaborationNetworkProfile;
 use crate::collaboration_profile_authority::{
-    profile_chain_segment, SignedCollaborationProfileDocument,
+    profile_chain_segment, renewal_key_notice_to_announce, SignedCollaborationProfileDocument,
     VerifiedCollaborationProfileDocument, MAX_RETAINED_PROFILE_REVISIONS,
 };
 use crate::collaboration_protocol::{
     validate_id, validate_payload_type, verify_collaboration_acceptance_receipt,
     verify_collaboration_message,
 };
-use crate::crypto::domain_separated_sign;
+use crate::crypto::{sign_in_domain, DomainSigner};
+use crate::identity_renewal::SignedRenewalKeyNotice;
 
 pub(crate) const PROFILE_UPDATE_PROVIDER_SCHEME: &str = "collaboration-profile";
 pub(crate) const PROFILE_UPDATE_PROVIDER_OP: &str = "announce";
+/// Names the renewal key of an identity to a contact, ahead of an exchange. A
+/// Home of an earlier version does not know this call and refuses it.
+pub(crate) const RENEWAL_KEY_OP: &str = "renewal_key";
 pub(crate) const PROFILE_UPDATE_PAYLOAD_TYPE: &str = "elastos.people.profile-update/v1";
 const PROFILE_UPDATE_SENDER_SERVICE: &str = "people";
 const PROFILE_UPDATE_TTL_SECS: u64 = 2 * 60;
@@ -50,6 +58,8 @@ const PROFILE_UPDATE_TIMEOUT_MS: u64 = 5_000;
 const MAX_PROFILE_UPDATE_CONTEXTS: usize = 32;
 const MAX_PROFILE_UPDATE_WIRE_BASE64_BYTES: usize = 128 * 1024;
 const MAX_PROFILE_ANNOUNCEMENTS_PER_PASS: usize = 4;
+/// What the payload has around its signed revisions.
+const PROFILE_UPDATE_PAYLOAD_FRAME_BYTES: usize = 64;
 /// Declared end-of-life for Profile update announcements: envelopes are
 /// regenerated from the durable signed head on every pass, so nothing
 /// durable ever expires and a restart simply re-announces.
@@ -62,7 +72,7 @@ pub(crate) struct CollaborationProfileUpdateService {
 }
 
 struct ProfileUpdateInner {
-    signing_key: SigningKey,
+    signing_key: DidSigner,
     network: VerifiedCollaborationNetworkProfile,
     registry: crate::collaboration_delivery::DeliveryRegistry,
     contexts: Mutex<BTreeMap<String, ProfileUpdateContext>>,
@@ -76,6 +86,55 @@ struct ProfileUpdateInner {
     /// The contact each local Profile announced to last. The next pass goes on
     /// after them.
     last_announced: Mutex<BTreeMap<String, String>>,
+    /// The renewal key each contact confirmed, by local and remote Profile
+    /// DID, and whom each local Profile told last. Both only save traffic, as
+    /// `acknowledged` and `last_announced` do.
+    renewal_keys_confirmed: Mutex<BTreeMap<(String, String), String>>,
+    last_told_renewal_key: Mutex<BTreeMap<String, String>>,
+}
+
+/// The next few of `waiting` after the last one of the pass before, so those
+/// who stay away do not keep the news from the others. Contacts come sorted
+/// by their Profile DID.
+fn next_in_turn<'a>(
+    last: &Mutex<BTreeMap<String, String>>,
+    local_profile_did: &str,
+    mut waiting: Vec<&'a CollaborationAcceptedContact>,
+) -> anyhow::Result<Vec<&'a CollaborationAcceptedContact>> {
+    let mut last = last
+        .lock()
+        .map_err(|_| anyhow::anyhow!("profile update cursor lock is poisoned"))?;
+    let start = last.get(local_profile_did).map_or(0, |last| {
+        waiting.partition_point(|contact| contact.remote_profile_did() <= last.as_str())
+    });
+    waiting.rotate_left(start);
+    waiting.truncate(MAX_PROFILE_ANNOUNCEMENTS_PER_PASS);
+    if let Some(contact) = waiting.last() {
+        last.insert(
+            local_profile_did.to_string(),
+            contact.remote_profile_did().to_string(),
+        );
+    }
+    Ok(waiting)
+}
+
+/// The newest revisions of `segment` that one message can carry. Each one
+/// carries every exchange of the identity key, so after some exchanges a full
+/// segment is too large.
+fn fitting_segment(
+    segment: &[SignedCollaborationProfileDocument],
+) -> anyhow::Result<&[SignedCollaborationProfileDocument]> {
+    let mut room = MAX_COLLABORATION_PAYLOAD_BYTES - PROFILE_UPDATE_PAYLOAD_FRAME_BYTES;
+    let mut from = segment.len();
+    while from > 0 {
+        let size = serde_json::to_vec(&segment[from - 1])?.len() + 1;
+        if size > room {
+            break;
+        }
+        room -= size;
+        from -= 1;
+    }
+    Ok(&segment[from.min(segment.len().saturating_sub(1))..])
 }
 
 #[derive(Clone)]
@@ -107,6 +166,20 @@ enum ProfileUpdateContextAuthority {
 struct ProfileUpdateRequest {
     op: String,
     message: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RenewalKeyRequest {
+    op: String,
+    recipient_profile_did: String,
+    notice: SignedRenewalKeyNotice,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RenewalKeyResponse {
+    status: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -182,18 +255,20 @@ impl CollaborationProfileUpdateService {
     }
 
     pub(crate) async fn new(
-        signing_key: SigningKey,
+        signing_key: impl Into<DidSigner>,
         network: VerifiedCollaborationNetworkProfile,
         registry: Arc<ProviderRegistry>,
     ) -> anyhow::Result<Self> {
         let inner = Arc::new(ProfileUpdateInner {
-            signing_key,
+            signing_key: signing_key.into(),
             network,
             registry: crate::collaboration_delivery::DeliveryRegistry::new(&registry),
             contexts: Mutex::new(BTreeMap::new()),
             recovered_roots: Mutex::new(BTreeSet::new()),
             acknowledged: Mutex::new(BTreeMap::new()),
             last_announced: Mutex::new(BTreeMap::new()),
+            renewal_keys_confirmed: Mutex::new(BTreeMap::new()),
+            last_told_renewal_key: Mutex::new(BTreeMap::new()),
         });
         let provider: Arc<dyn Provider> = Arc::new(CollaborationProfileUpdateProvider {
             inner: inner.clone(),
@@ -310,25 +385,7 @@ impl CollaborationProfileUpdateService {
             }
             waiting.push(contact);
         }
-        {
-            let mut last_announced = self
-                .inner
-                .last_announced
-                .lock()
-                .map_err(|_| anyhow::anyhow!("profile update cursor lock is poisoned"))?;
-            // Contacts come sorted by their Profile DID.
-            let start = last_announced.get(local_profile_did).map_or(0, |last| {
-                waiting.partition_point(|contact| contact.remote_profile_did() <= last.as_str())
-            });
-            waiting.rotate_left(start);
-            waiting.truncate(MAX_PROFILE_ANNOUNCEMENTS_PER_PASS);
-            if let Some(last) = waiting.last() {
-                last_announced.insert(
-                    local_profile_did.to_string(),
-                    last.remote_profile_did().to_string(),
-                );
-            }
-        }
+        let waiting = next_in_turn(&self.inner.last_announced, local_profile_did, waiting)?;
         let mut plan = Vec::new();
         for contact in waiting {
             let envelope = prepare_profile_update(
@@ -337,7 +394,7 @@ impl CollaborationProfileUpdateService {
                 &context.profile,
                 contact.conversation_id(),
                 contact.remote_profile_did(),
-                contact.needed_profile_segment(&segment),
+                fitting_segment(contact.needed_profile_segment(&segment))?,
                 now,
             )?;
             plan.push(crate::collaboration_delivery::DeliveryPlanItem {
@@ -384,34 +441,159 @@ impl CollaborationProfileUpdateService {
         .await
     }
 
+    /// Names this identity's renewal key to contacts who have not confirmed it,
+    /// a few in each pass. A contact on an earlier version hears of it once
+    /// their Home knows this call.
+    pub(crate) async fn tell_renewal_key(&self, local_profile_did: &str) -> anyhow::Result<()> {
+        let context = self.context(local_profile_did)?;
+        let store = &context.contact_store;
+        let Some(notice) = renewal_key_notice_to_announce(
+            store.data_root(),
+            store.principal_id(),
+            store.localhost_root(),
+        )?
+        else {
+            return Ok(());
+        };
+        let contacts = store.snapshot()?;
+        let key = |contact: &CollaborationAcceptedContact| {
+            (
+                local_profile_did.to_string(),
+                contact.remote_profile_did().to_string(),
+            )
+        };
+        let confirmed = || {
+            self.inner
+                .renewal_keys_confirmed
+                .lock()
+                .map_err(|_| anyhow::anyhow!("renewal key confirmation lock is poisoned"))
+        };
+        let waiting = {
+            let confirmed = confirmed()?;
+            contacts
+                .contacts()
+                .iter()
+                .filter(|contact| confirmed.get(&key(contact)) != Some(&notice.renewal_key_did))
+                .collect()
+        };
+        let waiting = next_in_turn(
+            &self.inner.last_told_renewal_key,
+            local_profile_did,
+            waiting,
+        )?;
+        for contact in waiting {
+            match self.deliver_renewal_key(&notice, contact).await {
+                Ok(()) => {
+                    confirmed()?.insert(key(contact), notice.renewal_key_did.clone());
+                }
+                Err(err) => tracing::debug!(
+                    error = %format!("{err:#}"),
+                    "a contact has not confirmed the renewal key yet; Home will try again"
+                ),
+            }
+        }
+        Ok(())
+    }
+
+    async fn deliver_renewal_key(
+        &self,
+        notice: &SignedRenewalKeyNotice,
+        contact: &CollaborationAcceptedContact,
+    ) -> anyhow::Result<()> {
+        let mut response = self
+            .invoke(
+                RENEWAL_KEY_OP,
+                serde_json::to_value(RenewalKeyRequest {
+                    op: RENEWAL_KEY_OP.to_string(),
+                    recipient_profile_did: contact.remote_profile_did().to_string(),
+                    notice: notice.clone(),
+                })?,
+                contact.remote_profile_did(),
+                contact.remote_presence_device_did(),
+            )
+            .await?;
+        if let Some(object) = response.as_object_mut() {
+            object.remove("_runtime_transfer");
+        }
+        let response: RenewalKeyResponse =
+            serde_json::from_value(response).context("invalid renewal key response")?;
+        if response.status != "ok" {
+            anyhow::bail!("the contact's Home did not take the renewal key");
+        }
+        Ok(())
+    }
+
+    fn receive_renewal_key(
+        &self,
+        request: &RenewalKeyRequest,
+        source_endpoint_did: &str,
+        now: u64,
+    ) -> anyhow::Result<()> {
+        self.context(&request.recipient_profile_did)?
+            .contact_store
+            .apply_renewal_key_notice(&request.notice, source_endpoint_did, now)
+            .map(|_| ())
+    }
+
+    /// Whether each contact confirmed the Profile as it is now. `None` when
+    /// this Home has not asked yet since it started: that is not a no.
+    pub(crate) fn contact_confirmed(
+        &self,
+        local_profile_did: &str,
+        remote_profile_did: &str,
+        head_revision: u64,
+    ) -> Option<bool> {
+        let key = (
+            local_profile_did.to_string(),
+            remote_profile_did.to_string(),
+        );
+        let acknowledged = self.inner.acknowledged.lock().ok()?;
+        acknowledged
+            .get(&key)
+            .map(|revision| *revision >= head_revision)
+    }
+
+    async fn invoke(
+        &self,
+        op: &str,
+        request: serde_json::Value,
+        person_did: &str,
+        recipient_endpoint_did: &str,
+    ) -> anyhow::Result<serde_json::Value> {
+        let call = self.inner.registry.invoke_provider(ProviderInvocation {
+            source: PROFILE_UPDATE_PROVIDER_SCHEME.to_string(),
+            target: PROFILE_UPDATE_PROVIDER_SCHEME.to_string(),
+            op: op.to_string(),
+            request,
+            transfer: ProviderTransfer::Json,
+            range: None,
+            progress: None,
+            transport: ProviderInvocationTransport::Carrier(ProviderCarrierRoute::PeerDid {
+                peer_did: recipient_endpoint_did.to_string(),
+                timeout_ms: Some(PROFILE_UPDATE_TIMEOUT_MS),
+                reply_wait_ms: Some(PROFILE_UPDATE_TIMEOUT_MS),
+            }),
+        });
+        Ok(crate::sealed::call::meant_for(person_did, call).await?)
+    }
+
     async fn deliver(
         &self,
         message: &[u8],
         recipient_endpoint_did: &str,
         now: u64,
     ) -> anyhow::Result<()> {
-        let response = self
-            .inner
-            .registry
-            .invoke_provider(ProviderInvocation {
-                source: PROFILE_UPDATE_PROVIDER_SCHEME.to_string(),
-                target: PROFILE_UPDATE_PROVIDER_SCHEME.to_string(),
-                op: PROFILE_UPDATE_PROVIDER_OP.to_string(),
-                request: serde_json::to_value(ProfileUpdateRequest {
+        let mut response = self
+            .invoke(
+                PROFILE_UPDATE_PROVIDER_OP,
+                serde_json::to_value(ProfileUpdateRequest {
                     op: PROFILE_UPDATE_PROVIDER_OP.to_string(),
                     message: encode(message),
                 })?,
-                transfer: ProviderTransfer::Json,
-                range: None,
-                progress: None,
-                transport: ProviderInvocationTransport::Carrier(ProviderCarrierRoute::PeerDid {
-                    peer_did: recipient_endpoint_did.to_string(),
-                    timeout_ms: Some(PROFILE_UPDATE_TIMEOUT_MS),
-                    reply_wait_ms: Some(PROFILE_UPDATE_TIMEOUT_MS),
-                }),
-            })
+                &crate::sealed::call::addressee(message)?,
+                recipient_endpoint_did,
+            )
             .await?;
-        let mut response = response;
         if let Some(object) = response.as_object_mut() {
             object.remove("_runtime_transfer");
         }
@@ -468,11 +650,16 @@ impl CollaborationProfileUpdateService {
             .iter()
             .map(|signed| serde_json::to_vec(signed).map_err(anyhow::Error::from))
             .collect::<anyhow::Result<Vec<_>>>()?;
-        context.contact_store.apply_accepted_profile_chain(
+        let write = context.contact_store.apply_accepted_profile_chain(
             &signed_profiles,
             source_endpoint_did,
             now,
         )?;
+        if write == ContactStoreWrite::OnHold {
+            // No receipt: the sender goes on announcing, and the key counts
+            // when somebody here has confirmed it.
+            anyhow::bail!("the new key of this contact waits for a confirmation");
+        }
         crate::collaboration_direct_messages::acceptance_receipt_for(
             &self.inner.signing_key,
             &verified,
@@ -653,13 +840,33 @@ impl Provider for CollaborationProfileUpdateProvider {
         let object = request.as_object_mut().ok_or_else(|| {
             ProviderError::Provider("invalid profile update provider request".to_string())
         })?;
-        let source_endpoint_did = validate_profile_update_runtime_invocation(
-            object.get("_runtime_invocation"),
-        )
-        .map_err(|_| {
-            ProviderError::Provider("invalid profile update provider invocation".to_string())
-        })?;
+        let op = match object.get("op").and_then(serde_json::Value::as_str) {
+            Some(RENEWAL_KEY_OP) => RENEWAL_KEY_OP,
+            _ => PROFILE_UPDATE_PROVIDER_OP,
+        };
+        let source_endpoint_did =
+            validate_profile_update_runtime_invocation(object.get("_runtime_invocation"), op)
+                .map_err(|_| {
+                    ProviderError::Provider(
+                        "invalid profile update provider invocation".to_string(),
+                    )
+                })?;
         object.remove("_runtime_invocation");
+        let service = CollaborationProfileUpdateService {
+            inner: self.inner.clone(),
+        };
+        if op == RENEWAL_KEY_OP {
+            return serde_json::from_value(request)
+                .map_err(anyhow::Error::from)
+                .and_then(|request| {
+                    service.receive_renewal_key(&request, &source_endpoint_did, now_ts())
+                })
+                .map(|()| serde_json::json!({ "status": "ok" }))
+                .map_err(|err| {
+                    tracing::debug!(error = %err, "renewal key rejected");
+                    ProviderError::Provider("renewal key rejected".to_string())
+                });
+        }
         let request: ProfileUpdateRequest = serde_json::from_value(request).map_err(|_| {
             ProviderError::Provider("invalid profile update provider request".to_string())
         })?;
@@ -671,9 +878,6 @@ impl Provider for CollaborationProfileUpdateProvider {
                 "invalid profile update provider request".to_string(),
             ));
         }
-        let service = CollaborationProfileUpdateService {
-            inner: self.inner.clone(),
-        };
         let receipt = service
             .receive(
                 &decode(&request.message, "profile update").map_err(|_| {
@@ -702,19 +906,17 @@ impl Provider for CollaborationProfileUpdateProvider {
 
 fn validate_profile_update_runtime_invocation(
     value: Option<&serde_json::Value>,
+    op: &str,
 ) -> anyhow::Result<String> {
     let runtime = value
         .and_then(serde_json::Value::as_object)
         .ok_or_else(|| anyhow::anyhow!("profile update provider invocation is missing"))?;
-    let capability = format!(
-        "provider:{0}->{0}:{1}",
-        PROFILE_UPDATE_PROVIDER_SCHEME, PROFILE_UPDATE_PROVIDER_OP
-    );
+    let capability = format!("provider:{0}->{0}:{1}", PROFILE_UPDATE_PROVIDER_SCHEME, op);
     for (field, expected) in [
         ("schema", "elastos.provider.invocation/v1"),
         ("source", PROFILE_UPDATE_PROVIDER_SCHEME),
         ("target", PROFILE_UPDATE_PROVIDER_SCHEME),
-        ("op", PROFILE_UPDATE_PROVIDER_OP),
+        ("op", op),
         ("capability", capability.as_str()),
         ("transport", "carrier-provider-plane"),
         ("transfer", "json"),
@@ -727,7 +929,7 @@ fn validate_profile_update_runtime_invocation(
 }
 
 pub(crate) fn prepare_profile_update(
-    signing_key: &SigningKey,
+    signing_key: &impl DomainSigner,
     network: &VerifiedCollaborationNetworkProfile,
     sender_profile: &VerifiedCollaborationProfileDocument,
     conversation_id: &str,
@@ -738,7 +940,7 @@ pub(crate) fn prepare_profile_update(
     validate_id(conversation_id, "profile update conversation_id")?;
     crate::crypto::decode_did_key(recipient_profile_did)
         .context("invalid profile update recipient Profile DID")?;
-    let signer_did = crate::crypto::encode_signing_key_did(signing_key);
+    let signer_did = signing_key.signer_did();
     if !sender_profile.authorizes_signer(
         &signer_did,
         PROFILE_UPDATE_SENDER_SERVICE,
@@ -777,11 +979,11 @@ pub(crate) fn prepare_profile_update(
         payload,
     };
     let payload_bytes = canonical_collaboration_message_bytes(&message)?;
-    let (signature, signer_did) = domain_separated_sign(
-        signing_key,
+    let (signature, signer_did) = sign_in_domain(
+        &signing_key.on_behalf_of(&message.sender_profile_did),
         COLLABORATION_MESSAGE_SIGNATURE_DOMAIN_V1,
         &payload_bytes,
-    );
+    )?;
     let envelope = canonical_signed_collaboration_message_bytes(&SignedCollaborationMessage {
         payload: message,
         signature,
@@ -1166,6 +1368,197 @@ mod tests {
         );
     }
 
+    type PeerPair = crate::collaboration_discovery_runtime::tests::DurableProfilePeerPair;
+
+    /// Bob's Profile as his Home has it now, known to both running Homes.
+    fn both_homes_run(pair: &PeerPair, root_b: &std::path::Path) -> (String, u64) {
+        let bob = crate::collaboration_profile_authority::load_profile_authority(
+            root_b,
+            &pair.identity_b.principal_id,
+            &pair.identity_b.localhost_root,
+        )
+        .unwrap()
+        .unwrap();
+        let head = (bob.document().profile_did.clone(), bob.document().revision);
+        pair.service_b
+            .profile_update_service()
+            .register_verified_context_for_test(pair.store_b.clone(), bob)
+            .unwrap();
+        pair.service_a
+            .profile_update_service()
+            .register_verified_context_for_test(
+                pair.store_a.clone(),
+                pair.identity_a.profile.clone(),
+            )
+            .unwrap();
+        head
+    }
+
+    /// Bob exchanges his key. With `file` he uses the renewal file he kept.
+    fn exchange_bobs_key(pair: &PeerPair, root_b: &std::path::Path, file: Option<&[u8]>, now: u64) {
+        let bob = &pair.identity_b;
+        let next = crate::collaboration_profile_authority::new_renewal_file(
+            root_b,
+            &bob.principal_id,
+            &bob.localhost_root,
+            &bob.proof_binding_id,
+            crate::collaboration_profile_authority::RenewalFileFor::AfterRenewal,
+        )
+        .unwrap()
+        .to_bytes()
+        .unwrap();
+        crate::collaboration_profile_authority::renew_identity_key(
+            root_b,
+            &bob.principal_id,
+            &bob.localhost_root,
+            &bob.proof_binding_id,
+            crate::collaboration_profile_authority::RenewalFiles {
+                this_time: file,
+                next_time: &next,
+            },
+            now,
+            || Ok(()),
+        )
+        .unwrap();
+    }
+
+    /// Two running Homes: Bob keeps a renewal file, Alice's Home hears which
+    /// key belongs to it, and after the theft it goes on with Bob's new key by
+    /// itself.
+    #[tokio::test]
+    async fn a_contact_who_knows_the_renewal_key_takes_the_new_key_by_itself() {
+        let temp = tempfile::tempdir().unwrap();
+        let pair =
+            crate::collaboration_discovery_runtime::tests::durable_profile_peer_pair(temp.path())
+                .await;
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        let now = crate::auth::now_ts();
+        let root_b = temp.path().join("b");
+        let bob = &pair.identity_b;
+        let updates = pair.service_b.profile_update_service();
+        let (bob_did, _) = both_homes_run(&pair, &root_b);
+        // Without a renewal file there is nothing to tell.
+        updates.tell_renewal_key(&bob_did).await.unwrap();
+
+        let file = crate::collaboration_profile_authority::new_renewal_file(
+            &root_b,
+            &bob.principal_id,
+            &bob.localhost_root,
+            &bob.proof_binding_id,
+            crate::collaboration_profile_authority::RenewalFileFor::NextRenewal,
+        )
+        .unwrap()
+        .to_bytes()
+        .unwrap();
+        crate::collaboration_profile_authority::keep_renewal_file(
+            &root_b,
+            &bob.principal_id,
+            &bob.localhost_root,
+            &bob.proof_binding_id,
+            &file,
+            || Ok(()),
+        )
+        .unwrap();
+        updates.tell_renewal_key(&bob_did).await.unwrap();
+        assert_eq!(
+            updates
+                .inner
+                .renewal_keys_confirmed
+                .lock()
+                .unwrap()
+                .keys()
+                .map(|(_, remote)| remote.as_str())
+                .collect::<Vec<_>>(),
+            [pair.store_a.local_profile_did()]
+        );
+
+        exchange_bobs_key(&pair, &root_b, Some(&file), now + 1);
+        let (did_after, revision) = both_homes_run(&pair, &root_b);
+        assert_eq!(did_after, bob_did);
+        let alice = pair.store_a.local_profile_did();
+        assert_eq!(updates.contact_confirmed(&bob_did, alice, revision), None);
+        updates.announce_pending(&bob_did, now + 2).await.unwrap();
+        assert_eq!(
+            updates.contact_confirmed(&bob_did, alice, revision),
+            Some(true)
+        );
+        let view = pair.store_a.snapshot().unwrap();
+        assert!(view.on_hold().is_empty());
+        assert_eq!(view.contacts().len(), 1);
+        assert_eq!(view.contacts()[0].remote_profile_did(), bob_did);
+        assert_eq!(view.contacts()[0].conversation_id(), pair.conversation_id);
+        // The new key names the next renewal key itself.
+        updates.tell_renewal_key(&bob_did).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_contact_who_knows_no_renewal_key_waits_for_the_digits() {
+        let temp = tempfile::tempdir().unwrap();
+        let pair =
+            crate::collaboration_discovery_runtime::tests::durable_profile_peer_pair(temp.path())
+                .await;
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        let now = crate::auth::now_ts();
+        let root_b = temp.path().join("b");
+        let bob = &pair.identity_b;
+        let updates = pair.service_b.profile_update_service();
+        exchange_bobs_key(&pair, &root_b, None, now + 1);
+        let (bob_did, revision) = both_homes_run(&pair, &root_b);
+        let alice = pair.store_a.local_profile_did();
+
+        // Alice's Home gives no receipt, so Bob's goes on announcing.
+        for at in [now + 2, now + 3] {
+            let _ = updates.announce_pending(&bob_did, at).await;
+            assert_eq!(updates.contact_confirmed(&bob_did, alice, revision), None);
+            let view = pair.store_a.snapshot().unwrap();
+            assert!(view.contacts().is_empty());
+            assert_eq!(view.on_hold().len(), 1);
+        }
+        let digits = crate::collaboration_profile_authority::identity_key_state(
+            &root_b,
+            &bob.principal_id,
+            &bob.localhost_root,
+        )
+        .unwrap()
+        .unwrap()
+        .digits
+        .unwrap();
+        pair.store_a
+            .type_identity_digits(&bob_did, &digits, now + 4)
+            .unwrap();
+        updates.announce_pending(&bob_did, now + 5).await.unwrap();
+        let view = pair.store_a.snapshot().unwrap();
+        assert!(view.on_hold().is_empty());
+        assert_eq!(view.contacts()[0].conversation_id(), pair.conversation_id);
+        assert_eq!(
+            updates.contact_confirmed(&bob_did, alice, revision),
+            Some(true)
+        );
+    }
+
+    /// Each revision after an exchange carries every step, so the segment is
+    /// cut to what a message can hold, and the newest revision always goes.
+    #[test]
+    fn a_segment_after_many_exchanges_fits_into_one_message() {
+        let (signer, device) = (generate_keypair().0, generate_keypair().0);
+        let small = chain(&signer, &device, 8);
+        assert_eq!(fitting_segment(&small).unwrap(), &small[..]);
+        let mut large = small.clone();
+        let one = serde_json::to_vec(&small[7]).unwrap().len();
+        while large.len() * one <= MAX_COLLABORATION_PAYLOAD_BYTES {
+            large.extend(small.clone());
+        }
+        let fitting = fitting_segment(&large).unwrap();
+        assert!(fitting.len() < large.len());
+        assert_eq!(fitting.last(), large.last());
+        let payload = ProfileUpdatePayload {
+            signed_profiles: fitting.to_vec(),
+        };
+        let size = serde_json::to_vec(&payload).unwrap().len();
+        assert!(size <= MAX_COLLABORATION_PAYLOAD_BYTES);
+        assert!(size + one + 1 > MAX_COLLABORATION_PAYLOAD_BYTES - 64);
+    }
+
     /// Answers nobody, and remembers whom Home tried to reach.
     struct UnreachablePeers {
         asked: Mutex<Vec<String>>,
@@ -1489,16 +1882,25 @@ mod tests {
             "carrier": { "source_endpoint_did": source_endpoint_did },
         });
         assert_eq!(
-            validate_profile_update_runtime_invocation(Some(&valid)).unwrap(),
+            validate_profile_update_runtime_invocation(Some(&valid), PROFILE_UPDATE_PROVIDER_OP)
+                .unwrap(),
             source_endpoint_did
         );
 
         let mut caller_asserted = valid.clone();
         caller_asserted["carrier"]["peer_did"] = serde_json::json!(source_endpoint_did);
-        assert!(validate_profile_update_runtime_invocation(Some(&caller_asserted)).is_err());
+        assert!(validate_profile_update_runtime_invocation(
+            Some(&caller_asserted),
+            PROFILE_UPDATE_PROVIDER_OP
+        )
+        .is_err());
         let mut missing = valid;
         missing["carrier"] = serde_json::Value::Null;
-        assert!(validate_profile_update_runtime_invocation(Some(&missing)).is_err());
+        assert!(validate_profile_update_runtime_invocation(
+            Some(&missing),
+            PROFILE_UPDATE_PROVIDER_OP
+        )
+        .is_err());
     }
 
     #[test]

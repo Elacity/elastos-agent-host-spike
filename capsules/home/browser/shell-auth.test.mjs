@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { MAX_RECOVERY_KIT_FILE_BYTES, RECOVERY_KIT_SIZE_MESSAGE } from "./recovery-kit-file.js";
 
@@ -111,12 +112,12 @@ globalThis.fetch = async (url, init = {}) => {
   if (init.signal?.aborted) throw abortError();
   const route = routes[url];
   if (!route) throw new TypeError("Failed to fetch");
-  const { status = 200, body = {}, retryAfter } = await route();
+  const { status = 200, body = {}, retryAfter, sinceLock = null } = await route();
   return {
     ok: status >= 200 && status < 300,
     status,
     statusText: status === 403 ? "Forbidden" : "",
-    headers: { get: name => name === "retry-after" ? retryAfter : null },
+    headers: { get: name => name === "retry-after" ? retryAfter : name === "x-elastos-since-lock" ? sinceLock : null },
     text: async () => (typeof body === "string" ? body : JSON.stringify(body)),
     json: async () => body,
   };
@@ -170,6 +171,7 @@ const {
   cancelShownHomeCliMint,
   closeWalletSignin,
   hideHomeUnlock,
+  homeSignInRanOut,
   clearPendingRegistration,
   profileReadinessActionTarget,
   refreshHomeCliMintPrompt,
@@ -225,8 +227,74 @@ test("a busy or unreachable Home is named, not shown as a status code", async ()
   delete routes["/api/auth/passkey/authenticate/begin"];
   assert.equal(
     await signInOnLockFace(),
-    "Home is not responding. If it is not running, open a terminal on its computer, run this and try again: elastos home --browser",
+    "Home is not responding. If it is not running, open the ElastOS Home icon on its computer. If there is none, open a terminal there and run: elastos home --browser",
   );
+});
+
+// Ten seconds pass at once for whoever waits exactly that long.
+function tenSeconds(t) {
+  const waiting = new Set(), real = window.setTimeout, clear = window.clearTimeout;
+  window.setTimeout = (fn, ms, ...rest) => {
+    if (ms !== 10_000) return real(fn, ms, ...rest);
+    waiting.add(fn);
+    return fn;
+  };
+  window.clearTimeout = (timer) => waiting.delete(timer) || clear(timer);
+  t.after(() => Object.assign(window, { setTimeout: real, clearTimeout: clear }));
+  return async () => {
+    for (const fn of [...waiting]) { waiting.delete(fn); fn(); }
+    await settle();
+  };
+}
+
+const SILENT = "Home is not responding. If it is not running, open the ElastOS Home icon on its computer. If there is none, open a terminal there and run: elastos home --browser";
+
+test("a sign-in that gets no answer gives the buttons back, and lets a late one go at Home", async (t) => {
+  const pass = tenSeconds(t);
+  const cancelled = () => requests.filter(({ url }) => url === "/api/auth/passkey/authenticate/cancel").map(({ body }) => body.ceremony_id);
+  let answer;
+  routes["/api/auth/passkey/authenticate/begin"] = () => new Promise((resolve) => { answer = resolve; });
+  routes["/api/auth/passkey/authenticate/cancel"] = () => ({ body: {} });
+  let asked = 0;
+  credentials = { get: async () => { asked += 1; return null; } };
+  requests.length = 0;
+  element("#home-unlock-person").click();
+  await settle();
+  assert.equal(element("#home-unlock-person").disabled, true);
+  await pass();
+  assert.equal(element("#home-unlock-person").disabled, false);
+  assert.equal(faceStatus.textContent, SILENT);
+  assert.deepEqual(cancelled(), []);
+  answer(begin());
+  await settle();
+  assert.deepEqual(cancelled(), ["c1"], "Home keeps no place for it");
+  assert.equal(asked, 0, "a late answer asks for no passkey");
+  assert.equal(faceStatus.textContent, SILENT);
+});
+
+test("a passkey that was not used is told, also when Home does not answer any more", async (t) => {
+  const pass = tenSeconds(t);
+  const never = () => new Promise(() => {});
+  credentials = { get: async () => null };
+  routes["/api/auth/passkey/authenticate/begin"] = begin;
+  routes["/api/auth/passkey/authenticate/cancel"] = never;
+  element("#home-unlock-person").click();
+  await settle();
+  await pass();
+  assert.equal(element("#home-unlock-person").disabled, false);
+  assert.match(faceStatus.textContent, /^No passkey was used\./);
+  delete routes["/api/auth/passkey/authenticate/cancel"];
+
+  routes["/api/auth/passkey-step-up/begin"] = () => ({ body: {
+    schema: "elastos.auth.passkey-step-up.begin.result/v1", ceremony_id: "s1", options: { publicKey: { challenge: "AA" } },
+  } });
+  routes["/api/auth/passkey-step-up/cancel"] = never;
+  let said = "waits";
+  requestPasskeyStepUp("system-launch", "auth.passkey.add", {}).catch((error) => { said = error.message; });
+  await settle();
+  await pass();
+  assert.match(said, /passkey/);
+  delete routes["/api/auth/passkey-step-up/cancel"];
 });
 
 test("passkey sign-in shows the server wait rounded up to whole seconds", async () => {
@@ -241,10 +309,11 @@ test("a right passkey on a full disk is not called a wrong one", async () => {
   assert.equal(await signInOnLockFace(), "Home could not save. Check free disk space, then try again.");
 });
 
-test("Creator and Marketplace request passkey approval only for connecting the default pool", () => {
-  for (const actor of ["creator", "marketplace"]) {
-    assert.equal(canRequestAppPasskeyStepUp(actor, "protected_content.default_pool.connect"), true);
-    assert.equal(canRequestAppPasskeyStepUp(actor, "auth.passkey.add"), false);
+test("Marketplace requests passkey approval only for connecting the default pool, and an app with a tab through that tab", () => {
+  assert.equal(canRequestAppPasskeyStepUp("marketplace", "protected_content.default_pool.connect"), true);
+  assert.equal(canRequestAppPasskeyStepUp("marketplace", "auth.passkey.add"), false);
+  for (const actor of ["creator", "custody"]) {
+    assert.equal(canRequestAppPasskeyStepUp(actor, "protected_content.default_pool.connect"), false, actor);
   }
   assert.equal(canRequestAppPasskeyStepUp("library", "protected_content.default_pool.connect"), false);
   assert.equal(canRequestAppPasskeyStepUp("system", "auth.passkey.add"), true);
@@ -267,7 +336,7 @@ test("adding a passkey takes a fresh approval first and carries the System launc
     body: {
       schema: "elastos.auth.passkey.add.begin/v1",
       ceremony_id: "add-1",
-      options: { publicKey: { challenge: "AA", user: { id: "AQ", name: "Anders · ElastOS Home (localhost:8090)", displayName: "Anders · ElastOS Home (localhost:8090)" } } },
+      options: { publicKey: { challenge: "AA", user: { id: "AQ", name: "Alice · ElastOS Home (localhost:8090)", displayName: "Alice · ElastOS Home (localhost:8090)" } } },
     },
   });
   routes["/api/auth/passkey/add/complete"] = () => ({
@@ -276,7 +345,7 @@ test("adding a passkey takes a fresh approval first and carries the System launc
   credentials = {
     get: async () => { calls.push("approve"); return fakeCredential(); },
     create: async ({ publicKey }) => {
-      assert.equal(publicKey.user.name, "Anders · ElastOS Home (localhost:8090)");
+      assert.equal(publicKey.user.name, "Alice · ElastOS Home (localhost:8090)");
       assert.equal(publicKey.user.displayName, publicKey.user.name);
       assert.deepEqual(new Uint8Array(publicKey.user.id), new Uint8Array([1]));
       calls.push("create");
@@ -335,7 +404,7 @@ test("recovery says it worked when only the Home's recovery record is missing", 
   const refused = imported("complete", "incomplete", "complete");
   refused.people_identity_restore.reason = "the Profile in this Recovery Kit cannot be used";
   assert.equal(recoveryImportIncompleteMessage(refused),
-    "Your account and Wallet were recovered, but Home cannot use the Profile in this kit. Reload this page and sign in. System then shows the next step for your Profile.");
+    "Your account and Wallet were recovered, but Home cannot use the Profile in this kit. Reload this page and sign in. This Home then shows the next step for your Profile.");
   // Nor the contacts, and then the Profile is back.
   const contacts = imported("complete", "incomplete", "complete");
   contacts.people_identity_restore.reason = "the contacts in this Recovery Kit cannot be used. Your Profile is back";
@@ -359,7 +428,7 @@ test("the sign-in page names what is back, what is not, and the step that helps,
   const locked = "Wallet is closed, so Home could not bring back its keys";
   const again = "Choose the same kit again to finish.", keep = "Keep this kit. Reload this page and sign in.";
   const open = "Keep this kit. Reload this page and sign in, then open Home keys to see why.";
-  const system = "Reload this page and sign in. System then shows the next step for your Profile.";
+  const system = "Reload this page and sign in. This Home then shows the next step for your Profile.";
   // For a complete, a partly finished and a closed Wallet: what is back, what is not, what helps.
   const table = [
     ["restored", "", [null, ["profile", partly, again], ["profile", locked, open]]],
@@ -714,8 +783,8 @@ test("first-account and guest creation preserve Runtime's passkey label and user
     };
     await showHomeUnlock(() => {});
     if (guest) element("#home-unlock-create").click();
-    element("#home-unlock-name").value = "Anders";
-    const label = "Anders · ElastOS Home (localhost:61180)";
+    element("#home-unlock-name").value = "Alice";
+    const label = "Alice · ElastOS Home (localhost:61180)";
     routes["/api/auth/passkey/register/begin"] = () => ({ body: {
       schema: "elastos.auth.passkey.register.begin/v1", ceremony_id: "named-create",
       options: { publicKey: { challenge: "AA", user: { id: "AQ", name: label, displayName: label } } },
@@ -737,7 +806,7 @@ test("a Home that takes no more sign-ups says when to try again", async () => {
     window.sessionStorage = { getItem: () => null, setItem() {}, removeItem() {} };
     await showHomeUnlock(() => {});
     element("#home-unlock-create").click();
-    element("#home-unlock-name").value = "Anders";
+    element("#home-unlock-name").value = "Alice";
     routes["/api/auth/passkey/register/begin"] = () => ({ status: 429, retryAfter, body: full });
     element("#home-unlock-primary").click();
     await settle();
@@ -761,7 +830,7 @@ test("a Recovery Kit that has to wait is told so, on a new Home and as a guest",
       await showHomeUnlock(() => {});
       if (guest) element("#home-unlock-create").click();
       choose(purpose);
-      element("#home-unlock-name").value = "Anders";
+      element("#home-unlock-name").value = "Alice";
       if (purpose === "recover") {
         element("#home-recovery-file").files = [{ size: kit.length, text: async () => kit }];
         await element("#home-recovery-file").listeners.get("change")();
@@ -779,7 +848,7 @@ test("a Recovery Kit that has to wait is told so, on a new Home and as a guest",
 const card = () => element("#home-unlock-status").textContent;
 const setupBegin = () => ({ body: {
   schema: "elastos.auth.passkey.register.begin/v1", ceremony_id: "setup",
-  options: { publicKey: { challenge: "AA", user: { id: "AQ", name: "Anders", displayName: "Anders" } } },
+  options: { publicKey: { challenge: "AA", user: { id: "AQ", name: "Alice", displayName: "Alice" } } },
 } });
 const setupRefusal = () => ({ status: 403, body: "owner enrollment unavailable" });
 
@@ -792,7 +861,7 @@ async function firstSetup(status) {
   credentials = { create: async () => { created += 1; return fakeCredential(); } };
   await showHomeUnlock(() => {});
   choose("create");
-  element("#home-unlock-name").value = "Anders";
+  element("#home-unlock-name").value = "Alice";
   return { saved, created: () => created, press: async () => { element("#home-unlock-primary").click(); await settle(); } };
 }
 
@@ -806,7 +875,7 @@ test("a first passkey that came too late is dropped, and the next press makes a 
   assert.equal(card(), "This took too long. Create the passkey again.");
   assert.equal(setup.saved.size, 0, "the refused passkey is kept and would be sent again");
   assert.equal(element("#home-unlock-primary").textContent, "Continue");
-  assert.equal(element("#home-unlock-name").value, "Anders");
+  assert.equal(element("#home-unlock-name").value, "Alice");
   routes["/api/auth/passkey/register/complete"] = () => ({ body: {
     schema: "elastos.auth.passkey.verify/v2", principal_id: "owner", session_id: "session", home_token: "grant" } });
   await setup.press();
@@ -876,7 +945,7 @@ const FIRST = "Choose your Recovery Kit first. Home will then use a passkey to r
 const RESUME = "Choose your Recovery Kit again, then resume recovery with your passkey.";
 const OWNER_WAY = "This Home is set up. Sign in with your passkey for it. If you have none, choose Recover.";
 const GUEST_WAY = "To bring your old account back, sign in if you have a passkey for this Home. If not, create a new guest account. "
-  + "Ask an admin to make that account an admin too. Then import your Recovery Kit in System.";
+  + "Ask an admin to make that account an admin too. Then import your Recovery Kit in This Home.";
 const GUEST_ASKS = GUEST_WAY.replace("If not, create", "If not, ask an admin to allow new guest accounts, then create");
 
 test("every saved recovery opens the page that works, and says so", async () => {
@@ -1028,7 +1097,7 @@ test("a new Home names the folder that is in the way of its first account", asyn
   const storage = new Map();
   window.sessionStorage = { getItem: (key) => storage.get(key) || null, setItem: (key, value) => storage.set(key, value), removeItem: (key) => storage.delete(key) };
   await showHomeUnlock(() => {});
-  element("#home-unlock-name").value = "Anders";
+  element("#home-unlock-name").value = "Alice";
   routes["/api/auth/passkey/register/begin"] = () => ({ status: 403, body: said });
   element("#home-unlock-primary").click();
   await settle();
@@ -1284,6 +1353,98 @@ test("recovery that has to wait does not call the code or the kit wrong", async 
   }
 });
 
+test("a recovery that gets no answer gives the buttons back and keeps the code and the kit", async (t) => {
+  const pass = tenSeconds(t);
+  routes["/api/auth/passkey/status"] = () => ({ body: { registered: true, guest_registration_enabled: false } });
+  const kit = JSON.stringify({ schema: "elastos.full-recovery-bundle/v1", people_identity: { profile_authority_bundle: {} } });
+  await showHomeUnlock(() => {});
+  element("#home-recover-owner").click();
+  element("#home-owner-recovery-code").value = "fixture-code";
+  element("#home-recovery-file").files = [{ size: kit.length, text: async () => kit }];
+  await element("#home-recovery-file").listeners.get("change")();
+  routes["/api/auth/owner-recovery/begin"] = () => new Promise(() => {});
+  element("#home-unlock-primary").click();
+  await settle();
+  await pass();
+  assert.equal(element("#home-unlock-primary").disabled, false);
+  assert.equal(faceStatus.textContent, SILENT);
+  assert.equal(element("#home-owner-recovery-code").value, "fixture-code");
+  assert.equal(element("#home-unlock-primary").textContent, "Continue with passkey", "the chosen kit stays");
+});
+
+test("a kit that Home did not look at stays with its password for the next press", async () => {
+  const kit = JSON.stringify({ schema: "elastos.full-recovery-bundle.package/v1", ciphertext: "secret" });
+  const grant = { schema: "elastos.auth.passkey.verify/v2", principal_id: "owner", session_id: "session", home_token: "grant" };
+  const busy = { status: 429, retryAfter: "45", body: "" }, full = { status: 507, body: "" }, refused = { status: 403, body: "" };
+  const answer = (given) => () => { if (!given) throw new TypeError("Failed to fetch"); return given; };
+  const cancelled = async () => { throw Object.assign(new Error("not allowed"), { name: "NotAllowedError" }); };
+  const recoverWith = async (setup, { begin, complete, create, keys, status } = {}) => {
+    window.sessionStorage = { getItem: () => null, setItem() {}, removeItem() {} };
+    routes["/api/auth/passkey/status"] = () => ({ body: { registered: !setup, guest_registration_enabled: false } });
+    routes["/api/auth/home/lock-status"] = keys || (() => ({ body: { locked: false, kek_backend: "passphrase-argon2id" } }));
+    routes["/api/auth/recovery/status"] = status || (() => refused);
+    const path = setup ? "passkey/register" : "owner-recovery";
+    routes[`/api/auth/${path}/begin`] = begin || setupBegin;
+    routes[`/api/auth/${path}/complete`] = complete || (() => ({ body: grant }));
+    credentials = { create: create || (async () => fakeCredential()) };
+    renewHomeLockAbort();
+    await showHomeUnlock(() => {});
+    if (setup) choose("recover");
+    else {
+      element("#home-recover-owner").click();
+      element("#home-owner-recovery-code").value = "fixture-code";
+    }
+    element("#home-recovery-file").files = [{ size: kit.length, text: async () => kit }];
+    await element("#home-recovery-file").listeners.get("change")();
+    element("#home-recovery-password").value = "kit password";
+    await pressAndWait();
+    const stays = [element("#home-unlock-primary").textContent !== "Choose Recovery Kit", element("#home-recovery-password").value];
+    const said = card();
+    await hideHomeUnlock();
+    return [...stays, said];
+  };
+  for (const setup of [false, true]) {
+    const row = setup ? "a new Home" : "the owner";
+    for (const given of [busy, full, null]) for (const step of ["begin", "complete"]) {
+      const [kitStays, password, said] = await recoverWith(setup, { [step]: answer(given) });
+      assert.deepEqual([kitStays, password], [true, "kit password"], `${row}, ${step}, ${given?.status}`);
+      if (!given) assert.equal(said, SILENT, `${row}, ${step}`);
+    }
+    assert.deepEqual((await recoverWith(setup, { create: cancelled })).slice(0, 2), [true, "kit password"], row);
+    for (const step of ["keys", "status"]) {
+      assert.deepEqual(await recoverWith(setup, { [step]: answer(null) }), [true, "kit password", SILENT], `${row}, ${step}`);
+    }
+    // Locked while it looked: the kit may belong to somebody who is gone.
+    assert.deepEqual((await recoverWith(setup, { status: () => { abortHomeLock(); throw new TypeError("Failed to fetch"); } })).slice(0, 2),
+      [false, ""], row);
+    // Home looked, and said no.
+    assert.deepEqual((await recoverWith(setup)).slice(0, 2), [false, ""], row);
+  }
+  assert.deepEqual((await recoverWith(false, { complete: answer(refused) })).slice(0, 2), [false, ""]);
+  renewHomeLockAbort();
+  routes["/api/auth/passkey/status"] = () => ({ body: { registered: true, guest_registration_enabled: false } });
+});
+
+test("the owner's setup code stays when Home did not look at it", async () => {
+  const token = element("#home-owner-token");
+  const location = window.location;
+  window.location = new URL("https://home.example/home/");
+  try {
+    for (const [given, stays] of [[{ status: 429, retryAfter: "45", body: "" }, "typed code"], [null, "typed code"], [setupRefusal(), ""]]) {
+      const setup = await firstSetup();
+      routes["/api/auth/passkey/register/begin"] = () => { if (!given) throw new TypeError("Failed to fetch"); return given; };
+      token.value = "typed code";
+      requests.length = 0;
+      await setup.press();
+      assert.equal(requests.find(({ url }) => url.endsWith("/register/begin")).headers["x-elastos-owner-enrollment"], "typed code");
+      assert.equal(token.value, stays, String(given?.status));
+    }
+  } finally {
+    window.location = location;
+    token.value = "";
+  }
+});
+
 test("a recovery that Home did not look at does not blame the code or the kit", async () => {
   routes["/api/auth/passkey/status"] = () => ({ body: { registered: true, guest_registration_enabled: false } });
   const kit = JSON.stringify({ schema: "elastos.full-recovery-bundle/v1", people_identity: { profile_authority_bundle: {} } });
@@ -1306,10 +1467,143 @@ test("a recovery that Home did not look at does not blame the code or the kit", 
       "This Home cannot recover an account yet. Try again in 41 seconds.", step);
     assert.equal(await recoverWith(step, { status: 507, body: "No space left on device (os error 28)" }),
       "Home could not save. Check free disk space, then try again.", step);
-    assert.equal(await recoverWith(step, null), "Home is not responding. If it is not running, open a terminal on its computer, run this and try again: elastos home --browser", step);
+    assert.equal(await recoverWith(step, null), "Home is not responding. If it is not running, open the ElastOS Home icon on its computer. If there is none, open a terminal there and run: elastos home --browser", step);
   }
   assert.match(await recoverWith("begin", { status: 403, body: "owner enrollment unavailable" }), /^This code was not accepted\./);
   assert.match(await recoverWith("complete", { status: 403, body: "recovery kit does not match" }), /^Recovery was not accepted\./);
+});
+
+test("no question of the sign-in page keeps its buttons off when Home does not answer", async (t) => {
+  const pass = tenSeconds(t);
+  const grant = { schema: "elastos.auth.passkey.verify/v2", principal_id: "owner", session_id: "session", home_token: "grant" };
+  const kit = JSON.stringify({ schema: "elastos.full-recovery-bundle/v1", people_identity: { profile_authority_bundle: {} } });
+  const never = () => new Promise(() => {});
+  const home = () => {
+    renewHomeLockAbort();
+    window.sessionStorage = { getItem: () => null, setItem() {}, removeItem() {} };
+    routes["/api/auth/passkey/status"] = () => ({ body: NO_OWNER });
+    routes["/api/auth/home/lock-status"] = () => ({ body: { locked: false, kek_backend: "passphrase-argon2id" } });
+    routes["/api/auth/passkey/register/begin"] = setupBegin;
+    routes["/api/auth/passkey/register/complete"] = () => ({ body: grant });
+    routes["/api/auth/recovery/status"] = () => ({ body: { principal_id: "owner", localhost_root: "root" } });
+    routes["/api/auth/recovery/full-import"] = () => ({ body: { schema: "elastos.full-recovery-bundle.import.response/v2",
+      people_identity_restore: { status: "restored", profile_did: "did" }, wallet_restore: { status: "complete" }, runtime_audit: { status: "complete" } } });
+    routes["/api/auth/sessions/refresh"] = () => ({ body: grant });
+    importApproval();
+    routes["/api/auth/passkey-step-up/cancel"] = () => ({ body: {} });
+    credentials = { create: async () => fakeCredential(), get: async () => fakeCredential() };
+  };
+  // Presses, and lets ten seconds pass as often as it takes.
+  const press = async (row) => {
+    element("#home-unlock-primary").click();
+    const late = Date.now() + 5_000;
+    do {
+      await settle();
+      await pass();
+      assert.ok(Date.now() < late, `${row}: the page is still busy`);
+    } while (element("#home-unlock-primary").disabled);
+    return card();
+  };
+
+  // A new name.
+  home();
+  let answer, created = 0;
+  await showHomeUnlock(() => {});
+  choose("create");
+  element("#home-unlock-name").value = "Alice";
+  routes["/api/auth/passkey/register/begin"] = () => new Promise((resolve) => { answer = resolve; });
+  credentials.create = async () => { created += 1; return fakeCredential(); };
+  assert.equal(await press("begin"), SILENT);
+  assert.equal(element("#home-unlock-name").value, "Alice");
+  answer(setupBegin());
+  await settle();
+  assert.equal(created, 0, "a late answer asks for no passkey");
+  assert.equal(card(), SILENT);
+  // The setup was refused, and then the line was cut.
+  routes["/api/auth/passkey/register/begin"] = () => { routes["/api/auth/passkey/status"] = never; return setupRefusal(); };
+  assert.match(await press("refused begin"), /^Home did not accept|^Setup of this Home/);
+  routes["/api/auth/passkey/status"] = () => ({ body: NO_OWNER });
+  routes["/api/auth/passkey/register/begin"] = setupBegin;
+  routes["/api/auth/passkey/register/complete"] = () => { routes["/api/auth/passkey/status"] = never; return setupRefusal(); };
+  assert.equal(await press("refused passkey"), SILENT);
+  await hideHomeUnlock();
+
+  // A kit.
+  for (const path of ["recovery/status", "passkey-step-up/begin", "home/summary"]) {
+    home();
+    routes[path === "home/summary" ? "/api/apps/home/summary" : `/api/auth/${path}`] = never;
+    await showHomeUnlock(() => {});
+    choose("recover");
+    element("#home-recovery-file").files = [{ size: kit.length, text: async () => kit }];
+    await element("#home-recovery-file").listeners.get("change")();
+    assert.equal(await press(path), SILENT, path);
+    await hideHomeUnlock();
+  }
+
+  // The page itself. An older look that ends late changes nothing on the page of now.
+  home();
+  routes["/api/auth/passkey/status"] = never;
+  void showHomeUnlock(() => {});
+  await settle();
+  assert.equal(element("#home-unlock-primary").disabled, true);
+  await pass();
+  assert.equal(element("#home-unlock-primary").disabled, false);
+  assert.equal(faceStatus.textContent, SILENT);
+  void showHomeUnlock(() => {});
+  routes["/api/auth/passkey/status"] = () => ({ body: NO_OWNER });
+  await showHomeUnlock(() => {});
+  assert.equal(element("#home-unlock-title").textContent, "Welcome to your Home");
+  await pass();
+  assert.equal(element("#home-unlock-title").textContent, "Welcome to your Home");
+  assert.equal(card(), "");
+  // Neither does one that is answered late, nor one that ends when Home is open.
+  routes["/api/auth/passkey/status"] = () => new Promise((resolve) => { answer = resolve; });
+  void showHomeUnlock(() => {});
+  await settle();
+  routes["/api/auth/passkey/status"] = () => ({ body: NO_OWNER });
+  await showHomeUnlock(() => {});
+  answer({ body: SET_UP });
+  await settle();
+  assert.equal(element("#home-unlock-title").textContent, "Welcome to your Home");
+  routes["/api/auth/passkey/status"] = never;
+  void showHomeUnlock(() => {});
+  await settle();
+  await hideHomeUnlock();
+  await pass();
+  assert.notEqual(card(), SILENT);
+  routes["/api/auth/passkey/status"] = () => ({ body: { registered: true, guest_registration_enabled: false } });
+  delete routes["/api/apps/home/summary"];
+});
+
+test("a passkey question that Home does not begin ends, and a late one is let go", async (t) => {
+  const pass = tenSeconds(t);
+  const said = async (asked) => {
+    let words = "waits";
+    asked.catch((error) => { words = error.message; });
+    await settle();
+    await pass();
+    return words;
+  };
+  let answer, asked = 0;
+  importApproval();
+  const approval = routes["/api/auth/passkey-step-up/begin"];
+  routes["/api/auth/passkey-step-up/cancel"] = () => ({ body: {} });
+  routes["/api/auth/passkey-step-up/begin"] = () => new Promise((resolve) => { answer = resolve; });
+  credentials = { get: async () => { asked += 1; return fakeCredential(); } };
+  requests.length = 0;
+  assert.equal(await said(requestPasskeyStepUp("system-launch", "auth.passkey.add", {})), SILENT);
+  const cancelled = () => requests.filter(({ url }) => url.endsWith("/passkey-step-up/cancel")).map(({ body }) => body.ceremony_id);
+  assert.deepEqual(cancelled(), []);
+  answer(approval());
+  await settle();
+  assert.deepEqual(cancelled(), ["approve-import"], "Home keeps no place for it");
+  assert.equal(asked, 0);
+
+  routes["/api/auth/passkey-step-up/begin"] = approval;
+  routes["/api/auth/passkey/add/begin"] = () => new Promise(() => {});
+  assert.equal(await said(addAccountPasskey("system-launch")), SILENT);
+  delete routes["/api/auth/passkey-step-up/cancel"];
+  delete routes["/api/auth/passkey/add/begin"];
 });
 
 // The check of the kit's bytes ends on another thread, so this waits for the
@@ -1344,7 +1638,7 @@ test("an owner's old kit without a Profile opens the Home that still has one", a
       people_identity_restore: { status: "absent" }, wallet_restore: { status: wallet }, runtime_audit: { status: "complete" } } });
     routes["/api/auth/sessions/refresh"] = () => ({ body: grant });
     routes["/api/apps/home/summary"] = () => ({ body: { authority: { signed_in: true },
-      identity: { profile_readiness: { status: readiness }, profile: { display_name: readiness === "ready" ? "Anders" : "" } } } });
+      identity: { profile_readiness: { status: readiness }, profile: { display_name: readiness === "ready" ? "Alice" : "" } } } });
     importApproval();
     credentials = { create: async () => fakeCredential(), get: async () => fakeCredential() };
     await showHomeUnlock(() => { opened = true; });
@@ -1364,7 +1658,7 @@ test("an owner's old kit without a Profile opens the Home that still has one", a
   for (const kit of [plain, encrypted]) {
     assert.equal(await recoverWith(kit, "ready"), "opened");
     assert.match(await recoverWith(kit, "setup_required"),
-      /^Your new passkey opens this Home\. .* Reload this page and sign in; System then shows the next step for your Profile\.$/);
+      /^Your new passkey opens this Home\. .* Reload this page and sign in\. This Home then shows the next step for your Profile\.$/);
     assert.equal(await recoverWith(kit, "ready", "incomplete"),
       "Your account was recovered, but Wallet is not finished yet. Choose the same kit again to finish.");
   }
@@ -1385,7 +1679,7 @@ test("recovery import keeps the kit and its password when the approval is cancel
     people_identity_restore: { status: "restored", profile_did: "did" }, wallet_restore: { status: "complete" }, runtime_audit: { status: "complete" } } });
   routes["/api/auth/sessions/refresh"] = () => ({ body: grant });
   routes["/api/apps/home/summary"] = () => ({ body: { authority: { signed_in: true },
-    identity: { profile_readiness: { status: "ready" }, profile: { display_name: "Anders" } } } });
+    identity: { profile_readiness: { status: "ready" }, profile: { display_name: "Alice" } } } });
   importApproval();
   // The person closes the first question about the passkey.
   credentials = { create: async () => fakeCredential(), get: async () => {
@@ -1450,7 +1744,7 @@ test("recovery on the sign-in page asks for the passkey, and a lock during it en
       people_identity_restore: { status: "restored", profile_did: "did" }, wallet_restore: { status: "complete" }, runtime_audit: { status: "complete" } } });
     routes["/api/auth/sessions/refresh"] = () => ({ body: grant });
     routes["/api/apps/home/summary"] = () => ({ body: { authority: { signed_in: true },
-      identity: { profile_readiness: { status: "ready" }, profile: { display_name: "Anders" } } } });
+      identity: { profile_readiness: { status: "ready" }, profile: { display_name: "Alice" } } } });
     importApproval();
     credentials = { create: async () => fakeCredential(), get: async () => {
       asked += 1;
@@ -1483,6 +1777,251 @@ test("recovery on the sign-in page asks for the passkey, and a lock during it en
   routes["/api/auth/passkey/status"] = () => ({ body: { registered: true, guest_registration_enabled: false } });
 });
 
+test("a recovery under way ends when another window ends the sign-in, and its session goes with it", async (t) => {
+  t.after(renewHomeLockAbort);
+  const grant = { schema: "elastos.auth.passkey.verify/v2", principal_id: "owner", session_id: "session", home_token: "grant" };
+  const kit = JSON.stringify({ schema: "elastos.full-recovery-bundle.package/v1", ciphertext: "secret" });
+  window.sessionStorage = { getItem: () => null, setItem() {}, removeItem() {} };
+  let revoked = false;
+  // The other window signs out, and Home takes that sign-in no longer.
+  const endElsewhere = () => {
+    revoked = true;
+    for (const heard of windowListeners.get("storage")) heard({ key: "elastos.home.sign-in-ends/v1", newValue: null });
+  };
+  const choice = async () => {
+    element("#home-recovery-file").files = [{ size: kit.length, text: async () => kit }];
+    await element("#home-recovery-file").listeners.get("change")();
+    element("#home-recovery-password").value = "kit password";
+  };
+  const sent = (path) => requests.filter(({ url }) => url === path).length;
+  const WAY = "This Home is set up. Sign in with your passkey for it. If you have none, choose Recover.";
+  for (const setup of [false, true]) for (const step of ["create", "complete", "question"]) {
+    const row = `${setup ? "a new Home" : "the owner"}, ${step}`, path = setup ? "passkey/register" : "owner-recovery";
+    let endsAt = step, registered = !setup;
+    revoked = false;
+    routes["/api/auth/passkey/status"] = () => ({ body: { registered, setup_completed: registered, guest_registration_enabled: false } });
+    routes["/api/auth/home/lock-status"] = () => ({ body: { locked: false, kek_backend: "passphrase-argon2id" } });
+    routes[`/api/auth/${path}/begin`] = setupBegin;
+    routes[`/api/auth/${path}/complete`] = () => {
+      registered = true;
+      revoked = false;
+      if (endsAt === "complete") endElsewhere();
+      return { body: grant };
+    };
+    routes["/api/auth/recovery/status"] = () => revoked ? { status: 401, body: "" } : { body: { principal_id: "owner", localhost_root: "root" } };
+    routes["/api/auth/recovery/full-import"] = () => ({ status: 403, body: "" });
+    importApproval();
+    // The browser's own window about the passkey closes with the lock, as `signal` tells it. The page
+    // catches whatever is thrown here, so it is looked at below.
+    let closes;
+    const asks = (at) => async ({ signal }) => {
+      if (endsAt !== at) return fakeCredential();
+      endElsewhere();
+      closes = signal?.aborted;
+      throw abortError();
+    };
+    credentials = { create: asks("create"), get: asks("question") };
+    abortHomeLock();
+    await showHomeUnlock(() => {});
+    if (setup) choose("recover");
+    else {
+      element("#home-recover-owner").click();
+      element("#home-owner-recovery-code").value = "fixture-code";
+    }
+    await choice();
+    requests.length = 0;
+    await pressAndWait();
+    await settle();
+    assert.equal(closes, step === "complete" ? undefined : true, `${row}: the question about the passkey stays open`);
+    assert.equal(sent("/api/auth/recovery/full-import"), 0, row);
+    assert.deepEqual([element("#home-recovery-password").value, element("#home-owner-recovery-code").value], ["", ""], row);
+    if (step === "create") {
+      // Nothing is used up, and whoever chooses the kit again goes on from there.
+      assert.equal(sent(`/api/auth/${path}/complete`), 0, row);
+      assert.equal(card(), "Recovery Kit selection expired. Choose the kit again.", row);
+      endsAt = "";
+      if (!setup) element("#home-owner-recovery-code").value = "fixture-code";
+      await choice();
+      await pressAndWait();
+      assert.equal(sent("/api/auth/recovery/full-import"), 1, row);
+    } else {
+      // The new passkey is there, its session is not: the page asks for that passkey.
+      assert.equal(getHomeAuthorityToken(), "", row);
+      assert.equal(faceStatus.textContent, WAY, row);
+      assert.equal(element("#home-recovery-kit").hidden, true, row);
+    }
+    await hideHomeUnlock();
+  }
+  routes["/api/auth/passkey/status"] = () => ({ body: { registered: true, guest_registration_enabled: false } });
+});
+
+// Home ends the owner's earlier sign-ins with the new passkey. A window that had one is refused and
+// says so to the others. Nobody locked Home or signed out, so the recovery goes on to its end.
+test("a recovery goes on when it ended the sign-in of another window", async (t) => {
+  t.after(renewHomeLockAbort);
+  const ENDS = "elastos.home.sign-in-ends/v1", saved = window.localStorage;
+  const kept = new Map([[ENDS, String(Date.now() + 3_600_000)]]), told = [];
+  const write = (key, value) => {
+    const before = kept.get(key) ?? null;
+    if (value === null) kept.delete(key); else kept.set(key, value);
+    if (key !== ENDS || before === value) return;
+    told.push(value);
+    for (const heard of windowListeners.get("storage")) heard({ key, newValue: value });
+  };
+  window.localStorage = { getItem: (key) => kept.get(key) ?? null, setItem: (key, value) => write(key, String(value)), removeItem: (key) => write(key, null) };
+  window.sessionStorage = { getItem: () => null, setItem() {}, removeItem() {} };
+  t.after(() => { window.localStorage = saved; });
+  const grant = { schema: "elastos.auth.passkey.verify/v2", principal_id: "owner", session_id: "session", home_token: "grant" };
+  const kit = JSON.stringify({ schema: "elastos.full-recovery-bundle/v1", people_identity: { profile_authority_bundle: {} } });
+  let opened = false;
+  routes["/api/auth/passkey/status"] = () => ({ body: { registered: true, guest_registration_enabled: false } });
+  routes["/api/auth/home/lock-status"] = () => ({ body: { locked: false, kek_backend: "passphrase-argon2id" } });
+  routes["/api/auth/owner-recovery/begin"] = setupBegin;
+  routes["/api/auth/owner-recovery/complete"] = () => ({ body: grant });
+  routes["/api/auth/recovery/status"] = () => {
+    // The other window asks Home now whether it is still signed in.
+    assert.equal(homeSignInRanOut(), false);
+    return { body: { principal_id: "owner", localhost_root: "root" } };
+  };
+  routes["/api/auth/recovery/full-import"] = () => ({ body: { schema: "elastos.full-recovery-bundle.import.response/v2",
+    people_identity_restore: { status: "restored", profile_did: "did" }, wallet_restore: { status: "complete" }, runtime_audit: { status: "complete" } } });
+  routes["/api/auth/sessions/refresh"] = () => ({ body: grant });
+  routes["/api/apps/home/summary"] = () => ({ body: { authority: { signed_in: true },
+    identity: { profile_readiness: { status: "ready" }, profile: { display_name: "Alice" } } } });
+  importApproval();
+  credentials = { create: async () => fakeCredential(), get: async () => fakeCredential() };
+  abortHomeLock();
+  await showHomeUnlock(() => { opened = true; });
+  element("#home-recover-owner").click();
+  element("#home-owner-recovery-code").value = "fixture-code";
+  element("#home-recovery-file").files = [{ size: kit.length, text: async () => kit }];
+  await element("#home-recovery-file").listeners.get("change")();
+  requests.length = 0;
+  await pressAndWait();
+  assert.equal(requests.filter(({ url }) => url === "/api/auth/recovery/full-import").length, 1);
+  assert.equal(opened, true);
+  assert.equal(told[0], "0", "the other window said that its sign-in was refused");
+  await hideHomeUnlock();
+});
+
+// What the page does while it stands there: every two seconds it can look at Home.
+async function withLooks(t, act) {
+  let now = 1000, tick = null;
+  const { setInterval: later } = window, clock = t.mock.method(performance, "now", () => now);
+  t.after(() => { window.setInterval = later; clock.mock.restore(); });
+  window.setInterval = (look, ms) => { if (ms === 2_000) tick = look; return 1; };
+  await hideHomeUnlock();
+  // The page before goes slowly, and its looks end with it.
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  await act(async (seconds = 2) => { now += seconds * 1000; await tick(); await settle(); });
+}
+
+test("what was typed on the sign-in page goes at each lock, also at one that is over by now", async (t) => {
+  t.after(renewHomeLockAbort);
+  window.sessionStorage = { getItem: () => null, setItem() {}, removeItem() {} };
+  const kit = JSON.stringify({ schema: "elastos.full-recovery-bundle.package/v1", ciphertext: "secret" });
+  // A new passphrase that somebody typed blind stands in two fields.
+  const phrase = element("#home-keys[open] #keys-phrase"), again = element("#home-keys[open] #keys-again");
+  phrase.dispatchEvent = again.dispatchEvent = () => {};
+  let state = { since_lock: 7, locked: false };
+  routes["/api/auth/passkey/status"] = () => ({ body: { registered: true, guest_registration_enabled: false } });
+  routes["/api/auth/home/lock-status"] = () => { if (!state) throw new TypeError("Failed to fetch"); return { body: state }; };
+  const code = element("#home-owner-recovery-code"), password = element("#home-recovery-password");
+  await withLooks(t, async (look) => {
+    await showHomeUnlock(() => {});
+    element("#home-recover-owner").click();
+    await settle();
+    const type = async () => {
+      code.value = "a code";
+      phrase.value = again.value = "a passphrase";
+      element("#home-recovery-file").files = [{ size: kit.length, text: async () => kit }];
+      await element("#home-recovery-file").listeners.get("change")();
+      password.value = "a password";
+    };
+    const all = () => [code.value, phrase.value, again.value, password.value], none = ["", "", "", ""];
+    const full = ["a code", "a passphrase", "a passphrase", "a password"];
+    await type();
+    await look();
+    assert.deepEqual(all(), full, "Home is open as before");
+    // It was locked and opened again while this page was asleep.
+    state = { since_lock: 8, locked: false };
+    await look();
+    assert.deepEqual(all(), none);
+    await type();
+    state = { since_lock: 8, locked: true };
+    await look();
+    assert.deepEqual(all(), full, "the lock before is not a new one");
+    // Another window of this browser says that it locked Home. Its number is no second lock.
+    state = { since_lock: 9, locked: true };
+    for (const heard of windowListeners.get("storage")) heard({ key: "elastos.home.sign-in-ends/v1", newValue: null });
+    assert.deepEqual(all(), none);
+    await type();
+    await look();
+    assert.deepEqual(all(), full);
+    // The code alone, and the passphrase alone.
+    for (const field of [code, phrase, again]) {
+      code.value = phrase.value = again.value = "";
+      element("#home-recovery-file").files = [];
+      await element("#home-recovery-file").listeners.get("change")();
+      field.value = "typed";
+      state = { since_lock: state.since_lock + 1, locked: true };
+      await look();
+      assert.equal(field.value, "");
+    }
+    // A short silence takes nothing. After a minute the page does not know any more.
+    await type();
+    await look();
+    state = null;
+    await look(30);
+    assert.deepEqual(all(), full);
+    await look(31);
+    assert.deepEqual(all(), none);
+    // Nothing stands there, so Home is not asked.
+    requests.length = 0;
+    await look();
+    assert.equal(requests.length, 0);
+    // Home refuses: the key of its files is lost, and the person needs the kit, or it cannot tell. It names its last
+    // lock there too. What does not name one, as another program in Home's place, is silence.
+    const words = JSON.parse(readFileSync(new URL("../../../words/en/server.json", import.meta.url), "utf8"));
+    const open = routes["/api/auth/home/lock-status"];
+    const lost = words["server.this_home_has_a_passphrase_but_its_key_file"], unknown = words["server.home_lock_status_is_unavailable"];
+    assert.ok(lost && unknown);
+    for (const [status, body, names] of [[503, lost, true], [503, unknown, true], [503, lost, false], [502, "Bad Gateway", false]]) {
+      let number = 20;
+      state = { since_lock: number, locked: true };
+      routes["/api/auth/home/lock-status"] = open;
+      await type();
+      await look();
+      await type();
+      await look();
+      assert.deepEqual(all(), full);
+      routes["/api/auth/home/lock-status"] = () => ({ status, body, ...(names && { sinceLock: String(number) }) });
+      for (let at = 0; at < 4; at++) await look(31);
+      assert.deepEqual(all(), names ? full : none, `${status} ${body} ${names}`);
+      if (!names) continue;
+      // Somebody locks Home while it refuses.
+      number = 21;
+      await look();
+      assert.deepEqual(all(), none, body);
+      await type();
+      await look();
+      assert.deepEqual(all(), full, "the same lock counts once");
+      // The minute of silence begins with the last answer.
+      routes["/api/auth/home/lock-status"] = open;
+      state = null;
+      await look(30);
+      assert.deepEqual(all(), full, body);
+      // A lock in the meantime: the next good answer names it.
+      state = { since_lock: 22, locked: true };
+      await look();
+      assert.deepEqual(all(), none, body);
+    }
+    routes["/api/auth/home/lock-status"] = open;
+  });
+  phrase.value = again.value = "";
+  await hideHomeUnlock();
+});
+
 test("a guest is not offered to bring another account here", async () => {
   routes["/api/auth/passkey/status"] = () => ({ body: { registered: true, guest_registration_enabled: true } });
   window.sessionStorage = { getItem: () => null, setItem() {}, removeItem() {} };
@@ -1497,7 +2036,7 @@ test("a guest is not offered to bring another account here", async () => {
   assert.equal(element("#home-unlock-primary").textContent, "Continue");
   assert.equal(recoveryRefusedMessage(Object.assign(new Error("request failed"), {
     status: 403, detail: "admin passkey required for full recovery bundle reassignment" }), true),
-  "Only an admin of this Home can bring another account here. Ask an admin to make this account an admin too. Then import your kit in System.");
+  "Only an admin of this Home can bring another account here. Ask an admin to make this account an admin too. Then import your kit in This Home.");
 });
 
 test("whatever stops Home after an import, a person reads what stayed in the kit", async () => {
@@ -2060,16 +2599,18 @@ test("registration completion uses fail-closed clearPendingRegistration", async 
   removeThrows = false;
   assert.equal(clearPendingRegistration(), true);
   assert.equal(storage.has(key), false);
-  const source = await import("node:fs").then((fs) =>
+  const { spoken } = await import("../../../scripts/words.mjs");
+  const source = spoken(await import("node:fs").then((fs) =>
     fs.readFileSync(new URL("./shell-auth.js", import.meta.url), "utf8"),
-  );
+  ));
   assert.match(source, /if \(!clearPendingRegistration\(\)\) \{\s*\n\s*throw new Error\("Home cannot clear setup retry data\. Check browser storage and retry\."\);/);
 });
 
 test("Change name / Start over on an unregistered Home returns to first-time setup", async () => {
-  const source = await import("node:fs").then((fs) =>
+  const { spoken } = await import("../../../scripts/words.mjs");
+  const source = spoken(await import("node:fs").then((fs) =>
     fs.readFileSync(new URL("./shell-auth.js", import.meta.url), "utf8"),
-  );
+  ));
   const dismiss = source.slice(
     source.indexOf("function dismissPendingSetup"),
     source.indexOf("function renderEnrollmentChoice"),
@@ -2093,4 +2634,83 @@ test("Change name / Start over on an unregistered Home returns to first-time set
   assert.equal(element("#home-unlock-title").textContent, "Welcome to your Home");
   assert.equal(element("#home-unlock-primary").textContent, "Continue");
   assert.equal(element("#home-unlock-name").hidden, false);
+});
+
+test("in another language too, a kit leaves out what the owner agreed to, and names what it lacks", async () => {
+  const sent = [];
+  const refusals = ["Home cannot read your Wallet keys and contacts now, so this Recovery Kit would not have them. You can save it without them.",
+    "Home could not prepare your Recovery Kit: the disk is full. After that, select Download Recovery Kit again."];
+  // Home loads this part when it is needed, and by then the person has their language.
+  elastosWords.set("de");
+  const { recoveryImportIncompleteMessage, recoveryKeptMessage, saveRecoveryKit } = await import("./home-recovery-kit.js?in-german");
+  const save = (without) => saveRecoveryKit({ homeToken: "t", password: "", without, stepUp: async () => "yes",
+    fetchJson: async (path, options) => {
+      if (path.endsWith("/status")) return { principal_id: "p", localhost_root: "r" };
+      sent.push(JSON.parse(options.body).leave_out);
+      throw Object.assign(new Error("no"), { detail: refusals[sent.length - 1] });
+    } }).then(() => null, (error) => error);
+  try {
+    const first = await save();
+    assert.match(first.why, /Schlüssel der Wallet und Kontakte/);
+    const second = await save(first.without);
+    assert.deepEqual(sent, [undefined, ["wallet_keys", "contacts"]]);
+    assert.equal(second.without, "");
+    const bad = (reason) => recoveryImportIncompleteMessage({ schema: "elastos.full-recovery-bundle.import.response/v2",
+      wallet_restore: { status: "complete" }, people_identity_restore: { status: "failed", reason } });
+    const profile = bad("the Profile in this Recovery Kit cannot be used");
+    assert.ok(profile.includes(say("home.reload_this_page_and_sign_in_system_then")), profile);
+    const contacts = bad("the contacts in this Recovery Kit cannot be used. Your Profile is back");
+    assert.ok(contacts.includes(say("home.keep_this_kit_reload_this_page_and_sign_in_2")) && contacts.includes("Kontakte"), contacts);
+    assert.match(recoveryKeptMessage({ people_identity_restore: { profile_kept: true, contact_store_kept: true } }), /Profil und Kontakte/);
+  } finally {
+    elastosWords.set("en");
+  }
+});
+
+test("the card says in the person's language what a command does to the passphrase", async () => {
+  setHomeAuthorityToken("home-admin-token");
+  const prompt = element("#home-cli-mint-prompt");
+  const copy = element("#home-cli-mint-copy");
+  elastosWords.add((await import("./answers.js")).default);
+  const asked = "server.set_a_new_home_passphrase_without_the";
+  cliMintRoutes();
+  routes["/api/home/cli-mint/waiting"] = () => ({ body: {
+    schema: "elastos.home.cli-mint.waiting.result/v1",
+    requests: [{ request_id: CLI_REQUEST, status: "pending", summary: say.english(asked) }],
+  } });
+  try {
+    for (const [language, words] of [["en", /Set a new Home passphrase without the present one\./], ["de", /Eine neue Passphrase für Home setzen, ohne die jetzige\./]]) {
+      elastosWords.set(language);
+      prompt.hidden = true;
+      await refreshHomeCliMintPrompt();
+      assert.equal(prompt.hidden, false);
+      assert.match(copy.textContent, words);
+      assert.doesNotMatch(copy.textContent, /launch Home apps|Apps von Home/);
+      // Home hears that this page shows such sentences, and which one the owner
+      // read: in Home's words, whatever the language of the page.
+      requests.length = 0;
+      credentials = { get: async () => fakeCredential() };
+      element("#home-cli-mint-approve").click();
+      await settle();
+      assert.equal(requests[0].url, "/api/home/cli-mint/begin");
+      assert.equal(requests[0].body.shown, say.english(asked), language);
+      requests.length = 0;
+      await refreshHomeCliMintPrompt();
+      assert.equal(requests[0].body.shows_changes, true);
+    }
+    // A question about starting apps has no such sentence, also right after one
+    // that had it.
+    prompt.hidden = true;
+    cliMintRoutes();
+    await refreshHomeCliMintPrompt();
+    assert.equal(prompt.hidden, false);
+    requests.length = 0;
+    element("#home-cli-mint-approve").click();
+    await settle();
+    assert.equal(requests[0].url, "/api/home/cli-mint/begin");
+    assert.equal("shown" in requests[0].body, false);
+  } finally {
+    elastosWords.set("en");
+    prompt.hidden = true;
+  }
 });

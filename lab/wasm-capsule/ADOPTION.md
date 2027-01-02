@@ -1,9 +1,9 @@
-# Adoption notes (for Anders, after 0.8.0)
+# Using the WebAssembly test fixtures
 
 This lane is falsifiable lab tooling, not a second Runtime. It claims no
-Agent-Host grade row (Rong spec, section 3). wc-001 gives a reproducible
+Agent-Host grade row (section 3). wc-001 gives a reproducible
 zero-import core-Wasm capsule and a receipt; wc-003..005 build on it. wc-002,
-the static import audit, moved to the cx-wasm-audit lane as the `audit/` crate.
+the static import audit, moved to the wasm-audit lane as the `audit/` crate.
 
 ## What you can take
 
@@ -18,7 +18,7 @@ the static import audit, moved to the cx-wasm-audit lane as the `audit/` crate.
   module with an import section by name. The capsule's zero-import check reads
   through `audit/` (`wasm_capsule_audit::audit`, task 053), the one import
   reader (P10).
-- `audit/` — the `wasm-capsule-audit` crate, owned by the cx-wasm-audit lane and
+- `audit/` — the `wasm-capsule-audit` crate, owned by the wasm-audit lane and
   a member of this workspace (wc-000). It is the one static import-audit path
   (PRINCIPLES P10): wc-004's verifier calls `wasm_capsule_audit::audit`
   through a path dependency and parses no imports itself. cwa-001 implemented
@@ -33,7 +33,7 @@ the static import audit, moved to the cx-wasm-audit lane as the `audit/` crate.
   functions (`wasm_capsule_tools::bundle`); the binary is thin.
 - `tools/` — the `wasm-capsule-tools` crate, the lab's host-side library. Its
   only writes are `tools/bundle`'s new bundle. It names a lab bundle through one function,
-  `wasm_capsule_tools::bundle_identity`: cc-capsule-identity's `lab_cid`,
+  `wasm_capsule_tools::bundle_identity`: capsule-identity's `lab_cid`,
   re-exported once and unchanged (task 010). That lane owns the hash, the walk
   (only checked handles; links, FIFOs, sockets, devices and non-UTF-8 names
   refused, each with its own reason) and the manifest check (the Runtime's own
@@ -42,7 +42,7 @@ the static import audit, moved to the cx-wasm-audit lane as the `audit/` crate.
 - `wasm_capsule_tools::verify` — wc-004's one verify path, as library calls.
   `verify_checked(checked, signature, accepted)` refuses a missing
   signature, checks the in-memory name signature on the `CheckedBundle` with
-  cc-capsule-identity's `verify_checked_signature`, finds the manifest's
+  capsule-identity's `verify_checked_signature`, finds the manifest's
   `entrypoint` among the checked entries (read with the Runtime's
   `CapsuleManifest`), and runs `wasm_capsule_audit::audit` on those checked
   bytes with an empty declared list (task 065: no core-module import is
@@ -56,7 +56,7 @@ the static import audit, moved to the cx-wasm-audit lane as the `audit/` crate.
   stand-in, not admission"; nothing in `run` reads it, since the lab has no Bus
   host (README.md, "Core imports retired, grants name resource and actions
   (task 065)").
-  Retired by task 065 (Rong WC-1, WC-2): no core-module import is granted; see 'Bus v1 import contract (wc-009b)'.
+  Retired by task 065 (WC-1, WC-2): no core-module import is granted; see 'Bus v1 import contract (wc-009b)'.
   wc-009a (task 020): `read_grants(path)` is the one reader of the lab grants
   file (`wc-009.lab-grants/v2` since task 031, labelled "lab stand-in, not
   admission"), and its list is the `granted` input (README.md, "Granted imports
@@ -95,20 +95,20 @@ the static import audit, moved to the cx-wasm-audit lane as the `audit/` crate.
   wc-010b (task 027): the memory cap comes from `resources.memory_mb`, kept by the verifier's one manifest read (`VerifiedBundle::memory_mb()`, MB read as 2^20 bytes) and given to `wasmtime` as `-W max-memory-size=<bytes>,max-memories=1,trap-on-grow-failure=y` (one linear memory, so the cap is the capsule's whole linear memory); wasmer cannot enforce it on its CLI (no cap flag), so it gets no cap flag; since task 033 its cap is the module's own memory maximum, checked by `run` (README.md, "Memory cap (wc-010b)").
   Task 032 (M1 C0 step ii): `tools/build` also passes `-Clink-arg=--max-memory=67108864`, so `capsule.wasm` declares its own memory maximum, 1024 pages (the declared 64 MB); both engines apply a module's own maximum with no flag (README.md, "Module memory maximum discovery (wc-010d0)"), wasmer by returning -1 to a grow past it. The receipt's cap lines are unchanged.
   Task 033 (M1 C0 step iii, lab half): `run` and `run_engine` read the verified module's memory limits only through `wasm_capsule_audit::memories`, the lab's one module reader, in one function (`check_module_memory`), and refuse, before any engine process starts (for `run`, before the `--version` queries), a module with more than one memory, a memory with no maximum, or a maximum above the declared `memory_mb`, each with its own reason; a module with no memory passes. A module is never run uncapped, and there is no fallback. On a grow past the maximum wasmer returns -1; wasmtime traps, because of task 027's `trap-on-grow-failure=y`. Task 034 records the checked maximum per engine in the run receipt's `<engine>_memory_maximum_bytes` lines. The claim stays "a self-contained capsule in a fixed flat space with a host-enforced cap", on this one Mac, [Proposal] for the end state (README.md, "The runner checks the module's maximum (task 033)").
-  Task 038 (M1 C0, lab half): those facts were measured on wasmtime 45.0.1 and wasmer 7.5.0 only, so `run` starts only those versions. The first `--version` line, split on single spaces, must be the engine's name and then exactly its pinned version (anything after is allowed); another version is refused with its own reason before any module run, and an unpinned `wasmtime` is refused before `wasmer` is asked. A capped start the engine rejects (exit 2 with a first stderr line that starts `error: ` and names ` -W `, measured on the pinned wasmtime) is refused with its own reason naming the cap argument, and the module is never run without its cap; any other failure stays `EngineFailed`. `run_engine` does not check the version; `run`, which starts both engines, does. The runner promises no fuel limit (task 043 adds a wall-clock run budget, below). Changing a pin is a deliberate edit after a fresh probe like tasks 021 and 030 (README.md, "Run receipt (wc-005c)" and "Run one engine (wc-005a)"). Both engines stay test-only and not endorsed; the choice is Anders's.
+  Task 038 (M1 C0, lab half): those facts were measured on wasmtime 45.0.1 and wasmer 7.5.0 only, so `run` starts only those versions. The first `--version` line, split on single spaces, must be the engine's name and then exactly its pinned version (anything after is allowed); another version is refused with its own reason before any module run, and an unpinned `wasmtime` is refused before `wasmer` is asked. A capped start the engine rejects (exit 2 with a first stderr line that starts `error: ` and names ` -W `, measured on the pinned wasmtime) is refused with its own reason naming the cap argument, and the module is never run without its cap; any other failure stays `EngineFailed`. `run_engine` does not check the version; `run`, which starts both engines, does. The runner promises no fuel limit (task 043 adds a wall-clock run budget, below). Changing a pin is a deliberate edit after a fresh probe like tasks 021 and 030 (README.md, "Run receipt (wc-005c)" and "Run one engine (wc-005a)"). Both engines stay test-only and not endorsed; Runtime selects the production engine.
   Task 039 (M1 A12, lab half): `run_engine` removes the run folder and its module file once the engine has exited, on every outcome after the folder was made (a refused module write, an engine that did not start, failed or succeeded), so a run leaves nothing it made in the work root, except when removing it failed: that run folder stays (task 042 corrects this sentence). The folder is removed with `fs::remove_dir`, never `remove_dir_all`, so an entry someone else put in it is never deleted. After a success, a failed removal is refused with its own reason, `the run folder cannot be removed after the engine exited: <OS error>`, and the path it stopped at. Known limits: after a refusal the first refusal stays the answer and a failed removal is not reported; a runner process that is itself killed leaves its folder (task 040's census covers a killed engine, not a killed runner) (README.md, "Run one engine (wc-005a)").
   Task 043 (M1 A7, lab half): every module run has a wall-clock budget, passed explicitly as `RunControl::new(budget)` (a `run_engine` argument and a `RunInput` field; no default, nothing read from the environment or a file). The runner reads the engine's stdout and stderr on a thread each, polls `reap` (`wait4(pid, WNOHANG)`, since task 062) every `WAIT_POLL` (10 ms), and on overrun sends SIGKILL, reaps the engine, removes the run folder and refuses `<engine> still ran at its run budget of <n> ms: the runner stopped it with SIGKILL`; a zero budget is refused before anything starts. Nothing reaches the engine or the guest: no fuel or timeout flag, the argv is unchanged. Each module run gets its own budget. Known limits: the `--version` queries have no budget, the budget is wall-clock not CPU time, a stopped run's partial output is dropped, and a runner process that is itself killed leaves its engine. Lab input for M1 A7, not a Runtime admission claim (README.md, "Run one engine (wc-005a)").
   Task 040 (M1 A12, lab half): after a normal, a trapped and a killed run on wasmtime 45.0.1 and wasmer 7.5.0, a census of the work root finds no entry, no live process with the work root in its argv (`pgrep -f`), no open file under it (`lsof +D`), and the killed engine's live argv held no preopen, env or network flag; a runner killed itself and engine caches outside the work root are not covered (README.md, "Cleanup census (M1 A12)").
   Task 041 (M1 A8, lab half): with a throwaway `HOME` holding `keys/host-secret` (given only to a child test process), a `run` on wasmtime 45.0.1 and wasmer 7.5.0, each behind a recording shim, gave neither engine a preopen, env or network flag, `HOME` or any value holding the fixture's path or marker, and both printed only `FIXED_OUTPUT`; a module importing `wasi_snapshot_preview1` `path_open`, `fd_read`, `fd_prestat_get`, `environ_get` or `environ_sizes_get` is refused by the verifier before any engine is asked anything (since task 065 no core import is granted at all); the engines' own reads outside the guest (a compile cache) and the Runtime are not covered (README.md, "Host secrets denied (M1 A8 lab half)").
   The claim is only "a self-contained capsule in a fixed flat space with a host-enforced cap", on this one Mac: not the ~4 GB DigitCapsule and not any-RTOS loading; the end state is [Proposal].
   The two-engine result is a behaviour proof on one **core module** on this
-  Mac, not the Component ABI. Rong's ruling (26 Oct):
-  Both engines, wasmtime and wasmer, are test-only and not endorsed. The engine choice is Anders's.
+  Mac, not the Component ABI. The test configuration uses two engines.
+  Both engines, wasmtime and wasmer, are test-only and not endorsed. The engine choice belongs to Runtime.
   This is separate from Wasmer's role inside a capsule as the POSIX RTOS PoC.
 - `capsule/capsule.json` — this capsule's `elastos.capsule/v1` manifest, with
   only fields of the Runtime's `CapsuleManifest`. The tools crate compiles its
   bytes in (`CAPSULE_MANIFEST`). It lists no Wasm imports: the module's own
-  import section is the declaration (Rong, 26 Oct), and this one is empty.
+  import section is the declaration, and this one is empty.
 
 ## Requirements (what the claim rests on)
 
@@ -117,14 +117,14 @@ the static import audit, moved to the cx-wasm-audit lane as the `audit/` crate.
 - `bash`, and a sha256 tool for `tools/build`'s receipt: `sha256sum` or
   `shasum -a 256` (both present on the Mac). `tools/build` and the tests that
   check its receipt prefer `sha256sum`, then `shasum`. The lab CID needs no
-  system tool: cc-capsule-identity's crate hashes it in-process.
+  system tool: capsule-identity's crate hashes it in-process.
 - The path dependencies: `tools/` path-depends on `lab/capsule-identity/`,
   which path-depends on `elastos/crates/elastos-common` and
   `elastos/crates/elastos-identity` (both inherit `version.workspace`, so Cargo
   also reads `elastos/Cargo.toml`). The root package's tests dev-depend on
   `elastos-common` too, for its `CapsuleManifest`. So the lane builds only
   where `lab/capsule-identity/` and `elastos/` sit beside it as in this repo: a
-  copy of `lab/wasm-capsule/` alone does not build (finding C4, cc-redteam's
+  copy of `lab/wasm-capsule/` alone does not build (finding C4, redteam's
   probe; README, "The lockfile coupling").
 - The cargo cache: `capsule` has no `[dependencies]`; keep it that way (P18).
   The committed `Cargo.lock` holds every crate of the members and the path
@@ -134,7 +134,7 @@ the static import audit, moved to the cx-wasm-audit lane as the `audit/` crate.
   `audit` member pins `wasmparser` 0.258.0 and the dev-only `wat` 1.258.0.
   Cargo resolves the whole workspace, so every build, `tools/build` included,
   needs those crates in the local cargo cache. On an empty cache the first build
-  needs the network. The audit's versions and features are the cx-wasm-audit
+  needs the network. The audit's versions and features are the wasm-audit
   lane's to change; capsule-identity's are that lane's, and a change there needs
   this lockfile re-locked (BACKLOG ask C3).
 - Unix for the lab CID: capsule-identity's walk opens relative to folder
@@ -148,13 +148,13 @@ the static import audit, moved to the cx-wasm-audit lane as the `audit/` crate.
 - The capsule is a **core** module, not a Component. It declares no
   `elastos:bus` world and uses no `wit-bindgen`.
 - The lab does not reproduce the Runtime's content-identity rule (the
-  discovery below), so a bundle's name is a **lab CID**, cc-capsule-identity's
+  discovery below), so a bundle's name is a **lab CID**, capsule-identity's
   rule: the 59-character CIDv1 SHA-256 UnixFS directory root of the bundle,
   printed `bafybei...` (`lab/capsule-identity/README.md`, "The encoding"). It
   is a lab value, not the Runtime's CID: never call it the Runtime's CID, and
   never use it as a package identity or an admission.
   wc-004 checks a test-key signature over it (below).
-- What the walk covers, and what it does not, is cc-capsule-identity's claim
+- What the walk covers, and what it does not, is capsule-identity's claim
   (`lab/capsule-identity/README.md`); this lane claims only that it names
   bundles through that one function.
 - `digest` is a placeholder pure function to anchor identity and portability
@@ -166,7 +166,7 @@ the static import audit, moved to the cx-wasm-audit lane as the `audit/` crate.
 
 ## wc-003 discovery: how the Runtime names an artifact
 
-A proposal for Anders, not a contract. First written for wc-003 (task 003).
+This is a proposal. First written for wc-003 (task 003).
 Every fact below was re-checked, read-only, for wc-003a on base `a8cfd6494`
 (2026-10-26), and each still holds at the cited lines.
 
@@ -203,23 +203,22 @@ porting the task rules out. Running Kubo from a lab test would put an IPFS
 daemon and its repository into the lane. And the lab closure has no
 `_elastos_object.json`, so it is not a Runtime closure anyway.
 
-**Decision.** One lab rule: the lab names a bundle by cc-capsule-identity's
+**Decision.** One lab rule: the lab names a bundle by capsule-identity's
 **lab CID**, the 59-character CIDv1 SHA-256 UnixFS directory root
 (`bafybei...`) of the whole `elastos.capsule/v1` bundle, through
 `wasm_capsule_tools::bundle_identity` (README.md, "The lab name";
 `lab/capsule-identity/README.md` has the rules). 007's lane-own name rule
-(PR #105) was retired by task 010 on Rong's one-rule note. This lane keeps one
+(PR #105) was retired by task 010. This lane keeps one
 identity path and no UnixFS code of its own. Its two pins (README.md, "The lab
 name" and "tools/bundle") were recomputed by task 024 outside the lab code,
-with a `python3 -I` script written from that README's rules (quoted in LOG),
+with a `python3 -I` script written from that README's rules,
 and pinned only where they equal `bundle_identity`'s output:
 `bafybeihtyzfql54i7irft23lg2mk44toqdww53ryuhs2psrknfjw4qhpcy` (the manifest
 beside the 8-byte empty module) and
 `bafybeiebyzg55l4s6kb6daroty4prlkximwp6uvo32ovacfzdx7cahywqm` (the manifest
 beside `tools/bundle`'s `capsule.wasm` on this Mac; re-pinned by task 032 on
 27 Oct, when `capsule.wasm` gained its memory maximum, with the same script and
-the same rule; it was `bafybeib34owcqffbwkntlhvbjngcj7eyeqqxx7aoefehqt2dqm2yu5jwse`). The discovery's facts above still hold. This is a proposal to
-Anders, not a contract. The value is labelled a lab CID in code and docs, never
+the same rule; it was `bafybeib34owcqffbwkntlhvbjngcj7eyeqqxx7aoefehqt2dqm2yu5jwse`). The discovery's facts above still hold. This is a prototype. The value is labelled a lab CID in code and docs, never
 the Runtime's CID, and it is never a package identity.
 
 No lab tool sits in any admission or launch path. Checked at base `5751f887d`
@@ -229,12 +228,10 @@ No lab tool sits in any admission or launch path. Checked at base `5751f887d`
 stays empty), `wasm-capsule-tools`, `wasm_capsule_tools`, `lab_name`,
 `name_bundle`, `lab-closure`, `lab/wasm-capsule` and `tools/bundle`. The hits:
 
-- `capsule-identity` in `examples/agent-host/falsify.py` (its
+- `capsule-identity` in `capsules/agent-host/falsify.py` (its
   `capsule-identity` command row and recovery targets),
   `capsules/model-provider/falsifiers.json` (the provider lane's falsifiers for
-  that row) and `examples/agent-host/handoff/LOG.md` (provider 018's log line).
-  All are the canonical falsifier runner and its records, test tooling only.
-- `lab/wasm-capsule` in that same `handoff/LOG.md` line, a record.
+  that row). Both belong to the test tools.
 - `tools/bundle` in `elastos/crates/elastos-server/src/setup.rs:4919`, a path
   in a temp data directory in the Setup test
   `replacement_suffix_is_reserved_for_scratch`, unrelated to the lab.
@@ -243,7 +240,7 @@ None is an admission or launch path.
 
 **Proposal.**
 
-1. The identity direction is cc-capsule-identity's: Anders's proposed CIDv1
+1. The identity direction is capsule-identity's: the proposed CIDv1
    SHA-256 UnixFS directory root, frozen only after that lane's
    reproducibility tests, with the separate signed record kept outside the
    package. That lane's task 018 made its one `lab_cid` print that root, and
@@ -279,23 +276,23 @@ Runtime policy; neither doc gives a lab signature format.
 `{ payload, signature, signer_did }` under a domain separator. This lane does
 not reproduce it: no envelope, no JSON signature and no copy of that function.
 
-**Decision (C2).** This lane uses cc-capsule-identity's in-memory name
+**Decision (C2).** This lane uses capsule-identity's in-memory name
 signature, a lab proposal: `sign_bundle`, `verify_checked_signature` and
 `NameSignature`, Ed25519 over SHA-256(`lab.capsule-identity.name-signature/v1`
 || 0x00 || the printed lab CID). It adds no signature format, file or command
 of its own: no `tools/sign`, no `tools/verify`, no signature file and no
 serialized signature. Signing and verifying are library calls, tested in
-process. If a file form is wanted, cc-capsule-identity owns it.
+process. If a file form is wanted, capsule-identity owns it.
 
-**"Unsupported signature version" has no input here.** Rong's wc-004 listed
+**"Unsupported signature version" has no input here.** The wc-004 design listed
 that refusal. The in-memory `NameSignature` has no version field, and the
-fixed domain string is checked by cc-capsule-identity's own tests, so there is
+fixed domain string is checked by capsule-identity's own tests, so there is
 no version for this verifier to read or refuse.
 
-**Who verifies what (Q8, Flint, 26 Oct 10:40).** The Runtime launch path owns
+**Who verifies what.** The Runtime launch path owns
 verification of the accepted record, the selected platform variant and the
 installed contents. This lab verifier checks the signed test bundle in memory,
-and nothing more. cc-capsule-identity owns the future separate signed record,
+and nothing more. capsule-identity owns the future separate signed record,
 kept outside the package.
 
 **The function.** `wasm_capsule_tools::verify::verify_checked` and
@@ -313,7 +310,7 @@ task 065 each grant names `resource` and `actions`, as the WIT
 
 **Hosting discovery (wc-009b0, task 022).** README.md, "Granted import
 hosting discovery (wc-009b0)", records how each engine's CLI could supply a
-granted import. Rong's ruling (26 Oct):
+granted import. The engine policy applies.
 Discovery only: no engine-specific host-function route (a preload module or a CLI flag) becomes the lab's import path; granted imports stay a stand-in for the Runtime/provider contract (P10, P18).
 
 ## Runtime ABI for a bare capsule (wc-008)
@@ -376,12 +373,11 @@ fit, and the Runtime refuses it anyway (falsifier F-WC8-NEAR-FIT). The lane
 records the gap as SKIPPED in `bare_capsule_runtime_abi_is_recorded_as_skipped`,
 never PASS, and invents no field and no ABI value.
 
-## Gaps for Anders
+## Integration gaps
 
 Facts only; nothing here is proposed as a contract.
 
-1. **No runtime ABI for a bare core module.** Rong's design question (26 Oct),
-   in his words: "Component-only admission means a bare core module (the
+1. **No runtime ABI for a bare core module.** The design question is "Component-only admission means a bare core module (the
    closest thing to a self-contained DigitCapsule) has no path in v1. Is that
    intended, or should v1 have a bare-module ABI?" The facts are in the section
    above: none of the seven `CapsuleRuntimeAbi` values (`manifest.rs:1050-1067`)
@@ -390,7 +386,7 @@ Facts only; nothing here is proposed as a contract.
    capsule unless `is_component_capsule()` (`manifest.rs:674-678`). Tied to
    https://github.com/Elacity/elastos-runtime/issues/463 ("make Bus v2 the one
    app ABI").
-2. **No summary of Wasm imports in the manifest.** Rong's words (26 Oct): "v1
+2. **No summary of Wasm imports in the manifest.** "v1
    has no manifest summary of Wasm imports for user review or approval; the lab
    treats the module's import section as the declaration." The facts:
    `CapsuleManifest` has `#[serde(deny_unknown_fields)]` (`manifest.rs:20`), so
@@ -407,7 +403,7 @@ Facts only; nothing here is proposed as a contract.
    https://github.com/Elacity/elastos-runtime/issues/463 and
    https://github.com/Elacity/elastos-runtime/issues/464.
 3. **Typed lab operations as input for a typed-operations model.**
-   Retired by task 065 (Rong WC-1, WC-2): no core-module import is granted; see 'Bus v1 import contract (wc-009b)'.
+   Retired by task 065 (WC-1, WC-2): no core-module import is granted; see 'Bus v1 import contract (wc-009b)'.
    Task 031 (M1 B4 lab half): `pub const LAB_OPERATIONS` in `tools/src/verify.rs` is the
    lab's one table of the imports its runner can link, each typed once (module
    and name, inputs and outputs as Wasm value type names, the one right a grant
@@ -415,17 +411,17 @@ Facts only; nothing here is proposed as a contract.
    `env.f`: inputs and outputs none, right `call`, effect `none`. A grants file
    (`wc-009.lab-grants/v2`) names a right per grant; a grant naming a right the
    operation does not need, and a module import with no typed entry, are
-   refused before any engine starts. It is offered as lab input for Anders's
+   refused before any engine starts. It is offered as lab input for the
    typed-operations model, not as a contract. An import's Wasm type is not
    checked against its entry; that gap is item 4. No manifest field is added;
    the module's own import section stays the declaration
    (https://github.com/Elacity/elastos-runtime/issues/464). The table and the
    grants are "lab stand-in, not admission".
-4. **Import Wasm types are not checked.** Task 046 (Rong, 27 Oct), the type
+4. **Import Wasm types are not checked.** Task 046, the type
    half of item 3, as one sentence, reworded by task 065 for the Bus path:
    Gap: the lab checks Bus interface names only, never their WIT types, so a linked Bus interface is not type-checked; this blocks the type half of M1 B4 (one permission model).
    The facts: since task 065 the lab's only import path is the Bus path, and
-   cx-wasm-audit's `audit_component`, which `bus_imports` calls, returns each
+   wasm-audit's `audit_component`, which `bus_imports` calls, returns each
    import's interface name only (`audit/INTERFACE.md`). Closing the gap needs
    each Bus interface's WIT types from the one component reader and a check
    of them against `elastos/wit/elastos-bus-v1.wit`. Until then, a component
@@ -435,7 +431,7 @@ Facts only; nothing here is proposed as a contract.
 
 ## Not yet wired
 
-The canonical falsifier runner (`examples/agent-host/falsify.py`) now has a
+The canonical falsifier runner (`capsules/agent-host/falsify.py`) now has a
 `lab` command for this workspace (`cargo test --workspace`). Its recovery
 targets (`PROVIDER_TARGETS`) still name the retired `tools/src/lab_name.rs` and
 not this lane's current edit files (`tools/src/lib.rs`, `tools/src/bundle.rs`,
